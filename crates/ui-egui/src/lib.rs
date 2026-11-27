@@ -11,6 +11,8 @@ mod anchor_properties;
 mod angle_dial;
 mod ask;
 #[cfg(not(target_arch = "wasm32"))]
+mod autosave_name;
+#[cfg(not(target_arch = "wasm32"))]
 mod autosave_notice;
 mod bake_job;
 pub mod bake_mode;
@@ -364,6 +366,9 @@ pub struct TextureCraftApp {
     /// When the next autosave is due (seconds of app time; desktop only).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     next_autosave: f64,
+    /// The unsaved project (its id) and the suffix of its autosave copy.
+    #[cfg(not(target_arch = "wasm32"))]
+    unsaved_autosave_suffix: Option<(u64, u64)>,
     #[cfg(not(target_arch = "wasm32"))]
     autosave_notice: autosave_notice::AutosaveNotice,
     /// The brightness and accent the style was last built for.
@@ -509,6 +514,8 @@ impl TextureCraftApp {
             fired_clipboard: Vec::new(),
             last_time: 0.0,
             next_autosave,
+            #[cfg(not(target_arch = "wasm32"))]
+            unsaved_autosave_suffix: None,
             #[cfg(not(target_arch = "wasm32"))]
             autosave_notice: Default::default(),
             styled: None,
@@ -1079,11 +1086,7 @@ impl TextureCraftApp {
 
         self.next_autosave = now + period;
         let dir = user_dir("autosave");
-        let path = dir.join(format!(
-            "{}.{}",
-            texturecraft_engine::formats::export::sanitize_file_stem(&self.session.doc.project.name),
-            texturecraft_engine::core::PROJECT_EXT
-        ));
+        let path = self.autosave_path(&dir);
         let snapshot = self.session.project_snapshot();
         let reporter = self.autosave_notice.reporter(ctx);
         let spawn_reporter = self.autosave_notice.reporter(ctx);
