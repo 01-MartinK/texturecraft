@@ -132,4 +132,22 @@ mod tests {
         let twice = [info("D3D12 (NVIDIA GeForce RTX 4050)", DiscreteGpu, Gl), info("Microsoft Direct3D12 (NVIDIA GeForce RTX 4050)", DiscreteGpu, Vulkan)];
         assert_eq!(pick_adapter(&twice, "rtx 4050", P::HighPerformance), Some(1));
     }
+
+    /// On an adapter with WebGL2-class limits (no compute shaders) the viewport renderer still builds
+    /// and the GPU path tracer refuses with a message instead of panicking.
+    #[test]
+    fn an_adapter_without_compute_shaders_gets_an_error_not_a_panic() {
+        let noop = wgpu::NoopBackendOptions { enable: true, limits: Some(wgpu::Limits::downlevel_webgl2_defaults()), ..Default::default() };
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            backend_options: wgpu::BackendOptions { noop, ..Default::default() },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
+        let (device, queue) = device(&adapter).unwrap();
+        let _renderer = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm);
+        assert!(!crate::gpu_trace::GpuTracer::supported(&device));
+        let err = crate::gpu_trace::GpuTracer::new(&device).err().expect("the tracer needs compute shaders");
+        assert!(err.contains("compute shaders"), "{err}");
+    }
 }
