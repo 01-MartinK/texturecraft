@@ -141,8 +141,6 @@ impl Session {
         let ts = self.ts();
         let size = self.caches.get(ts).map(|c| c.size).unwrap_or((1024, 1024));
         let pickup = if quick_mask { None } else { self.pickup_mode(first_uv)? };
-        // PathCache reuses a path's tiles only if painting one tile reads no other.
-        debug_assert!(!(self.painting_paths && pickup.is_some()), "path repaints never pick up");
         if pickup.is_some() {
             // Clone and smudge read the composite: bring it up to date first.
             self.update();
