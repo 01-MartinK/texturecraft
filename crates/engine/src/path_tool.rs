@@ -684,6 +684,15 @@ mod tests {
     }
 
     #[test]
+    fn a_filled_path_above_an_edit_keeps_its_tiles() {
+        // The stroke at row 0.2 is edited; the closed, filled path above it lies in other tiles.
+        let (mut s, eid) = with_paths(&[0.2]);
+        execute(&mut s, "tool.path", &json!({"uvPoints": [[0.1, 0.7], [0.5, 0.7], [0.5, 0.9], [0.1, 0.9]], "closed": true, "fill": true, "commit": true}))
+            .unwrap();
+        assert_eq!(edit_row(&mut s, eid, 0, 0.22), [true, false], "the fill above comes from the cache, with its pixels");
+    }
+
+    #[test]
     fn removing_a_path_keeps_the_paths_above() {
         let (mut s, eid) = with_paths(&[0.2, 0.45, 0.8]);
         let before = s.path_cache.clone();
