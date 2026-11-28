@@ -64,7 +64,11 @@ fn pick_adapter(infos: &[wgpu::AdapterInfo], name: &str, power: wgpu::PowerPrefe
 /// adapter without compute shaders (WebGL2-class, or the GL driver WSL2 offers on an integrated GPU)
 /// still renders it; the GPU path tracer checks the device's limits itself.
 fn device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), String> {
-    let desc = wgpu::DeviceDescriptor { label: Some("tc_headless"), required_limits: adapter.limits(), ..Default::default() };
+    device_with_limits(adapter, adapter.limits())
+}
+
+fn device_with_limits(adapter: &wgpu::Adapter, limits: wgpu::Limits) -> Result<(wgpu::Device, wgpu::Queue), String> {
+    let desc = wgpu::DeviceDescriptor { label: Some("tc_headless"), required_limits: limits, ..Default::default() };
     pollster::block_on(adapter.request_device(&desc)).map_err(|e| format!("no GPU device on {}: {e}", adapter.get_info().name))
 }
 
@@ -73,6 +77,19 @@ impl Headless {
     pub fn new() -> Result<Headless, String> {
         let adapter = adapter()?;
         let (device, queue) = device(&adapter)?;
+        let renderer = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm);
+        Ok(Headless { device, queue, renderer, adapter_name: adapter.get_info().name })
+    }
+
+    /// A device whose buffers are capped at `bytes` (or the adapter's own limit when that is lower),
+    /// so tests of "too big for this GPU" paths do not depend on how large the machine's limits are.
+    #[cfg(test)]
+    pub(crate) fn with_buffer_cap(bytes: u64) -> Result<Headless, String> {
+        let adapter = adapter()?;
+        let mut limits = adapter.limits();
+        limits.max_buffer_size = limits.max_buffer_size.min(bytes);
+        limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(bytes);
+        let (device, queue) = device_with_limits(&adapter, limits)?;
         let renderer = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm);
         Ok(Headless { device, queue, renderer, adapter_name: adapter.get_info().name })
     }

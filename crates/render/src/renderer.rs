@@ -2661,7 +2661,7 @@ mod tests {
         let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         assert_eq!(h.renderer.env.texture.usage(), usage, "the built-in environment");
         // An imported image of another size makes a new texture.
-        let image = ImageRes { width: 256, height: 128, rgba: vec![[0.5, 0.5, 0.5, 1.0]; 256 * 128], srgb: false };
+        let image = ImageRes::new(256, 128, vec![[0.5, 0.5, 0.5, 1.0]; 256 * 128], false);
         h.renderer.set_environment(&h.device, &h.queue, "resource:grey", Some(&image));
         assert_eq!(h.renderer.env.texture.width(), 256);
         assert_eq!(h.renderer.env.texture.usage(), usage, "an imported environment");
