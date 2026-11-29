@@ -1401,16 +1401,16 @@ impl eframe::App for TextureCraftApp {
             autosave_notice::poll(self);
         }
         i18n::set_language(&self.ui.prefs.language);
+        self.bindings.sync(&self.ui.keymap, craft_keymap::egui::platform(ctx));
         #[cfg(target_arch = "wasm32")]
         {
-            keymap::sync_captured(&self.ui.keymap);
+            self.bindings.sync_captured();
             web_files::sync_unsaved(self);
         }
         self.fonts.update(ctx, i18n::current().code, self.ui.windows.settings);
         #[cfg(not(target_arch = "wasm32"))]
         updates_ui::tick(self, ctx);
 
-        self.bindings.sync(&self.ui.keymap, craft_keymap::egui::platform(ctx));
         menus::shortcuts(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         {
