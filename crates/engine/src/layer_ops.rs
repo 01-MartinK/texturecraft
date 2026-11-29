@@ -1,6 +1,8 @@
 //! Layer clipboard (copy, cut, paste across texture sets), flatten, and resampling of painted
 //! pixels when a texture set changes size.
 
+use std::collections::BTreeSet;
+
 use serde_json::{Value, json};
 use texturecraft_compose::eval::FlatTile;
 use texturecraft_core::{
@@ -303,7 +305,7 @@ fn flatten_folder(s: &mut Session, ts: usize, folder: &Layer, drawn: &Layer) -> 
 /// Whether a layer staying on screen reads an anchor point that hiding folder `folder` (or folder instance) takes away
 fn anchor_read_outside(project: &Project, folder: LayerId) -> bool {
     // An instance inside draws its source, which stays on screen where it is: the source can be such a reader
-    let mut hidden = std::collections::BTreeSet::new();
+    let mut hidden = BTreeSet::new();
     let mut unvisited = vec![folder];
     while let Some(id) = unvisited.pop() {
         if hidden.insert(id) {
@@ -311,14 +313,50 @@ fn anchor_read_outside(project: &Project, folder: LayerId) -> bool {
         }
     }
 
-    let anchors = project
-        .render_tree(&[folder])
+    // An instance staying on screen draws its source again, there with only the anchor points it draws itself
+    let drawn_again: Vec<_> = project
+        .locate(folder)
         .into_iter()
-        .filter_map(|id| project.layers.get(&id))
-        .flat_map(|layer| layer.mask.iter().flat_map(|mask| mask.effects.iter()).chain(layer.content_effects.iter()))
-        .filter(|effect| matches!(effect.kind, EffectKind::Anchor));
+        .flat_map(|(ts, _, _)| project.walk(ts))
+        .filter(|(id, _)| !hidden.contains(id) && project.layers.get(id).is_some_and(|layer| layer.instance_source().is_some()))
+        .map(|(id, _)| mask_and_content_owners(project, id))
+        .collect();
 
-    anchors.flat_map(|anchor| project.anchor_readers(anchor.id)).any(|(reader, _)| !hidden.contains(&reader))
+    let anchors = project.render_tree(&[folder]).into_iter().filter_map(|id| project.layers.get(&id)).flat_map(|layer| {
+        let effects = layer.mask.iter().flat_map(|mask| mask.effects.iter()).chain(layer.content_effects.iter());
+        effects.filter(|effect| matches!(effect.kind, EffectKind::Anchor)).map(|effect| (layer.id, effect.id))
+    });
+
+    anchors.into_iter().any(|(owner, anchor)| {
+        project.anchor_readers(anchor).into_iter().any(|(reader, reading)| {
+            !hidden.contains(&reader) || drawn_again.iter().any(|drawn| draws(project, drawn, reader, reading) && !draws(project, drawn, owner, Some(anchor)))
+        })
+    })
+}
+
+/// The layers whose masks and the layers whose content drawing layer `root` reads: an instance's own mask stands in for its source's
+fn mask_and_content_owners(project: &Project, root: LayerId) -> (BTreeSet<LayerId>, BTreeSet<LayerId>) {
+    let (mut masks, mut contents, mut visited) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let mut unvisited = vec![root];
+    while let Some(id) = unvisited.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+
+        masks.insert(project.mask_owner(id));
+        if let Some(content) = project.content_layer(id) {
+            contents.insert(content.id);
+            unvisited.extend(content.children().iter().copied());
+        }
+    }
+    (masks, contents)
+}
+
+/// Whether a draw reading `owners` (see [`mask_and_content_owners`]) includes `effect` of layer `layer`, or the layer's own fill when None
+fn draws(project: &Project, (masks, contents): &(BTreeSet<LayerId>, BTreeSet<LayerId>), layer: LayerId, effect: Option<LayerId>) -> bool {
+    let mask = project.layers.get(&layer).and_then(|layer| layer.mask.as_ref());
+    let in_mask = mask.is_some_and(|mask| mask.effects.iter().any(|other| Some(other.id) == effect));
+    if in_mask { masks.contains(&layer) } else { contents.contains(&layer) }
 }
 
 /// One flattened tile of a channel: (tile, value + coverage data)

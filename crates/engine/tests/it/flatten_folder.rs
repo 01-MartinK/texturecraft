@@ -289,3 +289,42 @@ fn flattening_is_refused_for_anchor_points_read_through_instances() {
 
     assert!(execute(&mut s, "layer.flatten", &json!({"layer": folder})).is_err(), "the instanced layer still reads from outside");
 }
+
+/// An instance above the folder draws a reader from inside it, without the anchor point that reader reads
+#[test]
+fn flattening_is_refused_when_an_instance_outside_draws_a_reader_from_inside() {
+    let mut s = session();
+    id(execute(&mut s, "layer.add.fill", &json!({"color": [0.0, 0.0, 1.0]})).unwrap());
+    let folder = id(execute(&mut s, "layer.add.group", &Value::Null).unwrap());
+    let child = id(execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.2, 0.0]})).unwrap());
+    let anchor = execute(&mut s, "effect.add.anchor", &json!({"layer": child})).unwrap()["effect"].as_u64().unwrap();
+    let reader = id(execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 1.0, 1.0]})).unwrap());
+    execute(&mut s, "mask.add.black", &json!({"layer": reader})).unwrap();
+    execute(&mut s, "effect.add.fill", &json!({"layer": reader, "target": "mask", "anchor": anchor})).unwrap();
+    execute(&mut s, "layer.select", &json!({"layer": child})).unwrap();
+    let instance = id(execute(&mut s, "layer.instance", &json!({"layer": reader})).unwrap());
+    execute(&mut s, "layer.move", &json!({"layer": instance, "above": folder})).unwrap();
+    let project = s.doc.project.clone();
+
+    assert!(execute(&mut s, "layer.flatten", &json!({"layer": folder})).is_err());
+    assert_eq!(s.doc.project, project, "nothing was added or hidden");
+}
+
+/// An instance with its own mask draws the folder's children without the folder's mask and its anchor points
+#[test]
+fn flattening_is_refused_when_a_masked_instance_draws_a_reader_of_the_folder_mask() {
+    let mut s = session();
+    let base = id(execute(&mut s, "layer.add.fill", &json!({"color": [0.0, 0.0, 1.0]})).unwrap());
+    let folder = id(execute(&mut s, "layer.add.group", &Value::Null).unwrap());
+    let child = id(execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.2, 0.0]})).unwrap());
+    execute(&mut s, "mask.add.white", &json!({"layer": folder})).unwrap();
+    let anchor = execute(&mut s, "effect.add.anchor", &json!({"layer": folder, "target": "mask"})).unwrap()["effect"].as_u64().unwrap();
+    execute(&mut s, "mask.add.black", &json!({"layer": child})).unwrap();
+    execute(&mut s, "effect.add.fill", &json!({"layer": child, "target": "mask", "anchor": anchor})).unwrap();
+    execute(&mut s, "layer.select", &json!({"layer": base})).unwrap();
+    let instance = id(execute(&mut s, "layer.instance", &json!({"layer": folder})).unwrap());
+    execute(&mut s, "layer.move", &json!({"layer": instance, "above": folder})).unwrap();
+    execute(&mut s, "mask.add.white", &json!({"layer": instance})).unwrap();
+
+    assert!(execute(&mut s, "layer.flatten", &json!({"layer": folder})).is_err());
+}

@@ -193,20 +193,23 @@ pub fn check_enabled(spec: &CommandSpec, s: &Session) -> std::result::Result<(),
     (spec.enabled)(s)
 }
 
-/// [`check_enabled`] for a run with `params`, checking a command that takes `layer`, or `effect` first, as if the named layer (the effect's own) were selected
+/// [`check_enabled`] for a run with `params`, checking a command that takes `layer`, or `effect` first, as if the named layer (one drawing the effect) were selected
 fn check_enabled_for(spec: &CommandSpec, s: &mut Session, params: &Value) -> std::result::Result<(), String> {
     let refused = match check_enabled(spec, s) {
         Ok(()) => return Ok(()),
         Err(why) => why,
     };
     let id_param = |key: &str| u64p(params, key).map(texturecraft_core::LayerId);
-    let named = id_param("layer")
-        .filter(|_| spec.params.contains("layer?"))
-        .or_else(|| id_param("effect").filter(|_| spec.params.starts_with("{effect")).and_then(|effect| s.doc.project.effect(effect).map(|(owner, _)| owner)));
-    let Some((id, ts)) = named.and_then(|id| s.doc.project.locate(id).map(|(ts, _, _)| (id, ts))) else { return Err(refused) };
-    if ts != s.ts() {
-        return Err(refused);
-    }
+    let ts = s.ts();
+    let named = id_param("layer").filter(|_| spec.params.contains("layer?")).filter(|id| s.doc.project.locate(*id).is_some_and(|(found, _, _)| found == ts));
+
+    // An effect's layer may sit in another texture set, drawn here by an instance
+    let drawing_effect = || {
+        let effect = id_param("effect").filter(|_| spec.params.starts_with("{effect"))?;
+        let owner = s.doc.project.effect(effect)?.0;
+        s.doc.project.walk(ts).into_iter().map(|(id, _)| id).find(|id| s.doc.project.render_tree(&[*id]).contains(&owner))
+    };
+    let Some(id) = named.or_else(drawing_effect) else { return Err(refused) };
 
     let selected = s.selected.insert(ts, id);
     let named_refused = check_enabled(spec, s);
