@@ -3,6 +3,7 @@
 
 mod alpha_parameters;
 mod anchor_point;
+mod auto_rebake;
 mod bake_job_mesh;
 mod bake_live_preview;
 mod bake_map_rows;
@@ -10,6 +11,7 @@ mod bake_mode;
 mod bake_presets;
 mod bake_reset_menus;
 mod bake_sync;
+mod baking_log;
 mod brush_drag;
 mod brush_section_reset;
 mod camera_views;
@@ -32,6 +34,7 @@ mod export_overrides;
 mod export_progress;
 mod export_reference_texts;
 mod export_settings;
+mod export_shader_parameters;
 mod export_template_guards;
 mod export_usd_asset;
 mod file_dialogs;
@@ -43,6 +46,7 @@ mod fill_symmetry_rows;
 mod filter_picker;
 mod folder_properties;
 mod frame_selection;
+mod generator_bake_note;
 mod generator_panel;
 mod generator_picker;
 mod help_menu_664;
@@ -83,12 +87,17 @@ mod rail;
 mod reference_order;
 mod rename_anchor;
 mod reset_ui;
+mod resources_updater;
 mod sample_project;
 mod settings_window;
 mod shelf_click;
+mod shelf_drag_ghost;
 mod shelf_drop;
 mod shelf_hover_preview;
+mod shelf_menu;
 mod shelf_panel;
+mod shelf_second;
+mod shelf_updates;
 mod shift_lines_2d;
 mod shift_lines_3d;
 mod shortcut_keys;
@@ -109,6 +118,7 @@ mod user_smart_mask;
 mod view2d_navigation;
 mod view2d_tiles;
 mod view_mode_picker;
+mod viewport_focus;
 mod window_menu_684;
 
 mod filter_card;
@@ -192,6 +202,24 @@ fn assert_list_leaves_the_wheel_and_closes(harness: &mut Harness<'_, TextureCraf
     assert!(!egui::Popup::is_any_open(&harness.ctx), "a click outside closes the list");
 }
 
+/// Maximum frames to wait for a test condition
+const STEP_UNTIL_FRAMES: usize = 4000;
+/// Time to yield to background workers between frames
+const STEP_UNTIL_PAUSE: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// Step frames until `done` holds, up to a generous limit
+fn step_until(harness: &mut Harness<'_, TextureCraftApp>, expected_event: &str, done: impl Fn(&TextureCraftApp) -> bool) {
+    for _ in 0..STEP_UNTIL_FRAMES {
+        harness.run_steps(1);
+        if done(harness.state()) {
+            return;
+        }
+
+        std::thread::sleep(STEP_UNTIL_PAUSE);
+    }
+    panic!("{expected_event} did not happen");
+}
+
 /// Presses and releases the primary button at `at` without moving, as a pointer click does
 fn click_at(harness: &mut Harness<'_, TextureCraftApp>, at: egui::Pos2) {
     harness.hover_at(at);
@@ -209,13 +237,13 @@ fn click_widget(harness: &mut Harness<'_, TextureCraftApp>, role: egui::Role, la
     click_at(harness, at);
 }
 
-/// The close button nearest the right of a docked panel's `title` (its tab or header title), on the same row
+/// The close button of a docked panel's tab `title`: in the tab's right half, on its row
 fn panel_close_button(harness: &Harness<'_, TextureCraftApp>, title: egui::Rect) -> egui::Rect {
     harness
         .get_all_by_role(egui::Role::Button)
-        .filter(|button| button.accesskit_node().label().as_deref() == Some("Close Panel"))
+        .filter(|button| button.accesskit_node().label().is_some_and(|label| label.starts_with("Close ")))
         .map(|button| button.rect())
-        .filter(|close| close.min.x > title.max.x && title.y_range().contains(close.center().y))
+        .filter(|close| close.center().x > title.center().x && title.y_range().contains(close.center().y))
         .min_by(|a, b| a.min.x.total_cmp(&b.min.x))
         .expect("a close button right of the title")
 }
