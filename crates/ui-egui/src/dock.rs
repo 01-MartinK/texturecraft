@@ -311,7 +311,8 @@ fn layer_name_layout(rect: Rect, left: f32) -> (Rect, bool) {
 
 /// Preserve the effect eye, preview and a readable name before spending space on nesting.
 fn effect_row_indent(width: f32, level: usize, preview: f32) -> f32 {
-    (level as f32 * INDENT).min((width - ROW_LEFT_PADDING - EYE_COLUMN_WIDTH - preview - THUMBNAIL_GAP - MIN_NAME_WIDTH - ROW_RIGHT_PADDING).max(0.0))
+    let remove_column = ROW_CONTROL_GAP + EFFECT_REMOVE_WIDTH + ROW_RIGHT_PADDING;
+    (level as f32 * INDENT).min((width - ROW_LEFT_PADDING - EYE_COLUMN_WIDTH - preview - THUMBNAIL_GAP - MIN_NAME_WIDTH - remove_column).max(0.0))
 }
 
 /// X of the centre of the eye column at indent `level` in a row spanning from `left`.
@@ -2746,7 +2747,9 @@ mod layer_layout_tests {
                     let preview_left = 7.0 + indent + 22.0;
                     let name_left = preview_left + preview + 8.0;
                     assert!(eye_right < preview_left);
-                    assert!(name_left + 20.0 <= width - 6.0 + 0.001);
+                    // The cross takes the row's right end, so the name ends before it
+                    let name_end = width - ROW_CONTROL_GAP - EFFECT_REMOVE_WIDTH - ROW_RIGHT_PADDING;
+                    assert!(name_left + MIN_NAME_WIDTH <= name_end + 0.001, "width {width}, level {level}, preview {preview}");
                 }
             }
         }

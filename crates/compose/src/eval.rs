@@ -34,6 +34,7 @@ use crate::fill_copies::FillCopies;
 use crate::fill_copy::FillCopy;
 use crate::fill_depth::FillDepth;
 use crate::fill_place::FillPlace;
+use crate::flatten_folder_error::FlattenFolderError;
 use crate::generator_maps::GeneratorMaps;
 use crate::held_fields::HeldFields;
 use crate::mask_gray::MaskGray;
@@ -3504,7 +3505,8 @@ impl<'a, 'b> Texel<'a, 'b> {
         };
 
         let (coords, cover) = self.projected(proj);
-        if projector.crop == ShapeCrop::ExtendsOutside || projector.ignore_image_alpha {
+        // With alpha coverage each channel's own image alpha covers it, in [`Texel::fill_texel`]
+        if projector.crop == ShapeCrop::ExtendsOutside || projector.ignore_image_alpha || sampling.alpha_coverage {
             return cover * self.tile_cover(proj, &coords, sampling);
         }
 
@@ -5642,11 +5644,17 @@ fn normal_over(under: &[f32; 3], shown: &[f32; 3], coverage: f32, comps: usize, 
 /// One tile of a flattened folder's mask: (tile, mask value + coverage data)
 pub type FlatMaskTile = ((u32, u32), Vec<u16>);
 
-/// Flatten folder `id`: what its visible layers lay down (premultiplied value and coverage tiles per enabled channel, as [`flatten_layer`]) without its mask or opacity, and its mask and submesh limits as mask tiles (none when it has neither); None for a layer that is not a folder
-pub fn flatten_folder(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Option<(Vec<FlatTile>, Vec<FlatMaskTile>)> {
-    let set = inputs.project.texture_set(inputs.ts).ok()?;
-    if !inputs.project.content_layer(id)?.is_group() {
-        return None;
+/// How far past its channel's range a folder's result may sit as rounding noise
+const RANGE_TOLERANCE: f32 = 1e-3;
+
+/// A flattened folder: its content tiles and its mask tiles
+pub type FlattenedFolder = (Vec<FlatTile>, Vec<FlatMaskTile>);
+
+/// Flatten folder `id`: what its visible layers lay down (premultiplied value and coverage tiles per enabled channel and per channel a mask compares, as [`flatten_layer`]) without its mask or opacity, and its mask and submesh limits as mask tiles (none when it has neither)
+pub fn flatten_folder(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Result<FlattenedFolder, FlattenFolderError> {
+    let set = inputs.project.texture_set(inputs.ts).map_err(|_| FlattenFolderError::NotAFolder)?;
+    if !inputs.project.content_layer(id).is_some_and(Layer::is_group) {
+        return Err(FlattenFolderError::NotAFolder);
     }
 
     let channels: Vec<Channel> = set.channel_list();
@@ -5663,12 +5671,13 @@ pub fn flatten_folder(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Opt
     let planned_channels = evaluation_channels(&visible_inputs, channels.clone());
     let fields = evaluation_fields(&visible_inputs, &planned_channels, tiles);
 
-    let out: Vec<(Vec<FlatTile>, Option<FlatMaskTile>)> = tiles
+    // None for a tile where the folder's result leaves the range its image can hold
+    let out: Option<Vec<(Vec<FlatTile>, Option<FlatMaskTile>)>> = tiles
         .par_iter()
         .map(|&(tx, ty)| {
-            let nodes = plan(&visible_inputs, &[id], &channels, tx, ty, 0, Some(&fields));
-            let Some(node) = nodes.first() else { return (Vec::new(), None) };
-            let Content::Group(children) = &node.content else { return (Vec::new(), None) };
+            let nodes = plan(&visible_inputs, &[id], &planned_channels, tx, ty, 0, Some(&fields));
+            let Some(node) = nodes.first() else { return Some((Vec::new(), None)) };
+            let Content::Group(children) = &node.content else { return Some((Vec::new(), None)) };
             let below = stack_plan_below(&visible_inputs, (id, 0), &planned_channels, (tx, ty), Some(&fields));
 
             // One value + coverage buffer per channel the folder plans; signed channels start at their middle
@@ -5713,7 +5722,22 @@ pub fn flatten_folder(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Opt
                     let comps = planned.comps.min(3);
                     let hidden = low.iter().zip(high).take(comps).map(|(low, high)| 1.0 - (high - low)).sum::<f32>() / comps as f32;
                     let range = if channel.kind() == ChannelKind::Signed { (-1.0, 1.0) } else { (0.0, 1.0) };
-                    let Some(premultiplied) = normal_over(under, shown, hidden.clamp(0.0, 1.0), comps, range) else { continue };
+                    let premultiplied = normal_over(under, shown, hidden.clamp(0.0, 1.0), comps, range);
+
+                    // A change no Normal layer within the channel's range shows; where the folder's mask hides it, nothing is lost
+                    let clipped = match premultiplied {
+                        Some([.., coverage]) => premultiplied
+                            .iter()
+                            .flatten()
+                            .take(comps)
+                            .any(|value| *value < range.0 * coverage - RANGE_TOLERANCE || *value > range.1 * coverage + RANGE_TOLERANCE),
+                        None => shown.iter().zip(under).take(comps).any(|(shown, under)| (shown - under).abs() > RANGE_TOLERANCE),
+                    };
+                    if clipped && folder_mask > 0.0 {
+                        return None;
+                    }
+
+                    let Some(premultiplied) = premultiplied else { continue };
 
                     *laid_down = true;
                     let Some(pixel) = buffer.get_mut(offset * (planned.comps + 1)..(offset + 1) * (planned.comps + 1)) else { continue };
@@ -5732,12 +5756,12 @@ pub fn flatten_folder(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Opt
             }
 
             let content = buffers.into_iter().filter(|(_, _, laid_down)| *laid_down).map(|(channel, buffer, _)| (channel, (tx, ty), buffer)).collect();
-            (content, mask.map(|mask| ((tx, ty), mask)))
+            Some((content, mask.map(|mask| ((tx, ty), mask))))
         })
         .collect();
 
-    let (content, masks): (Vec<_>, Vec<_>) = out.into_iter().unzip();
-    Some((content.into_iter().flatten().collect(), masks.into_iter().flatten().collect()))
+    let (content, masks): (Vec<_>, Vec<_>) = out.ok_or(FlattenFolderError::ValueOutOfRange)?.into_iter().unzip();
+    Ok((content.into_iter().flatten().collect(), masks.into_iter().flatten().collect()))
 }
 
 #[cfg(test)]
@@ -7872,6 +7896,42 @@ soft {soft:?}"
         let flattened = mask_texels(&inputs(&fixture, &images, None), top).unwrap();
 
         assert!(raised.iter().zip(flattened).any(|(raised, flat)| (*raised - flat).abs() > 1e-4));
+    }
+
+    #[test]
+    fn a_cropped_framed_fill_applies_its_image_alpha_once_with_alpha_coverage() {
+        let mut f = fixture();
+        let mut images = ImageStore::default();
+        images.insert("half".to_owned(), Arc::new(ImageRes::new(1, 1, vec![[1.0, 1.0, 1.0, 0.5]], false)));
+        let id = fill_layer(&mut f.project, [0.0; 3], 0.5);
+        let LayerKind::Fill(fill) = &mut f.project.layer_mut(id).unwrap().kind else { panic!("fill fixture") };
+        fill.sources.insert(Channel::BaseColor, Source::image("half"));
+        fill.projection = Projection::Planar {
+            scale: 1.0,
+            axis: 1,
+            offset: [0.0; 3],
+            uv: Default::default(),
+            projector: texturecraft_core::Projector { crop: texturecraft_core::ShapeCrop::Cropped, ..Default::default() },
+            placed: Some(texturecraft_core::Decal {
+                center: [0.0; 3],
+                normal: [0.0, 1.0, 0.0],
+                up: [0.0, 0.0, -1.0],
+                size: [4.0, 4.0],
+                rotation: 0.0,
+                offset: [0.0; 2],
+                depth: 1.0,
+                symmetry: None,
+                flip: [false; 2],
+            }),
+        };
+        let plain = run_with_images(&f, None, &images).value(Channel::BaseColor, 32, 32);
+        let LayerKind::Fill(fill) = &mut f.project.layer_mut(id).unwrap().kind else { panic!("fill fixture") };
+        fill.sampling.alpha_coverage = true;
+
+        let covered = run_with_images(&f, None, &images).value(Channel::BaseColor, 32, 32);
+
+        assert!(!close(plain, Channel::BaseColor.default_value()), "the fill lands on the plane");
+        assert!(close(covered, plain), "alpha coverage {covered:?}, image alpha {plain:?}");
     }
 
     #[test]

@@ -1815,8 +1815,8 @@ fn layer_pick_hint(ui: &Ui, rect: Rect, hover: Pos2, label: &str) {
     let painter = ui.painter_at(rect);
     let font = egui::TextStyle::Small.resolve(ui.style());
     let galley = painter.layout_no_wrap(label.to_owned(), font, tokens.text);
-    let at = hover + vec2(LAYER_PICK_HINT_OFFSET, LAYER_PICK_HINT_OFFSET);
-    let frame = Rect::from_min_size(at, galley.size()).expand(LAYER_PICK_HINT_PADDING);
+    let frame = layer_pick_hint_frame(rect, hover, galley.size());
+    let at = frame.min + vec2(LAYER_PICK_HINT_PADDING, LAYER_PICK_HINT_PADDING);
     painter.rect_filled(frame, egui::CornerRadius::same(LAYER_PICK_HINT_PADDING as u8), tokens.panel);
     painter.rect_stroke(
         frame,
@@ -1829,6 +1829,16 @@ fn layer_pick_hint(ui: &Ui, rect: Rect, hover: Pos2, label: &str) {
     let announced = ui.interact(frame, egui::Id::unique("layer_pick_hint"), egui::Sense::empty());
     announced.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label));
     ui.ctx().accesskit_node_builder(announced.id, |node| node.set_live(egui::accesskit::Live::Polite));
+}
+
+/// The layer pick label's frame around text of `size`: beside the pointer, slid back inside `view` near its edges
+fn layer_pick_hint_frame(view: Rect, hover: Pos2, size: egui::Vec2) -> Rect {
+    let beside = hover + vec2(LAYER_PICK_HINT_OFFSET, LAYER_PICK_HINT_OFFSET);
+    let frame = Rect::from_min_size(beside, size).expand(LAYER_PICK_HINT_PADDING);
+    let frame = frame.translate((view.max - frame.max).min(egui::Vec2::ZERO));
+
+    // A label wider than the view keeps its start
+    frame.translate((view.min - frame.min).max(egui::Vec2::ZERO))
 }
 
 /// How far the layer pick label sits right of and below the pointer, and the room around its text (points)
@@ -2654,6 +2664,22 @@ fn eyedrop(app: &mut TextureCraftApp, ctx: &egui::Context, bar: egui::Id, pixel:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_layer_pick_label_stays_inside_the_view_at_its_edges() {
+        let view = Rect::from_min_size(pos2(100.0, 50.0), vec2(400.0, 300.0));
+        let size = vec2(120.0, 14.0);
+        for hover in [view.min, view.center(), view.right_center() - vec2(2.0, 0.0), view.max - vec2(2.0, 2.0)] {
+            let frame = layer_pick_hint_frame(view, hover, size);
+
+            assert!(view.contains_rect(frame), "hover {hover:?}: {frame:?}");
+        }
+
+        let wide = layer_pick_hint_frame(view, view.center(), vec2(600.0, 14.0));
+
+        assert_eq!(wide.left(), view.left(), "a label wider than the view starts inside it");
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn hovering_a_texture_set_row_previews_it_without_selecting_it() {

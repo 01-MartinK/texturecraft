@@ -27,6 +27,7 @@ pub mod fill_copies;
 pub mod fill_copy;
 mod fill_depth;
 mod fill_place;
+mod flatten_folder_error;
 pub mod frame_placement;
 mod fur_lock;
 mod generator_maps;
@@ -81,6 +82,7 @@ pub use eval::{
     composite_tiles_with_projectors, covered_tiles, effect_histogram, flatten_folder, flatten_layer, layers_at, mask_at, mask_image, mask_texels, mask_values,
     pad_tiles, stack_reads_neighbours,
 };
+pub use flatten_folder_error::FlattenFolderError;
 pub use mask_gray::MaskGray;
 pub use padding_maps::PaddingMaps;
 pub use pattern_context::PatternContext;

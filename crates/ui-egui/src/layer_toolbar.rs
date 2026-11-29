@@ -534,7 +534,8 @@ fn smart_material_tabs(library: &[PathBuf]) -> Vec<PickerTab<SmartMaterialChoice
         .collect();
     let saved: Vec<_> = library
         .iter()
-        .filter(|path| !crate::shelf::is_saved_mask(path))
+        // `material.load` takes the path as text: a file name that isn't text can't be named to it
+        .filter(|path| !crate::shelf::is_saved_mask(path) && path.to_str().is_some())
         .map(|path| ResourcePickerItem {
             id: SmartMaterialChoice::Saved(path.clone()),
             label: crate::shelf::saved_material_name(path).to_owned(),
@@ -547,4 +548,29 @@ fn smart_material_tabs(library: &[PathBuf]) -> Vec<PickerTab<SmartMaterialChoice
         groups.push(PickerGroup { header: Some(tr("Your assets")), items: saved });
     }
     vec![PickerTab { icon: ic::STACK, name: tr("Smart materials"), groups }]
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::ffi::OsStringExt;
+
+    use super::*;
+
+    #[test]
+    fn the_smart_material_picker_lists_only_files_it_can_name_to_the_load_command() {
+        let unnameable = PathBuf::from(std::ffi::OsString::from_vec(b"/library/rust\xff.tcmat".to_vec()));
+        let tabs = smart_material_tabs(&[unnameable, PathBuf::from("/library/steel.tcmat")]);
+
+        let saved: Vec<_> = tabs
+            .iter()
+            .flat_map(|tab| &tab.groups)
+            .flat_map(|group| &group.items)
+            .filter_map(|item| match &item.id {
+                SmartMaterialChoice::Saved(path) => Some(path.as_path()),
+                SmartMaterialChoice::BuiltIn(_) => None,
+            })
+            .collect();
+
+        assert_eq!(saved, [std::path::Path::new("/library/steel.tcmat")]);
+    }
 }

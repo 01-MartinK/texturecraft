@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
+use texturecraft_compose::FlattenFolderError;
 use texturecraft_compose::eval::FlatTile;
 use texturecraft_core::{
     Channel, ChannelKind, ContentsOffset, Effect, EffectKind, Fill, Filtering, Layer, LayerId, LayerKind, Mask, MaskBackground, Project, Sampling, Source,
@@ -255,9 +256,15 @@ fn flatten_folder(s: &mut Session, ts: usize, folder: &Layer, drawn: &Layer) -> 
     s.update();
     let size = s.caches.get(ts).ok_or_else(|| EngineError::Other("texture set not ready".into()))?.size;
     let tiles: Vec<(u32, u32)> = s.caches.get(ts).map(|cache| cache.covered_tiles.iter().copied().collect()).unwrap_or_default();
-    let (content, mask) = s
-        .with_inputs(ts, |inputs| texturecraft_compose::flatten_folder(inputs, folder.id, &tiles))
-        .ok_or_else(|| EngineError::Other("nothing to flatten".into()))?;
+    let flattened = s
+        .with_inputs(ts, |inputs| Some(texturecraft_compose::flatten_folder(inputs, folder.id, &tiles)))
+        .ok_or_else(|| EngineError::Other("texture set not ready".into()))?;
+    let (content, mask) = flattened.map_err(|error| {
+        EngineError::Other(match error {
+            FlattenFolderError::NotAFolder => "nothing to flatten".into(),
+            FlattenFolderError::ValueOutOfRange => "the folder's layers go past what an image holds: flattening would clip them".into(),
+        })
+    })?;
     let images = channel_images(content, size)?;
     if images.is_empty() {
         return Err(EngineError::Other("the folder shows nothing to flatten".into()));

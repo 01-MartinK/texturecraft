@@ -47,7 +47,8 @@ viewport point, top first (`{layers: [{layer, name, channels}]}`, in the shown c
 While a layer is soloed, both see only what the solo shows.
 `layer.flatten {layer}` on a folder replies with a new fill layer above it holding the folder's
 result as image resources, and hides the folder; it is refused for a texture set with several UV
-tiles, and for a visible folder holding an anchor point that a layer outside it reads.
+tiles, for a visible folder holding an anchor point that a layer outside it reads, and for a
+folder whose layers' blend modes go past a channel's range (an image would clip the result).
 
 `mask.export {layer?, path}` writes the layer's evaluated mask as a 16-bit grayscale PNG at the
 texture set's resolution: black where the mesh does not cover the texture, with the orientation

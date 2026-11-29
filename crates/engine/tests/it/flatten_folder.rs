@@ -328,3 +328,51 @@ fn flattening_is_refused_when_a_masked_instance_draws_a_reader_of_the_folder_mas
 
     assert!(execute(&mut s, "layer.flatten", &json!({"layer": folder})).is_err());
 }
+
+/// A mask comparing a channel the set no longer has reads the folder's layers holding only that channel, before and after
+#[test]
+fn a_flattened_folder_keeps_what_its_masks_compare_in_a_removed_channel() {
+    let mut s = session();
+    id(execute(&mut s, "layer.add.fill", &json!({"color": [0.0, 0.0, 1.0], "height": -0.3})).unwrap());
+    let folder = id(execute(&mut s, "layer.add.group", &Value::Null).unwrap());
+    id(execute(&mut s, "layer.add.paint", &Value::Null).unwrap());
+    execute(&mut s, "tool.material", &json!({"channel": "height", "value": 0.6})).unwrap();
+    stroke(&mut s, 40, [[160, 200], [240, 200]]);
+    let top = id(execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.2, 0.0], "height": 0.2})).unwrap());
+    execute(&mut s, "mask.add.heightCombination", &json!({"layer": top})).unwrap();
+    execute(&mut s, "textureSet.channel.remove", &json!({"channel": "height"})).unwrap();
+    let before = composite(&mut s);
+
+    execute(&mut s, "layer.flatten", &json!({"layer": folder})).unwrap();
+
+    assert!(largest_difference(&composite(&mut s), &before) < TOLERANCE, "{}", largest_difference(&composite(&mut s), &before));
+}
+
+/// Linear dodge can take a folder's result past what an image holds, which the folder's opacity then mixes back: refused, not clipped
+#[test]
+fn flattening_a_folder_adding_up_past_white_is_refused() {
+    // The last folder's mask hides everything it adds, so nothing is clipped
+    for (added, masked, overflows) in [(0.25, false, false), (0.75, false, true), (0.75, true, false)] {
+        let mut s = session();
+        id(execute(&mut s, "layer.add.fill", &json!({"color": [0.2, 0.2, 0.2], "roughness": 0.5})).unwrap());
+        let folder = id(execute(&mut s, "layer.add.group", &Value::Null).unwrap());
+        let inner = id(execute(&mut s, "layer.add.fill", &json!({"color": [0.1, 0.1, 0.1], "roughness": added})).unwrap());
+        execute(&mut s, "layer.blend", &json!({"layer": inner, "channel": "roughness", "mode": "linearDodge"})).unwrap();
+        execute(&mut s, "layer.blend", &json!({"layer": folder, "channel": "all", "opacity": 0.5})).unwrap();
+        if masked {
+            execute(&mut s, "mask.add.black", &json!({"layer": folder})).unwrap();
+        }
+        let before = composite(&mut s);
+        let project = s.doc.project.clone();
+
+        let flattened = execute(&mut s, "layer.flatten", &json!({"layer": folder}));
+
+        if flattened.is_ok() {
+            assert!(largest_difference(&composite(&mut s), &before) < TOLERANCE, "baked wrong by {}", largest_difference(&composite(&mut s), &before));
+        }
+        assert_eq!(flattened.is_err(), overflows, "added roughness {added}, masked {masked}: {flattened:?}");
+        if overflows {
+            assert_eq!(s.doc.project, project, "nothing was added or hidden");
+        }
+    }
+}
