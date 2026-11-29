@@ -25,6 +25,8 @@ log = { workspace = true }
 rfd = { workspace = true }
 # Pass the selected window backend to the title bar and UI runtime
 craft-host = { workspace = true }
+# Nightly profile isolation, launch protocol, and security fence.
+craft-nightly = { workspace = true }
 # Reads the saved System title bar setting before the window opens (eframe's settings format).
 ron = "0.12"
 
