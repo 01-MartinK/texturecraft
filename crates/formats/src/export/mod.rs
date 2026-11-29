@@ -663,7 +663,7 @@ fn same_file_name(first: &str, second: &str) -> bool {
 }
 
 /// `name` cut between characters to at most `max_bytes`
-fn cut_to(name: &mut String, max_bytes: usize) {
+pub(crate) fn cut_to(name: &mut String, max_bytes: usize) {
     let mut end = max_bytes.min(name.len());
     while !name.is_char_boundary(end) {
         end -= 1;

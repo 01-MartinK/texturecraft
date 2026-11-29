@@ -254,13 +254,37 @@ pub fn usd_bytes(mesh: &Mesh, name: &str, textures: &[Vec<ExportedFile>], format
 /// Files by name, with their bytes.
 pub type NamedFiles = Vec<(String, Vec<u8>)>;
 
+/// The longest file name common file systems take, in bytes
+const MAX_FILE_NAME: usize = 255;
+
+/// The stem and the longest material id that `<stem>_<material>_<slot>.png` holds within a file name. A stem that has to
+/// be cut ends in a hash of the whole of it, so two exports keep their files apart
+fn map_name_parts(stem: &str, materials: &[String]) -> (String, usize) {
+    let slot = SLOTS.iter().map(|slot| slot.0.len()).max().unwrap_or_default();
+    let room = MAX_FILE_NAME - slot - "__.png".len();
+    let longest = materials.iter().map(|material| sanitize_file_stem(material).len()).max().unwrap_or_default();
+
+    // Each part may take half of the room, and more where the other leaves it
+    let stem_room = room.saturating_sub(longest).max(room / 2);
+    let mut fitted = stem.to_string();
+    if fitted.len() > stem_room {
+        let hash = format!("_{:08x}", super::name_hash(stem));
+        super::cut_to(&mut fitted, stem_room - hash.len());
+        fitted.push_str(&hash);
+    }
+
+    let material_room = room - fitted.len();
+    (fitted, material_room)
+}
+
 /// The maps of each material worth writing (`textures[m]`, rendered with
 /// [`usd_export_options`]): per material its [`SLOTS`] indices and file names
 /// (`<stem>_<material>_<slot>.png`), and the files with their bytes.
 pub(crate) fn material_maps(mesh: &Mesh, stem: &str, textures: &[Vec<ExportedFile>]) -> (Vec<Vec<(usize, String)>>, NamedFiles) {
     let mut files = Vec::new();
     let mut names = Vec::with_capacity(mesh.materials.len());
-    for (m, material) in super::unique_ids(&mesh.materials, sanitize_file_stem).iter().enumerate() {
+    let (stem, material_room) = map_name_parts(stem, &mesh.materials);
+    for (m, material) in super::unique_ids(&mesh.materials, material_room, sanitize_file_stem).iter().enumerate() {
         let mut slots = Vec::new();
         let maps = textures.get(m).map_or(&[][..], Vec::as_slice);
         // Without a coat its roughness means nothing.
