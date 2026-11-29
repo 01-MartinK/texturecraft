@@ -2,7 +2,7 @@
 
 use super::{
     BlendMode, Channel, Content, EvaluationInputs, Inputs, LayerId, NCH, NO_TRI, Node, ProjectorDepthCache, TILE, Texel, evaluation_channels,
-    evaluation_fields, plan,
+    evaluation_fields, plan, prepare_generators,
 };
 
 /// Below this weight a layer leaves the texel unchanged (one 16-bit step)
@@ -19,8 +19,16 @@ pub fn layers_at(inputs: &Inputs, projectors: &ProjectorDepthCache, (x, y): (u32
 
     // A cache built for another mesh would hand out its depth maps
     let unbound = ProjectorDepthCache::default();
-    let projectors = if projectors.serves(inputs.mesh) { projectors } else { &unbound };
-    let inputs = &EvaluationInputs::new(inputs, projectors);
+    let served = projectors.serves(inputs.mesh);
+    let mut inputs = EvaluationInputs::new(inputs, if served { projectors } else { &unbound });
+
+    // The viewport's anchor heights are kept for the next query
+    if served {
+        inputs = inputs.of_the_session_stack();
+    }
+    prepare_generators(&mut inputs, None);
+
+    let inputs = &inputs;
     let channels = evaluation_channels(inputs, set.channel_list());
 
     // Filters and anchors can read texels outside this one's tile: the fields cover what it reads

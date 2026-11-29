@@ -34,8 +34,8 @@ fn stroke(s: &mut Session, size: u32, points: [[u32; 2]; 2]) {
 fn composite(s: &mut Session) -> Vec<[f32; 3]> {
     s.update();
     let channels = s.doc.project.texture_set(0).unwrap().channel_list();
-    let cache = &s.caches[0];
-    channels.iter().flat_map(|c| (0..RESOLUTION).flat_map(move |y| (0..RESOLUTION).map(move |x| cache.composite.value(*c, x, y)))).collect()
+    let composite = &s.caches[0].composite;
+    channels.iter().flat_map(|c| (0..composite.height).flat_map(move |y| (0..composite.resolution).map(move |x| composite.value(*c, x, y)))).collect()
 }
 
 fn largest_difference(a: &[[f32; 3]], b: &[[f32; 3]]) -> f32 {
@@ -131,4 +131,24 @@ fn a_hidden_folder_flattens_into_a_hidden_layer() {
 
     assert!(!s.doc.project.layer(LayerId(flat)).unwrap().visible, "the new layer is hidden like the folder");
     assert!(largest_difference(&composite(&mut s), &before) < TOLERANCE, "the image does not change");
+}
+
+/// A generator whose micro height reads an anchor point bakes as the viewport shows it
+#[test]
+fn a_flattened_folder_keeps_a_generators_anchor_micro_height() {
+    let mut s = texturecraft_engine::sample_session(128, 64).unwrap();
+    let folder = id(execute(&mut s, "layer.add.group", &Value::Null).unwrap());
+    let low = id(execute(&mut s, "layer.add.fill", &json!({"height": 1.0})).unwrap());
+    execute(&mut s, "mask.add.black", &json!({"layer": low})).unwrap();
+    execute(&mut s, "effect.add.fill", &json!({"layer": low, "procedural": "checker", "scale": 4.0})).unwrap();
+    let anchor = execute(&mut s, "effect.add.anchor", &json!({"layer": low})).unwrap()["effect"].as_u64().unwrap();
+    let top = id(execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 1.0, 1.0]})).unwrap());
+    execute(&mut s, "mask.add.black", &json!({"layer": top})).unwrap();
+    let generator = execute(&mut s, "effect.add.generator", &json!({"layer": top, "generator": "curvature"})).unwrap()["effect"].as_u64().unwrap();
+    execute(&mut s, "effect.set", &json!({"effect": generator, "microAnchor": anchor, "microAmount": 1.0})).unwrap();
+    let before = composite(&mut s);
+
+    execute(&mut s, "layer.flatten", &json!({"layer": folder})).unwrap();
+
+    assert!(largest_difference(&composite(&mut s), &before) < TOLERANCE, "{}", largest_difference(&composite(&mut s), &before));
 }
