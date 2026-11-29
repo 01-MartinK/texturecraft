@@ -122,6 +122,9 @@ const LOOSE_LABEL_AIR: f32 = 2.0;
 /// The narrowest value column at a slider's right end
 const VALUE_MIN_WIDTH: f32 = 26.0;
 
+/// The most the value column reserves for values not on show yet, so a huge range leaves the tracks their length
+const TRACK_VALUE_RESERVE_MAX: f32 = 72.0;
+
 /// Air between a slider track's end and the value column, room for the knob and a gap
 const TRACK_TO_VALUE: f32 = 14.0;
 

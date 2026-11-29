@@ -1017,6 +1017,97 @@ fn a_ramps_value_ends_on_the_linked_tiling_value() {
     assert_eq!(ramp.right(), tiling.right(), "the ramp's value ends at {}, Tiling's at {}", ramp.right(), tiling.right());
 }
 
+/// The row types whose values share a panel's value column
+#[derive(Clone, Copy, Debug)]
+enum ValueRow {
+    Signed,
+    Angle,
+    Factor,
+    Captioned,
+    Unbounded,
+}
+
+/// One row on a sheet of its own, so no other row's value holds the column open
+fn value_row(ui: &mut egui::Ui, (row, value): &mut (ValueRow, f32)) {
+    let panel = Tokens::get(ui.ctx()).panel;
+    egui::Frame::NONE.fill(panel).show(ui, |ui| {
+        ui.set_width(PANEL_WIDTH);
+        PropertySheet::show(ui, "value row", |sheet| match row {
+            ValueRow::Signed => {
+                sheet.signed_slider("Value", value, -1.0..=1.0, 2);
+            }
+            ValueRow::Angle => {
+                sheet.relative_angle("Value", value, -180.0..=180.0);
+            }
+            ValueRow::Factor => {
+                sheet.factor_slider("Value", value, 4.0, 0.0..=2000.0);
+            }
+            ValueRow::Captioned => {
+                sheet.picture_sliders(&swatch(Color32::from_gray(128)), &mut [super::StackSlider::whole("Value", value, -1000.0..=1000.0)]);
+            }
+            ValueRow::Unbounded => {
+                sheet.slider("Value", value, 0.0..=f32::MAX, 2);
+            }
+        });
+    });
+}
+
+fn value_row_track(harness: &Harness<'_, (ValueRow, f32)>) -> Rect {
+    harness.get_by_role_and_label(egui::Role::Slider, "Value").rect()
+}
+
+/// A value gaining a minus sign or digits moves no track (the value column followed the widest number on show)
+#[test]
+fn tracks_stay_put_as_their_values_gain_a_sign_and_digits() {
+    let rows = [
+        (ValueRow::Signed, [0.0, -0.88, 0.88, -1.0]),
+        (ValueRow::Angle, [0.0, -88.0, 88.0, -180.0]),
+        (ValueRow::Factor, [1.0, 16.0, 0.1, 8.0]),
+        (ValueRow::Captioned, [0.0, -888.0, 888.0, -1000.0]),
+    ];
+    for (row, [first, rest @ ..]) in rows {
+        let mut harness = builder(Brightness::MediumDark).build_ui_state(value_row, (row, first));
+        harness.run_steps(3);
+        let before = value_row_track(&harness);
+
+        for value in rest {
+            harness.state_mut().1 = value;
+            harness.run_steps(3);
+            assert_eq!(value_row_track(&harness), before, "the {row:?} track moved at {value}");
+        }
+    }
+}
+
+/// A range far past anything readable reserves only so much, and its track still ends in the panel's right half
+#[test]
+fn a_huge_range_leaves_its_track_its_length() {
+    let mut harness = builder(Brightness::MediumDark).build_ui_state(value_row, (ValueRow::Unbounded, 1.0));
+    harness.run_steps(3);
+
+    // The end, not the width: a squeezed track turns inside out and still reads as wide
+    let track = value_row_track(&harness);
+    assert!(track.right() > PANEL_WIDTH / 2.0, "the track ends at {}", track.right());
+}
+
+/// Dragging back from a value past the track's ends narrows the column only once the drag ends
+#[test]
+fn a_drag_from_a_typed_value_moves_no_track_until_release() {
+    let mut harness = builder(Brightness::MediumDark).build_ui_state(value_row, (ValueRow::Factor, 1000.0));
+    harness.run_steps(3);
+    let before = value_row_track(&harness);
+
+    harness.drag_at(before.center());
+
+    // Past egui's longest click, the press becomes a drag
+    harness.run_steps(5);
+    assert!(harness.state().1 < 1000.0, "the press moved no value");
+    assert_eq!(value_row_track(&harness), before, "the track moved under the drag");
+
+    harness.drop_at(before.center());
+    harness.run_steps(3);
+    assert!(value_row_track(&harness).right() > before.right(), "the column stayed wide after the release");
+}
+
 #[test]
 fn a_reopened_editor_starts_a_new_undo_step_after_a_hidden_release() {
     let context = egui::Context::default();

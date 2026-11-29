@@ -130,7 +130,9 @@ impl PropertySheet<'_> {
 
         self.paint_dial(pos2(dial_x, center_y), *degrees);
 
-        let shown = if plus { format!("{:+.0}°", *degrees) } else { format!("{:.0}°", *degrees) };
+        let show = |angle: f32| if plus { format!("{angle:+.0}°") } else { format!("{angle:.0}°") };
+        self.measure_track_values(&range, show);
+        let shown = show(*degrees);
         let typed = self.column_value_field(id, &name, center_y, &shown, "°", *degrees, &range, 0);
         Self::apply_typed(degrees, typed, dragged)
     }
@@ -255,7 +257,7 @@ impl PropertySheet<'_> {
         edit
     }
 
-    /// The value at the row's end, answering as `label`'s value; a click turns it into a field, which returns the typed value when done
+    /// The value at the row's end of a track over `range`, answering as `label`'s value; a click turns it into a field, which returns the typed value when done
     #[allow(clippy::too_many_arguments)]
     pub(super) fn value_field(
         &mut self,
@@ -267,11 +269,12 @@ impl PropertySheet<'_> {
         decimals: usize,
         suffix: &str,
     ) -> Option<f32> {
-        let shown = format!("{}{suffix}", shown_number(value, decimals));
+        self.measure_track_values(range, |end| shown_value(end, decimals, suffix));
+        let shown = shown_value(value, decimals, suffix);
         self.column_value_field(id, &label, center_y, &shown, suffix, value, range, decimals)
     }
 
-    /// [`Self::value_field`] reading `shown`: the panel's value column grows to fit it
+    /// [`Self::value_field`] reading `shown`: the panel's value column grows to fit it. A caller with a track measures its range first
     #[allow(clippy::too_many_arguments)]
     pub(super) fn column_value_field(
         &mut self,
@@ -303,7 +306,7 @@ impl PropertySheet<'_> {
         decimals: usize,
         suffix: &str,
     ) -> Option<f32> {
-        let shown = format!("{}{suffix}", shown_number(value, decimals));
+        let shown = shown_value(value, decimals, suffix);
         self.value_text_field(id, ValueText { label: &label, right, width, center_y, shown: &shown, suffix }, value, range, decimals)
     }
 
@@ -362,4 +365,9 @@ impl PropertySheet<'_> {
 /// `value` kept in `range`; unlike `clamp`, a reversed or NaN range never panics
 pub(super) fn kept_in(value: f32, range: &RangeInclusive<f32>) -> f32 {
     value.max(*range.start()).min(*range.end())
+}
+
+/// `value` as a slider's end reads it
+pub(super) fn shown_value(value: f32, decimals: usize, suffix: &str) -> String {
+    format!("{}{suffix}", shown_number(value, decimals))
 }
