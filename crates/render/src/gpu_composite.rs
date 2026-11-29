@@ -1785,9 +1785,6 @@ impl CompositeProgram {
     ) -> Result<Self, &'static str> {
         let set = project.texture_sets.get(ts).ok_or("The texture set is missing.")?;
         let stack = set.stack.get(first_layer..).ok_or("The CPU material boundary is outside the layer stack.")?;
-        if first_layer != 0 && project.render_tree(stack).iter().filter_map(|id| project.layers.get(id)).any(|layer| layer.reads_stack()) {
-            return Err("The GPU layer stack reads across the CPU material boundary.");
-        }
 
         packages::check_set(set, false)?;
         if let Some(brush) = &brush {
@@ -1828,6 +1825,8 @@ impl CompositeProgram {
             let Some(layer) = project.content_layer(id) else { continue };
             let geometry_mask = geometry.register(inherited_geometry, own.geometry_mask.as_deref());
             let mask = project.layers.get(&project.mask_owner(id)).and_then(|owner| owner.mask.as_ref()).filter(|m| m.enabled);
+            let reads_below_cut = |effect: &Effect| effect.visible && (effect.reads(None) || effect.kind.reads_stack());
+            let mask_reads_below_cut = || first_layer != 0 && mask.is_some_and(|mask| mask.effects.iter().any(reads_below_cut));
             if let LayerKind::Group { children, contents, .. } = &layer.kind {
                 if depth > texturecraft_core::project::MAX_DEPTH {
                     continue;
@@ -1859,6 +1858,9 @@ impl CompositeProgram {
                     && mask.is_none_or(|mask| !mask.effects.iter().any(|effect| effect.visible && matches!(effect.kind, EffectKind::Anchor)))
                 {
                     continue;
+                }
+                if mask_reads_below_cut() {
+                    return Err("The GPU layer stack reads across the CPU material boundary.");
                 }
                 let begin = effects.len() as u32;
                 let background = compile_mask(mask, around, pixels, brush.as_ref(), (&mut paint, &mut procedural, &mut tile_patterns), &mut effects)?;
@@ -1898,6 +1900,10 @@ impl CompositeProgram {
                 // The group tests its geometry before entering. Children still apply their own masks.
                 layers.extend(children.iter().rev().map(|&child| (StackWork::Layer(child, depth + 1, 0), children_around)));
                 continue;
+            }
+            // A visible instance draws its resolved content and its effective mask.
+            if mask_reads_below_cut() || (first_layer != 0 && layer.content_effects.iter().any(reads_below_cut)) {
+                return Err("The GPU layer stack reads across the CPU material boundary.");
             }
             let mask_start = effects.len() as u32;
             let mask_background = compile_mask(mask, around, pixels, brush.as_ref(), (&mut paint, &mut procedural, &mut tile_patterns), &mut effects)?;
@@ -2014,6 +2020,9 @@ impl CompositeProgram {
                 let content_count = effects.len() as u32 - content_start;
                 let default = channel.default_value();
                 let source = fill.and_then(|fill| fill.sources.get(&channel));
+                if first_layer != 0 && source.is_some_and(|source| source.reads_anchor(None)) {
+                    return Err("The GPU layer stack reads across the CPU material boundary.");
+                }
                 let slot = channel_slot(channel);
                 // Adding a channel to the set also adds it to the earlier layers. Skip
                 // their neutral values until the accumulator can contain something else.
@@ -4489,6 +4498,65 @@ mod procedural_tests {
     use texturecraft_core::{CompareSource, Fill, HighpassSpace, Layer, Levels, Mask, OutputResolution, Procedural, TextureSet};
     use texturecraft_geom::primitives;
     use texturecraft_texel::{srgb_lut, to_u16};
+
+    #[test]
+    fn material_underlay_checks_drawn_anchor_readers() {
+        let channels = [Channel::BaseColor];
+        let mut project = Project::new("Underlay anchors", "builtin:plane");
+        let mut set = TextureSet::new("Plane", 0, TILE);
+        set.channels.retain(|&(channel, _)| channel == Channel::BaseColor);
+        project.texture_sets.push(set);
+        let below = project.alloc_id();
+        let anchor = project.alloc_id();
+        let mut layer = Layer::new(below, "Underlay", LayerKind::Fill(Fill::default()), &channels);
+        layer.content_effects.push(Effect::new(anchor, EffectKind::Anchor));
+        project.insert_layer(0, layer, None, false).unwrap();
+
+        let paint = project.alloc_id();
+        project.insert_layer(0, Layer::new(paint, "Paint", LayerKind::Paint, &channels), None, false).unwrap();
+        let folder = project.alloc_id();
+        project.insert_layer(0, Layer::new(folder, "Folder", LayerKind::folder(), &channels), None, false).unwrap();
+        let reader = project.alloc_id();
+        let source = Source::Anchor { anchor, channel: Channel::BaseColor, ramp: Vec::new() };
+        let fill = Fill { sources: BTreeMap::from([(Channel::BaseColor, source)]), ..Fill::default() };
+        let mut layer = Layer::new(reader, "Anchor reader", LayerKind::Fill(fill), &channels);
+        layer.visible = false;
+        project.insert_layer(0, layer, Some(folder), true).unwrap();
+
+        let mut pixels = PixelStore::default();
+        pixels.layer_mut(paint, Channel::BaseColor, (TILE, TILE)).set(0, 0, &[u16::MAX; 4]);
+        let compile = |project: &Project| CompositeProgram::try_compile_above(project, &pixels, 0, 1, None, None);
+        let boundary = "The GPU layer stack reads across the CPU material boundary.";
+        assert!(compile(&project).unwrap().layer_count > 0, "the hidden reader must not block the paint draw");
+
+        project.layer_mut(reader).unwrap().visible = true;
+        assert_eq!(compile(&project).err(), Some(boundary));
+        project.layer_mut(folder).unwrap().visible = false;
+        assert!(compile(&project).is_ok(), "a hidden folder does not draw its readers");
+
+        project.layer_mut(reader).unwrap().visible = false;
+        let instance = project.alloc_id();
+        let layer = Layer::new(instance, "Instance", LayerKind::Instance { source: reader }, &[]);
+        project.insert_layer(0, layer, None, false).unwrap();
+        assert_eq!(compile(&project).err(), Some(boundary), "a visible instance still draws its hidden source");
+
+        let mask_effect = project.alloc_id();
+        let mut mask = Mask::new(MaskBackground::White);
+        mask.effects.push(Effect::new(
+            mask_effect,
+            EffectKind::Fill {
+                source: Source::Anchor { anchor, channel: Channel::BaseColor, ramp: Vec::new() },
+                projection: Projection::default(),
+                sampling: Sampling::SAVED_BEFORE,
+            },
+        ));
+        let source = project.layer_mut(reader).unwrap();
+        source.kind = LayerKind::Fill(Fill::default());
+        source.mask = Some(mask);
+        assert_eq!(compile(&project).err(), Some(boundary), "an inherited mask can read the anchor");
+        project.layer_mut(instance).unwrap().mask = Some(Mask::new(MaskBackground::White));
+        assert!(compile(&project).is_ok(), "the instance mask replaces the source mask");
+    }
 
     #[test]
     fn mask_and_content_anchors_match_cpu_in_material_and_mask_views() {
