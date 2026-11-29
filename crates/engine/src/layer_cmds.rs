@@ -101,7 +101,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pick layer under the cursor",
             [],
             None,
-            "{x, y, viewport?: [w,h], layer?} a point on the mesh — selects `layer` if it lays something down there, else the top layer laying something down there in the shown channels (R + click)",
+            "{x, y, viewport?: [w,h], layer?} a point on the mesh — selects the top layer laying something down there in the shown channels, or `layer`, refused when it lays nothing down there (R + click)",
             always,
             pick_at
         ),
@@ -303,7 +303,12 @@ fn new_folder(id: LayerId, name: String, channels: &[Channel]) -> Layer {
 fn pick_at(s: &mut Session, p: &Value) -> Result<Value> {
     let (Some(x), Some(y)) = (f32p(p, "x"), f32p(p, "y")) else { return Err(bad("layer.pickAt", "`x` and `y` are required")) };
     let viewport = crate::tool_cmds::viewport_of(s, p);
-    let wanted = u64p(p, "layer").map(LayerId);
+
+    // A `layer` that is no id is refused rather than read as none
+    let wanted = match p.get("layer").filter(|layer| !layer.is_null()) {
+        Some(_) => Some(u64p(p, "layer").map(LayerId).ok_or_else(|| bad("layer.pickAt", "`layer` must be a layer id"))?),
+        None => None,
+    };
     let id = s.pick_layer(texturecraft_geom::glam::Vec2::new(x, y), viewport, wanted)?;
     Ok(json!({ "layer": id.0 }))
 }

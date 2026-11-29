@@ -123,3 +123,14 @@ fn a_height_combination_mask_is_read_against_the_layers_below_its_own_layer() {
     assert!(listed.contains(&lower), "the lower combination shows over the base: {listed:?}");
     assert!(listed.contains(&upper), "and so does the upper one: {listed:?}");
 }
+
+#[test]
+fn a_pick_of_something_that_is_not_a_layer_id_is_refused() {
+    let (mut s, ..) = stack();
+    let selected = s.selected_layer();
+
+    let reply = execute(&mut s, "layer.pickAt", &json!({"x": MIDDLE[0], "y": MIDDLE[1], "layer": "fill"}));
+
+    assert!(reply.is_err(), "not silently replaced by the top layer: {reply:?}");
+    assert_eq!(s.selected_layer(), selected);
+}
