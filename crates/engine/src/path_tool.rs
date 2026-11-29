@@ -15,7 +15,7 @@ use texturecraft_compose::{PaintTarget, PixelStore};
 use texturecraft_core::{Channel, Effect, EffectKind, LayerId, LayerKind, Mask, MaskBackground, PathShape};
 use texturecraft_geom::glam::{Mat3, Vec2, Vec3};
 use texturecraft_geom::{OrbitCamera, surface_at};
-use texturecraft_paint::{BrushSettings, Lasso, PickCtx, fill_coverage, pick, spline_segments_with_corners, spline_with_corners};
+use texturecraft_paint::{BrushSettings, Lasso, PickCtx, fill_coverage, fill_coverage_surfaces, pick, spline_segments_with_corners, spline_with_corners};
 use texturecraft_texel::TileImage;
 
 use crate::commands::{CommandSpec, always, bad, boolp, has_layer, u64p};
@@ -1122,13 +1122,16 @@ impl Session {
             let copy_depth = brush.size * (bounds_max - bounds_min).length().max(MIN_BRUSH_SCALE) * brush.depth;
             let eye = self.camera.eye();
             let camera_distance = self.camera.distance.max(MIN_BRUSH_SCALE);
+            let material = self.doc.project.texture_set(texture_set)?.material;
 
             // Bound the search using the farthest bounding-box corner; acceptance still uses the actual hit
             let max_copy_depth =
                 if brush.screen_space { copy_depth * (bounds_min - eye).abs().max((bounds_max - eye).abs()).length() / camera_distance } else { copy_depth };
 
-            fill_coverage(&mut canvas, &uv_buffer, |texel, _| {
-                let Some(surface) = uv_buffer.surface(mesh, texel) else { return 0.0 };
+            // Every part that covers a texel gets a say (shared UVs): each of its surface
+            // points is tested against the lasso and the occlusion ray on its own, and the
+            // texel takes the strongest coverage of them.
+            fill_coverage_surfaces(&mut canvas, mesh, material, &uv_buffer, |_, surface| {
                 let mut best = 0.0f32;
 
                 for inverse in &inverses {

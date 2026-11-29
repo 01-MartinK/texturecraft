@@ -69,3 +69,69 @@ fn a_stroke_on_either_part_sharing_uvs_paints_the_shared_texels() {
         assert!(red_at_uv(&session, hit.uv), "a stroke at {point} paints its texel");
     }
 }
+
+/// The UV a wall point maps to: wall UVs run (x + 1) / 2 on the first wall, (x - 3) / 2 on the
+/// second (shifted 4 along X), and (1 - y) / 2 down the wall.
+fn wall_uv(point: Vec3) -> Vec2 {
+    let shift = if point.x > 2.0 { -3.0 } else { 1.0 };
+    Vec2::new((point.x + shift) / 2.0, (1.0 - point.y) / 2.0)
+}
+
+/// Which of the two walls owns the texels in the G-buffer: the first wall's triangles are the
+/// first half of the mesh's triangle indices.
+fn owner_is_first_wall(session: &Session) -> bool {
+    let gbuf = &session.caches[0].gbuf;
+    let half = (session.mesh.triangle_count() / 2) as u32;
+    let middle = (TEXTURE_SIZE as usize / 2) * gbuf.width as usize + gbuf.width as usize / 2;
+    gbuf.tri[middle] < half
+}
+
+/// A closed, filled 3D path drawn over a wall must fill the texels that wall's surface maps
+/// to, whether or not that wall owns them in the G-buffer.
+#[test]
+fn a_closed_filled_3d_path_over_either_part_sharing_uvs_paints_the_shared_texels() {
+    let mut session = session(two_walls_sharing_uvs());
+    assert!(session.caches[0].gbuf.overlaps > 0, "both walls cover the same texels");
+
+    let first = Vec3::new(-0.5, 0.0, 0.0);
+    let second = Vec3::new(4.5, 0.0, 0.0);
+    let (owner, other) = if owner_is_first_wall(&session) { (first, second) } else { (second, first) };
+
+    // First the part that does NOT own the texels (the reported case), then the owner, whose
+    // fill already worked: both must paint the texel their own surface point maps to.
+    for point in [other, owner] {
+        let rect = [point + Vec3::new(-0.4, -0.5, 0.0), point + Vec3::new(0.4, -0.5, 0.0), point + Vec3::new(0.4, 0.5, 0.0), point + Vec3::new(-0.4, 0.5, 0.0)];
+        let pixels: Vec<[f64; 2]> = rect
+            .iter()
+            .map(|p| {
+                let s = screen(&session, *p);
+                [s.x as f64, s.y as f64]
+            })
+            .collect();
+        let report =
+            execute(&mut session, "tool.path", &json!({"points": pixels, "corners": [true, true, true, true], "closed": true, "fill": true, "commit": true}))
+                .unwrap();
+        let tiles = report["committed"]["filledTiles"].as_u64().unwrap_or(0);
+        assert!(tiles > 0, "the filled path over {point} fills tiles: {report}");
+        session.update();
+        assert!(red_at_uv(&session, wall_uv(point)), "a closed filled 3D path over {point} paints the texel at {:?}", wall_uv(point));
+    }
+}
+
+/// A polygon fill clicked on a part that shares UVs but does not own the texels must fill the
+/// texels its triangles cover.
+#[test]
+fn a_polygon_fill_on_a_part_sharing_uvs_fills_the_texels_it_covers() {
+    let mut session = session(two_walls_sharing_uvs());
+    assert!(session.caches[0].gbuf.overlaps > 0, "both walls cover the same texels");
+
+    let first = Vec3::new(-0.5, 0.0, 0.0);
+    let second = Vec3::new(4.5, 0.0, 0.0);
+    let other = if owner_is_first_wall(&session) { second } else { first };
+
+    let pixel = screen(&session, other);
+    let hit = session.pick(pixel, session.viewport).unwrap();
+    session.polygon_fill(pixel, session.viewport).unwrap();
+    session.update();
+    assert!(red_at_uv(&session, hit.uv), "a polygon fill clicked at {other} paints the texel at {:?}", hit.uv);
+}

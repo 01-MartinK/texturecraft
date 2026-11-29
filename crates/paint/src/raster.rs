@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use rayon::prelude::*;
 
 use texturecraft_geom::glam::{Vec2, Vec3};
-use texturecraft_geom::{Bvh, Mesh, NO_TRI, UvGBuffer};
+use texturecraft_geom::{Bvh, Mesh, NO_TRI, Surface, UvGBuffer, surface_at};
 use texturecraft_texel::{TILE, TileImage, from_u16, to_u16};
 
 use crate::brush::Shape;
@@ -310,10 +310,7 @@ fn scan_triangle(
                 let b0 = 1.0 - bary[0] - bary[1];
                 let point = *position_a * b0 + *position_b * bary[0] + *position_c * bary[1];
                 let normal = (*normal_a * b0 + *normal_b * bary[0] + *normal_c * bary[1]).try_normalize();
-                let same_as_owner = owner_surface(context, owner, texel).is_some_and(|(q, n)| {
-                    q.distance_squared(point) <= same_point_tolerance2 && normal.zip(n).is_some_and(|(a, b)| a.dot(b) >= SAME_NORMAL_COS)
-                });
-                if same_as_owner {
+                if same_as_owner(context.mesh, context.gbuf, owner, texel, point, normal, same_point_tolerance2) {
                     continue;
                 }
                 via_other_owner = true;
@@ -374,14 +371,22 @@ fn scan_triangle(
 }
 
 /// The surface point and shading normal the G-buffer's owner triangle `owner` has at texel `texel`.
-fn owner_surface(context: &RasterCtx, owner: u32, texel: usize) -> Option<(Vec3, Option<Vec3>)> {
-    let [a, b, c] = context.mesh.tri(owner as usize)?;
-    let [b1, b2] = context.gbuf.bary.get(texel).copied()?;
+fn owner_surface(mesh: &Mesh, gbuf: &UvGBuffer, owner: u32, texel: usize) -> Option<(Vec3, Option<Vec3>)> {
+    let [a, b, c] = mesh.tri(owner as usize)?;
+    let [b1, b2] = gbuf.bary.get(texel).copied()?;
     let b0 = 1.0 - b1 - b2;
-    let (positions, normals) = (&context.mesh.positions, &context.mesh.normals);
+    let (positions, normals) = (&mesh.positions, &mesh.normals);
     let point = *positions.get(a)? * b0 + *positions.get(b)? * b1 + *positions.get(c)? * b2;
     let normal = (*normals.get(a)? * b0 + *normals.get(b)? * b1 + *normals.get(c)? * b2).try_normalize();
     Some((point, normal))
+}
+
+/// Whether the G-buffer owner of `texel` has the same surface point (within `tolerance2`, squared
+/// distance) and shading normal (cosine at least [`SAME_NORMAL_COS`]) as `point`/`normal`: then
+/// the owner's own scan decides the texel exactly as this one would, so this one can skip it.
+fn same_as_owner(mesh: &Mesh, gbuf: &UvGBuffer, owner: u32, texel: usize, point: Vec3, normal: Option<Vec3>, tolerance2: f32) -> bool {
+    owner_surface(mesh, gbuf, owner, texel)
+        .is_some_and(|(q, n)| q.distance_squared(point) <= tolerance2 && normal.zip(n).is_some_and(|(a, b)| a.dot(b) >= SAME_NORMAL_COS))
 }
 
 /// Barycentric weights (of vertices 1 and 2) of texel point `p` in the texel-space triangle
@@ -405,8 +410,10 @@ fn uv_bary(uv: [Vec2; 3], p: [f32; 2]) -> Option<[f32; 2]> {
 }
 
 /// Stroke alpha covering whole triangles (polygon fill): every texel of `tris` gets alpha 1.
-pub fn fill_triangles(canvas: &mut StrokeCanvas, gbuf: &UvGBuffer, tris: &BTreeSet<u32>) {
-    fill_coverage(canvas, gbuf, |_, t| if tris.contains(&t) { 1.0 } else { 0.0 });
+/// With overlapping UVs a selected triangle also fills the texels it covers that another part
+/// owns in the G-buffer.
+pub fn fill_triangles(canvas: &mut StrokeCanvas, mesh: &Mesh, material: usize, gbuf: &UvGBuffer, tris: &BTreeSet<u32>) {
+    fill_coverage_surfaces(canvas, mesh, material, gbuf, |_, surface| if tris.contains(&surface.tri) { 1.0 } else { 0.0 });
 }
 
 /// One-shot fill of the texture set's texels: `coverage(texel index, triangle)` gives each
@@ -425,6 +432,103 @@ pub fn fill_coverage(canvas: &mut StrokeCanvas, gbuf: &UvGBuffer, coverage: impl
         })
         .collect();
     canvas.add_stamp([0.0; 2], None);
+}
+
+/// One-shot fill considering every part that covers each texel: `coverage(texel, surface)` runs
+/// for the G-buffer owner's surface and, when the layout has overlapping UVs, for every other
+/// triangle of `material` covering that texel too (except ones with the owner's surface point
+/// and normal, which the owner already decides, as in [`scan_triangle`]); a texel takes the
+/// strongest coverage of any part covering it. Without overlaps this is exactly the
+/// single-owner fill.
+pub fn fill_coverage_surfaces(canvas: &mut StrokeCanvas, mesh: &Mesh, material: usize, gbuf: &UvGBuffer, coverage: impl Fn(usize, &Surface) -> f32 + Sync) {
+    let w = gbuf.width.max(1);
+    canvas.fit(gbuf);
+    let mut texels: Vec<(u32, u32, f32)> = gbuf
+        .tri
+        .par_iter()
+        .enumerate()
+        .filter(|(_, t)| **t != NO_TRI)
+        .filter_map(|(i, _)| {
+            let alpha = gbuf.surface(mesh, i).map_or(0.0, |surface| coverage(i, &surface).min(1.0));
+            (alpha > 0.0).then_some(((i as u32) % w, (i as u32) / w, alpha))
+        })
+        .collect();
+
+    // Only a layout with overlapping UVs can have another part covering an owned texel;
+    // without overlaps the fill stays exactly the single-owner path. Only the texels a
+    // non-owner part actually covers are kept, so a small fill on a large mirrored mesh stays
+    // small in memory.
+    if gbuf.overlaps > 0 {
+        let triangles: Vec<usize> = mesh.triangles_of(material).collect();
+        let shared: Vec<(u32, u32, f32)> = triangles
+            .par_iter()
+            .flat_map_iter(|&triangle| {
+                let mut covered = Vec::new();
+                for_each_non_owner_texel(mesh, gbuf, triangle, |texel, bary| {
+                    let alpha = surface_at(mesh, triangle as u32, bary[0], bary[1]).map_or(0.0, |surface| coverage(texel, &surface).min(1.0));
+                    if alpha > 0.0 {
+                        covered.push(((texel as u32) % w, (texel as u32) / w, alpha));
+                    }
+                });
+                covered
+            })
+            .collect();
+        if !shared.is_empty() {
+            // The strongest coverage of each texel wins, as for a stamp crossing shared UVs
+            texels.extend(shared);
+            texels.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)).then(b.2.total_cmp(&a.2)));
+            texels.dedup_by_key(|t| (t.0, t.1));
+        }
+    }
+    canvas.texels = texels;
+    canvas.add_stamp([0.0; 2], None);
+}
+
+/// Calls `visit(texel, barycentrics)` for every texel `triangle` covers that another triangle
+/// owns in the G-buffer, except where the owner has the same surface point and shading normal
+/// (a plain edge two neighbours share), as in [`scan_triangle`].
+fn for_each_non_owner_texel(mesh: &Mesh, gbuf: &UvGBuffer, triangle: usize, mut visit: impl FnMut(usize, [f32; 2])) {
+    let Some([a, b, c]) = mesh.tri(triangle) else { return };
+    let (Some(uv_a), Some(uv_b), Some(uv_c)) = (mesh.uvs.get(a), mesh.uvs.get(b), mesh.uvs.get(c)) else { return };
+    let (Some(pa), Some(pb), Some(pc)) = (mesh.positions.get(a), mesh.positions.get(b), mesh.positions.get(c)) else { return };
+    let (Some(na), Some(nb), Some(nc)) = (mesh.normals.get(a), mesh.normals.get(b), mesh.normals.get(c)) else { return };
+
+    let size = Vec2::new(gbuf.width as f32, gbuf.height as f32);
+    let uv_texels = [*uv_a * size, *uv_b * size, *uv_c * size];
+    let x0 = (uv_a.x.min(uv_b.x).min(uv_c.x) * gbuf.width as f32).floor().max(0.0) as u32;
+    let x1 = ((uv_a.x.max(uv_b.x).max(uv_c.x) * gbuf.width as f32).ceil().max(0.0) as u32).min(gbuf.width);
+    let y0 = (uv_a.y.min(uv_b.y).min(uv_c.y) * gbuf.height as f32).floor().max(0.0) as u32;
+    let y1 = ((uv_a.y.max(uv_b.y).max(uv_c.y) * gbuf.height as f32).ceil().max(0.0) as u32).min(gbuf.height);
+    let world_area = (*pb - *pa).cross(*pc - *pa).length();
+    let tolerance2 = world_area * SAME_POINT_AREA_FRACTION;
+
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let texel = (y * gbuf.width + x) as usize;
+            let owner = gbuf.tri.get(texel).copied().unwrap_or(NO_TRI);
+            if owner == NO_TRI || owner == triangle as u32 {
+                continue;
+            }
+            let Some(bary) = uv_bary(uv_texels, [x as f32 + 0.5, y as f32 + 0.5]) else { continue };
+            let b0 = 1.0 - bary[0] - bary[1];
+            let point = *pa * b0 + *pb * bary[0] + *pc * bary[1];
+            let normal = (*na * b0 + *nb * bary[0] + *nc * bary[1]).try_normalize();
+            if same_as_owner(mesh, gbuf, owner, texel, point, normal, tolerance2) {
+                continue;
+            }
+            visit(texel, bary);
+        }
+    }
+}
+
+/// Every non-owner cover of `material`'s texels as `(texel, triangle, barycentrics)`.
+#[cfg(test)]
+fn non_owner_covers(mesh: &Mesh, material: usize, gbuf: &UvGBuffer) -> Vec<(usize, u32, [f32; 2])> {
+    let mut covers = Vec::new();
+    for triangle in mesh.triangles_of(material) {
+        for_each_non_owner_texel(mesh, gbuf, triangle, |texel, bary| covers.push((texel, triangle as u32, bary)));
+    }
+    covers
 }
 
 #[cfg(test)]
@@ -1049,6 +1153,119 @@ mod tests {
             rasterize(&mut canvas, &context, &[stamp]);
             assert!(from_u16(canvas.alpha.get(64, 64)[0]) > 0.99, "the front takes the stamp center (back listed first: {back_first})");
         }
+    }
+
+    /// Two copies of one subdivided quad, 10 units apart along Z, with identical UVs: two mesh
+    /// parts sharing one UV island.
+    fn two_parts_sharing_uvs() -> Mesh {
+        let part = primitives::plane(2.0, 2);
+        let n = part.positions.len() as u32;
+        let positions: Vec<Vec3> = part.positions.iter().copied().chain(part.positions.iter().map(|p| *p + Vec3::new(0.0, 0.0, 10.0))).collect();
+        let uvs: Vec<Vec2> = part.uvs.iter().chain(part.uvs.iter()).copied().collect();
+        let indices: Vec<u32> = part.indices.iter().copied().chain(part.indices.iter().map(|i| i + n)).collect();
+        Mesh::from_parts(positions, None, uvs, indices, "two parts").unwrap()
+    }
+
+    /// Texels of `canvas` with alpha above 1 %
+    fn filled_texels(canvas: &StrokeCanvas) -> Vec<(u32, u32)> {
+        (0..128).flat_map(|y| (0..128).map(move |x| (x, y))).filter(|&(x, y)| from_u16(canvas.alpha.get(x, y)[0]) > 0.01).collect()
+    }
+
+    /// A fill (lasso or polygon) must reach the parts that share UVs but do not own the texels:
+    /// coverage coming from a non-owner part paints the shared texels, and a texel takes the
+    /// strongest coverage of any part covering it.
+    #[test]
+    fn a_fill_reaches_parts_sharing_uvs_that_do_not_own_the_texels() {
+        let mesh = two_parts_sharing_uvs();
+        let gbuf = UvGBuffer::new(&mesh, 0, 128, 128);
+        assert!(gbuf.overlaps > 0, "both parts cover the same texels");
+
+        let half = mesh.triangle_count() / 2;
+        let middle = 64 * gbuf.width as usize + 64;
+        let owner_part = usize::from(gbuf.tri[middle] >= half as u32);
+        let other_part = 1 - owner_part;
+        let tris_of = |part: usize| -> BTreeSet<u32> {
+            let (lo, hi) = if part == 0 { (0, half) } else { (half, mesh.triangle_count()) };
+            (lo as u32..hi as u32).collect()
+        };
+
+        // A polygon fill selecting only the part that does NOT own the texels fills them
+        let mut canvas = StrokeCanvas::new(128, 128);
+        fill_triangles(&mut canvas, &mesh, 0, &gbuf, &tris_of(other_part));
+        assert_eq!(from_u16(canvas.alpha.get(64, 64)[0]), 1.0, "the non-owning part's triangles fill the shared texels");
+        assert!(!canvas.dirty.is_empty(), "the fill touches tiles");
+
+        // The strongest coverage of any part covering a texel wins, whichever part owns it
+        let owner_tris = tris_of(owner_part);
+        for (owner_alpha, other_alpha, expected) in [(0.25, 0.75, 0.75), (0.9, 0.5, 0.9)] {
+            let mut canvas = StrokeCanvas::new(128, 128);
+            fill_coverage_surfaces(&mut canvas, &mesh, 0, &gbuf, |_, surface| if owner_tris.contains(&surface.tri) { owner_alpha } else { other_alpha });
+            let alpha = from_u16(canvas.alpha.get(64, 64)[0]);
+            assert!(
+                (alpha - expected).abs() < 0.01,
+                "the strongest coverage {expected} wins over the other part's (owner {owner_alpha}, other {other_alpha}): {alpha}"
+            );
+        }
+    }
+
+    /// Without overlapping UVs a fill stays on the single-owner path: no other part is ever
+    /// considered, so filling costs and results are exactly the old ones.
+    #[test]
+    fn a_fill_without_overlapping_uvs_keeps_the_single_owner_path() {
+        let mesh = primitives::plane(2.0, 8);
+        let gbuf = UvGBuffer::new(&mesh, 0, 128, 128);
+        assert_eq!(gbuf.overlaps, 0, "a plain subdivided plane has no overlapping UVs");
+        assert!(non_owner_covers(&mesh, 0, &gbuf).is_empty(), "no texel has a non-owner cover, so fills scan owners only");
+
+        // A coverage that would paint every non-owner surface paints nothing: only owners count
+        let mut canvas = StrokeCanvas::new(128, 128);
+        fill_coverage_surfaces(&mut canvas, &mesh, 0, &gbuf, |texel, surface| if surface.tri != gbuf.tri[texel] { 1.0 } else { 0.0 });
+        assert!(canvas.dirty.is_empty(), "without overlaps no fill ever looks past the owner");
+
+        // A triangle fill paints exactly what the single-owner fill paints
+        let tris: BTreeSet<u32> = [0, 1].into_iter().collect();
+        let mut via_surfaces = StrokeCanvas::new(128, 128);
+        fill_triangles(&mut via_surfaces, &mesh, 0, &gbuf, &tris);
+        let mut single = StrokeCanvas::new(128, 128);
+        fill_coverage(&mut single, &gbuf, |_, t| if tris.contains(&t) { 1.0 } else { 0.0 });
+        assert_eq!(filled_texels(&via_surfaces), filled_texels(&single), "the same texels as the single-owner fill");
+        assert!(!single.dirty.is_empty());
+    }
+
+    /// A mesh that has shared UVs somewhere (a far-away triangle with the first triangle's
+    /// UVs) still leaves ordinary parts on the single-owner path: an edge two neighbours share
+    /// is the owner's own surface, so it is no non-owner cover.
+    #[test]
+    fn regular_parts_of_a_mesh_with_shared_uvs_have_no_non_owner_covers() {
+        let plane = primitives::plane(2.0, 8);
+        let [a, b, c] = plane.tri(0).unwrap();
+        let n = plane.positions.len() as u32;
+        let positions: Vec<Vec3> = plane.positions.iter().copied().chain([a, b, c].iter().map(|&i| plane.positions[i] + Vec3::new(0.0, 0.0, 10.0))).collect();
+        let uvs: Vec<Vec2> = plane.uvs.iter().copied().chain([a, b, c].iter().map(|&i| plane.uvs[i])).collect();
+        let indices: Vec<u32> = plane.indices.iter().copied().chain([n, n + 1, n + 2]).collect();
+        let mesh = Mesh::from_parts(positions, None, uvs, indices, "plane plus a shared-UV triangle").unwrap();
+        let gbuf = UvGBuffer::new(&mesh, 0, 128, 128);
+        assert!(gbuf.overlaps > 0, "the far-away triangle shares the first triangle's UVs");
+
+        let plane_triangles = plane.triangle_count() as u32;
+        let covers = non_owner_covers(&mesh, 0, &gbuf);
+        assert!(!covers.is_empty(), "the UV-sharing triangles cover texels the other part owns");
+
+        // Non-owner covers only where UVs really overlap (the far triangle copies triangle
+        // 0's island, edges included): a plain edge between neighbours is the owner's own
+        // surface and never a cover.
+        let size = Vec2::new(gbuf.width as f32, gbuf.height as f32);
+        let shared_uv = [plane.uvs[a] * size, plane.uvs[b] * size, plane.uvs[c] * size];
+        let outside: Vec<usize> = covers
+            .iter()
+            .filter(|&&(texel, _, _)| {
+                let x = (texel as u32) % gbuf.width;
+                let y = (texel as u32) / gbuf.width;
+                uv_bary(shared_uv, [x as f32 + 0.5, y as f32 + 0.5]).is_none()
+            })
+            .map(|&(texel, _, _)| texel)
+            .collect();
+        assert!(outside.is_empty(), "no cover outside the shared UV island (triangle {plane_triangles} is the far one): {outside:?}");
     }
 }
 

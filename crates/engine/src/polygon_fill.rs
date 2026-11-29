@@ -183,12 +183,13 @@ impl Session {
     /// Fill the fill-mode group holding `triangle` and its symmetry copies (one undo step)
     fn fill_group_of(&mut self, triangle: u32) -> Result<usize> {
         let ts = self.ts();
-        let groups = self.fill_partition(self.fill_material()?);
+        let material = self.fill_material()?;
+        let groups = self.fill_partition(material);
         let triangles: BTreeSet<u32> = groups.group(triangle).unwrap_or_default().iter().copied().collect();
         let triangles = self.with_symmetry_copies(&groups, triangles);
 
         let (gbuf, mut canvas) = self.fill_canvas(ts)?;
-        fill_triangles(&mut canvas, &gbuf, &triangles);
+        fill_triangles(&mut canvas, &self.mesh, material, &gbuf, &triangles);
         self.commit_fill("Polygon fill", ts, &canvas, &MaskGray::Value(self.tool.mask_value))?;
         Ok(triangles.len())
     }
@@ -259,7 +260,8 @@ impl Session {
             Ok(())
         } else {
             self.fill_canvas(ts).and_then(|(gbuf, mut canvas)| {
-                fill_triangles(&mut canvas, &gbuf, &selected);
+                let material = self.doc.project.texture_set(ts)?.material;
+                fill_triangles(&mut canvas, &self.mesh, material, &gbuf, &selected);
                 self.paint_fill(ts, &canvas, &MaskGray::Value(self.tool.mask_value))
             })
         };
