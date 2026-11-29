@@ -1093,6 +1093,36 @@ fn committed_strokes_settle_to_the_full_composite() {
     assert_eq!(full(&mut s), original);
 }
 
+#[test]
+fn synchronizing_a_saved_channel_order_preserves_the_composite() {
+    let mut session = texturecraft_engine::sample_session(128, 64).unwrap();
+    session.doc.project.texture_sets[0].channels.reverse();
+    let bytes = session.to_project_bytes().unwrap();
+    let mut reopened = Session::from_project_bytes(&bytes).unwrap();
+    reopened.update();
+    reopened.caches[0].upload.clear();
+
+    reopened.sync_caches();
+
+    assert!(reopened.caches[0].dirty.is_empty(), "the unchanged set should keep its composited tiles");
+    assert!(reopened.caches[0].upload.is_empty(), "the unchanged set should require no uploads");
+}
+
+#[test]
+fn a_pending_resize_cannot_change_a_replacement_project() {
+    let mut session = session_at(128);
+    let task = session.resize_task_to(0, 512, 256).unwrap();
+    execute(&mut session, "project.new", &json!({"mesh": "cube", "resolution": 128})).unwrap();
+    let before = session.doc.clone();
+
+    let output = task.run(&texturecraft_engine::bake::Progress::new()).unwrap();
+    let result = session.apply_resize(output);
+
+    assert!(result.is_err(), "a resize from the previous project was accepted");
+    assert!(same_document(&session.doc, &before));
+    assert!(session.undo_label().is_none());
+}
+
 /// A resize prepared from a snapshot and applied later matches the command, keeps edits made
 /// while it ran, and undoes in one step.
 #[test]
