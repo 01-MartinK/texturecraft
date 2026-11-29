@@ -310,7 +310,12 @@ fn scan_triangle(
                 let b0 = 1.0 - bary[0] - bary[1];
                 let point = *position_a * b0 + *position_b * bary[0] + *position_c * bary[1];
                 let normal = (*normal_a * b0 + *normal_b * bary[0] + *normal_c * bary[1]).try_normalize();
-                if same_as_owner(context.mesh, context.gbuf, owner, texel, point, normal, same_point_tolerance2) {
+                // Skip only when the owner's own point lies in the dab: two close parallel shells
+                // can be within the same-point tolerance yet farther apart than a thin dab is deep,
+                // and then the owner rejects the texel, so this triangle must paint it.
+                if same_as_owner(context.mesh, context.gbuf, owner, texel, point, normal, same_point_tolerance2)
+                    && owner_surface(context.mesh, context.gbuf, owner, texel).is_some_and(|(q, _)| in_dab(stamp, q))
+                {
                     continue;
                 }
                 via_other_owner = true;
@@ -320,16 +325,12 @@ fn scan_triangle(
             };
             let b0 = 1.0 - b1 - b2;
             let position = *position_a * b0 + *position_b * b1 + *position_c * b2;
+            if !in_dab(stamp, position) {
+                continue;
+            }
             let offset = position - stamp.center;
             let local_x = offset.dot(stamp.tangent) / stamp.radius;
             let local_y = offset.dot(stamp.bitangent) / stamp.radius;
-            if local_x * local_x + local_y * local_y > 2.0 {
-                continue;
-            }
-
-            if offset.dot(stamp.normal).abs() > stamp.radius * stamp.depth {
-                continue;
-            }
 
             let distance_squared = offset.length_squared();
             if distance_squared < center.1 {
@@ -387,6 +388,15 @@ fn owner_surface(mesh: &Mesh, gbuf: &UvGBuffer, owner: u32, texel: usize) -> Opt
 fn same_as_owner(mesh: &Mesh, gbuf: &UvGBuffer, owner: u32, texel: usize, point: Vec3, normal: Option<Vec3>, tolerance2: f32) -> bool {
     owner_surface(mesh, gbuf, owner, texel)
         .is_some_and(|(q, n)| q.distance_squared(point) <= tolerance2 && normal.zip(n).is_some_and(|(a, b)| a.dot(b) >= SAME_NORMAL_COS))
+}
+
+/// Whether `point` lies in the dab of `stamp`: within its footprint (`sqrt 2` radii in the
+/// stamp plane) and within its depth along the stamp normal.
+fn in_dab(stamp: &Stamp, point: Vec3) -> bool {
+    let offset = point - stamp.center;
+    let local_x = offset.dot(stamp.tangent) / stamp.radius;
+    let local_y = offset.dot(stamp.bitangent) / stamp.radius;
+    local_x * local_x + local_y * local_y <= 2.0 && offset.dot(stamp.normal).abs() <= stamp.radius * stamp.depth
 }
 
 /// Barycentric weights (of vertices 1 and 2) of texel point `p` in the texel-space triangle
@@ -1152,6 +1162,57 @@ mod tests {
             let mut canvas = StrokeCanvas::new(128, 128);
             rasterize(&mut canvas, &context, &[stamp]);
             assert!(from_u16(canvas.alpha.get(64, 64)[0]) > 0.99, "the front takes the stamp center (back listed first: {back_first})");
+        }
+    }
+
+    /// Two same-facing shells with identical UVs, closer together than the same-point tolerance
+    /// (about 7e-4 here) but farther apart than a thin dab is deep (5e-4): whichever shell owns
+    /// the texels, a dab on the front shell paints them.
+    #[test]
+    fn a_thin_dab_on_the_front_of_two_close_shells_paints_whichever_owns_the_texels() {
+        let shell = primitives::plane(2.0, 2);
+        let n = shell.positions.len() as u32;
+        let gap = Vec3::new(0.0, -6e-4, 0.0);
+        for rear_first in [false, true] {
+            let rear: Vec<Vec3> = shell.positions.iter().map(|p| *p + gap).collect();
+            let positions: Vec<Vec3> = if rear_first {
+                rear.iter().chain(shell.positions.iter()).copied().collect()
+            } else {
+                shell.positions.iter().chain(rear.iter()).copied().collect()
+            };
+            let uvs: Vec<Vec2> = shell.uvs.iter().chain(shell.uvs.iter()).copied().collect();
+            let indices: Vec<u32> = shell.indices.iter().copied().chain(shell.indices.iter().map(|i| i + n)).collect();
+            let mesh = Mesh::from_parts(positions, None, uvs, indices, "close shells").unwrap();
+            let bvh = Bvh::new(&mesh);
+            let gbuf = UvGBuffer::new(&mesh, 0, 256, 256);
+            assert!(gbuf.overlaps > 0, "both shells cover the same texels");
+
+            let stamp = Stamp {
+                center: Vec3::ZERO,
+                normal: Vec3::Y,
+                tangent: Vec3::X,
+                bitangent: Vec3::Z,
+                radius: 0.05,
+                flow: 1.0,
+                hardness: 0.9,
+                depth: 0.01,
+                seed: 0,
+                source: None,
+            };
+            let context = RasterCtx {
+                mesh: &mesh,
+                bvh: &bvh,
+                gbuf: &gbuf,
+                material: 0,
+                depth: None,
+                eye: Vec3::new(0.0, 5.0, 0.0),
+                backface_culling: true,
+                angle_fade: (70.0, 85.0),
+                shape: Shape { alpha: crate::BrushAlpha::Round, image: None, library: None, params: Default::default(), level: 0 },
+            };
+            let mut canvas = StrokeCanvas::new(256, 256);
+            rasterize(&mut canvas, &context, &[stamp]);
+            assert!(from_u16(canvas.alpha.get(128, 128)[0]) > 0.99, "the front shell takes the dab center (rear listed first: {rear_first})");
         }
     }
 
