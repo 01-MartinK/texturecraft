@@ -430,17 +430,23 @@ fn images_in_use(s: &Session) -> Vec<String> {
 }
 
 /// Drop resources unused by layers, mesh maps, paint tools or the environment (one undo step)
-fn remove_unused(s: &mut Session, _: &Value) -> Result<Value> {
-    let used = images_in_use(s);
-    let unused: Vec<String> = s.doc.resources.keys().filter(|k| !used.contains(k)).cloned().collect();
+fn remove_unused(session: &mut Session, _: &Value) -> Result<Value> {
+    let mut used = images_in_use(session);
+    used.sort_unstable();
+    let unused: Vec<_> = session.doc.resources.keys().filter(|name| used.binary_search(name).is_err()).cloned().collect();
+
     if !unused.is_empty() {
-        s.edit("Remove unused resources", |s| {
-            s.doc.resources.retain(|k, _| !unused.contains(k));
-            s.doc.project.resource_sources.retain(|k, _| !unused.contains(k));
+        session.edit("Remove unused resources", |session| {
+            for name in &unused {
+                session.doc.resources.remove(name);
+                session.doc.project.resource_sources.remove(name);
+            }
+
             Ok(())
         })?;
-        s.sync_images();
+        session.sync_images();
     }
+
     Ok(json!({ "removed": unused }))
 }
 

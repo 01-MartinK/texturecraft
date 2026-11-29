@@ -48,7 +48,7 @@ pub(crate) enum Command {
     ///
     /// --camera looks through a camera saved in the project (camera.add); --samples path traces it
     /// instead (Rendering mode), on the GPU when it has compute shaders, else (or with --cpu) on
-    /// the CPU.
+    /// the CPU (no GPU needed).
     #[command(after_help = INPUTS)]
     Render(RenderArgs),
     /// A new project from a mesh or a built-in mesh

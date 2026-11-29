@@ -468,7 +468,7 @@ pub fn shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context) {
         return;
     }
 
-    // Forward unclaimed Escape and Enter to window shortcuts and tool handlers
+    // Route unhandled window actions back through the shortcuts and Path tool
     for (key, taken) in [(Key::Escape, crate::framework::take_window_cancel(ctx)), (Key::Enter, crate::framework::take_window_submit(ctx))] {
         if taken {
             let escape = craft_ui::runtime::keys::escape_mods(ctx).filter(|_| key == Key::Escape);
@@ -494,8 +494,8 @@ pub fn shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context) {
         input.events.extend(aliases);
     });
 
-    // Give the innermost popup first use of Escape
-    // The output template popup handles Escape outside egui’s popup registry
+    // Let the innermost popup consume Escape before cancelling the active tool
+    // The Output templates drop popup handles Escape outside egui's popup registry
     let popup_open = egui::Popup::is_any_open(ctx) || app.ui.export.pending_drop.is_some();
     let point_pick_armed = crate::generator_point_pick::armed(ctx).is_some();
     let mut cancel_point_pick = false;

@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod alpha_choice;
+mod alpha_sheet;
 mod anchor_properties;
 mod angle_dial;
 mod ask;
@@ -20,6 +22,9 @@ pub mod bake_presets;
 mod bake_report;
 mod bake_scene;
 pub mod baking_log;
+mod brush_pictures;
+mod brush_sheet;
+mod brush_stroke_preview;
 mod channel_manager;
 mod color_management;
 mod color_picker;
@@ -80,6 +85,7 @@ mod levels_display;
 mod levels_editor;
 mod levels_handle;
 mod levels_properties;
+mod library_theme;
 mod line_snap;
 mod list_action;
 pub mod log_panel;
@@ -91,6 +97,7 @@ mod mask_preview_image;
 mod mask_source_choice;
 mod material_orb;
 mod material_preview_image;
+mod material_sheet;
 pub mod menus;
 mod mesh_export_options;
 #[cfg(not(target_arch = "wasm32"))]
@@ -110,6 +117,7 @@ pub mod orb_previews;
 mod orb_shape;
 /// The channel's OS identity (app id, window and app names) — see its module docs.
 pub mod os_window;
+mod paint_section;
 mod pane_split;
 pub mod parity;
 mod past_end;
@@ -186,8 +194,11 @@ mod soft_box;
 mod source_choice;
 mod source_slot;
 pub mod state;
+mod stencil_choice;
+mod stencil_sheet;
 mod surface_paint_point;
 pub mod symmetry;
+mod tabbed_page;
 mod texture_set_list;
 mod texture_set_settings;
 pub mod theme;
@@ -333,8 +344,8 @@ pub struct TextureCraftApp {
     hovered_texture_set: Option<(u64, usize)>,
     /// The set under the pointer in this pass, independent of dock drawing order.
     next_hovered_texture_set: Option<(u64, usize)>,
-    /// Project identity for the inline rename and resource-warning state.
-    ui_project_id: u64,
+    /// Project identity of the current inline rename buffer.
+    rename_project_id: u64,
     pub fps: f32,
     /// User smart materials found in the library folder (refreshed on demand).
     pub library: Option<Vec<std::path::PathBuf>>,
@@ -511,7 +522,7 @@ impl TextureCraftApp {
             viewport_rect: egui::Rect::NOTHING,
             hovered_texture_set: None,
             next_hovered_texture_set: None,
-            ui_project_id: project_id,
+            rename_project_id: project_id,
             fps: 0.0,
             ui_ms: 0.0,
             profiler: profile::Profiler::default(),
@@ -1447,11 +1458,10 @@ impl eframe::App for TextureCraftApp {
         let hide_ui = self.ui.hide_ui;
         let tokens = theme::Tokens::get(&ctx);
 
-        // A replacement project can reuse layer IDs and missing resource names
-        if self.ui_project_id != self.session.project_id {
-            shelf_updates::forget_reported_failures(&ctx, self.ui_project_id);
+        // Layer and effect IDs can repeat in a replacement project
+        if self.rename_project_id != self.session.project_id {
             self.ui.rename = None;
-            self.ui_project_id = self.session.project_id;
+            self.rename_project_id = self.session.project_id;
         }
 
         // The dock keeps the cards' gutter from the bars and rails around it
