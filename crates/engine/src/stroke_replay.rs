@@ -856,6 +856,7 @@ impl StrokeReplays {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use texturecraft_core::Channel;
     use texturecraft_geom::{glam::Vec2, primitives};
 
     use crate::{Session, execute};
@@ -896,5 +897,36 @@ mod tests {
 
         assert!(saved.stroke_replay.is_some(), "the save carries the recorded stroke");
         assert!(reopened.project_file().stroke_replay.is_some(), "the reopened project still records it");
+    }
+
+    #[test]
+    fn resize_command_reports_paint_targets_resampled_over_budget() {
+        let mut session = Session::new_project("Resize replay", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+        execute(&mut session, "tool.material", &json!({"channel": "baseColor", "solo": true, "color": [1.0, 0.0, 0.0]})).unwrap();
+        session.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
+        session.end_stroke().unwrap();
+        let small = (session.selected_layer().unwrap(), Channel::BaseColor);
+        let empty = crate::layer_ops::empty_texel(Channel::BaseColor);
+        let small_resampled = session.doc.pixels.layers[&small].resampled(256, 256, &empty);
+
+        let replayed = execute(&mut session, "textureSet.resolution", &json!({"resolution": 256})).unwrap();
+        assert_eq!(replayed, json!({"ts": 0, "resolution": 256, "deferredReplayTargets": 0}));
+        assert_ne!(session.doc.pixels.layers[&small], small_resampled);
+
+        execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+        execute(&mut session, "tool.brush", &json!({"size": 100, "spacing": 1})).unwrap();
+        session.begin_stroke_uv(Vec2::new(0.25, 0.5), 1.0).unwrap();
+        // Hundreds of broad dabs exceed the replay budget at 1K
+        for x in [0.75, 0.25].into_iter().cycle().take(8) {
+            session.continue_stroke_uv(Vec2::new(x, 0.5), 1.0);
+        }
+        session.end_stroke().unwrap();
+        let broad = (session.selected_layer().unwrap(), Channel::BaseColor);
+        let broad_resampled = session.doc.pixels.layers[&broad].resampled(1024, 1024, &empty);
+
+        let deferred = execute(&mut session, "textureSet.resolution", &json!({"resolution": 1024})).unwrap();
+        assert_eq!(deferred, json!({"ts": 0, "resolution": 1024, "deferredReplayTargets": 1}));
+        assert_eq!(session.doc.pixels.layers[&broad], broad_resampled);
     }
 }

@@ -26,7 +26,15 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             |s, p| Ok(crate::inspect::texture_set(s, ts_param(s, p, "textureSet.inspect")?))
         ),
-        cmd!("textureSet.resolution", "Texture set size", [], None, "{ts?, resolution: 128..8192 (power of two)}", always, resolution),
+        cmd!(
+            "textureSet.resolution",
+            "Texture set size",
+            [],
+            None,
+            "{ts?, resolution: 128..8192 (power of two)} → {ts, resolution, deferredReplayTargets}",
+            always,
+            resolution
+        ),
         cmd!("textureSet.channel.add", "Add channel", [], None, "{ts?, channel}", always, |s, p| channel(s, p, true)),
         cmd!("textureSet.channel.remove", "Remove channel", [], None, "{ts?, channel}", always, |s, p| channel(s, p, false)),
         cmd!("textureSet.visible", "Toggle texture set visibility", [], None, "{ts?, visible?}", always, visible),
@@ -128,6 +136,7 @@ pub struct ResizeTask {
 pub struct ResizeOutput {
     ts: usize,
     resolution: u32,
+    deferred_replay_targets: usize,
     doc: Document,
     /// The set's new caches (None when its UV tile layout moved: the session rebuilds them).
     cache: Option<SetCache>,
@@ -209,11 +218,11 @@ impl ResizeTask {
         let set = doc.project.texture_set(ts)?;
         let cache = (crate::session::uv_layout(&old) == crate::session::uv_layout(set)).then(|| SetCache::new(&mesh, set));
         let cache_built = Instant::now();
+        let deferred_replay_targets = replay.deferred_count();
         if let Some(cache) = &cache {
-            let deferred = replay.deferred_count();
             let replayed = replay.run(&mut doc.pixels, &mut doc.stroke_replays, &cache.gbuf, &scene, progress)?;
-            if deferred > 0 {
-                log.warn("Paint", format!("{deferred} paint targets exceeded the resize replay budget. Their raster pixels were resampled and their paint operations were retained."));
+            if deferred_replay_targets > 0 {
+                log.warn("Paint", format!("{deferred_replay_targets} paint targets exceeded the resize replay budget. Their raster pixels were resampled and their paint operations were retained."));
             }
             if replayed > 0 {
                 log.performance(format!("Replayed {replayed} recorded paint strokes in {} ms", cache_built.elapsed().as_millis()));
@@ -238,7 +247,7 @@ impl ResizeTask {
             gpu_ms,
             if cache.is_some() { format!("{} ms", cache_built.duration_since(resampled).as_millis()) } else { "rebuilt on apply".into() }
         ));
-        Ok(ResizeOutput { ts, resolution, doc, cache, log, from })
+        Ok(ResizeOutput { ts, resolution, deferred_replay_targets, doc, cache, log, from })
     }
 }
 
@@ -270,7 +279,7 @@ impl Session {
             return self.apply_resize(task.run(&texturecraft_bake::Progress::new())?);
         }
 
-        let ResizeOutput { ts, resolution, doc, cache, log, .. } = out;
+        let ResizeOutput { ts, resolution, deferred_replay_targets, doc, cache, log, .. } = out;
         let before = std::mem::replace(&mut self.doc, doc);
 
         // Install the new caches before adding history to avoid rebuilding them
@@ -285,7 +294,7 @@ impl Session {
         }
         self.log.append(log);
         self.push_history("Texture set size", before);
-        Ok(json!({ "ts": ts, "resolution": resolution }))
+        Ok(json!({ "ts": ts, "resolution": resolution, "deferredReplayTargets": deferred_replay_targets }))
     }
 }
 
