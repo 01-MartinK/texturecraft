@@ -150,8 +150,8 @@ mod tests {
         assert_eq!(pick_adapter(&twice, "rtx 4050", P::HighPerformance), Some(1));
     }
 
-    /// On an adapter with WebGL2-class limits (no compute shaders) the viewport renderer still builds
-    /// and the GPU path tracer refuses with a message instead of panicking.
+    /// On an adapter with WebGL2-class limits (no compute shaders) the viewport renderer still builds,
+    /// the GPU path tracer and the GPU baker each refuse with a message instead of panicking.
     #[test]
     fn an_adapter_without_compute_shaders_gets_an_error_not_a_panic() {
         let noop = wgpu::NoopBackendOptions { enable: true, limits: Some(wgpu::Limits::downlevel_webgl2_defaults()), ..Default::default() };
@@ -166,5 +166,8 @@ mod tests {
         assert!(!crate::gpu_trace::GpuTracer::supported(&device));
         let err = crate::gpu_trace::GpuTracer::new(&device).err().expect("the tracer needs compute shaders");
         assert!(err.contains("compute shaders"), "{err}");
+        let flags = adapter.get_downlevel_capabilities().flags;
+        let reason = crate::gpu_bake::unsupported_adapter(wgpu::DeviceType::IntegratedGpu, flags, &adapter.limits());
+        assert!(reason.is_some_and(|r| r.contains("compute")), "{reason:?}");
     }
 }
