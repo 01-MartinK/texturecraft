@@ -1,10 +1,22 @@
 //! A failed autosave is announced in the interface. This is its own test binary because the data
 //! folder it breaks is fixed once for the whole process.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use egui::accesskit::Live;
 use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
 use texturecraft_ui_egui::TextureCraftApp;
+
+/// Removes the test's folder, also when an assertion fails
+struct TempFolder(PathBuf);
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn notices(harness: &Harness<'_, TextureCraftApp>) -> usize {
     // Other loaders name the broken data folder too: only the autosave's own notice counts
@@ -23,7 +35,9 @@ fn run_until(harness: &mut Harness<'_, TextureCraftApp>, done: impl Fn(&Harness<
 
 #[test]
 fn a_failing_autosave_is_announced_once_until_it_works_again() {
-    let root = std::env::temp_dir().join(format!("tc-autosave-notice-{}", std::process::id()));
+    let folder = TempFolder(std::env::temp_dir().join(format!("tc-autosave-notice-{}", std::process::id())));
+    std::fs::create_dir_all(&folder.0).unwrap();
+    let root = folder.0.join("data");
     // A file where the data folder should be, so the autosave folder cannot be created
     std::fs::write(&root, b"not a folder").unwrap();
     texturecraft_ui_egui::set_data_root(root.clone());
@@ -47,8 +61,9 @@ fn a_failing_autosave_is_announced_once_until_it_works_again() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert_eq!(notices(&harness), 1, "the same failure is not announced again");
+    let announced = harness.query_all_by_label_contains("Autosave to ").any(|node| node.accesskit_node().live() == Live::Polite);
+    assert!(announced, "the notice is a live region, so a screen reader reads it");
 
     std::fs::remove_file(&root).unwrap();
     run_until(&mut harness, |harness| notices(harness) == 0);
-    let _ = std::fs::remove_dir_all(&root);
 }
