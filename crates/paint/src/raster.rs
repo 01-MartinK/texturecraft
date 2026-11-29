@@ -446,11 +446,12 @@ pub fn fill_coverage(canvas: &mut StrokeCanvas, gbuf: &UvGBuffer, coverage: impl
 
 /// One-shot fill considering every part that covers each texel: `coverage(texel, surface)` runs
 /// for the G-buffer owner's surface and, when the layout has overlapping UVs, for every other
-/// triangle of `material` covering that texel too; a texel takes the strongest coverage of any
-/// part covering it. A part with the owner's surface point and normal (a plain edge two
-/// neighbours share) is skipped only where the owner itself has coverage: a polygon fill can
-/// select a coincident part but not its owner, and then that part must still fill the texel. Without overlaps this is exactly the
-/// single-owner fill.
+/// triangle of `material` covering that texel too; a texel takes the strongest coverage of the
+/// parts evaluated. A part with the owner's surface point and normal (a plain edge two
+/// neighbours share) is not evaluated where the owner already has coverage: it is taken to get
+/// the owner's coverage there, so `coverage` must give such coincident points the same value.
+/// Where the owner has none (a polygon fill can select a coincident part but not its owner),
+/// that part is evaluated. Without overlaps this is exactly the single-owner fill.
 pub fn fill_coverage_surfaces(canvas: &mut StrokeCanvas, mesh: &Mesh, material: usize, gbuf: &UvGBuffer, coverage: impl Fn(usize, &Surface) -> f32 + Sync) {
     let w = gbuf.width.max(1);
     canvas.fit(gbuf);
