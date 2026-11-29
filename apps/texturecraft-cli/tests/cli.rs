@@ -193,7 +193,7 @@ fn render_without_a_gpu_points_to_path_tracing() {
     let out = d.join("cube.png");
     let absent = if cfg!(target_os = "macos") { "dx12" } else { "metal" };
     let render = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_texturecraft-cli"))
+        Command::new(cli_binary())
             .env("WGPU_BACKEND", absent)
             .env_remove("WGPU_ADAPTER_NAME")
             .env_remove("WGPU_POWER_PREF")
