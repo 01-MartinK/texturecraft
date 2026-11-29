@@ -2,7 +2,7 @@
 //! without a screenshot.
 
 use serde_json::{Value, json};
-use texturecraft_core::{Effect, EffectKind, Fill, Filter, Generator, Layer, LayerKind, NormalFormat, Projection, Sampling, Source};
+use texturecraft_core::{Effect, EffectKind, Fill, Filter, Generator, GeneratorKind, Layer, LayerKind, NormalFormat, Projection, Sampling, Source};
 
 use crate::Session;
 use crate::session::StackTarget;
@@ -153,12 +153,33 @@ fn generator_json(generator: &Generator) -> Value {
     if !generator.inputs.is_empty() {
         out["inputs"] = generator.inputs.iter().map(|(map, source)| (map.id().to_string(), source_json(source))).collect::<serde_json::Map<_, _>>().into();
     }
+    if let Some(wear) = &generator.wear {
+        out["wear"] = json!(wear);
+    }
+    if let Some(section) = &generator.section {
+        out["section"] = json!(section);
+    }
+    if let Some(light) = &generator.light {
+        out["light"] = json!(light);
+    }
+    if generator.on_earlier_model() && matches!(generator.kind, GeneratorKind::Position | GeneratorKind::Direction) {
+        out["direction"] = json!(generator.direction);
+    }
+    if let Some(texture) = &generator.texture {
+        out["texture"] = json!(texture);
+    }
+    if let Some(grunge) = &generator.grunge {
+        out["grunge"] = source_json(grunge);
+    }
+    if let Some(micro) = &generator.micro {
+        out["micro"] = json!(micro);
+    }
+    if let Some(controls) = &generator.controls {
+        out["controls"] = json!(controls);
+    }
     if let Some(detail) = &generator.detail {
         out["mode"] = json!(format!("{:?}", detail.mode));
         out["sizes"] = json!(detail.weights);
-    }
-    if let Some(micro) = &generator.micro {
-        out["micro"] = json!({ "anchor": micro.anchor.0, "amount": micro.amount });
     }
     out
 }
@@ -243,6 +264,10 @@ pub fn texture_set(session: &Session, index: usize) -> Value {
             })
         })
         .collect();
+
+    let out_of_date: std::collections::BTreeMap<_, Vec<_>> =
+        session.out_of_date_maps(index).into_iter().map(|(map, changes)| (map.id(), changes.iter().map(|change| change.id()).collect())).collect();
+
     json!({
         "index": index,
         "name": texture_set.name,
@@ -255,6 +280,8 @@ pub fn texture_set(session: &Session, index: usize) -> Value {
         "layers": session.doc.project.walk(index).len(),
         "parts": crate::set_cmds::parts(session, index),
         "baked": crate::project_cmds::baked_json(session.doc.baked.get(&index)),
+        "outOfDate": out_of_date,
+        "autoRebake": texture_set.auto_rebake.map(texturecraft_core::BakedMap::id),
         "visible": texture_set.visible,
         "active": index == session.ts(),
     })
