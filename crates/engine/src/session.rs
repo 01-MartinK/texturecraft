@@ -694,9 +694,7 @@ impl Session {
         let result = match ran {
             Ok(result) => result,
             Err(panic) => {
-                self.doc = before;
-                // As for an error below: a repaint may have cached tiles from the discarded document
-                self.path_cache = None;
+                self.restore_after_failed_edit(before);
                 std::panic::resume_unwind(panic);
             }
         };
@@ -716,13 +714,19 @@ impl Session {
                 Ok(value)
             }
             Err(error) => {
-                self.doc = before;
-
-                // A failed repaint may have cached tiles from the discarded document
-                self.path_cache = None;
+                self.restore_after_failed_edit(before);
                 Err(error)
             }
         }
+    }
+
+    /// Put `before` back after an edit failed or panicked. The edit may have recomposited the
+    /// discarded document (draining the dirty tiles) or cached path tiles from it, so mark what
+    /// differs between the two dirty again, as undo does.
+    fn restore_after_failed_edit(&mut self, before: Document) {
+        let discarded = std::mem::replace(&mut self.doc, before);
+        self.path_cache = None;
+        self.invalidate_changed(&discarded);
     }
 
     pub(crate) fn push_history(&mut self, label: &str, before: Document) {
