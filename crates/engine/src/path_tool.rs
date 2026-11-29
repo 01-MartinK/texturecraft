@@ -173,11 +173,15 @@ pub(crate) struct PathCache {
     tiles: Vec<BTreeSet<(u32, u32)>>,
 }
 
-/// The identities of the tile buffers `snap` holds, added to `seen`; returns the bytes of those
-/// not already there.
+/// The identities of the tile buffers and tile tables `snap` holds, added to `seen`; returns the
+/// bytes of those not already there. A table (one pointer per tile slot) is shared by clones until
+/// one writes, so a snapshot that diverged from the live image holds its own.
 fn charge(snap: &Snap, seen: &mut BTreeSet<usize>) -> usize {
     let mut bytes = 0;
     for img in snap.values() {
+        if seen.insert(img.table_id()) {
+            bytes += img.table_bytes();
+        }
         for ty in 0..img.tiles_y() {
             for tx in 0..img.tiles_x() {
                 if let Some(t) = img.tile_handle(tx, ty)
@@ -239,7 +243,9 @@ impl EvictPacer {
     /// A snapshot was appended after a path that painted `tiles` tile positions of `state`'s images.
     fn appended(&mut self, snaps: &mut [Option<Snap>], edited: usize, state: &Snap, tiles: usize) {
         let tile_bytes: usize = state.values().map(|image| texturecraft_texel::TILE_AREA * image.comps() * 2).sum();
-        self.held = self.held.saturating_add(tiles.saturating_mul(tile_bytes));
+        // The new snapshot may also own a table per image (a write after the clone copies it).
+        let table_bytes: usize = state.values().map(TileImage::table_bytes).sum();
+        self.held = self.held.saturating_add(tiles.saturating_mul(tile_bytes)).saturating_add(table_bytes);
         if self.held > CACHE_BYTES {
             self.held = evict(snaps, CACHE_BYTES, edited);
         }
@@ -1475,10 +1481,11 @@ mod tests {
         let c = s.path_cache.as_mut().unwrap();
         super::evict(&mut c.snaps, usize::MAX, 0);
         assert_eq!(c.snaps.iter().flatten().count(), 4);
-        // The paths are on different tiles, so keeping every snapshot costs nothing beyond the live
-        // pixels: even a zero budget keeps them.
-        super::evict(&mut c.snaps, 0, 0);
-        assert_eq!(c.snaps.iter().flatten().count(), 4, "snapshots that share every tile with the live pixels are free");
+        // The paths are on different tiles, so a snapshot costs nothing beyond its own tile table
+        // (the tiles are all shared with the live pixels): a budget of two tables keeps them.
+        let table: usize = c.snaps[1].as_ref().unwrap().values().map(texturecraft_texel::TileImage::table_bytes).sum();
+        super::evict(&mut c.snaps, 2 * table, 0);
+        assert_eq!(c.snaps.iter().flatten().count(), 4, "snapshots that share every tile with the live pixels cost only their tables");
         // Drop them by hand to test the repaint from the bottom.
         c.snaps[1] = None;
         c.snaps[2] = None;
@@ -1493,10 +1500,11 @@ mod tests {
         let c = s.path_cache.as_mut().unwrap();
         assert!(c.snaps[1].is_none() && c.snaps[2].is_none());
         assert_eq!(edit_row(&mut s, eid, 2, 0.81), [true; 4], "the copy of path 1 sits on repainted tiles");
-        // That edit kept the snapshot below path 3 within a zero budget: its next frame starts
-        // there, and the snapshots above it that cost nothing keep their paths unrepainted.
+        // That edit kept the snapshot below path 3 within a one-table budget: its next frame starts
+        // there, and the snapshots above it that cost only a table keep their paths unrepainted.
         let c = s.path_cache.as_mut().unwrap();
-        super::evict(&mut c.snaps, 0, 2);
+        let table: usize = c.snaps[2].as_ref().unwrap().values().map(texturecraft_texel::TileImage::table_bytes).sum();
+        super::evict(&mut c.snaps, table, 2);
         assert!(c.snaps[2].is_some());
         assert_eq!(edit_row(&mut s, eid, 2, 0.83), [false, false, true, false], "only the edited path repaints");
     }
@@ -1533,6 +1541,7 @@ mod tests {
     #[test]
     fn appending_paths_scans_the_snapshots_only_when_the_budget_may_be_passed() {
         let empty: super::Snap = [(Some(texturecraft_core::Channel::BaseColor), texturecraft_texel::TileImage::new(256, 256, 4))].into();
+        let table = empty.values().map(texturecraft_texel::TileImage::table_bytes).sum::<usize>();
         let tile_bytes = texturecraft_texel::TILE_AREA * 4 * 2;
         let mut snaps = vec![Some(empty.clone()), Some(painted(&empty, &[(0, 0)]))];
         let mut pacer = super::EvictPacer::start(&mut snaps, 0);
@@ -1540,7 +1549,7 @@ mod tests {
         // A few small paths add up to an estimate without a scan (a scan would reset it to the exact 0).
         for n in 1..=3 {
             pacer.appended(&mut snaps, 0, &empty, 1);
-            assert_eq!(pacer.held, n * tile_bytes, "after {n} paths");
+            assert_eq!(pacer.held, n * (tile_bytes + table), "after {n} paths");
         }
         // Past the budget the estimate gives way to an exact scan.
         pacer.appended(&mut snaps, 0, &empty, super::CACHE_BYTES / tile_bytes + 1);
@@ -1552,6 +1561,7 @@ mod tests {
         let all: Vec<(u32, u32)> = (0..4).flat_map(|y| (0..4).map(move |x| (x, y))).collect();
         let empty: super::Snap = [(Some(texturecraft_core::Channel::BaseColor), texturecraft_texel::TileImage::new(256, 256, 4))].into();
         let tile_bytes = texturecraft_texel::TILE_AREA * 4 * 2;
+        let table = empty.values().map(texturecraft_texel::TileImage::table_bytes).sum::<usize>();
         // Two full fills then a one-tile stroke (the live pixels). Snapshot 2 shares 15 tiles with
         // the live pixels and owns one; snapshot 1 owns the whole first fill: 16 tiles.
         let s1 = painted(&empty, &all);
@@ -1563,8 +1573,8 @@ mod tests {
         super::evict(&mut snaps, usize::MAX, 0);
         assert_eq!(kept(&snaps), [true; 4]);
         let mut snaps = fresh();
-        super::evict(&mut snaps, tile_bytes, 0);
-        assert_eq!(kept(&snaps), [true, false, true, true], "snapshot 2 costs one tile, snapshot 1 sixteen");
+        super::evict(&mut snaps, tile_bytes + table, 0);
+        assert_eq!(kept(&snaps), [true, false, true, true], "snapshot 2 costs one tile and a table, snapshot 1 sixteen");
         let mut snaps = fresh();
         super::evict(&mut snaps, 0, 0);
         assert_eq!(kept(&snaps), [true, false, false, true], "snapshot 2 owns one tile, over a zero budget");
@@ -1572,6 +1582,28 @@ mod tests {
         let mut snaps = fresh();
         super::evict(&mut snaps, 0, 1);
         assert_eq!(kept(&snaps), [true, true, false, true]);
+    }
+
+    #[test]
+    fn the_tile_table_of_a_diverged_snapshot_counts_once_against_the_budget() {
+        // Big image: the table (one slot per tile position) outweighs a one-tile stroke.
+        let empty: super::Snap = [(Some(texturecraft_core::Channel::Roughness), texturecraft_texel::TileImage::new(8192, 8192, 4))].into();
+        let table = empty.values().map(texturecraft_texel::TileImage::table_bytes).sum::<usize>();
+        assert!(table >= 128 * 128 * 8, "table {table}");
+        let s1 = painted(&empty, &[(0, 0)]);
+        let s2 = painted(&s1, &[(1, 0)]);
+        let s3 = painted(&s2, &[(2, 0)]);
+        let live = painted(&s3, &[(3, 0)]);
+        let mut seen = std::collections::BTreeSet::new();
+        // Alone, a diverged snapshot holds its own table; charged again with the same table, it is free.
+        let first = super::charge(&s2, &mut seen);
+        assert!(first >= table, "charged {first}");
+        assert_eq!(super::charge(&s2, &mut seen), 0);
+        // Tiles alone (8 KiB each) would fit this budget; with tables only one snapshot does.
+        let tile_only = texturecraft_texel::TILE_AREA * 4 * 2;
+        let mut snaps = vec![Some(empty.clone()), Some(s1), Some(s2), Some(s3), Some(live)];
+        super::evict(&mut snaps, 3 * tile_only, 0);
+        assert!(snaps.iter().filter(|s| s.is_some()).count() < 5, "tables must evict snapshots");
     }
 
     #[test]
