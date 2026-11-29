@@ -489,6 +489,11 @@ fn bitmap_tabs(session: &Session) -> Vec<PickerTab<BitmapChoice>> {
 
 /// The smart material picker, hanging under `anchor` at its width while open: a pick adds the material above the selection, as a shelf click on a saved one does
 fn smart_material_picker(app: &mut TextureCraftApp, anchor: &Response, popup: Id) {
+    // The saved materials are otherwise read only while the Assets panel shows
+    if egui::Popup::is_id_open(&anchor.ctx, popup) {
+        crate::shelf::scan_library(app);
+    }
+
     let tabs = || smart_material_tabs(app.library.as_deref().unwrap_or_default());
     match resource_picker::show(anchor, popup, &mut app.thumbs, None, false, tabs) {
         Some(SmartMaterialChoice::BuiltIn(id)) => {
@@ -501,7 +506,7 @@ fn smart_material_picker(app: &mut TextureCraftApp, anchor: &Response, popup: Id
     }
 }
 
-/// The smart material picker's one tab: the built-in smart materials, then the ones the user saved (once the shelf has read them)
+/// The smart material picker's one tab: the built-in smart materials, then the ones the user saved
 fn smart_material_tabs(library: &[PathBuf]) -> Vec<PickerTab<SmartMaterialChoice>> {
     let built_in = MATERIALS
         .iter()

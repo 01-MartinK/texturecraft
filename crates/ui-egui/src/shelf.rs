@@ -427,7 +427,7 @@ pub(crate) fn tiles(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
 
 /// Read the user's saved smart materials (desktop library folder and the added library locations) unless they are already listed
 #[cfg(not(target_arch = "wasm32"))]
-fn scan_library(app: &mut TextureCraftApp) {
+pub(crate) fn scan_library(app: &mut TextureCraftApp) {
     if app.library.is_some() {
         return;
     }
@@ -453,7 +453,7 @@ fn scan_library(app: &mut TextureCraftApp) {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn scan_library(_: &mut TextureCraftApp) {}
+pub(crate) fn scan_library(_: &mut TextureCraftApp) {}
 
 /// A saved smart material's name: its file name without the extension
 pub(crate) fn saved_material_name(path: &std::path::Path) -> &str {
