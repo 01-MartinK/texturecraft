@@ -338,11 +338,14 @@ impl SetCompositor {
 
     fn uses_underlay(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
-        if self.underlay.is_some() && self.uses_gpu() {
-            return true;
+        {
+            self.underlay.is_some() && self.uses_gpu()
         }
 
-        false
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
     fn plan(
