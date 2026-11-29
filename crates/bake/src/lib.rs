@@ -1,374 +1,489 @@
-//! # texturecraft-bake
-//!
-//! Mesh-map baking. [`bake`] rasterizes one texture set's UV layout with a supersampled
-//! [`UvGBuffer`] and works through it in batches of samples: the high-poly transfer rays, then
-//! the secondary rays of ambient occlusion, bent normals and thickness (each with its own
-//! [`texturecraft_core::RaySettings`]) go to a [`rays::Tracer`], then every requested
-//! [`BakedMap`] is evaluated per sample (rayon over rows), box-downsampled, and the UV islands
-//! are padded with [`DilationMap`]. The rays run on the CPU ([`rays::CpuTracer`], the oracle) or
-//! on a GPU tracer passed to [`bake_on`]. With a high poly, every map but position and
-//! world-space direction reads the high-poly surface found along the cage / frontal-rear ray;
-//! the color map multiplies its vertex colors by its materials' [`BaseColor`]s. Sampling is
-//! deterministic, so the same request always gives the same pixels.
+//! Deterministic mesh-map baking with bounded batches and CPU fallback
+
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-mod maps;
-pub mod rays;
+mod bake_error;
+mod bake_output;
+mod bake_passes;
+mod bake_request;
+mod cage;
+mod high_poly;
+mod mesh_extent;
+mod name_pair;
+mod progress;
+mod region_bake;
+mod texel_box;
+
+pub use bake_error::BakeError;
+pub use bake_output::BakeOutput;
+pub use bake_passes::BakePasses;
+pub use bake_request::BakeRequest;
+pub use cage::{CageShell, HighPolyReach, RayStart, VertexReach};
+pub use high_poly::HighPoly;
+pub(crate) use mesh_extent::MeshExtent;
+pub use name_pair::NamePair;
+pub use progress::Progress;
+pub use region_bake::{RegionBake, region_keeps_pixels};
+pub use texel_box::TexelBox;
+
+mod map;
 mod skew;
 #[cfg(test)]
 mod tests;
+pub mod tracing;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 
 use rayon::prelude::*;
-use texturecraft_core::{BakeSettings, BakedMap};
+use texturecraft_core::{BakedMap, CurvatureMethod};
 use texturecraft_geom::glam::{Vec2, Vec3};
-use texturecraft_geom::{BaseColor, Bvh, Mesh, NO_TRI, UvGBuffer};
+use texturecraft_geom::{Mesh, NO_TRI, Surface, UvGBuffer};
 use texturecraft_texel::DilationMap;
 
-use crate::rays::{CpuTracer, RayScene, Tracer};
-pub use crate::skew::SkewMap;
+mod bake_paint_map;
+use crate::tracing::{CpuTracer, RayScene, Tracer};
+pub use bake_paint_map::BakePaintMap;
 
-/// Largest accepted output resolution (per axis).
 pub const MAX_RESOLUTION: u32 = 8192;
-/// Largest accepted ray count per texel (AO, thickness).
 pub const MAX_RAYS: u32 = 4096;
-/// Largest accepted output (texels over every UV tile).
 pub const MAX_TEXELS: u64 = 1 << 27;
-/// Supersampled texels rasterized at once: bounds the G-buffer at ~200 MB for any resolution × AA.
+// Bound each supersampled G-buffer to roughly 200 MB
 const STRIP_TEXELS: usize = 1 << 24;
-/// Supersamples ray-cast per batch: bounds the per-sample buffers (~40 MB) and a GPU submission.
 const BATCH: usize = 1 << 18;
+// Curvature batches stay small so progress and cancellation remain responsive
+const CURVATURE_BATCH: usize = 1 << 15;
+/// Smallest mesh extent the maps are normalized by, so a flat mesh never divides by zero
+const MIN_MESH_EXTENT: f32 = 1e-6;
 
-/// Shared progress / cancellation flag of a running bake.
-#[derive(Debug, Default)]
-pub struct Progress {
-    /// Basis points, 0..=10_000 (all requested maps done).
-    pub done: AtomicU32,
-    pub cancel: AtomicBool,
-}
+fn validate(request: &BakeRequest) -> Result<(), BakeError> {
+    let settings = request.settings;
+    let invalid = |message: String| Err(BakeError::Invalid(message));
+    let (resolution, resolution_height) = settings.common.output_size();
 
-impl Progress {
-    pub fn new() -> Self {
-        Self::default()
+    let (columns, rows) = request.tiles;
+    let width = u64::from(resolution) * u64::from(columns);
+    let height = u64::from(resolution_height) * u64::from(rows);
+    if columns == 0 || rows == 0 || width.saturating_mul(height) > MAX_TEXELS {
+        return invalid(format!("{columns} × {rows} UV tiles at {} exceed {MAX_TEXELS} texels", resolution));
     }
 
-    /// Completed fraction, 0..=1.
-    pub fn fraction(&self) -> f32 {
-        self.done.load(Relaxed).min(10_000) as f32 / 10_000.0
-    }
-
-    /// Ask the bake to stop; it returns [`BakeError::Cancelled`] at the next row.
-    pub fn cancel(&self) {
-        self.cancel.store(true, Relaxed);
-    }
-}
-
-/// A high-poly source mesh (all high-definition meshes appended into one).
-#[derive(Clone, Copy, Debug)]
-pub struct HighPoly<'a> {
-    pub mesh: &'a Mesh,
-    pub bvh: &'a Bvh,
-    /// Base color per material of `mesh` (missing or None: white).
-    pub base_color: &'a [Option<Arc<BaseColor>>],
-}
-
-/// One texture set to bake.
-#[derive(Clone, Copy, Debug)]
-pub struct BakeRequest<'a> {
-    pub mesh: &'a Mesh,
-    /// BVH of the whole low-poly mesh: every material occludes.
-    pub bvh: &'a Bvh,
-    pub material: usize,
-    pub settings: &'a BakeSettings,
-    pub high: Option<HighPoly<'a>>,
-    /// Cage: the low poly inflated (same triangles); transfer rays start on it.
-    pub cage: Option<&'a Mesh>,
-    /// Skew correction of the high-poly transfer rays (see [`SkewMap`]); ignored with a cage mesh.
-    pub skew: Option<&'a SkewMap>,
-    /// UV tile grid (columns, rows) of the texture set: the maps are `settings.resolution` per
-    /// tile, (1, 1) for a classic set. The mesh's UVs are in atlas space (0..1 over the grid).
-    pub tiles: (u32, u32),
-}
-
-/// Baked maps: row-major `resolution × height`, `BakedMap::components()` floats per texel,
-/// rows top → bottom (y = v·H, as [`UvGBuffer`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct BakeOutput {
-    /// Width in texels.
-    pub resolution: u32,
-    pub height: u32,
-    pub maps: BTreeMap<BakedMap, Vec<f32>>,
-    /// Where the rays ran ([`Tracer::name`]).
-    pub tracer: String,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum BakeError {
-    #[error("bake cancelled")]
-    Cancelled,
-    #[error("invalid bake request: {0}")]
-    Invalid(String),
-    /// The ray tracer failed ([`bake_on`] then bakes on the CPU).
-    #[error("ray tracer: {0}")]
-    Tracer(String),
-}
-
-fn validate(req: &BakeRequest) -> Result<(), BakeError> {
-    let s = req.settings;
-    let invalid = |m: String| Err(BakeError::Invalid(m));
-    if s.resolution == 0 || s.resolution > MAX_RESOLUTION {
-        return invalid(format!("resolution {} is not in 1..={MAX_RESOLUTION}", s.resolution));
-    }
-    let (cols, rows) = req.tiles;
-    if cols == 0 || rows == 0 || (s.resolution as u64 * cols as u64) * (s.resolution as u64 * rows as u64) > MAX_TEXELS {
-        return invalid(format!("{cols} × {rows} UV tiles at {} exceed {MAX_TEXELS} texels", s.resolution));
-    }
-    if ![1, 2, 4, 8].contains(&s.antialiasing) {
-        return invalid(format!("antialiasing {} is not 1, 2, 4 or 8", s.antialiasing));
-    }
-    for (map, r) in [(BakedMap::AmbientOcclusion, &s.ao), (BakedMap::Thickness, &s.thickness), (BakedMap::BentNormal, &s.bent_normal)] {
-        if !s.maps.contains(&map) {
+    for (map, ray_settings) in [
+        (BakedMap::AmbientOcclusion, &settings.maps.ao.parameters.rays),
+        (BakedMap::Thickness, &settings.maps.thickness.parameters.rays),
+        (BakedMap::BentNormal, &settings.maps.bent_normal.parameters.rays),
+    ] {
+        if !settings.maps.is_enabled(map) {
             continue;
         }
-        if r.rays == 0 || r.rays > MAX_RAYS {
-            return invalid(format!("{} ray count {} is not in 1..={MAX_RAYS}", map.label(), r.rays));
+
+        if ray_settings.rays == 0 || ray_settings.rays > MAX_RAYS {
+            return invalid(format!("{} ray count {} is not in 1..={MAX_RAYS}", map.id(), ray_settings.rays));
         }
-        if !(r.max_distance.is_finite() && r.max_distance > 0.0) {
-            return invalid(format!("{} max distance {} must be positive", map.label(), r.max_distance));
+
+        if !(ray_settings.max_distance.is_finite() && ray_settings.max_distance > 0.0) {
+            return invalid(format!("{} max distance {} must be positive", map.id(), ray_settings.max_distance));
         }
-        if !r.spread.is_finite() {
-            return invalid(format!("{} spread angle is not finite", map.label()));
+
+        if !(ray_settings.min_distance.is_finite() && ray_settings.min_distance >= 0.0 && ray_settings.min_distance <= ray_settings.max_distance) {
+            return invalid(format!("{} minimum distance must be finite and between zero and its maximum distance", map.id()));
         }
-    }
-    if !s.curvature_strength.is_finite() {
-        return invalid("curvature strength is not finite".into());
-    }
-    if !(s.direction.iter().all(|c| c.is_finite()) && s.direction.iter().any(|c| *c != 0.0)) {
-        return invalid(format!("direction {:?} must be finite and non-zero", s.direction));
-    }
-    if !(s.max_frontal.is_finite() && s.max_frontal >= 0.0 && s.max_rear.is_finite() && s.max_rear >= 0.0) {
-        return invalid(format!("frontal/rear distances {}/{} must be finite and ≥ 0", s.max_frontal, s.max_rear));
-    }
-    req.mesh.validate().map_err(|e| BakeError::Invalid(e.to_string()))?;
-    if req.material >= req.mesh.materials.len().max(1) {
-        return invalid(format!("material {} out of range ({} materials)", req.material, req.mesh.materials.len()));
-    }
-    if let Some(h) = &req.high {
-        h.mesh.validate().map_err(|e| BakeError::Invalid(format!("high poly: {e}")))?;
-    }
-    if let Some(c) = req.cage {
-        c.validate().map_err(|e| BakeError::Invalid(format!("cage: {e}")))?;
-        if c.indices.len() != req.mesh.indices.len() {
-            return invalid(format!("the cage has {} triangles, the low poly {}", c.triangle_count(), req.mesh.triangle_count()));
+        if !ray_settings.spread.is_finite() || !(0.0..=180.0).contains(&ray_settings.spread) {
+            return invalid(format!("{} spread angle is not finite", map.id()));
         }
     }
+
+    if !(settings.cage.max_frontal.is_finite() && settings.cage.max_frontal >= 0.0 && settings.cage.max_rear.is_finite() && settings.cage.max_rear >= 0.0) {
+        return invalid(format!("frontal/rear distances {}/{} must be finite and ≥ 0", settings.cage.max_frontal, settings.cage.max_rear));
+    }
+    let curvature = settings.maps.curvature.parameters;
+    if settings.maps.curvature.is_enabled {
+        if curvature.mesh.rays == 0 || curvature.mesh.rays > MAX_RAYS || !curvature.mesh.sampling_radius.is_finite() || curvature.mesh.sampling_radius <= 0.0 {
+            return invalid("curvature requires a positive finite radius and a supported ray count".into());
+        }
+        if !curvature.mesh.value_min.is_finite()
+            || !curvature.mesh.value_max.is_finite()
+            || (!curvature.mesh.auto_tonemapping && curvature.mesh.value_min >= curvature.mesh.value_max)
+        {
+            return invalid("curvature bounds must be finite, with minimum below maximum".into());
+        }
+    }
+    for (name, value) in [
+        ("edge distance", settings.skew.edge_distance),
+        ("edge contrast", settings.skew.edge_contrast),
+        ("curvature details", curvature.normal_map.details),
+        ("seam intensity", curvature.normal_map.seams_intensity),
+    ] {
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return invalid(format!("{name} must be finite and in 0..=1"));
+        }
+    }
+    if settings.maps.height.is_enabled
+        && (!settings.maps.height.parameters.scaling_divisor.is_finite() || settings.maps.height.parameters.scaling_divisor <= 0.0)
+    {
+        return invalid("height scaling divisor must be finite and positive".into());
+    }
+    if !settings.maps.ao.parameters.ground_plane.offset.is_finite() || settings.maps.ao.parameters.ground_plane.offset < 0.0 {
+        return invalid("ground plane offset must be finite and nonnegative".into());
+    }
+    request.mesh.validate().map_err(|e| BakeError::Invalid(e.to_string()))?;
+    if request.material >= request.mesh.materials.len().max(1) {
+        return invalid(format!("material {} out of range ({} materials)", request.material, request.mesh.materials.len()));
+    }
+
+    if let Some(high) = &request.high {
+        high.mesh.validate().map_err(|e| BakeError::Invalid(format!("high poly: {e}")))?;
+    }
+
+    if let Some(map) = request.cage_paint {
+        map.validate()?;
+    }
+    if let Some(cage) = request.cage {
+        cage.validate().map_err(|e| BakeError::Invalid(format!("cage: {e}")))?;
+        if cage.indices.len() != request.mesh.indices.len() {
+            return invalid(format!("the cage has {} triangles, the low poly {}", cage.triangle_count(), request.mesh.triangle_count()));
+        }
+    }
+
     Ok(())
 }
 
-/// `vec![value; n]` that reports allocation failure instead of aborting.
-fn alloc<T: Clone>(n: usize, value: T) -> Result<Vec<T>, BakeError> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(n).map_err(|_| BakeError::Invalid(format!("out of memory allocating {n} texels")))?;
-    v.resize(n, value);
-    Ok(v)
+fn alloc<T: Clone>(count: usize, value: T) -> Result<Vec<T>, BakeError> {
+    let mut values = Vec::new();
+    values.try_reserve_exact(count).map_err(|_| BakeError::Invalid(format!("out of memory allocating {count} texels")))?;
+    values.resize(count, value);
+    Ok(values)
 }
 
-/// Bake the maps in `req.settings.maps` for one material of the low-poly mesh, on the CPU.
-pub fn bake(req: &BakeRequest, progress: &Progress) -> Result<BakeOutput, BakeError> {
-    bake_in_strips(req, progress, STRIP_TEXELS, &CpuTracer)
+pub fn bake(request: &BakeRequest, progress: &Progress) -> Result<BakeOutput, BakeError> {
+    bake_tiles(request, progress, &[], None)
 }
 
-/// [`bake`] with the rays cast by `tracer` (a GPU); when the tracer fails (no adapter, a mesh
-/// too large for it, a lost device) the bake runs again on the CPU.
-pub fn bake_on(req: &BakeRequest, progress: &Progress, tracer: &dyn Tracer) -> Result<BakeOutput, BakeError> {
-    match bake_in_strips(req, progress, STRIP_TEXELS, tracer) {
-        Err(BakeError::Tracer(e)) => {
-            let mut out = bake(req, progress)?;
-            out.tracer = format!("CPU ({} unavailable: {e})", tracer.name());
-            Ok(out)
-        }
-        r => r,
-    }
+/// Retry on the CPU if the supplied tracer fails
+pub fn bake_on(request: &BakeRequest, progress: &Progress, tracer: &dyn Tracer) -> Result<BakeOutput, BakeError> {
+    bake_tiles(request, progress, &[], Some(tracer))
 }
 
-/// One output row of a strip: its slice of every map.
+/// Excluded atlas blocks produce no samples; their geometry still participates in ray tracing
+pub fn bake_tiles(request: &BakeRequest, progress: &Progress, excluded_tiles: &[(u32, u32)], tracer: Option<&dyn Tracer>) -> Result<BakeOutput, BakeError> {
+    bake_tiles_in(request, progress, excluded_tiles, None, tracer)
+}
+
+/// [`bake_tiles`] sampling only `region`'s texels and padding a whole map; equal to a whole bake for [`region_keeps_pixels`] maps
+pub fn bake_tiles_in(
+    request: &BakeRequest,
+    progress: &Progress,
+    excluded_tiles: &[(u32, u32)],
+    region: Option<RegionBake>,
+    tracer: Option<&dyn Tracer>,
+) -> Result<BakeOutput, BakeError> {
+    BakePasses::new(*request).run(request.settings, progress, excluded_tiles, region, tracer, STRIP_TEXELS)
+}
+
 type OutRow<'a> = Vec<&'a mut [f32]>;
 
-fn bake_in_strips(req: &BakeRequest, progress: &Progress, strip_texels: usize, tracer: &dyn Tracer) -> Result<BakeOutput, BakeError> {
-    validate(req)?;
-    let s = req.settings;
-    let (tile_res, aa) = (s.resolution as usize, s.antialiasing as usize);
-    let (w, h) = (tile_res * req.tiles.0 as usize, tile_res * req.tiles.1 as usize);
-    let ctx = maps::Ctx::new(req)?;
-    let tracer = if ctx.casts_rays() { tracer } else { &CpuTracer };
-    let meshes = ctx.trace_meshes();
+#[cfg(test)]
+fn bake_in_strips(
+    request: &BakeRequest,
+    progress: &Progress,
+    strip_texels: usize,
+    tracer: &dyn Tracer,
+    excluded_tiles: &[(u32, u32)],
+    region: Option<RegionBake>,
+) -> Result<BakeOutput, BakeError> {
+    BakePasses::new(*request).run(request.settings, progress, excluded_tiles, region, Some(tracer), strip_texels)
+}
+
+fn bake_prepared(
+    request: &BakeRequest,
+    context: &map::BakeContext,
+    progress: &Progress,
+    strip_texels: usize,
+    tracer: &dyn Tracer,
+    excluded_tiles: &[(u32, u32)],
+    region: Option<RegionBake>,
+) -> Result<BakeOutput, BakeError> {
+    if progress.cancel.load(Relaxed) {
+        return Err(BakeError::Cancelled);
+    }
+
+    let settings = request.settings;
+    let (tile_width, tile_height) = settings.common.output_size();
+    let tile_size = (tile_width as usize, tile_height as usize);
+    let samples_per_axis = settings.common.antialiasing.samples_per_axis() as usize;
+    let (width, height) = (tile_size.0 * request.tiles.0 as usize, tile_size.1 * request.tiles.1 as usize);
+    let tracer = if context.casts_rays() { tracer } else { &CpuTracer };
+    let meshes = context.trace_meshes();
     let mut scene = tracer.scene(&meshes)?;
     progress.done.store(0, Relaxed);
 
-    // Curvature from the normal map needs the normal map: baked alongside when not requested.
-    let from_normal = s.curvature_from_normal && s.maps.contains(&BakedMap::Curvature);
-    let mut maps: Vec<BakedMap> = s.maps.iter().copied().collect();
-    if from_normal && !maps.contains(&BakedMap::Normal) {
-        maps.push(BakedMap::Normal);
+    // Normal-map curvature needs a world normal bake even when that output is disabled
+    let from_normal = settings.maps.curvature.parameters.method == CurvatureMethod::NormalMap && settings.maps.is_enabled(BakedMap::Curvature);
+    let mut maps: Vec<BakedMap> = settings.maps.enabled().collect();
+    if from_normal && !maps.contains(&BakedMap::WorldNormal) {
+        maps.push(BakedMap::WorldNormal);
     }
-    let mut bufs = maps.iter().map(|m| alloc(w * h * m.components(), 0.0f32)).collect::<Result<Vec<_>, _>>()?;
-    let mut covered = alloc(w * h, false)?;
-    let mut pad = None;
-    let total = h.max(1) as u64;
-    let mut rows_done = 0u64;
-    let strip_err = || BakeError::Invalid("strip out of range".into());
 
-    // Rasterize in horizontal strips of the supersampled image: a strip's G-buffer is built from
-    // UVs shifted so that y = v*H - strip_top, which keeps memory bounded at 8K x 8 AA.
-    let (sw, full_h) = (w * aa, h * aa);
-    let strip_rows = (strip_texels / (sw * aa)).max(1).min(h);
-    let batch_rows = (BATCH / (sw * aa)).max(1);
-    let mut strip_mesh = Mesh { indices: req.mesh.indices.clone(), submeshes: req.mesh.submeshes.clone(), ..Mesh::default() };
-    for y0 in (0..h).step_by(strip_rows) {
-        let rows = strip_rows.min(h - y0);
-        let (sy0, sh) = (y0 * aa, rows * aa);
-        strip_mesh.uvs = req.mesh.uvs.iter().map(|uv| Vec2::new(uv.x, (uv.y * full_h as f32 - sy0 as f32) / sh as f32)).collect();
-        let g = UvGBuffer::new(&strip_mesh, req.material, sw as u32, sh as u32);
-        // A texel is covered when any of its supersamples is.
-        let cov = covered.get_mut(y0 * w..(y0 + rows) * w).ok_or_else(strip_err)?;
-        cov.par_chunks_mut(w).enumerate().for_each(|(r, row)| {
-            for (x, c) in row.iter_mut().enumerate() {
-                *c = (0..aa * aa).any(|k| g.tri.get((r * aa + k / aa) * sw + x * aa + k % aa).is_some_and(|t| *t != NO_TRI));
+    let mut buffers = maps.iter().map(|map| alloc(width * height * map.components(), 0.0f32)).collect::<Result<Vec<_>, _>>()?;
+    let mut covered = alloc(width * height, false)?;
+    let mut padding_map = None;
+    let total_rows = height.max(1) as u64;
+    let mut rows_done = 0u64;
+    let strip_error = || BakeError::Invalid("strip output out of range".into());
+
+    let (sample_width, sample_height) = (width * samples_per_axis, height * samples_per_axis);
+    let rows_per_strip = (strip_texels / (sample_width * samples_per_axis)).max(1).min(height);
+    let batch = if context.traces_curvature() { CURVATURE_BATCH } else { BATCH };
+    let rows_per_batch = (batch / (sample_width * samples_per_axis)).max(1);
+    let mut strip_mesh = Mesh { indices: request.mesh.indices.clone(), submeshes: request.mesh.submeshes.clone(), ..Mesh::default() };
+    for strip_start in (0..height).step_by(rows_per_strip) {
+        let rows = rows_per_strip.min(height - strip_start);
+        let (sample_start_y, strip_sample_height) = (strip_start * samples_per_axis, rows * samples_per_axis);
+        strip_mesh.uvs =
+            request.mesh.uvs.iter().map(|uv| Vec2::new(uv.x, (uv.y * sample_height as f32 - sample_start_y as f32) / strip_sample_height as f32)).collect();
+        let mut gbuffer = UvGBuffer::new(&strip_mesh, request.material, sample_width as u32, strip_sample_height as u32);
+        for &(column, row) in excluded_tiles {
+            let start_x = column as usize * tile_size.0 * samples_per_axis;
+            let start_y = row as usize * tile_size.1 * samples_per_axis;
+            let end_y = (start_y + tile_size.1 * samples_per_axis).min(sample_start_y + strip_sample_height);
+            for sample_y in start_y.max(sample_start_y)..end_y {
+                let first = (sample_y - sample_start_y) * sample_width + start_x;
+                gbuffer.tri.get_mut(first..first + tile_size.0 * samples_per_axis).ok_or_else(strip_error)?.fill(NO_TRI);
+            }
+        }
+
+        let coverage_rows = covered.get_mut(strip_start * width..(strip_start + rows) * width).ok_or_else(strip_error)?;
+        coverage_rows.par_chunks_mut(width).enumerate().for_each(|(row_index, row)| {
+            for (x, covered_pixel) in row.iter_mut().enumerate() {
+                *covered_pixel = (0..samples_per_axis * samples_per_axis).any(|sample_index| {
+                    gbuffer
+                        .tri
+                        .get(
+                            (row_index * samples_per_axis + sample_index / samples_per_axis) * sample_width
+                                + x * samples_per_axis
+                                + sample_index % samples_per_axis,
+                        )
+                        .is_some_and(|triangle_index| *triangle_index != NO_TRI)
+                });
             }
         });
 
-        let mut out_rows: Vec<OutRow> = (0..rows).map(|_| Vec::with_capacity(maps.len())).collect();
-        for (m, data) in maps.iter().zip(bufs.iter_mut()) {
-            let comps = m.components();
-            let strip = data.get_mut(y0 * w * comps..(y0 + rows) * w * comps).ok_or_else(strip_err)?;
-            for (row, chunk) in out_rows.iter_mut().zip(strip.chunks_mut(w * comps)) {
+        // Coverage stays the whole map's, so padding matches a whole bake; only the region is sampled
+        if let Some(region) = region {
+            for (row_index, row) in gbuffer.tri.chunks_mut(sample_width).enumerate() {
+                let y = (sample_start_y + row_index) / samples_per_axis;
+                for outside in region.texels.outside_row(y, samples_per_axis, row.len()) {
+                    row.get_mut(outside).unwrap_or_default().fill(NO_TRI);
+                }
+            }
+        }
+
+        let mut output_rows: Vec<OutRow> = (0..rows).map(|_| Vec::with_capacity(maps.len())).collect();
+        for (map, data) in maps.iter().zip(buffers.iter_mut()) {
+            let component_count = map.components();
+            let strip = data.get_mut(strip_start * width * component_count..(strip_start + rows) * width * component_count).ok_or_else(strip_error)?;
+            for (row, chunk) in output_rows.iter_mut().zip(strip.chunks_mut(width * component_count)) {
                 row.push(chunk);
             }
         }
+
         let mut bake_strip = || {
-            for (b, batch) in out_rows.chunks_mut(batch_rows).enumerate() {
+            for (batch_index, batch) in output_rows.chunks_mut(rows_per_batch).enumerate() {
                 if progress.cancel.load(Relaxed) {
                     return Err(BakeError::Cancelled);
                 }
-                // Seed by the global supersample index so strips and batches don't change the noise.
-                bake_rows(&ctx, &maps, req.mesh, &g, scene.as_mut(), batch, b * batch_rows, (w, aa, sy0 * sw))?;
+
+                // Global sample indices keep noise unchanged across strip and batch sizes
+                bake_rows(
+                    context,
+                    &maps,
+                    request.mesh,
+                    &gbuffer,
+                    scene.as_mut(),
+                    batch,
+                    batch_index * rows_per_batch,
+                    (width, samples_per_axis, sample_start_y * sample_width),
+                )?;
                 rows_done += batch.len() as u64;
-                progress.done.store((rows_done.saturating_mul(10_000) / total).min(10_000) as u32, Relaxed);
+                progress.done.store((rows_done.saturating_mul(u64::from(Progress::DONE)) / total_rows).min(u64::from(Progress::DONE)) as u32, Relaxed);
             }
             Ok(())
         };
-        if y0 + rows < h || s.dilation == 0 {
+
+        if strip_start + rows < height || (settings.common.dilation == 0 && !settings.common.apply_diffusion) {
             bake_strip()?;
         } else {
-            // The coverage is complete: find the padding (UV tile by UV tile) while the last strip bakes.
-            let padding = || DilationMap::in_blocks(&covered, w as u32, h as u32, Some(s.dilation), s.resolution);
-            let (p, baked) = rayon::join(padding, bake_strip);
+            let padding =
+                || DilationMap::in_rectangular_blocks(&covered, width as u32, height as u32, Some(settings.common.dilation), (tile_width, tile_height));
+            let (padding, baked) = rayon::join(padding, bake_strip);
             baked?;
-            pad = Some(p);
+            padding_map = Some(padding);
         }
     }
 
-    let mut out: BTreeMap<BakedMap, Vec<f32>> = maps.into_iter().zip(bufs).collect();
+    if let Some(region) = region {
+        for (map, pixels) in maps.iter().zip(buffers.iter_mut()) {
+            let previous = region.previous.get(map).filter(|previous| previous.len() == pixels.len());
+            let previous = previous.ok_or_else(|| BakeError::Invalid(format!("no whole {} map of this size to bake a region of", map.id())))?;
+            let components = map.components();
+            let row_len = (width * components).max(1);
+            for (y, (row, kept)) in pixels.chunks_exact_mut(row_len).zip(previous.chunks_exact(row_len)).enumerate() {
+                for outside in region.texels.outside_row(y, components, row_len) {
+                    if let (Some(row), Some(kept)) = (row.get_mut(outside.clone()), kept.get(outside)) {
+                        row.copy_from_slice(kept);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut output: BTreeMap<BakedMap, Vec<f32>> = maps.into_iter().zip(buffers).collect();
     if from_normal {
-        let normal = if s.maps.contains(&BakedMap::Normal) { out.get(&BakedMap::Normal).cloned() } else { out.remove(&BakedMap::Normal) };
-        if let (Some(normal), Some(curv)) = (normal, out.get_mut(&BakedMap::Curvature)) {
-            maps::curvature_from_normal(&normal, &covered, w, tile_res, s.curvature_radius, s.curvature_strength, curv);
+        let world_normal =
+            if settings.maps.is_enabled(BakedMap::WorldNormal) { output.get(&BakedMap::WorldNormal).cloned() } else { output.remove(&BakedMap::WorldNormal) };
+        if let (Some(world_normal), Some(curvature_pixels)) = (world_normal, output.get_mut(&BakedMap::Curvature)) {
+            let parameters = settings.maps.curvature.parameters.normal_map;
+            let grid = map::TexelGrid { covered: &covered, size: (width, height), tile_size };
+            map::curvature_from_normal(&world_normal, request.mesh, request.material, &grid, parameters, curvature_pixels);
+            if parameters.enable_seams {
+                map::fix_seams(request.mesh, request.material, &covered, (width, height), parameters.seams_intensity, curvature_pixels);
+            }
         }
     }
-    if let Some(pad) = pad {
-        for (m, data) in out.iter_mut() {
-            pad.apply(data, m.components());
+
+    let (bounds_min, bounds_max) = request.mesh.bounds();
+    map::normalize(&mut output, &covered, width, tile_size, settings, (bounds_max - bounds_min).max_element().max(MIN_MESH_EXTENT));
+
+    if let Some(padding_map) = padding_map {
+        for (map, data) in output.iter_mut() {
+            padding_map.apply(data, map.components());
+            if settings.common.apply_diffusion {
+                map::diffuse(data, map.components(), &padding_map, tile_size);
+            }
         }
     }
-    progress.done.store(10_000, Relaxed);
-    Ok(BakeOutput { resolution: w as u32, height: h as u32, maps: out, tracer: tracer.name() })
+
+    if progress.cancel.load(Relaxed) {
+        return Err(BakeError::Cancelled);
+    }
+
+    progress.done.store(Progress::DONE, Relaxed);
+    Ok(BakeOutput { resolution: width as u32, height: height as u32, maps: output, tracer: tracer.name() })
 }
 
-/// Bake output rows `r0..` of a strip's G-buffer `g` into `rows`: gather the covered
-/// supersamples, cast their transfer and secondary rays in batches on `scene`, then evaluate
-/// and average every map per texel. `seed0` is the strip's first supersample index.
 #[allow(clippy::too_many_arguments)]
 fn bake_rows(
-    ctx: &maps::Ctx,
+    context: &map::BakeContext,
     maps: &[BakedMap],
     mesh: &Mesh,
-    g: &UvGBuffer,
+    gbuffer: &UvGBuffer,
     scene: &mut dyn RayScene,
     rows: &mut [OutRow],
-    r0: usize,
-    (w, aa, seed0): (usize, usize, usize),
+    first_row: usize,
+    (width, samples_per_axis, first_sample_seed): (usize, usize, usize),
 ) -> Result<(), BakeError> {
-    let sw = w * aa;
-    let per_row: Vec<Vec<maps::Sample>> = (r0..r0 + rows.len())
+    let sample_width = width * samples_per_axis;
+    let samples_by_row: Vec<Vec<map::Sample>> = (first_row..first_row + rows.len())
         .into_par_iter()
-        .map(|r| {
-            let subsamples = (0..w).flat_map(|x| (0..aa * aa).map(move |k| (x, (r * aa + k / aa) * sw + x * aa + k % aa)));
-            subsamples.filter_map(|(x, i)| Some(maps::Sample { x, surf: g.surface(mesh, i)?, bary: *g.bary.get(i)?, seed: (seed0 + i) as u64 })).collect()
+        .map(|row| {
+            let subsamples = (0..width).flat_map(|x| {
+                (0..samples_per_axis * samples_per_axis).map(move |sample_index| {
+                    (x, (row * samples_per_axis + sample_index / samples_per_axis) * sample_width + x * samples_per_axis + sample_index % samples_per_axis)
+                })
+            });
+            subsamples
+                .filter_map(|(x, sample_index)| {
+                    Some(map::Sample {
+                        x,
+                        surface: gbuffer.surface(mesh, sample_index)?,
+                        bary: *gbuffer.bary.get(sample_index)?,
+                        seed: (first_sample_seed + sample_index) as u64,
+                    })
+                })
+                .collect()
         })
         .collect();
-    // Index of each row's first sample in the batch arrays.
-    let starts: Vec<usize> = per_row
+
+    let row_offsets: Vec<usize> = samples_by_row
         .iter()
-        .scan(0, |n, r| {
-            *n += r.len();
-            Some(*n - r.len())
+        .scan(0, |sample_count, row| {
+            *sample_count += row.len();
+            Some(*sample_count - row.len())
         })
         .collect();
-    let samples = || per_row.par_iter().flat_map_iter(|r| r.iter());
+    let samples = || samples_by_row.par_iter().flat_map_iter(|row| row.iter());
 
-    let transfers = match ctx.has_high() {
+    let transfers = match context.has_high() {
         true => {
-            let (rays, fronts): (Vec<rays::Ray>, Vec<f32>) = samples().map(|p| ctx.transfer_ray(&p.surf, p.bary)).unzip();
-            let hits = scene.closest(1, &rays)?;
-            hits.into_par_iter().zip(fronts).map(|(hit, front)| ctx.transfer(hit, front)).collect()
+            let (rays, frontal_distances): (Vec<tracing::Ray>, Vec<f32>) = samples().map(|sample| context.transfer_ray(&sample.surface, sample.bary)).unzip();
+            let hits = scene.closest(1, &rays, context.ignore_transfer_backface())?;
+            hits.into_par_iter().zip(&rays).zip(frontal_distances).map(|((hit, ray), front)| context.transfer(hit, front, ray.max_distance)).collect()
         }
         false => Vec::new(),
     };
-    let transfer = |k: usize| transfers.get(k).and_then(Option::as_ref);
-    let queries: Vec<rays::Query> = match ctx.ao.is_some() || ctx.bent.is_some() || ctx.thickness.is_some() {
+    let transfer = |sample_index: usize| transfers.get(sample_index).and_then(Option::as_ref);
+
+    let curvature = match context.traces_curvature() {
         true => {
-            per_row.par_iter().zip(&starts).flat_map_iter(|(r, &first)| r.iter().zip(first..)).map(|(p, k)| ctx.query(transfer(k), &p.surf, p.seed)).collect()
+            let items: Vec<(&Surface, Option<&map::Transfer>)> = samples_by_row
+                .iter()
+                .zip(&row_offsets)
+                .flat_map(|(row, &first)| row.iter().zip(first..))
+                .map(|(sample, sample_index)| (&sample.surface, transfer(sample_index)))
+                .collect();
+            context.trace_curvature(scene, &items)?
         }
         false => Vec::new(),
     };
-    // Bent normals come with the occlusion rays when they share the settings.
-    let own_bent = ctx.bent.filter(|_| ctx.bent != ctx.ao);
-    let passes: Vec<rays::Hemisphere> = [ctx.ao, own_bent, ctx.thickness].into_iter().flatten().collect();
+
+    let queries: Vec<tracing::Query> = match context.ao.is_some() || context.bent.is_some() || context.thickness.is_some() {
+        true => samples_by_row
+            .par_iter()
+            .zip(&row_offsets)
+            .flat_map_iter(|(row, &first)| row.iter().zip(first..))
+            .map(|(sample, sample_index)| context.query(transfer(sample_index), &sample.surface, sample.seed))
+            .collect(),
+        false => Vec::new(),
+    };
+
+    // Share occlusion results when the bent-normal ray settings match
+    let separate_bent_pass = context.bent.filter(|_| context.bent != context.ao);
+    let passes: Vec<tracing::Hemisphere> = [context.ao, separate_bent_pass, context.thickness].into_iter().flatten().collect();
     let mut results = scene.hemispheres(&passes, &queries)?.into_iter();
-    let mut next = |on: bool| if on { results.next().unwrap_or_default() } else { Vec::new() };
-    let (ao, bent_own, thickness) = (next(ctx.ao.is_some()), next(own_bent.is_some()), next(ctx.thickness.is_some()));
-    let bent = if own_bent.is_some() { &bent_own } else { &ao };
+    let mut next = |enabled: bool| if enabled { results.next().unwrap_or_default() } else { Vec::new() };
+    let (occlusion_results, separate_bent_results, thickness) =
+        (next(context.ao.is_some()), next(separate_bent_pass.is_some()), next(context.thickness.is_some()));
+    let bent_results = if separate_bent_pass.is_some() { &separate_bent_results } else { &occlusion_results };
 
-    rows.par_iter_mut().zip(&per_row).zip(&starts).for_each(|((row, samples), &first)| {
-        let mut sample = [[0.0f32; 3]; BakedMap::ALL.len()];
-        let mut j = 0;
-        for x in 0..w {
-            let mut acc = [[0.0f32; 3]; BakedMap::ALL.len()];
-            let mut n = 0u32;
-            while let Some(p) = samples.get(j).filter(|p| p.x == x) {
-                let k = first + j;
-                let traced = maps::Traced {
-                    ao: ao.get(k).map_or(1.0, |v| v[0]),
-                    bent: bent.get(k).map(|v| Vec3::new(v[1], v[2], v[3])),
-                    thickness: thickness.get(k).map_or(1.0, |v| v[0]),
+    rows.par_iter_mut().zip(&samples_by_row).zip(&row_offsets).for_each(|((row, samples), &first)| {
+        let mut sample_values = [[0.0f32; 3]; BakedMap::ALL.len()];
+        let mut row_sample_index = 0;
+        for x in 0..width {
+            let mut accumulated = [[0.0f32; 3]; BakedMap::ALL.len()];
+            let mut sample_count = 0u32;
+            while let Some(sample) = samples.get(row_sample_index).filter(|sample| sample.x == x) {
+                let sample_index = first + row_sample_index;
+                let traced = map::Traced {
+                    ao: occlusion_results.get(sample_index).map_or(1.0, |value| value[0]),
+                    bent: bent_results.get(sample_index).map(|value| Vec3::new(value[1], value[2], value[3])),
+                    thickness: thickness.get(sample_index).map_or(1.0, |value| value[0]),
+                    curvature: curvature.get(sample_index).copied().unwrap_or(0.5),
                 };
-                ctx.evaluate(maps, &p.surf, p.bary, transfer(k), &traced, &mut sample);
-                for (a, v) in acc.iter_mut().zip(&sample) {
-                    a.iter_mut().zip(v).for_each(|(a, v)| *a += v);
+                context.evaluate(maps, &sample.surface, sample.bary, transfer(sample_index), &traced, &mut sample_values);
+                for (sum, value) in accumulated.iter_mut().zip(&sample_values) {
+                    sum.iter_mut().zip(value).for_each(|(sum, value)| *sum += value);
                 }
-                n += 1;
-                j += 1;
+                sample_count += 1;
+                row_sample_index += 1;
             }
-            for ((m, dst), a) in maps.iter().zip(row.iter_mut()).zip(&acc) {
-                let comps = m.components();
-                let mean = a.map(|a| a / n.max(1) as f32);
-                let v = if n == 0 || mean.iter().any(|v| !v.is_finite()) { m.neutral() } else { mean };
-                if let Some(d) = dst.get_mut(x * comps..(x + 1) * comps) {
-                    d.iter_mut().zip(v).for_each(|(d, v)| *d = v);
+
+            for ((map, destination), sum) in maps.iter().zip(row.iter_mut()).zip(&accumulated) {
+                let component_count = map.components();
+                let mean = sum.map(|sum| sum / sample_count.max(1) as f32);
+                let value = if sample_count == 0 || mean.iter().any(|value| !value.is_finite()) { map.neutral() } else { mean };
+                if let Some(pixel) = destination.get_mut(x * component_count..(x + 1) * component_count) {
+                    pixel.iter_mut().zip(value).for_each(|(component, value)| *component = value);
                 }
             }
         }

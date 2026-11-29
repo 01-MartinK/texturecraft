@@ -1,12 +1,16 @@
-//! Project-level commands: new project, sample project, smart materials, inspection.
+//! Project-level commands: new project, rename, sample project, smart materials, inspection.
 
 use serde_json::{Value, json};
 use texturecraft_compose::BakedMaps;
+use texturecraft_core::{BakeResolution, CurvatureMethod};
 use texturecraft_geom::primitives;
 
 use crate::commands::{CommandSpec, always, bad, boolp, strp, u64p};
 use crate::materials::Place;
 use crate::{Result, Session, cmd};
+
+/// Longest project name, in characters; it goes into export file names.
+pub const MAX_PROJECT_NAME_CHARS: usize = 128;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -22,11 +26,20 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("project.sample", "Open sample project", ["File"], None, "{}", always, sample),
         cmd!("project.inspect", "Inspect project", [], None, "{}", always, |s, _| Ok(crate::inspect::session(s))),
         cmd!(
+            "project.rename",
+            "Rename project",
+            [],
+            None,
+            "{name: 1-128 characters without control characters} — the name `$project` stands for in export file names; the project file keeps its own name",
+            always,
+            rename
+        ),
+        cmd!(
             "material.apply",
             "Add smart material",
             [],
             None,
-            "{material: id or label, above?: layer id, inside?: bool, index?: n} — above the selection by default; `above` (+ `inside` for a folder) or `index` in the top-level stack (0 = bottom) place it",
+            "{material: id or label, above?: layer id, inside?: bool, below?: layer id, top?: true, index?: n} — above the selection by default; `above` (+ `inside` for a folder), `below`, `top` or `index` in the top-level stack (0 = bottom) place it",
             always,
             material
         ),
@@ -50,37 +63,67 @@ fn new(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(crate::inspect::session(s))
 }
 
+/// Trim and validate a proposed name without changing the project.
+pub fn validate_project_name(name: &str) -> Result<&str> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().nth(MAX_PROJECT_NAME_CHARS).is_some() || name.chars().any(char::is_control) {
+        return Err(bad("project.rename", format!("`name` must be 1-{MAX_PROJECT_NAME_CHARS} characters without control characters")));
+    }
+
+    Ok(name)
+}
+
+fn rename(session: &mut Session, params: &Value) -> Result<Value> {
+    let name = validate_project_name(strp(params, "name").unwrap_or_default())?;
+
+    // The same name is not an undo step and leaves a saved project unmodified
+    if name != session.doc.project.name {
+        session.edit("Rename project", |session| {
+            session.doc.project.name = name.to_owned();
+            Ok(())
+        })?;
+    }
+
+    Ok(json!({ "name": name }))
+}
+
 fn material(s: &mut Session, p: &Value) -> Result<Value> {
     let id = strp(p, "material").ok_or_else(|| bad("material.apply", "`material` is required"))?;
     let l = crate::materials::apply_at(s, id, Place::from_params(p))?;
     Ok(json!({ "layer": l.0 }))
 }
 
-/// The sample project: the material ball, baked, with smart materials on both texture sets.
+/// A baked material ball with smart materials on both texture sets
 pub fn sample_session(resolution: u32, bake_resolution: u32) -> Result<Session> {
-    let mut s = Session::new_project("Material Ball", primitives::material_ball(), "builtin:material_ball", None, resolution)?;
-    for ts in 0..s.set_count() {
-        let set = s.doc.project.texture_set_mut(ts)?;
-        set.bake.resolution = bake_resolution;
-        for r in [&mut set.bake.ao, &mut set.bake.thickness, &mut set.bake.bent_normal] {
-            r.rays = 24;
+    let mut session = Session::new_project("Material Ball", primitives::material_ball(), "builtin:material_ball", None, resolution)?;
+    for set_index in 0..session.set_count() {
+        let set = session.doc.project.texture_set_mut(set_index)?;
+        set.bake.common.resolution = BakeResolution::from_pixels(bake_resolution).ok_or_else(|| bad("project.sample", "invalid bake resolution"))?;
+
+        // Mesh curvature gives the procedural sample visible edge wear
+        set.bake.high_poly.use_low_as_high = true;
+        set.bake.maps.curvature.parameters.method = CurvatureMethod::Mesh;
+        for ray_settings in
+            [&mut set.bake.maps.ao.parameters.rays, &mut set.bake.maps.thickness.parameters.rays, &mut set.bake.maps.bent_normal.parameters.rays]
+        {
+            ray_settings.rays = 24;
         }
-        s.bake_now(ts, false)?;
+        session.bake_now(set_index, false)?;
     }
-    s.active_set = 1;
-    crate::materials::apply(&mut s, "iron_rusted")?;
-    s.active_set = 0;
-    crate::materials::apply(&mut s, "steel_painted_worn")?;
-    // Ready to paint: an empty paint layer on top of each stack, selected (the smart material
-    // fully covers the bottom layer, so strokes there would stay hidden).
-    for ts in (0..s.set_count()).rev() {
-        s.active_set = ts;
-        s.selected.remove(&ts);
-        crate::execute(&mut s, "layer.add.paint", &Value::Null)?;
+    session.active_set = 1;
+    crate::materials::apply(&mut session, "iron_rusted")?;
+    session.active_set = 0;
+    crate::materials::apply(&mut session, "steel_painted_worn")?;
+
+    // Paint above the smart material so new strokes remain visible
+    for set_index in (0..session.set_count()).rev() {
+        session.active_set = set_index;
+        session.select_none(set_index);
+        crate::execute(&mut session, "layer.add.paint", &Value::Null)?;
     }
-    s.undo.clear();
-    s.modified = false;
-    Ok(s)
+    session.undo.clear();
+    session.modified = false;
+    Ok(session)
 }
 
 fn sample(s: &mut Session, _: &Value) -> Result<Value> {
