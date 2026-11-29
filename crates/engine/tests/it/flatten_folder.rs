@@ -152,3 +152,20 @@ fn a_flattened_folder_keeps_a_generators_anchor_micro_height() {
 
     assert!(largest_difference(&composite(&mut s), &before) < TOLERANCE, "{}", largest_difference(&composite(&mut s), &before));
 }
+
+/// A folder holding this one lays its Scale and Rotation on every fill inside it: the baked images stay where they were baked
+#[test]
+fn a_folder_flattened_inside_a_scaled_and_turned_folder_looks_the_same() {
+    let mut s = session();
+    id(execute(&mut s, "layer.add.fill", &json!({"color": [0.0, 0.0, 1.0]})).unwrap());
+    let outer = id(execute(&mut s, "layer.add.group", &Value::Null).unwrap());
+    let inner = id(execute(&mut s, "layer.add.group", &Value::Null).unwrap());
+    id(execute(&mut s, "layer.add.paint", &Value::Null).unwrap());
+    stroke(&mut s, 30, [[170, 190], [230, 210]]);
+    execute(&mut s, "folder.contents.set", &json!({"layer": outer, "scale": 2.0, "rotation": 45.0})).unwrap();
+    let before = composite(&mut s);
+
+    execute(&mut s, "layer.flatten", &json!({"layer": inner})).unwrap();
+
+    assert!(largest_difference(&composite(&mut s), &before) < TOLERANCE, "{}", largest_difference(&composite(&mut s), &before));
+}

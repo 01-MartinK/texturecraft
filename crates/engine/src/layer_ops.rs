@@ -3,7 +3,9 @@
 
 use serde_json::{Value, json};
 use texturecraft_compose::eval::FlatTile;
-use texturecraft_core::{Channel, ChannelKind, Effect, EffectKind, Fill, Filtering, Layer, LayerId, LayerKind, Mask, MaskBackground, Sampling, Source};
+use texturecraft_core::{
+    Channel, ChannelKind, ContentsOffset, Effect, EffectKind, Fill, Filtering, Layer, LayerId, LayerKind, Mask, MaskBackground, Sampling, Source,
+};
 use texturecraft_formats::DecodedImage;
 use texturecraft_texel::{TILE, TileImage, from_u16, from_u16_signed, linear_to_srgb, to_u16};
 
@@ -256,6 +258,10 @@ fn flatten_folder(s: &mut Session, ts: usize, folder: &Layer) -> Result<Value> {
             let name = s.add_decoded_image_resource(&file_name, png, image)?;
             fill.sources.insert(channel, Source::image(name));
         }
+
+        // The folders around lay their Scale and Rotation on the new fill too: starting it at the opposite keeps the images in place
+        let around = s.doc.project.contents_around(folder.id);
+        fill.projection = ContentsOffset::new(around.scale.recip(), -around.rotation).apply(&fill.projection);
 
         // Only the channels the folder lays down, at its opacity (a folder mixes its result in by opacity alone, whatever its blend mode): a channel without an image would cover the stack with its default
         let channels: Vec<Channel> = fill.sources.keys().copied().collect();
