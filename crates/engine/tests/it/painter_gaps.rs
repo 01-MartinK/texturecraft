@@ -969,6 +969,18 @@ fn a_copy_refuses_a_mask_fill() {
     assert_eq!(refused.to_string(), "`layer.fill.copyChannel`: a mask fill has no channels");
     assert_eq!(s.history_labels().len(), depth, "a refused copy adds no undo step");
     assert_eq!(source(&s), before, "the grayscale source is untouched");
+
+    // Refused before the edit starts, so a box fill under way is not ended and recorded by the failure
+    let filled = s.drag_polygon_fill_box_uv(Vec2::ZERO, Vec2::ONE).unwrap();
+    assert!(filled > 0, "the box fills triangles while it is dragged");
+    assert_eq!(s.history_labels().len(), depth, "a drag records no step yet");
+
+    let refused = execute(&mut s, "layer.fill.copyChannel", &json!({"effect": effect.0, "from": "baseColor", "to": "roughness"})).unwrap_err();
+
+    assert_eq!(refused.to_string(), "`layer.fill.copyChannel`: a mask fill has no channels");
+    assert_eq!(s.history_labels().len(), depth, "the refused copy leaves the drag and its step alone");
+    assert_eq!(s.end_polygon_fill_box(), filled, "the drag is still the one it was");
+    assert_eq!(s.history_labels().len(), depth + 1, "ending it records the fill's own step");
 }
 
 /// A copy sets one channel on its own, so the fill is no longer one whole material; undo restores

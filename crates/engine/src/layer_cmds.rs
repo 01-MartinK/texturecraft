@@ -1177,10 +1177,15 @@ fn fill_copy_channel(s: &mut Session, p: &Value) -> Result<Value> {
     if from == to {
         return Err(bad("layer.fill.copyChannel", "cannot copy a channel onto itself"));
     }
+    // A mask fill has one grayscale source, not material channels. Refusing before `s.edit` keeps a
+    // box fill under way from being ended and recorded as a step of its own by a copy that fails.
+    if matches!(target, FillTarget::Mask(_)) {
+        return Err(bad("layer.fill.copyChannel", "a mask fill has no channels"));
+    }
 
     s.edit("Copy channel settings", |s| {
         match target {
-            // A mask fill has one grayscale source, not material channels
+            // Refused above; kept so the match stays exhaustive
             FillTarget::Mask(_) => Err(bad("layer.fill.copyChannel", "a mask fill has no channels")),
             FillTarget::Effect(_) => {
                 let fill = fill_mut(s, target)?;
