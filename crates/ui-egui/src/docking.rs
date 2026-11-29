@@ -30,7 +30,6 @@ pub enum Panel {
     Assets,
     /// A second Assets panel with its own search, type and folder (the Assets panel's folder button)
     AssetsSecond,
-
     // Saved layouts name the bake panels by their earlier names
     #[serde(rename = "BakeMaps")]
     MeshMapSettings,
@@ -116,7 +115,6 @@ impl Panel {
         match self {
             Panel::Viewport => "Viewport",
             Panel::Assets => "Assets",
-
             // The second panel shows every type at first, so it's named for that, as the reference names it
             Panel::AssetsSecond => "All",
             Panel::MeshMapSettings => "Mesh Map Settings",

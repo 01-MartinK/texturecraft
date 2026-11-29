@@ -171,6 +171,10 @@ fn channels(app: &mut TextureCraftApp, sheet: &mut PropertySheet<'_>, ts: usize,
 /// A channel: its name, its format with the gear that lists the formats, and × (Base color stays); returns the format picked and whether × was clicked
 fn channel_row(sheet: &mut PropertySheet<'_>, channel: Channel, format: ChannelFormat) -> (Option<ChannelFormat>, bool) {
     sheet.embed(|ui| {
+        if ui.available_width() < 2.0 * GLYPH_BUTTON + GLYPH_GAP {
+            return (None, false);
+        }
+
         let tokens = Tokens::get(ui.ctx());
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), CHANNEL_ROW_HEIGHT), Sense::hover());
         let name = tr(channel.label());
@@ -469,11 +473,36 @@ mod tests {
     }
 
     #[test]
-    fn a_short_channel_window_keeps_apply_on_screen() {
-        // A narrow window stacks the footer to three rows: the channel list must leave room for all of them
+    fn a_very_narrow_channel_window_wraps_its_checkbox_label() {
         let mut harness = harness("material_ball");
         click(&mut harness, egui::Role::Button, "Add or remove channels");
-        harness.set_size(vec2(300.0, 400.0));
+        harness.set_size(vec2(165.0, 300.0));
+        harness.run_steps(5);
+
+        let label = "Apply to all Texture Sets";
+        let (text, clip) = harness
+            .output()
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some((text.visual_bounding_rect(), shape.clip_rect)),
+                _ => None,
+            })
+            .expect("the footer paints its checkbox label");
+
+        assert!(clip.contains_rect(text), "the checkbox text must fit on screen: {text:?}");
+
+        let checkbox = harness.get_by_role_and_label(egui::Role::CheckBox, label).rect();
+        let legend = harness.get_by_role_and_label(egui::Role::Label, "Not used by the shader").rect();
+        let apply = harness.get_by_role_and_label(egui::Role::Button, "Apply").rect();
+        assert!(checkbox.bottom() < legend.top() && legend.bottom() < apply.top(), "the three footer rows must stay separate");
+    }
+
+    #[test]
+    fn a_short_channel_window_keeps_apply_on_screen() {
+        let mut harness = harness("material_ball");
+        click(&mut harness, egui::Role::Button, "Add or remove channels");
+        harness.set_size(vec2(300.0, 175.0));
         harness.run_steps(5);
 
         let screen = harness.ctx.content_rect();

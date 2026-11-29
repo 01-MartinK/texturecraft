@@ -942,6 +942,7 @@ fn plan_outputs(project: &Project, ts: usize, mesh_name: &str, opts: &ExportOpti
             psd_failures.push((name, FormatError::Invalid(reason.clone())));
             continue;
         }
+
         if let Err(error) = layered_psd::preflight(set, opts, tile, bit_depth, layers.iter(), budget.working_bytes) {
             psd_failures.push((name, error));
             continue;

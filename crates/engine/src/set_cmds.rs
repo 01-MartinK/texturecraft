@@ -93,18 +93,21 @@ pub fn parts(s: &Session, ts: usize) -> Vec<String> {
 }
 
 pub(crate) fn ts_param(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
-    match u64p(p, "ts") {
-        Some(t) if (t as usize) < s.set_count() => Ok(t as usize),
-        Some(t) => Err(bad(cmd, format!("no texture set {t}"))),
-        None => Ok(s.ts()),
+    if p.get("ts").is_none_or(Value::is_null) {
+        return Ok(s.ts());
     }
+
+    let index = u64p(p, "ts").ok_or_else(|| bad(cmd, "valid `ts` index required"))?;
+    usize::try_from(index).ok().filter(|&index| index < s.set_count()).ok_or_else(|| bad(cmd, format!("no texture set {index}")))
 }
 
 fn select(s: &mut Session, p: &Value) -> Result<Value> {
-    let ts = u64p(p, "ts")
-        .map(|index| index as usize)
-        .filter(|index| *index < s.set_count())
-        .ok_or_else(|| bad("textureSet.select", "valid `ts` index required"))?;
+    let cmd = "textureSet.select";
+    if p.get("ts").is_none_or(Value::is_null) {
+        return Err(bad(cmd, "valid `ts` index required"));
+    }
+
+    let ts = ts_param(s, p, cmd)?;
     select_set(s, ts)?;
     Ok(json!({ "ts": ts }))
 }
@@ -148,7 +151,8 @@ pub struct ResizeTask {
     height: u32,
     doc: Document,
     mesh: Arc<Mesh>,
-    /// The session's revision and mesh when the task was made: the result applies only to them.
+    project_id: u64,
+    /// The revision and mesh used to calculate this result.
     from: (u64, u64),
 }
 
@@ -161,6 +165,7 @@ pub struct ResizeOutput {
     /// The set's new caches (None when its UV tile layout moved: the session rebuilds them).
     cache: Option<SetCache>,
     log: crate::log::SessionLog,
+    project_id: u64,
     from: (u64, u64),
 }
 
@@ -168,7 +173,7 @@ impl ResizeTask {
     /// Resample the set's painted pixels (bilinear; strokes are not replayed) and build its
     /// caches. Progress goes from 0 to 1.
     pub fn run(self, progress: &texturecraft_bake::Progress) -> Result<ResizeOutput> {
-        let ResizeTask { ts, resolution, height, mut doc, mesh, from } = self;
+        let ResizeTask { ts, resolution, height, mut doc, mesh, project_id, from } = self;
         let set = doc.project.texture_set_mut(ts)?;
         let old = set.clone();
         set.set_size(resolution, height);
@@ -190,7 +195,7 @@ impl ResizeTask {
         let set = doc.project.texture_set(ts)?;
         let cache = (crate::session::uv_layout(&old) == crate::session::uv_layout(set)).then(|| SetCache::new(&mesh, set));
         progress.done.store(10_000, std::sync::atomic::Ordering::Relaxed);
-        Ok(ResizeOutput { ts, resolution, height, doc, cache, log, from })
+        Ok(ResizeOutput { ts, resolution, height, doc, cache, log, project_id, from })
     }
 }
 
@@ -212,15 +217,30 @@ impl Session {
         let (resolution, height) = (check_resolution(width)?, check_resolution(height)?);
         self.doc.project.texture_set(ts)?;
         self.cancel_stroke();
-        Ok(ResizeTask { ts, resolution, height, doc: self.doc.clone(), mesh: self.mesh.clone(), from: (self.revision, self.mesh_id) })
+        Ok(ResizeTask {
+            ts,
+            resolution,
+            height,
+            doc: self.doc.clone(),
+            mesh: self.mesh.clone(),
+            project_id: self.project_id,
+            from: (self.revision, self.mesh_id),
+        })
     }
 
-    /// Apply a finished resize as one undo step. When the document changed while it ran, the
-    /// resize runs again here on the current document.
-    pub fn apply_resize(&mut self, out: ResizeOutput) -> Result<Value> {
+    /// Apply a finished resize to its original project as one undo step. Edits made while the
+    /// resize ran are preserved by recomputing from the current document.
+    pub fn apply_resize(&mut self, mut out: ResizeOutput) -> Result<Value> {
+        if out.project_id != self.project_id {
+            return Err(bad("textureSet.resolution", "the project changed while the texture set was resizing"));
+        }
+
         if out.from != (self.revision, self.mesh_id) || self.stroke_active() {
-            let task = self.resize_task_to(out.ts, out.resolution, out.height)?;
-            return self.apply_resize(task.run(&texturecraft_bake::Progress::new())?);
+            let (ts, width, height) = (out.ts, out.resolution, out.height);
+
+            // Release the stale pixels and cache before building their replacement
+            drop(out);
+            out = self.resize_task_to(ts, width, height)?.run(&texturecraft_bake::Progress::new())?;
         }
 
         let ResizeOutput { ts, resolution, height, doc, cache, log, .. } = out;
@@ -286,7 +306,11 @@ fn channels(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("{} is both added and removed", both.label())));
     }
 
-    let sets: Vec<usize> = if boolp(p, "allSets").unwrap_or(false) { (0..s.set_count()).collect() } else { vec![ts_param(s, p, cmd)?] };
+    let all_sets = match p.get("allSets") {
+        None | Some(Value::Null) => false,
+        Some(value) => value.as_bool().ok_or_else(|| bad(cmd, "`allSets` must be a boolean"))?,
+    };
+    let sets: Vec<usize> = if all_sets { (0..s.set_count()).collect() } else { vec![ts_param(s, p, cmd)?] };
 
     s.edit("Add or remove channels", |s| {
         for &ts in &sets {
@@ -492,6 +516,24 @@ mod tests {
 
         assert!(s.doc.project.texture_sets.iter().all(|set| set.has_channel(Channel::Ior)));
         assert!(!layer_has_roughness(&s), "the layer's roughness stays off");
+    }
+
+    #[test]
+    fn invalid_set_selectors_cannot_edit_the_active_set() {
+        let mut session = crate::sample_session(128, 64).unwrap();
+        let before = session.doc.project.texture_sets[session.ts()].clone();
+
+        for ts in [json!("0"), json!(-1), json!(1_u64 << 32)] {
+            let params = json!({"ts": ts, "description": "wrong set"});
+
+            assert!(crate::execute(&mut session, "textureSet.settings", &params).is_err(), "{ts}");
+            assert_eq!(session.doc.project.texture_sets[session.ts()], before);
+            assert!(crate::execute(&mut session, "textureSet.select", &params).is_err(), "{ts}");
+        }
+
+        let invalid_scope = json!({"add": ["user7"], "allSets": "true"});
+        assert!(crate::execute(&mut session, "textureSet.channels", &invalid_scope).is_err());
+        assert_eq!(session.doc.project.texture_sets[session.ts()], before);
     }
 
     #[test]

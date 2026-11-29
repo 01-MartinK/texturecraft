@@ -385,8 +385,12 @@ impl TextureSet {
 
     /// The channels with the formats they are stored in (8-bit ones read as 16-bit without `format_precision`)
     pub fn formats(&self) -> Vec<(Channel, ChannelFormat)> {
-        let held = |format: ChannelFormat| if self.format_precision { format } else { format.at_least_16_bit() };
-        self.channels.iter().map(|(channel, format)| (*channel, held(*format))).collect()
+        self.iter_formats().collect()
+    }
+
+    /// The effective storage formats in texture-set order
+    pub fn iter_formats(&self) -> impl Iterator<Item = (Channel, ChannelFormat)> + '_ {
+        self.channels.iter().map(|&(channel, format)| (channel, if self.format_precision { format } else { format.at_least_16_bit() }))
     }
 
     /// Add channel `c` in its default format (16-bit or more until a format is set, see [`TextureSet::formats`]); false when present

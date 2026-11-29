@@ -89,6 +89,24 @@ impl SetCache {
         }
     }
 
+    fn has_channels(&self, set: &TextureSet) -> bool {
+        if self.composite.channels.len() != set.channels.len() {
+            return false;
+        }
+
+        if self.composite.channels.keys().copied().eq(set.channels.iter().map(|&(channel, _)| channel)) {
+            return true;
+        }
+
+        // Saved sets can list their channels in a different order from the composite
+        let mut present = [false; Channel::ALL.len()];
+        for &(channel, _) in &set.channels {
+            present[channel.index()] = true;
+        }
+
+        self.composite.channels.keys().all(|channel| present[channel.index()])
+    }
+
     pub fn invalidate_all(&mut self) {
         self.dirty.extend(self.covered_tiles.iter().copied());
     }
@@ -974,31 +992,31 @@ impl Session {
     pub fn sync_caches(&mut self) {
         let sets = &self.doc.project.texture_sets;
         self.caches.truncate(sets.len());
-        for (i, ts) in sets.iter().enumerate() {
-            match self.caches.get_mut(i) {
-                Some(c) if c.size == ts.size() => {
-                    if c.uv_padding != ts.uv_padding {
-                        c.uv_padding = ts.uv_padding;
-                        c.padding = Arc::new(display_padding(&self.mesh, ts, &c.gbuf));
-                        c.invalidate_all();
-                    }
-                    let formats = ts.formats();
-                    if c.formats != formats {
-                        c.formats = formats;
-                        c.invalidate_all();
+        for (index, set) in sets.iter().enumerate() {
+            match self.caches.get_mut(index) {
+                Some(cache) if cache.size == set.size() => {
+                    if cache.uv_padding != set.uv_padding {
+                        cache.uv_padding = set.uv_padding;
+                        cache.padding = Arc::new(display_padding(&self.mesh, set, &cache.gbuf));
+                        cache.invalidate_all();
                     }
 
-                    let (want, scales) = (ts.channel_list(), ts.block_scales());
-                    if c.composite.channels.keys().copied().collect::<Vec<_>>() != want || c.composite.block_scales != scales {
-                        c.composite = Composite { block_scales: scales, ..Composite::with_size(&want, c.size.0, c.size.1) };
-                        c.upload.extend(texturecraft_compose::all_tiles(c.size.0, c.size.1));
-                        c.invalidate_all();
+                    if !cache.formats.iter().copied().eq(set.iter_formats()) {
+                        cache.formats = set.formats();
+                        cache.invalidate_all();
+                    }
+
+                    let scales = set.block_scales();
+                    if !cache.has_channels(set) || cache.composite.block_scales != scales {
+                        cache.composite = Composite { block_scales: scales, ..Composite::with_size(&set.channel_list(), cache.size.0, cache.size.1) };
+                        cache.upload.extend(texturecraft_compose::all_tiles(cache.size.0, cache.size.1));
+                        cache.invalidate_all();
                     }
                 }
                 _ => {
-                    let cache = SetCache::new(&self.mesh, ts);
-                    if i < self.caches.len() {
-                        self.caches[i] = cache;
+                    let cache = SetCache::new(&self.mesh, set);
+                    if index < self.caches.len() {
+                        self.caches[index] = cache;
                     } else {
                         self.caches.push(cache);
                     }

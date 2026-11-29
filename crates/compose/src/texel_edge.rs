@@ -1,5 +1,7 @@
 //! A UV seam side in texel space
 
+use std::ops::Range;
+
 use texturecraft_geom::UvSeamSide;
 use texturecraft_geom::glam::Vec2;
 
@@ -22,29 +24,49 @@ impl TexelEdge {
     pub(crate) fn outside(&self, point: Vec2) -> Option<(f32, f32)> {
         let direction = self.end - self.start;
         let along = (point - self.start).dot(direction) / direction.length_squared();
-        let outside = -(point - self.start).dot(self.inward);
+        let outside = self.outside_distance(point);
         ((0.0..=1.0).contains(&along) && outside > 0.0).then_some((along, outside))
     }
 
-    /// The x range at height `y` of the band `reach` deep outside the edge: every point there that `outside` takes within `reach`
-    pub(crate) fn band_span(&self, reach: f32, y: f32) -> Option<(f32, f32)> {
-        let depth = self.inward * -reach;
-        let corners = [self.start, self.end, self.end + depth, self.start + depth];
-        let mut span: Option<(f32, f32)> = None;
-        for (index, &from) in corners.iter().enumerate() {
-            let to = corners[(index + 1) % corners.len()];
-            if y < from.y.min(to.y) || y > from.y.max(to.y) {
-                continue;
-            }
-
-            // A level side spans its whole length at its height
-            let xs = if from.y == to.y { [from.x, to.x] } else { [from.x + (to.x - from.x) * (y - from.y) / (to.y - from.y); 2] };
-            for x in xs {
-                span = Some(span.map_or((x, x), |(low, high)| (low.min(x), high.max(x))));
-            }
-        }
-        span
+    fn outside_distance(&self, point: Vec2) -> f32 {
+        -(point - self.start).dot(self.inward)
     }
+
+    /// Clip columns to the exterior distance band using the same rounded distances as `outside`
+    pub(crate) fn outside_columns(&self, row: u32, columns: Range<u32>, reach: f32) -> Range<u32> {
+        if columns.is_empty() {
+            return columns;
+        }
+
+        let distance = |column| self.outside_distance(Vec2::new(column as f32 + 0.5, row as f32 + 0.5));
+        if self.inward.x == 0.0 {
+            let outside = distance(columns.start);
+            return if outside > 0.0 && outside <= reach { columns } else { 0..0 };
+        }
+
+        // Signed distance is monotone across a row even when adjacent values round to the same distance
+        let (start, end) = if self.inward.x < 0.0 {
+            let start = first_column_after(columns.clone(), |column| distance(column) <= 0.0);
+            (start, first_column_after(start..columns.end, |column| distance(column) <= reach))
+        } else {
+            let start = first_column_after(columns.clone(), |column| distance(column) > reach);
+            (start, first_column_after(start..columns.end, |column| distance(column) > 0.0))
+        };
+        start..end
+    }
+}
+
+fn first_column_after(mut columns: Range<u32>, before: impl Fn(u32) -> bool) -> u32 {
+    while columns.start < columns.end {
+        let middle = columns.start.midpoint(columns.end);
+        if before(middle) {
+            columns.start = middle + 1;
+        } else {
+            columns.end = middle;
+        }
+    }
+
+    columns.start
 }
 
 #[cfg(test)]
@@ -55,23 +77,22 @@ mod tests {
     use super::TexelEdge;
 
     #[test]
-    fn a_diagonal_edges_band_spans_every_point_beside_it_and_little_else() {
+    fn a_diagonal_edges_band_spans_every_texel_beside_it_without_scanning_the_rectangle() {
         let size = Vec2::splat(512.0);
         let side = UvSeamSide { triangle: 0, start: Vec2::new(0.05, 0.05), end: Vec2::new(0.95, 0.9), interior: Vec2::new(0.9, 0.1) };
         let edge = TexelEdge::new(side, size).unwrap();
         let reach = 32.0;
 
         let (mut beside, mut spanned) = (0, 0);
-        for y in 0..512 {
+        for y in 0..512u32 {
             let centre_y = y as f32 + 0.5;
-            let span = edge.band_span(reach, centre_y);
-            spanned += span.map_or(0, |(low, high)| (high - low).ceil() as usize + 1);
+            let span = edge.outside_columns(y, 0..512, reach);
+            spanned += span.len();
             for x in 0..512 {
                 let point = Vec2::new(x as f32 + 0.5, centre_y);
                 if edge.outside(point).is_some_and(|(_, outside)| outside <= reach) {
                     beside += 1;
-                    let (low, high) = span.unwrap_or((f32::MAX, f32::MIN));
-                    assert!((low..=high).contains(&point.x), "{point} is beside the edge but outside its row's span {span:?}");
+                    assert!(span.contains(&x), "{point} is beside the edge but outside its row's span {span:?}");
                 }
             }
         }

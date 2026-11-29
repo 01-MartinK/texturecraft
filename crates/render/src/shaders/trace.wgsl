@@ -213,31 +213,37 @@ fn occluded(o: vec3<f32>, d: vec3<f32>) -> bool {
 
 // ---- Materials ----
 
-// The change of height per texel to the right and down: Sobel when smooth, else the neighbours across (as HeightToNormalMethod::slope)
+// Match the axial and Sobel kernels in HeightToNormalMethod::slope
 fn height_slope(layer: u32, uv: vec2<f32>, sobel: bool) -> vec2<f32> {
-    let r = textureLoad(t_height, texel(layer, 3u, uv, 1, 0), layer, 0).r;
-    let l = textureLoad(t_height, texel(layer, 3u, uv, -1, 0), layer, 0).r;
-    let d = textureLoad(t_height, texel(layer, 3u, uv, 0, 1), layer, 0).r;
-    let u = textureLoad(t_height, texel(layer, 3u, uv, 0, -1), layer, 0).r;
+    let r = textureLoad(t_height, texel(layer, 3u, uv, 1, 0, i32(textureDimensions(t_height).y)), layer, 0).r;
+    let l = textureLoad(t_height, texel(layer, 3u, uv, -1, 0, i32(textureDimensions(t_height).y)), layer, 0).r;
+    let d = textureLoad(t_height, texel(layer, 3u, uv, 0, 1, i32(textureDimensions(t_height).y)), layer, 0).r;
+    let u = textureLoad(t_height, texel(layer, 3u, uv, 0, -1, i32(textureDimensions(t_height).y)), layer, 0).r;
     if (!sobel) {
         return vec2<f32>(r - l, d - u) * 0.5;
     }
 
-    let ru = textureLoad(t_height, texel(layer, 3u, uv, 1, -1), layer, 0).r;
-    let rd = textureLoad(t_height, texel(layer, 3u, uv, 1, 1), layer, 0).r;
-    let lu = textureLoad(t_height, texel(layer, 3u, uv, -1, -1), layer, 0).r;
-    let ld = textureLoad(t_height, texel(layer, 3u, uv, -1, 1), layer, 0).r;
+    let ru = textureLoad(t_height, texel(layer, 3u, uv, 1, -1, i32(textureDimensions(t_height).y)), layer, 0).r;
+    let rd = textureLoad(t_height, texel(layer, 3u, uv, 1, 1, i32(textureDimensions(t_height).y)), layer, 0).r;
+    let lu = textureLoad(t_height, texel(layer, 3u, uv, -1, -1, i32(textureDimensions(t_height).y)), layer, 0).r;
+    let ld = textureLoad(t_height, texel(layer, 3u, uv, -1, 1, i32(textureDimensions(t_height).y)), layer, 0).r;
     return vec2<f32>(ru + 2.0 * r + rd - lu - 2.0 * l - ld, ld + 2.0 * d + rd - lu - 2.0 * u - ru) / 8.0;
 }
 
-// Texel of `uv` (nearest, wrapped) in kind `k` of layer `layer`, offset by (dx, dy).
-fn texel(layer: u32, k: u32, uv: vec2<f32>, dx: i32, dy: i32) -> vec2<i32> {
+// Wrap in the source texture before mapping the sample into its array layer
+fn texel(layer: u32, k: u32, uv: vec2<f32>, dx: i32, dy: i32, band_height: i32) -> vec2<i32> {
     let info = P.sets[layer];
     let small = ((u32(info.z) >> k) & 1u) == 1u;
     let dims = select(max(vec2<i32>(info.xy), vec2<i32>(1)), vec2<i32>(1), small);
     let x = i32(floor(uv.x * f32(dims.x))) + dx;
     let y = i32(floor(uv.y * f32(dims.y))) + dy;
-    return vec2<i32>(((x % dims.x) + dims.x) % dims.x, ((y % dims.y) + dims.y) % dims.y);
+    let wrapped = vec2<i32>(((x % dims.x) + dims.x) % dims.x, ((y % dims.y) + dims.y) % dims.y);
+    if (wrapped.y < band_height) {
+        return wrapped;
+    }
+
+    // The upload lays successive vertical bands side by side
+    return vec2<i32>(wrapped.x + (wrapped.y / band_height) * dims.x, wrapped.y % band_height);
 }
 
 struct Surface {
@@ -308,14 +314,14 @@ fn surface(hit: Hit, o: vec3<f32>, d: vec3<f32>) -> Surface {
     let uv = vec2<f32>(verts[ix.x * 2u].w, a0.w) * w0 + vec2<f32>(verts[ix.y * 2u].w, a1.w) * u + vec2<f32>(verts[ix.z * 2u].w, a2.w) * v;
     let tw = a0.xyz * w0 + a1.xyz * u + a2.xyz * v;
 
-    let base_t = textureLoad(t_base, texel(layer, 0u, uv, 0, 0), layer, 0);
-    let orm = textureLoad(t_orm, texel(layer, 1u, uv, 0, 0), layer, 0);
-    let nrm_t = textureLoad(t_normal, texel(layer, 2u, uv, 0, 0), layer, 0);
-    let hgt = textureLoad(t_height, texel(layer, 3u, uv, 0, 0), layer, 0);
-    let emi = textureLoad(t_emissive, texel(layer, 4u, uv, 0, 0), layer, 0);
-    let lobes = textureLoad(t_lobes, texel(layer, 5u, uv, 0, 0), layer, 0);
-    let sheen_t = textureLoad(t_sheen, texel(layer, 6u, uv, 0, 0), layer, 0);
-    let extra = textureLoad(t_extra, texel(layer, 7u, uv, 0, 0), layer, 0);
+    let base_t = textureLoad(t_base, texel(layer, 0u, uv, 0, 0, i32(textureDimensions(t_base).y)), layer, 0);
+    let orm = textureLoad(t_orm, texel(layer, 1u, uv, 0, 0, i32(textureDimensions(t_orm).y)), layer, 0);
+    let nrm_t = textureLoad(t_normal, texel(layer, 2u, uv, 0, 0, i32(textureDimensions(t_normal).y)), layer, 0);
+    let hgt = textureLoad(t_height, texel(layer, 3u, uv, 0, 0, i32(textureDimensions(t_height).y)), layer, 0);
+    let emi = textureLoad(t_emissive, texel(layer, 4u, uv, 0, 0, i32(textureDimensions(t_emissive).y)), layer, 0);
+    let lobes = textureLoad(t_lobes, texel(layer, 5u, uv, 0, 0, i32(textureDimensions(t_lobes).y)), layer, 0);
+    let sheen_t = textureLoad(t_sheen, texel(layer, 6u, uv, 0, 0, i32(textureDimensions(t_sheen).y)), layer, 0);
+    let extra = textureLoad(t_extra, texel(layer, 7u, uv, 0, 0, i32(textureDimensions(t_extra).y)), layer, 0);
 
     let info = P.sets[layer];
 

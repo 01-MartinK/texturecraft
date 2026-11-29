@@ -434,7 +434,7 @@ const DITHER_FRAME_STEP: vec2<f32> = vec2<f32>(17.0, 59.0);
 // Lit single-channel views keep the legacy specular level multiplier
 const LEGACY_DIELECTRIC_F0_SCALE: f32 = 0.08;
 
-// The change of height per texel (`ts` = one texel in UV) to the right and down: Sobel when g.uv_rotation.w is 1, else the neighbours across (as HeightToNormalMethod::slope)
+// Match the axial and Sobel kernels in HeightToNormalMethod::slope
 fn height_slope(uv: vec2<f32>, ts: vec2<f32>) -> vec2<f32> {
     let r = textureSample(t_height, samp, uv + vec2<f32>(ts.x, 0.0)).r;
     let l = textureSample(t_height, samp, uv - vec2<f32>(ts.x, 0.0)).r;

@@ -26,7 +26,7 @@ impl ListState {
         egui::Id::unique("texture_set_list_state")
     }
 
-    /// The state for the project and mesh `owner`; another project or mesh starts over, keeping only the descriptions choice
+    /// Restore row state for `owner`. The description preference and last hover pass survive a change of project or mesh.
     pub(crate) fn load(ctx: &egui::Context, owner: (u64, u64)) -> Self {
         let state: Self = ctx.data(|data| data.get_temp::<Self>(Self::id())).unwrap_or_default();
         if state.owner == owner {

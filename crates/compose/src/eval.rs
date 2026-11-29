@@ -14,10 +14,10 @@ use rayon::prelude::*;
 use texturecraft_core::{
     AnisotropicKuwahara, BakedMap, Bevel, BevelSmooth, BlendMode, BlockScales, Channel, ChannelFormat, ChannelKind, ColorMatch, CompareSource, ContentsOffset,
     CurvatureDetail, CurvatureMode, Effect, EffectKind, FLAT_CURVATURE, Fill, Filter, Filtering, Generator, GeneratorGlobal, GeneratorKind,
-    GrayscaleConversionParameters, HeightMask, HeightToNormal, HighpassSpace, ImageInput, KindControls, Layer, LayerId, LayerKind, Mask, MaskBackground,
-    MaskOutline, Mirror, NormalFormat, PreparedColorMatch, PreparedGradient, Project, Projection, RepeatMode, Sampling, SectionParameters, ShapeCrop, Source,
-    SourceColorMode, SourceSlopeBlur, SourceWarp, StylizedShading, TargetColorMode, TextureSet, TileGrid, TileTransform, WarpSourceMode, WearParameters,
-    blend1, blend3, lum, mix3, per_unit, posterize, udim_at,
+    GrayscaleConversionParameters, HeightMask, HeightToNormal, HeightToNormalMethod, HighpassSpace, ImageInput, KindControls, Layer, LayerId, LayerKind, Mask,
+    MaskBackground, MaskOutline, Mirror, NormalFormat, PreparedColorMatch, PreparedGradient, Project, Projection, RepeatMode, Sampling, SectionParameters,
+    ShapeCrop, Source, SourceColorMode, SourceSlopeBlur, SourceWarp, StylizedShading, TargetColorMode, TextureSet, TileGrid, TileTransform, WarpSourceMode,
+    WearParameters, blend1, blend3, lum, mix3, per_unit, posterize, udim_at,
 };
 use texturecraft_geom::glam::{Vec2, Vec3};
 use texturecraft_geom::{Mesh, NO_TRI, Surface, UvGBuffer};
@@ -818,7 +818,7 @@ fn gather(
                 Op::SourceSlopeBlur(slope) => slope_texel(&slope, (x, y), (res, comps), (block_size, tile_size), &mut acc, (&sample, &input)),
                 Op::HeightToNormal(filter) => {
                     let center = orig.get((row * width + col) * comps..(row * width + col + 1) * comps).unwrap_or(&[]);
-                    height_to_normal_texel(&filter, (x, y), (res, center), &mut acc, &input);
+                    height_to_normal_texel(&filter, (x, y), (tile_size, center), &mut acc, &input);
                 }
                 Op::Kuwahara(kuwahara) => {
                     let radius = (kuwahara.radius.min(AnisotropicKuwahara::MAX_RADIUS) * res as f32 / FILTER_SIZE_RESOLUTION).max(MIN_FILTER_RADIUS);
@@ -959,21 +959,18 @@ fn mean_region_color(data: &[f32], fallback: [f32; 3]) -> [f32; 3] {
 fn height_to_normal_texel(
     filter: &HeightToNormal,
     (x, y): (f32, f32),
-    (res, center): (u32, &[f32]),
+    (tile_size, center): ([u32; 2], &[f32]),
     acc: &mut [f32; 5],
     height: &dyn Fn(f32, f32) -> Option<f32>,
 ) {
     let (Some(own), [red, green, blue, cov]) = (height(x, y), center) else { return };
+
     if *cov <= 0.0 {
         return;
     }
 
-    let at = |dx: f32, dy: f32| height(x + dx, y + dy).unwrap_or(own);
-
-    // Sobel gradients over the kernel's weight sum
-    let gx = (at(1.0, -1.0) + 2.0 * at(1.0, 0.0) + at(1.0, 1.0) - at(-1.0, -1.0) - 2.0 * at(-1.0, 0.0) - at(-1.0, 1.0)) / 8.0;
-    let gy = (at(-1.0, 1.0) + 2.0 * at(0.0, 1.0) + at(1.0, 1.0) - at(-1.0, -1.0) - 2.0 * at(0.0, -1.0) - at(1.0, -1.0)) / 8.0;
-    let made = filter.normal([gx, gy], res).map(|v| v * 0.5 + 0.5);
+    let slope = HeightToNormalMethod::Smooth.slope(|dx, dy| height(x + dx as f32, y + dy as f32).unwrap_or(own));
+    let made = filter.normal_for_size(slope, tile_size).map(|value| value * 0.5 + 0.5);
     let packed = if filter.overwrite { made } else { texturecraft_core::blend::rnm([red, green, blue].map(|v| v / cov), made) };
     for (slot, value) in acc.iter_mut().zip(packed) {
         *slot = value * cov;
@@ -3364,9 +3361,11 @@ impl<'a, 'b> Texel<'a, 'b> {
         let (width, height) = (self.res, self.inp.gbuf.height);
         let at = |x: u32, y: u32| self.inp.baked.sample_working(BakedMap::Height, x, y, (width, height), &self.inp.block_scales).map(|h| h[0]);
         let (origin_x, origin_y, tile_width, tile_height) = if let Some(grid) = self.inp.tile_grid() {
-            let block = (width / grid.cols.max(1)).max(1);
-            let tile = ((block as f32 * self.inp.block_scales.at(self.x, self.y)).round() as u32).max(1);
-            (self.x / block * block, self.y / block * block, tile, tile)
+            let block_width = (width / grid.cols.max(1)).max(1);
+            let block_height = (height / grid.rows.max(1)).max(1);
+            let scale = self.inp.block_scales.at(self.x, self.y);
+            let tile_side = |block_side| ((block_side as f32 * scale).round() as u32).max(1);
+            (self.x / block_width * block_width, self.y / block_height * block_height, tile_side(block_width), tile_side(block_height))
         } else {
             (0, 0, width, height)
         };
@@ -4878,20 +4877,26 @@ fn composite_block(
 
     // Join the bands of each tile (in parallel; uncovered tiles are freed)
     let joined: Vec<Joined> = results
-        .par_chunks(bands as usize)
+        .par_chunks_mut(bands as usize)
         .map(|parts| {
             let any = parts.iter().any(|p| p.2);
             let data = (0..channels.len())
                 .map(|k| {
                     any.then(|| {
                         let mut v = Vec::with_capacity(parts.iter().map(|p| p.0.get(k).map_or(0, Vec::len)).sum());
-                        for p in parts {
+                        for p in parts.iter() {
                             v.extend_from_slice(p.0.get(k).map_or(&[][..], Vec::as_slice));
                         }
                         std::sync::Arc::new(v)
                     })
                 })
                 .collect();
+
+            // Only replay data is needed after joining the tile
+            for (channel_buffers, _, _) in parts {
+                channel_buffers.clear();
+            }
+
             (data, any)
         })
         .collect();
@@ -5673,6 +5678,52 @@ mod tests {
 
         assert!(close(composite.value(Channel::BaseColor, 16, 32), [0.5; 3]), "the occluded side stays at the channel default");
         assert!(close(composite.value(Channel::BaseColor, 48, 32), [1.0, 0.0, 0.0]), "the exposed side takes the fill");
+    }
+
+    #[test]
+    fn a_rectangular_height_filter_tilts_equally_for_equal_uv_slopes() {
+        let (width, height) = (16, 32);
+        let texels = (width * height) as usize;
+        let normals: Vec<f32> = [0.5, 0.5, 1.0, 1.0].into_iter().cycle().take(texels * 4).collect();
+        let coverage = vec![1.0; texels];
+        let heights: Vec<_> = (0..width * height).map(|index| (index % width) as f32 / width as f32 + (index / width) as f32 / height as f32).collect();
+
+        let normal = gather(
+            Op::HeightToNormal(HeightToNormal::LIBRARY),
+            (&normals, &coverage, &heights),
+            4,
+            (0, 0, width, height),
+            1.0,
+            (width, [width, height], [width, height]),
+            1.0,
+        );
+        let center = (height / 2 * width + width / 2) as usize * 4;
+        let (red, green) = (normal[center], normal[center + 1]);
+
+        assert!(red < 0.5 && green > 0.5);
+        assert!((1.0 - red - green).abs() < 1e-6, "equal UV slopes produced unequal tilt: {red}, {green}");
+    }
+
+    #[test]
+    fn baked_height_slopes_respect_rectangular_udim_blocks() {
+        let mut fixture = fixture();
+        let (block_width, block_height) = (64, 128);
+        let set = &mut fixture.project.texture_sets[0];
+        set.set_size(block_width, block_height);
+        set.uv_tiles = vec![1001, 1011];
+        let (width, height) = set.size();
+        fixture.gbuf = UvGBuffer::new(&fixture.mesh, 0, width, height);
+        fixture.baked.resolution = width;
+        let heights = (0..width * height).map(|i| (i % width) as f32 / block_width as f32 + (i / width % block_height) as f32 / block_height as f32).collect();
+        fixture.baked.maps.insert(BakedMap::Height, Arc::new(heights));
+        let images = ImageStore::default();
+        let inputs = inputs(&fixture, &images, None);
+
+        for y in [block_height - 1, block_height] {
+            let slope = Texel::new(&inputs, 10, y, 0, 0.0).height_slope();
+
+            assert_eq!(slope, Some([1.0; 2]), "slope at row {y} must stay within its rectangular tile");
+        }
     }
 
     #[test]

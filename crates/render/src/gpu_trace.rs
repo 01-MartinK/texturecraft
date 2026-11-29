@@ -453,27 +453,34 @@ impl GpuTracer {
         if self.materials.as_ref().is_some_and(|m| m.rev == rev) {
             return Ok(false);
         }
+
         let sets = renderer.display_textures();
         if sets.len() > MAX_SETS || sets.iter().any(|s| s.len() != KINDS) {
             return Err(format!("GPU path tracing takes at most {MAX_SETS} texture sets"));
         }
+
         let layers = sets.len() as u32 + 1;
         let limits = device.limits();
         if layers > limits.max_texture_array_layers {
             return Err(format!("this GPU takes at most {} texture sets", limits.max_texture_array_layers.saturating_sub(1)));
         }
+
         let old = self.materials.take();
         let mut arrays = Vec::with_capacity(KINDS);
         for (k, kind) in DisplayKind::ALL.into_iter().enumerate() {
-            let size = sets.iter().filter_map(|s| s.get(k)).fold((1, 1), |(w, h), t| (t.width().max(w), t.height().max(h)));
+            // Fold tall textures into adjacent bands within the widest layer
+            let sources = sets.iter().filter_map(|set| set.get(k).copied());
+            let width = sources.clone().map(wgpu::Texture::width).max().unwrap_or(1);
+            let height = sources.clone().map(|source| source.height().div_ceil(width / source.width())).max().unwrap_or(1);
+
             let reuse =
-                old.as_ref().and_then(|m| m.arrays.get(k)).filter(|(t, _)| (t.width(), t.height(), t.depth_or_array_layers()) == (size.0, size.1, layers));
+                old.as_ref().and_then(|m| m.arrays.get(k)).filter(|(t, _)| (t.width(), t.height(), t.depth_or_array_layers()) == (width, height, layers));
             let (tex, view) = match reuse {
                 Some(a) => a.clone(),
                 None => scoped(device, "GPU path tracing: material textures", || {
                     let tex = device.create_texture(&wgpu::TextureDescriptor {
                         label: Some("tc_trace_material"),
-                        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: layers },
+                        size: wgpu::Extent3d { width, height, depth_or_array_layers: layers },
                         mip_level_count: 1,
                         sample_count: 1,
                         dimension: wgpu::TextureDimension::D2,
@@ -488,19 +495,24 @@ impl GpuTracer {
             if reuse.is_none() {
                 self.bind = None;
             }
-            for (layer, src) in sets.iter().filter_map(|s| s.get(k)).enumerate() {
-                encoder.copy_texture_to_texture(
-                    src.as_image_copy(),
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d { x: 0, y: 0, z: layer as u32 },
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::Extent3d { width: src.width(), height: src.height(), depth_or_array_layers: 1 },
-                );
+
+            for (layer, source) in sources.enumerate() {
+                for band in 0..source.height().div_ceil(height) {
+                    let source_y = band * height;
+                    encoder.copy_texture_to_texture(
+                        wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x: 0, y: source_y, z: 0 }, ..source.as_image_copy() },
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d { x: band * source.width(), y: 0, z: layer as u32 },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::Extent3d { width: source.width(), height: height.min(source.height() - source_y), depth_or_array_layers: 1 },
+                    );
+                }
             }
-            // The default material: one texel of the kind's neutral value.
+
+            // The default material occupies one neutral texel in the last layer
             let texel = kind.default_texel();
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -515,10 +527,11 @@ impl GpuTracer {
             );
             arrays.push((tex, view));
         }
+
         let mut info: Vec<[f32; 3]> = sets
             .iter()
             .map(|s| {
-                // The set's size is its largest texture's; any kind may still be a 1×1 placeholder.
+                // Individual kinds may still be neutral 1×1 placeholders
                 let dims = s.iter().fold((1, 1), |(w, h), t| (t.width().max(w), t.height().max(h)));
                 let small = s.iter().enumerate().filter(|(_, t)| (t.width(), t.height()) != dims).fold(0u32, |m, (k, _)| m | 1 << k);
                 [dims.0 as f32, dims.1 as f32, small as f32]
@@ -1034,6 +1047,33 @@ mod tests {
             }
             assert_region_means_match(name, &gpu, &cpu.rgba8(&d), 48, 36, 3.0);
         }
+    }
+
+    #[test]
+    fn mixed_aspect_materials_preserve_texels_and_bound_array_storage() {
+        let Some((mut headless, mut tracer)) = gpu() else { return };
+        let scene = sphere_scene(&mut headless, crate::ibl::environment("Studio Soft", 32), &WHITE);
+        let display = TraceDisplay::from_display(&Default::default());
+        let settings = TraceSettings { bounces: 2 };
+        let tall = ((128, 513), 0);
+        let wide = ((512, 128), 1);
+        headless.renderer.set_texture_sets(&headless.device, &headless.queue, &[tall], 1);
+        for tile_y in 0..9 {
+            let color = [23 * tile_y as u8, 255 - 23 * tile_y as u8, 0, 255];
+            headless.renderer.upload_tile(&headless.device, &headless.queue, 0, DisplayKind::BaseColor, 0, tile_y, &color.repeat(64 * 64));
+        }
+
+        let render = |tracer: &mut GpuTracer, headless: &Headless| {
+            tracer.render(&headless.device, &headless.queue, &headless.renderer, &scene, &camera(), &settings, &display, [48, 36], 8).unwrap().2
+        };
+        let reference = render(&mut tracer, &headless);
+        headless.renderer.set_texture_sets(&headless.device, &headless.queue, &[tall, wide], 2);
+        headless.renderer.upload_tile(&headless.device, &headless.queue, 1, DisplayKind::BaseColor, 0, 0, &[255; 64 * 64 * 4]);
+        let mixed = render(&mut tracer, &headless);
+
+        assert_eq!(mixed, reference, "adding another material must preserve every sample of the tall set");
+        let array = &tracer.materials.as_ref().unwrap().arrays[0].0;
+        assert!(array.width() * array.height() < 2 * 128 * 513, "a partial last band must still fit in a compact array layer");
     }
 
     #[test]

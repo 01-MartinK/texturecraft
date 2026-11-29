@@ -105,6 +105,29 @@ mod tests {
     }
 
     #[test]
+    fn a_flat_seam_keeps_the_last_row_within_its_reach() {
+        let (width, height) = (128, 128);
+        let at = |x: f32, y: f32| Vec2::new(x / width as f32, y / height as f32);
+        // The length rounds the normalized edge slightly below one
+        let near = UvSeamSide { triangle: 0, start: at(1.0, 32.5), end: at(16.25, 32.5), interior: at(1.0, 40.0) };
+        let far = UvSeamSide { triangle: 1, start: at(65.0, 32.5), end: at(80.25, 32.5), interior: at(65.0, 100.0) };
+        let triangles: Vec<_> = (0..width * height)
+            .map(|index| match (index % width, index / width) {
+                (1..=15, 32..=39) => 0,
+                (65..=79, 32..=99) => 1,
+                _ => NO_TRI,
+            })
+            .collect();
+        let covered: Vec<_> = triangles.iter().map(|&triangle| triangle != NO_TRI).collect();
+        let seams = islands(vec![UvSeam { sides: [near, far] }], &triangles);
+
+        let padding = PaddingMaps::new(UvPaddingMode::Space3d, &covered, (width, height), Some(SEAM_REACH), (64, height), Some(&seams));
+
+        assert!(padding.source(true, 15, 0).is_some_and(|(x, _)| x >= 64), "the boundary row borrows from the far island");
+        assert!(padding.source(false, 15, 0).is_some_and(|(x, _)| x < 64), "flat padding still uses the near island");
+    }
+
+    #[test]
     fn padding_stops_at_the_far_islands_edge() {
         let (_, seams) = two_islands();
         let (width, height) = (32, 8);

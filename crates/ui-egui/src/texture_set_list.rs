@@ -553,6 +553,11 @@ fn glyph_button(ui: &mut Ui, id: impl egui::AsIdSalt, rect: Rect, glyph: &str, l
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable as _;
 
@@ -708,6 +713,41 @@ mod tests {
         harness.run_steps(3);
         assert!(harness.query_by_role_and_label(egui::Role::Button, "Edit Description").is_some(), "Shift+F10 opens the row's menu");
         assert!(harness.state().ui.mode == mode, "the mode stayed");
+    }
+
+    #[test]
+    fn a_modal_opening_over_the_hovered_list_blocks_its_row_keys() {
+        let mut harness = harness("material_ball");
+        let name = harness.state().session.doc.project.texture_sets[1].name.clone();
+        click(&mut harness, egui::Role::ListItem, &name, egui::PointerButton::Primary);
+        harness.state_mut().ui.keymap.insert("ui.layout.3d".into(), "F7".into());
+
+        // Open the modal after the list records its hover for the next pass
+        let modal = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("test_modal"));
+        let open = Arc::new(AtomicBool::new(false));
+        let open_in_pass = Arc::clone(&open);
+        harness.ctx.on_end_pass(
+            "open test modal",
+            Arc::new(move |ui| {
+                if open_in_pass.swap(false, Ordering::Relaxed) {
+                    ui.ctx().memory_mut(|memory| memory.set_modal_layer(modal));
+                }
+            }),
+        );
+
+        for (key, modifiers) in [(egui::Key::F2, egui::Modifiers::NONE), (egui::Key::F10, egui::Modifiers::SHIFT), (egui::Key::Menu, egui::Modifiers::NONE)] {
+            harness.run_steps(2);
+            open.store(true, Ordering::Relaxed);
+            harness.step();
+            assert_eq!(harness.ctx.memory(|memory| memory.top_modal_layer()), Some(modal));
+            assert!(pointer_over(&harness.ctx), "the list still reports hover from the opening pass");
+
+            harness.event(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+            harness.step();
+
+            assert!(ListState::stored(&harness.ctx).unwrap().edit.is_none(), "{key:?} did not start a rename behind the modal");
+            assert!(!Popup::is_any_open(&harness.ctx), "{key:?} did not open the row menu behind the modal");
+        }
     }
 
     #[test]

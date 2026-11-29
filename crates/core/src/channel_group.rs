@@ -112,6 +112,7 @@ mod tests {
         let count = listed.len();
         listed.sort();
         listed.dedup();
+
         assert_eq!(listed.len(), count, "a channel is listed twice");
         assert_eq!(listed, Channel::ALL.to_vec());
     }
