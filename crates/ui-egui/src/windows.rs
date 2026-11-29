@@ -262,18 +262,23 @@ pub(crate) fn history(app: &mut TextureCraftApp, ui: &mut Ui) {
     let done_count = done.len() as i64;
     let total_rows = 1 + done.len() + undone.len();
 
-    // Only new steps or a new container (with its own scroll) bring the current one into view; a tool change keeps the user's scroll
+    // New steps or a new container (with its own scroll) bring the current one into view; a tool change keeps the user's scroll
     let shown = Some((ui.make_persistent_id("history"), app.session.steps_added(), done.len(), undone.len()));
-    let follow = app.ui.history_shown != shown;
+    // A list made shorter keeps the current step on screen if it was there; one the user scrolled away from it stays put
+    let height = ui.available_height();
+    let shrunk = app.ui.history_view.is_some_and(|(height_before, was_in_view)| was_in_view && height < height_before);
+    let follow = app.ui.history_shown != shown || shrunk;
     app.ui.history_shown = shown;
 
     // A click on a step goes back (or forward) to it: steps to undo, or to redo when negative
     let mut jump = 0i64;
 
-    let area = egui::ScrollArea::vertical().id_salt("history").auto_shrink([false, false]);
-    crate::log_panel::panel_rows(ui, area, HISTORY_ROW_HEIGHT, total_rows, |ui, range| {
+    // Not animated: a scroll request then shows in the offset returned this frame, which a resize by dragging relies on
+    let area = egui::ScrollArea::vertical().id_salt("history").auto_shrink([false, false]).animated(false);
+    let current_row_top = done.len() as f32 * HISTORY_ROW_HEIGHT;
+    let list = crate::log_panel::panel_rows(ui, area, HISTORY_ROW_HEIGHT, total_rows, |ui, range| {
         if follow {
-            let top = ui.max_rect().top() + (done.len() as f32 - range.start as f32) * HISTORY_ROW_HEIGHT;
+            let top = ui.max_rect().top() + current_row_top - range.start as f32 * HISTORY_ROW_HEIGHT;
             let current = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=top + HISTORY_ROW_HEIGHT);
             ui.scroll_to_rect_animation(current, None, egui::style::ScrollAnimation::none());
         }
@@ -294,6 +299,10 @@ pub(crate) fn history(app: &mut TextureCraftApp, ui: &mut Ui) {
             }
         }
     });
+
+    let current_top_in_view = current_row_top - list.state.clamped_offset().y;
+    let current_in_view = current_top_in_view < list.inner_rect.height() && current_top_in_view + HISTORY_ROW_HEIGHT > 0.0;
+    app.ui.history_view = Some((height, current_in_view));
 
     if jump > 0 {
         app.run("edit.undo", json!({ "steps": jump }));

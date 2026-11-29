@@ -1,14 +1,15 @@
 //! The History panel: a click on a step goes back or forward to it, the current step is marked and kept in view
 
+use craft_behavior::dock::Action;
 use egui::accesskit::Toggled;
-use egui::{Event, Key, Modifiers, vec2};
+use egui::{Event, Key, Modifiers, Rect, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use texturecraft_engine::geom::glam::Vec3;
 use texturecraft_engine::{Session, execute};
 use texturecraft_ui_egui::TextureCraftApp;
-use texturecraft_ui_egui::docking::Panel;
+use texturecraft_ui_egui::docking::{Dock, Panel, permissions};
 
 /// Show document history so row clicks exercise the same command dispatch as the application
 fn history_harness(session: Session) -> Harness<'static, TextureCraftApp> {
@@ -324,6 +325,45 @@ fn a_repeated_step_shows_past_the_history_cap() {
 
     assert_eq!(harness.state().session.history_labels(), capped);
     assert!(current_shown(&harness, "Rename layer"));
+}
+
+/// A History window short enough to cut many rows off the list
+const SHORT_HEIGHT: f32 = 220.0;
+
+/// Show History in a floating window `height` points tall, as dragging its bottom edge does
+fn set_history_height(harness: &mut Harness<'_, TextureCraftApp>, height: f32) {
+    let rect = Rect::from_min_size(pos2(960.0, 190.0), vec2(300.0, height));
+    let mut workspace = harness.state().ui.dock.workspace().clone();
+    workspace.apply_all([Action::float(Panel::History, rect)], false, permissions).unwrap();
+    harness.state_mut().ui.dock = Dock::from_value(serde_json::to_value(workspace).unwrap());
+}
+
+/// A list shortened on every frame, as a resize by dragging does, keeps the current step on screen without a new step
+#[test]
+fn a_history_shortened_over_several_frames_keeps_the_current_step_on_screen() {
+    let mut harness = history_harness(long_session(STEPS_PAST_THE_PANEL));
+
+    // Each height is more than a row shorter than the one before, from the 380 points the window opens at
+    for height in [340.0, 300.0, 260.0, SHORT_HEIGHT] {
+        set_history_height(&mut harness, height);
+        harness.step();
+    }
+    harness.run_steps(4);
+
+    assert!(current_shown(&harness, "Rename layer"));
+}
+
+/// A list the user scrolled away from the current step stays there when it is made shorter
+#[test]
+fn shortening_a_scrolled_up_history_keeps_the_scroll() {
+    let mut harness = history_harness(long_session(STEPS_PAST_THE_PANEL));
+    scroll_to_top(&mut harness);
+
+    set_history_height(&mut harness, SHORT_HEIGHT);
+    harness.run_steps(4);
+
+    assert!(!current_shown(&harness, "Rename layer"));
+    assert!(harness.query_by_label("Project opened").is_some());
 }
 
 /// A History list that moves to another container (rail popup to floating window) still shows the current step
