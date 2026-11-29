@@ -51,6 +51,15 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
   and how many more. Click: one layer there is selected; several open a list at the pointer with
   each one's thumbnail, name and the channels it changes there, to pick from (Up/Down, Enter, Esc
   work too). Closed folders holding the picked layer open and its row scrolls into view.
+- **Flatten folder:** a folder's right-click menu (or Ctrl+M) adds a fill layer holding the
+  folder's result as one image per channel, with the folder's mask painted into the new layer's
+  mask; the folder is kept and hidden. Layers that blend over the layers below the folder are baked
+  as they look over them at that moment. Not available for a texture set with several UV tiles.
+- **Effect rows:** a generator is named after its kind; the cross removes an effect; the menu's
+  Move up / down / to top / to bottom and Alt+Up / Alt+Down reorder its stack.
+- **Smart materials from the Layers panel:** the toolbar's button opens a picker of the built-in
+  and saved smart materials.
+- **Height combination masks** (Add mask menus) also set the layer's height to blend Normal.
 - **Several layers at once:** Shift+click a layer to select the rows from the last clicked one,
   Ctrl+click (Cmd+click on macOS) to add or take out one layer, Ctrl+A (Cmd+A) with the pointer
   over the Layers panel to select every shown row (folder rows and the layers of open folders).
