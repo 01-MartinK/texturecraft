@@ -7,9 +7,12 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod alpha_choice;
+mod alpha_sheet;
 mod anchor_properties;
 mod angle_dial;
 mod ask;
+mod auto_rebake;
 #[cfg(not(target_arch = "wasm32"))]
 mod autosave_name;
 mod bake_job;
@@ -18,6 +21,11 @@ mod bake_preset;
 pub mod bake_presets;
 mod bake_report;
 mod bake_scene;
+pub mod baking_log;
+mod brush_pictures;
+mod brush_sheet;
+mod brush_stroke_preview;
+mod channel_manager;
 mod color_management;
 mod color_picker;
 mod color_selection_editor;
@@ -77,6 +85,7 @@ mod levels_display;
 mod levels_editor;
 mod levels_handle;
 mod levels_properties;
+mod library_theme;
 mod line_snap;
 mod list_action;
 pub mod log_panel;
@@ -88,6 +97,7 @@ mod mask_preview_image;
 mod mask_source_choice;
 mod material_orb;
 mod material_preview_image;
+mod material_sheet;
 pub mod menus;
 mod mesh_export_options;
 #[cfg(not(target_arch = "wasm32"))]
@@ -107,6 +117,7 @@ pub mod orb_previews;
 mod orb_shape;
 /// The channel's OS identity (app id, window and app names) — see its module docs.
 pub mod os_window;
+mod paint_section;
 mod pane_split;
 pub mod parity;
 mod past_end;
@@ -121,6 +132,7 @@ mod placed_fill_slot;
 mod placement;
 mod pointer_lock;
 mod popup_drag;
+mod press_edit;
 mod preview_dots;
 mod preview_image;
 mod preview_request;
@@ -143,6 +155,8 @@ mod resolution_band;
 mod resource_panel;
 mod resource_picker;
 mod resource_picker_item;
+#[cfg(not(target_arch = "wasm32"))]
+mod resources_updater;
 mod round_gizmo;
 mod running_bake;
 #[cfg(not(target_arch = "wasm32"))]
@@ -156,12 +170,21 @@ mod session_log_file;
 pub mod settings_window;
 pub mod shader_settings;
 pub mod shelf;
+pub mod shelf_custom_preview;
+pub mod shelf_drag_ghost;
+pub mod shelf_drag_ghost_shown;
+pub mod shelf_drag_verdict;
 mod shelf_entry;
+pub mod shelf_favorite;
 mod shelf_folders;
+mod shelf_menu;
 pub mod shelf_panes;
 pub mod shelf_preview;
+pub mod shelf_query;
+pub mod shelf_second;
 mod shelf_tabs;
 mod shelf_toolbar;
+pub mod shelf_updates;
 pub mod shelf_view;
 mod shortcut_dispatch;
 mod slot_thumbnail;
@@ -171,13 +194,19 @@ mod soft_box;
 mod source_choice;
 mod source_slot;
 pub mod state;
+mod stencil_choice;
+mod stencil_sheet;
 mod surface_paint_point;
 pub mod symmetry;
+mod tabbed_page;
+mod texture_set_list;
+mod texture_set_settings;
 pub mod theme;
 pub mod thumbs;
 mod tile_edits;
 mod tile_picture;
 pub mod titlebar;
+pub mod toast_action;
 pub mod toolbar;
 pub mod ui_state_store;
 pub mod unavailable;
@@ -259,6 +288,8 @@ pub struct Toast {
     pub error: bool,
     pub until: f64,
     pub show_log: bool,
+    /// A button after the text that acts on the notice
+    pub action: Option<toast_action::ToastAction>,
     announce: bool,
 }
 
@@ -289,6 +320,8 @@ pub struct TextureCraftApp {
     pub bake: Option<BakeJob>,
     /// What the bake running now has done so far, for the summary when it ends
     pub bake_report: bake_report::BakeReport,
+    /// When the out-of-date auto-rebake maps are rebaked
+    auto_rebake: auto_rebake::AutoRebake,
     /// The Import PBR textures dialog while it is open.
     pub pbr_import: Option<pbr_import::PbrDialog>,
     pub resize: Option<ResizeJob>,
@@ -364,13 +397,22 @@ pub struct TextureCraftApp {
     /// When the next autosave is due (seconds of app time; desktop only).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     next_autosave: f64,
-    /// The unsaved project (its id) and the suffix of its autosave copy.
+    /// The unsaved project (its id) and the stable filename of its autosave copy.
     #[cfg(not(target_arch = "wasm32"))]
-    unsaved_autosave_suffix: Option<(u64, u64)>,
+    unsaved_autosave_file: Option<(u64, String)>,
+    /// The dialog opening that owns the Project name widget's undo state.
+    #[cfg(not(target_arch = "wasm32"))]
+    project_name_editor_opening: Option<u64>,
     /// The brightness and accent the style was last built for.
     styled: Option<(theme::Brightness, theme::Accent)>,
     /// Whether the window had focus last frame.
     focused: bool,
+    /// The outdated resources the last "changed on disk" notice named, so an unchanged set is not announced again
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) resources_notified: std::collections::BTreeSet<String>,
+    /// The project the Resources Updater last checked on opening (see `resources_updater::follow_project`)
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) resources_project: Option<u64>,
     /// The update check and prompt (desktop only).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) updates_rt: updates_ui::Runtime,
@@ -465,6 +507,7 @@ impl TextureCraftApp {
             gpu_memory: (Vec::new(), None),
             bake: None,
             bake_report: Default::default(),
+            auto_rebake: Default::default(),
             pbr_import: None,
             resize: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -511,9 +554,15 @@ impl TextureCraftApp {
             last_time: 0.0,
             next_autosave,
             #[cfg(not(target_arch = "wasm32"))]
-            unsaved_autosave_suffix: None,
+            unsaved_autosave_file: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            project_name_editor_opening: None,
             styled: None,
             focused: true,
+            #[cfg(not(target_arch = "wasm32"))]
+            resources_notified: std::collections::BTreeSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            resources_project: None,
             #[cfg(not(target_arch = "wasm32"))]
             updates_rt: updates_ui::Runtime::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -554,6 +603,9 @@ impl TextureCraftApp {
                     Err(error) => app.toast(format!("{}: {error}", i18n::tr("Could not create the session log")), true),
                 }
             }
+
+            // The desktop launcher can supply an already-open autosave copy
+            app.detach_autosave_copy();
 
             // An export folder still at the default follows the data folder
             if app.ui.export.dir == data_folder("").join("export").display().to_string() {
@@ -636,6 +688,9 @@ impl TextureCraftApp {
                     None => self.settle_camera_glide(id, before),
                 }
 
+                #[cfg(not(target_arch = "wasm32"))]
+                let value = self.recover_file_open(id, value);
+
                 Some(value)
             }
             Err(error) => {
@@ -672,13 +727,24 @@ impl TextureCraftApp {
     }
 
     pub fn toast(&mut self, text: impl Into<String>, error: bool) {
-        self.toasts.push(Toast { text: text.into(), error, until: self.last_time + if error { 6.0 } else { 3.0 }, show_log: false, announce: false });
+        const ERROR_SECONDS: f64 = 6.0;
+        const NOTICE_SECONDS: f64 = 3.0;
+        let until = self.last_time + if error { ERROR_SECONDS } else { NOTICE_SECONDS };
+
+        self.toasts.push(Toast { text: text.into(), error, until, show_log: false, action: None, announce: false });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn announce_latest_toast(&mut self) {
+        if let Some(toast) = self.toasts.last_mut() {
+            toast.announce = true;
+        }
     }
 
     /// An error toast that stays until the user dismisses it (for a problem that persists and
     /// is reported once, like a texture set the GPU could not hold).
     pub fn toast_sticky(&mut self, text: impl Into<String>) {
-        self.toasts.push(Toast { text: text.into(), error: true, until: f64::INFINITY, show_log: false, announce: false });
+        self.toasts.push(Toast { text: text.into(), error: true, until: f64::INFINITY, show_log: false, action: None, announce: false });
     }
 
     /// Bake texture sets in the background, one after another; invalid set indices show an error without starting anything
@@ -706,8 +772,12 @@ impl TextureCraftApp {
         self.session.bake_preview_begin(orders);
 
         let total = sets.len();
+        match only {
+            Some(map) => self.session.begin_map_bake_log(&sets, &[map]),
+            None => self.session.begin_bake_log(&sets),
+        }
         self.bake_report = bake_report::BakeReport::started(self.last_time);
-        self.bake = Some(BakeJob { queue: sets, current: None, total, mesh_id: self.session.mesh_id, only });
+        self.bake = Some(BakeJob { queue: sets, current: None, total, mesh_id: self.session.mesh_id, only, rebake: None });
     }
 
     /// Re-cook MaterialCraft material layer `layer` in the background. While one cook of the layer
@@ -824,17 +894,21 @@ impl TextureCraftApp {
             if let Some(running) = &job.current {
                 running.progress.cancel.store(true, Ordering::Relaxed);
             }
+            self.session.bake_log.cancel(job.current.as_ref().map(|running| running.set_index));
             self.bake = None;
             return;
         }
 
         ctx.request_repaint_after(BAKE_POLL_INTERVAL);
-        if let Some(running) = &job.current {
+        if let Some(running) = &mut job.current {
             let set_index = running.set_index;
 
             // Wait for the sender to close so the last map also gets a preview frame
             match running.maps.try_recv() {
                 Ok(map) => {
+                    running.finished.resolution = map.resolution;
+                    running.finished.maps.insert(map.map, map.data.clone());
+                    self.session.bake_log.map_baked(set_index, map.map);
                     self.session.bake_preview_map(set_index, map);
                     return;
                 }
@@ -848,22 +922,21 @@ impl TextureCraftApp {
                     job.current = None;
 
                     match self.session.apply_streamed_bake(set_index, output) {
-                        Ok(()) => self.bake_report.map_count += maps_baked,
+                        Ok(()) => {
+                            self.session.bake_log.set_finished(set_index);
+                            self.bake_report.map_count += maps_baked;
+                        }
                         Err(error) => self.bake_failed(set_index, &error.to_string()),
                     }
                 }
                 Ok(Err(error)) => {
                     // The worker's error ends the whole bake; the maps of the sets before it stay
-                    self.bake_failed(set_index, &error.to_string());
-                    self.cancel_bake();
-                    self.finish_bake_report();
+                    self.end_failed_bake(set_index, &error.to_string());
                     return;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.bake_failed(set_index, i18n::tr("The bake worker stopped"));
-                    self.cancel_bake();
-                    self.finish_bake_report();
+                    self.end_failed_bake(set_index, i18n::tr("The bake worker stopped"));
                     return;
                 }
             }
@@ -880,17 +953,23 @@ impl TextureCraftApp {
 
         let set_index = job.queue.remove(0);
         let only = job.only;
+        let rebake = job.rebake.as_ref().map(|(_, map, _, stroke)| (*map, stroke.is_some()));
 
         self.session.bake_preview_set_current(set_index);
-        let task = match only {
-            Some(map) => self.session.bake_task_only(set_index, map),
-            None => self.session.bake_task(set_index),
+        self.session.bake_log.set_started(set_index);
+        let task = match (rebake, only) {
+            (Some((map, true)), _) => self.session.bake_painted_task(set_index, map),
+            (Some((map, false)), _) => self.session.bake_task_for(set_index, &self.session.auto_rebake_maps(set_index, map)),
+            (None, Some(map)) => self.session.bake_task_only(set_index, map),
+            (None, None) => self.session.bake_task(set_index),
         };
         match task {
             Ok(task) => {
+                self.session.bake_log.high_polys_loaded(set_index);
                 let progress = Arc::new(Progress::new());
                 let worker_progress = progress.clone();
                 let maps_total = task.maps().len();
+                let (sources, painted_stroke) = (task.sources.clone(), task.painted_stroke);
                 let maps_done = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let worker_done = maps_done.clone();
                 let (sender, maps) = std::sync::mpsc::channel();
@@ -904,16 +983,29 @@ impl TextureCraftApp {
                 });
 
                 if let Some(job) = self.bake.as_mut() {
-                    job.current = Some(RunningBake { set_index, progress, receiver, maps, maps_done, maps_total });
+                    job.current =
+                        Some(RunningBake { set_index, progress, receiver, maps, maps_done, maps_total, finished: Default::default(), sources, painted_stroke });
                 }
             }
             Err(error) => self.bake_failed(set_index, &error.to_string()),
         }
     }
 
+    /// End the bake at texture set `set_index`, whose worker failed: none of its maps are kept, the queued sets are canceled
+    fn end_failed_bake(&mut self, set_index: usize, error: &str) {
+        if let Some(job) = &mut self.bake {
+            job.current = None;
+        }
+
+        self.bake_failed(set_index, error);
+        self.cancel_bake();
+        self.finish_bake_report();
+    }
+
     /// Note a texture set whose bake failed: one Log line, counted in the summary
     fn bake_failed(&mut self, set_index: usize, error: &str) {
         self.session.log.error("Baker", format!("Bake of texture set {set_index} failed: {error}"));
+        self.session.bake_log.set_failed(set_index, error);
         self.bake_report.failed_set_count += 1;
     }
 
@@ -926,33 +1018,84 @@ impl TextureCraftApp {
             self.session.log.info("Baker", line);
         }
 
+        if self.bake_report.auto_rebake && !failed {
+            return;
+        }
+
         self.toast(text, failed);
         if let Some(toast) = self.toasts.last_mut() {
             toast.show_log = failed;
         }
     }
 
-    /// Cancel the active worker, discard queued sets and restore the view. The current set's
-    /// preview maps are discarded; previously applied sets keep their results and undo steps.
+    /// Cancel the bake and restore the view. Keep applied sets and any eligible maps from the running set.
     pub fn cancel_bake(&mut self) {
         let Some(job) = self.bake.take() else { return };
 
-        if let Some(running) = job.current {
-            running.progress.cancel.store(true, Ordering::Relaxed);
+        let mut discarded = None;
+        let mut worker_failed = false;
+
+        if let Some(mut running) = job.current {
+            running.progress.cancel();
+            let set_index = running.set_index;
+
+            if job.mesh_id != self.session.mesh_id {
+                discarded = Some(set_index);
+            } else {
+                // Collect every map the worker sent, including those the preview never took
+                while let Ok(map) = running.maps.try_recv() {
+                    running.finished.resolution = map.resolution;
+                    running.finished.maps.insert(map.map, map.data);
+                    self.session.bake_log.map_baked(set_index, map.map);
+                }
+
+                let failure = match running.receiver.try_recv() {
+                    Ok(Ok(_) | Err(texturecraft_engine::EngineError::BakeCancelled)) | Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Ok(Err(error)) => Some(error.to_string()),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(i18n::tr("The bake worker stopped").to_owned()),
+                };
+
+                if let Some(error) = failure {
+                    self.bake_failed(set_index, &error);
+                    worker_failed = true;
+                } else {
+                    let kept = self.session.keep_canceled_bake(set_index, running.finished, &running.sources, running.painted_stroke);
+                    match kept {
+                        Ok(maps) if !maps.is_empty() => {}
+                        Ok(_) => discarded = Some(set_index),
+                        Err(error) => {
+                            self.toast(error.to_string(), true);
+                            discarded = Some(set_index);
+                        }
+                    }
+                }
+            }
         }
 
-        // Only the current set is uncommitted; completed sets remain applied
+        self.session.bake_log.cancel(discarded);
         self.session.bake_preview_end();
+
+        if worker_failed {
+            self.finish_bake_report();
+        }
     }
 
-    /// Resize texture set `ts` to `resolution` on a worker thread (the document changes when
-    /// it is done, as one undo step).
-    pub fn start_resize(&mut self, ts: usize, resolution: u32) {
+    /// Resize texture set `ts` to `width` texels across on a worker thread, keeping its shape: one undo step once done
+    pub fn start_resize(&mut self, ts: usize, width: u32) {
+        let height = self.session.doc.project.texture_set(ts).map_or(width, |set| {
+            let scaled = u64::from(set.height()) * u64::from(width) / u64::from(set.resolution.max(1));
+            u32::try_from(scaled).unwrap_or(u32::MAX)
+        });
+        self.start_resize_to(ts, width, height);
+    }
+
+    /// [`Self::start_resize`] to `width` by `height`
+    pub fn start_resize_to(&mut self, ts: usize, width: u32, height: u32) {
         if self.resize.is_some() {
             return;
         }
 
-        match self.session.resize_task(ts, resolution) {
+        match self.session.resize_task_to(ts, width, height) {
             Ok(task) => {
                 let progress = Arc::new(Progress::new());
                 let p = progress.clone();
@@ -1189,6 +1332,7 @@ impl eframe::App for TextureCraftApp {
         self.ui.prefs.apply_resource_limits();
 
         control::poll(self, ctx);
+        shelf_updates::tick(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.run_file_dialog_answers();
         web_files::poll(self);
@@ -1212,6 +1356,7 @@ impl eframe::App for TextureCraftApp {
         self.poll_bake(ctx);
         self.bake_map_thumbnails.retain_mesh(self.session.mesh_id);
         bake_mode::poll_live_preview(self, ctx);
+        auto_rebake::poll(self, ctx);
         self.poll_resize(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_high_poly_job(ctx);
@@ -1229,8 +1374,14 @@ impl eframe::App for TextureCraftApp {
         let focused = ctx.input(|input| input.viewport().focused).unwrap_or(true);
         if focused && !self.focused {
             self.library = None;
+
+            // Files may have been edited in another app meanwhile
+            #[cfg(not(target_arch = "wasm32"))]
+            resources_updater::check_files(self);
         }
         self.focused = focused;
+        #[cfg(not(target_arch = "wasm32"))]
+        resources_updater::follow_project(self);
 
         let scale = self.ui.prefs.ui_scale.clamp(*UI_SCALE_APPLIED.start(), *UI_SCALE_APPLIED.end());
         if (ctx.zoom_factor() - scale).abs() > SAME_ZOOM_TOLERANCE {
@@ -1331,6 +1482,9 @@ impl eframe::App for TextureCraftApp {
         }
 
         windows::show(self, &ctx);
+
+        // After every drop target has said whether it takes the dragged asset
+        shelf_drag_ghost::show(&ctx);
 
         // Finish after the dock and windows have requested their thumbnails
         self.layer_panel.end(&ctx, &self.session);
@@ -1471,14 +1625,17 @@ fn toasts(app: &mut TextureCraftApp, ctx: &egui::Context) {
     if app.toasts.iter().any(|t| t.until.is_finite()) {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
+
     let tk = theme::Tokens::get(ctx);
     let mut dismissed = None;
     let mut show_log = false;
+    let mut clicked_action = None;
 
     // Limit toast dimensions so the dismiss button stays visible
     let screen = ctx.content_rect().size();
     let max_width = (screen.x - 52.0).clamp(120.0, 360.0);
     let max_text_height = (screen.y * 0.35).clamp(48.0, 220.0);
+
     egui::Area::new(egui::Id::unique("toasts")).anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -36.0)).show(ctx, |ui| {
         for (i, t) in app.toasts.iter().enumerate() {
             egui::Frame::NONE
@@ -1496,14 +1653,22 @@ fn toasts(app: &mut TextureCraftApp, ctx: &egui::Context) {
                         ui.allocate_ui_with_layout(egui::vec2(width, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                             egui::ScrollArea::vertical().id_salt(("toast", i)).max_height(max_text_height).show(ui, |ui| {
                                 ui.set_max_width(width);
-                                let label = ui.add(egui::Label::new(egui::RichText::new(&t.text).color(tk.text_strong)).wrap());
-                                if t.announce {
-                                    ui.ctx().accesskit_node_builder(label.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                                let message = ui.add(egui::Label::new(egui::RichText::new(&t.text).color(tk.text_strong)).wrap());
+                                if t.announce || t.action.is_some() {
+                                    ui.ctx().accesskit_node_builder(message.id, |node| node.set_live(egui::accesskit::Live::Polite));
                                 }
                             });
                             if t.show_log && ui.link(i18n::tr("Open Log")).clicked() {
                                 show_log = true;
                                 dismissed = Some(i);
+                            }
+                            if let Some(action) = t.action {
+                                let button = ui.button(i18n::tr(action.label()));
+                                button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, i18n::tr(action.accessible_name())));
+                                if button.clicked() {
+                                    clicked_action = Some(action);
+                                    dismissed = Some(i);
+                                }
                             }
                         });
                         if sticky && widgets::icon_button(ui, egui_phosphor::regular::X, i18n::tr("Dismiss"), false, 18.0).clicked() {
@@ -1514,6 +1679,7 @@ fn toasts(app: &mut TextureCraftApp, ctx: &egui::Context) {
             ui.add_space(4.0);
         }
     });
+
     if let Some(i) = dismissed.filter(|i| *i < app.toasts.len()) {
         app.toasts.remove(i);
     }
@@ -1521,5 +1687,9 @@ fn toasts(app: &mut TextureCraftApp, ctx: &egui::Context) {
     if show_log {
         app.ui.log_channel = log_panel::LogChannel::General;
         crate::rail_popup::open(app, crate::docking::Panel::Log);
+    }
+
+    if let Some(action) = clicked_action {
+        action.run(app);
     }
 }
