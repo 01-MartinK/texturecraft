@@ -31,12 +31,29 @@ pub fn spline_segments(points: &[Vec2], closed: bool, step: f32) -> Vec<Vec<Vec2
 
 /// [`spline_segments`] with corner points as in [`spline_with_corners`]
 pub fn spline_segments_with_corners(points: &[Vec2], corners: &[bool], closed: bool, step: f32) -> Vec<Vec<Vec2>> {
-    segment_samples(points, corners, closed, step).map(Iterator::collect).collect()
+    spline_segments_stream(points, corners, closed, step).map(Iterator::collect).collect()
 }
 
-/// [`spline_segments_with_corners`] through points in 3D, sampled about every `step` world units
-pub fn spline_segments_3d_with_corners(points: &[Vec3], corners: &[bool], closed: bool, step: f32) -> Vec<Vec<Vec3>> {
-    segment_samples(points, corners, closed, step).map(Iterator::collect).collect()
+/// [`spline_segments_with_corners`] streamed one segment at a time: a segment's samples are
+/// computed only when that segment's iterator is consumed, so a caller that needs just one
+/// representation per segment does not build the others
+pub fn spline_segments_stream<'a>(
+    points: &'a [Vec2],
+    corners: &'a [bool],
+    closed: bool,
+    step: f32,
+) -> impl Iterator<Item = impl Iterator<Item = Vec2> + 'a> + 'a {
+    segment_samples(points, corners, closed, step)
+}
+
+/// [`spline_segments_stream`] through points in 3D, sampled about every `step` world units
+pub fn spline_segments_3d_stream<'a>(
+    points: &'a [Vec3],
+    corners: &'a [bool],
+    closed: bool,
+    step: f32,
+) -> impl Iterator<Item = impl Iterator<Item = Vec3> + 'a> + 'a {
+    segment_samples(points, corners, closed, step)
 }
 
 /// A curve point in any space: 2D (screen pixels, texels) or 3D (world units)
@@ -136,7 +153,7 @@ mod tests {
     #[test]
     fn a_tiny_world_step_still_samples_the_curve() {
         let pts = [Vec3::ZERO, Vec3::new(2e-5, 1e-5, 0.0), Vec3::new(4e-5, 0.0, 0.0)];
-        let segments = spline_segments_3d_with_corners(&pts, &[false; 3], false, 1e-7);
+        let segments: Vec<Vec<Vec3>> = spline_segments_3d_stream(&pts, &[false; 3], false, 1e-7).map(Iterator::collect).collect();
         assert!(segments.iter().all(|s| s.len() > 50), "samples per segment: {:?}", segments.iter().map(Vec::len).collect::<Vec<_>>());
     }
 

@@ -16,8 +16,7 @@ use texturecraft_core::{Channel, Effect, EffectKind, LayerId, LayerKind, Mask, M
 use texturecraft_geom::glam::{Mat3, Vec2, Vec3};
 use texturecraft_geom::{OrbitCamera, surface_at};
 use texturecraft_paint::{
-    BrushSettings, Lasso, PickCtx, SurfaceHit, fill_coverage, nearest_surface, pick, spline_segments_3d_with_corners, spline_segments_with_corners,
-    spline_with_corners,
+    BrushSettings, Lasso, PickCtx, SurfaceHit, fill_coverage, nearest_surface, pick, spline_segments_3d_stream, spline_segments_stream, spline_with_corners,
 };
 use texturecraft_texel::TileImage;
 
@@ -454,6 +453,14 @@ fn paint_view(shape: &PathShape, paint: &PathPaint) -> (OrbitCamera, Vec2) {
 /// NDC (y up) to viewport pixels (origin top-left).
 fn to_pixels(ndc: Vec2, viewport: Vec2) -> Vec2 {
     Vec2::new((ndc.x * 0.5 + 0.5) * viewport.x, (0.5 - ndc.y * 0.5) * viewport.y)
+}
+
+/// World units that `px` pixels of `viewport` span at `camera`'s target, at least a small share of the mesh's bounding `diagonal`
+fn world_step(camera: &OrbitCamera, viewport: Vec2, px: f32, diagonal: f32) -> f32 {
+    let finest = diagonal.max(MIN_BRUSH_SCALE) * MIN_SURFACE_STEP_SHARE;
+    let half_height = camera.distance * (camera.fov.clamp(5.0, 150.0).to_radians() * 0.5).tan();
+    let step = px * 2.0 * half_height / viewport.y.max(1.0);
+    if step.is_finite() { step.max(finest) } else { finest }
 }
 
 /// One sample of a 3D path's curve on the mesh: the surface hit (None off the mesh) and
@@ -1083,9 +1090,11 @@ impl Session {
     ) -> (Option<SurfaceSample>, Vec<Vec<SurfaceSample>>) {
         let aspect = viewport.x.max(1.0) / viewport.y.max(1.0);
         let ctx = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &camera, viewport };
+        // One bounds scan per call: the snap reach and both sampling steps derive from the diagonal
         let (lo, hi) = self.mesh.bounds();
-        let reach = (hi - lo).length() * SURFACE_SNAP_SHARE;
-        let tolerance = self.world_step(&camera, viewport, VISIBLE_TOLERANCE_PX);
+        let diagonal = (hi - lo).length();
+        let reach = diagonal * SURFACE_SNAP_SHARE;
+        let tolerance = world_step(&camera, viewport, VISIBLE_TOLERANCE_PX, diagonal);
         let snap = |p: Vec3| nearest_surface(&self.mesh, &self.bvh, p, reach);
 
         let projected: Vec<Option<Vec2>> = points.iter().map(|p| camera.project(*p, aspect).map(|n| to_pixels(n.truncate(), viewport))).collect();
@@ -1112,28 +1121,19 @@ impl Session {
         let first = hits.first().copied().flatten().or_else(|| points.first().and_then(|p| snap(*p)));
         // The first sample belongs to the first segment (to the point itself when there is none)
         let first_unseen = if n >= 2 { !(seen(0) && seen(1)) } else { !seen(0) };
-        let segments = spline_segments_with_corners(&screen, corners, closed, step_px)
-            .into_iter()
-            .zip(spline_segments_3d_with_corners(points, corners, closed, self.world_step(&camera, viewport, step_px)))
+        // Stream both curves and consume only the representation each segment uses: screen space
+        // when the view sees both its ends, world space only for a segment touching a hidden point
+        let segments = spline_segments_stream(&screen, corners, closed, step_px)
+            .zip(spline_segments_3d_stream(points, corners, closed, world_step(&camera, viewport, step_px, diagonal)))
             .enumerate()
             .map(|(i, (on_screen, in_3d))| {
                 let start = hits.get(i).copied().flatten().or_else(|| points.get(i).and_then(|p| snap(*p)));
                 let unseen = !(seen(i) && seen((i + 1) % n.max(1)));
-                let samples: Vec<Option<SurfaceHit>> =
-                    if !unseen { on_screen.into_iter().map(|q| pick(&ctx, q)).collect() } else { in_3d.into_iter().map(snap).collect() };
+                let samples: Vec<Option<SurfaceHit>> = if !unseen { on_screen.map(|q| pick(&ctx, q)).collect() } else { in_3d.map(snap).collect() };
                 std::iter::once(start).chain(samples).map(|hit| SurfaceSample { hit, unseen }).collect()
             })
             .collect();
         (first.map(|hit| SurfaceSample { hit: Some(hit), unseen: first_unseen }), segments)
-    }
-
-    /// World units that `px` pixels of `viewport` span at `camera`'s target, at least a small share of the mesh size
-    fn world_step(&self, camera: &OrbitCamera, viewport: Vec2, px: f32) -> f32 {
-        let (lo, hi) = self.mesh.bounds();
-        let finest = (hi - lo).length().max(MIN_BRUSH_SCALE) * MIN_SURFACE_STEP_SHARE;
-        let half_height = camera.distance * (camera.fov.clamp(5.0, 150.0).to_radians() * 0.5).tan();
-        let step = px * 2.0 * half_height / viewport.y.max(1.0);
-        if step.is_finite() { step.max(finest) } else { finest }
     }
 
     /// [`Session::path_surface`] of a stored 3D path through the camera and viewport it paints with
@@ -1497,5 +1497,39 @@ mod tests {
         let off_mesh = session.path_surface(&[Vec3::new(10.0, 0.0, 0.0), Vec3::new(11.0, 0.0, 0.0)], false, session.camera, Vec2::splat(400.0));
         assert!(!off_mesh.is_empty());
         assert!(off_mesh.iter().flatten().all(Option::is_none));
+    }
+
+    /// A path whose points the view can all see is sampled on the screen curve only: each segment
+    /// holds the pick of its first point followed by the picks of the screen-space spline samples
+    #[test]
+    fn an_all_visible_path_samples_each_segment_on_the_screen_curve() {
+        use texturecraft_paint::spline_segments_with_corners;
+
+        let mut session = Session::new_project("t", texturecraft_geom::primitives::sphere(1.0, 24, 12), "builtin:test", None, 128).unwrap();
+        session.camera.yaw = 0.0;
+        session.camera.pitch = 0.0;
+        let viewport = Vec2::splat(400.0);
+        // On the unit sphere's near side, so the camera sees them
+        let points = [Vec3::new(0.0, 0.0, 1.0), Vec3::new(-0.707, 0.0, 0.707), Vec3::new(0.0, 0.707, 0.707)];
+        let aspect = viewport.x / viewport.y;
+        let ctx = PickCtx { mesh: &session.mesh, bvh: &session.bvh, camera: &session.camera, viewport };
+        let screen: Vec<Vec2> = points.iter().map(|p| session.camera.project(*p, aspect).map(|n| to_pixels(n.truncate(), viewport)).unwrap()).collect();
+        let (lo, hi) = session.mesh.bounds();
+        let tolerance = world_step(&session.camera, viewport, VISIBLE_TOLERANCE_PX, (hi - lo).length());
+        for (p, q) in points.iter().zip(&screen) {
+            let hit = pick(&ctx, *q).unwrap();
+            assert!(hit.pos.distance(*p) <= tolerance, "the test points are all visible to the view");
+        }
+
+        let (_, segments) = session.surface_segments(&points, &[], false, session.camera, viewport, SURFACE_STEP_PX);
+        let on_screen = spline_segments_with_corners(&screen, &[], false, SURFACE_STEP_PX);
+        assert_eq!(segments.len(), on_screen.len());
+        for (i, (segment, samples)) in segments.iter().zip(&on_screen).enumerate() {
+            assert!(segment.iter().all(|sample| !sample.unseen), "an all-visible path has no unseen samples");
+            let want: Vec<Option<Vec3>> =
+                std::iter::once(pick(&ctx, screen[i]).map(|hit| hit.pos)).chain(samples.iter().map(|q| pick(&ctx, *q).map(|hit| hit.pos))).collect();
+            let got: Vec<Option<Vec3>> = segment.iter().map(|sample| sample.hit.map(|hit| hit.pos)).collect();
+            assert_eq!(got, want, "segment {i} is sampled on the screen curve");
+        }
     }
 }
