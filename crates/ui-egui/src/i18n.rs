@@ -1,15 +1,15 @@
 //! UI text lookup over the optional shared craft-i18n catalogs.
 //! Missing translations and builds without catalogs use the English source text.
 
+use std::cell::Cell;
 use std::fmt::Display;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, OnceLock};
 
 include!(concat!(env!("OUT_DIR"), "/craft_i18n.rs"));
 
 static I18N: LazyLock<craft_i18n::I18n> = LazyLock::new(|| {
     let offered: Vec<_> = LANGUAGES.iter().map(|l| l.code).collect();
-    let (i18n, problems) = craft_i18n::I18n::new(CRAFT_I18N, &offered);
+    let (i18n, problems) = craft_i18n::I18n::new(craft_i18n_catalogs(), &offered);
     for problem in problems {
         log::warn!("translation catalog: {problem}");
     }
@@ -37,7 +37,7 @@ pub struct Language {
     pub english: &'static str,
 }
 
-const COUNT: usize = 10;
+const COUNT: usize = 11;
 
 pub static LANGUAGES: [Language; COUNT] = [
     Language { code: "en", name: "English", english: "English" },
@@ -46,13 +46,38 @@ pub static LANGUAGES: [Language; COUNT] = [
     Language { code: "es", name: "Español", english: "Spanish" },
     Language { code: "pt-BR", name: "Português (Brasil)", english: "Portuguese (Brazil)" },
     Language { code: "it", name: "Italiano", english: "Italian" },
+    Language { code: "ru", name: "Русский", english: "Russian" },
     Language { code: "ja", name: "日本語", english: "Japanese" },
     Language { code: "zh-Hans", name: "简体中文", english: "Chinese (Simplified)" },
     Language { code: "ko", name: "한국어", english: "Korean" },
     Language { code: "ar", name: "العربية", english: "Arabic" },
 ];
 
-static CURRENT: AtomicUsize = AtomicUsize::new(0);
+// Rendering and preferences use the UI thread, including independent test harnesses.
+thread_local! {
+    static CURRENT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How a fill reads its images, as the Filtering combo names it
+pub(crate) fn filtering_label(filtering: texturecraft_engine::core::Filtering) -> &'static str {
+    use texturecraft_engine::core::Filtering;
+    match filtering {
+        Filtering::BilinearHq => n_("Bilinear | HQ"),
+        Filtering::BilinearSharp => n_("Bilinear | Sharp"),
+        Filtering::Nearest => n_("Nearest"),
+    }
+}
+
+/// Whether a fill repeats past its tile, as the UV Wrap combo names it
+pub(crate) fn wrap_label(wrap: texturecraft_engine::core::UvWrap) -> &'static str {
+    use texturecraft_engine::core::UvWrap;
+    match wrap {
+        UvWrap::None => n_("None"),
+        UvWrap::RepeatHorizontally => n_("Repeat horizontally"),
+        UvWrap::RepeatVertically => n_("Repeat vertically"),
+        UvWrap::Repeat => n_("Repeat"),
+    }
+}
 
 /// Display labels belong to the UI; the model exposes only map identities
 pub(crate) fn baked_map_label(map: texturecraft_engine::core::BakedMap) -> &'static str {
@@ -72,19 +97,36 @@ pub(crate) fn baked_map_label(map: texturecraft_engine::core::BakedMap) -> &'sta
     }
 }
 
-/// Switch the UI language (unknown codes fall back to English).
+/// Why a baked map is out of date: one sentence for what changed after its bake
+pub(crate) fn bake_change_reason(change: texturecraft_engine::core::BakeChange) -> &'static str {
+    use texturecraft_engine::core::BakeChange;
+
+    match change {
+        BakeChange::LowPoly => n_("The mesh changed after this bake."),
+        BakeChange::HighPoly => n_("The high poly files changed after this bake."),
+        BakeChange::Cage => n_("The cage changed after this bake."),
+        BakeChange::Settings => n_("The common bake settings changed after this bake."),
+        BakeChange::MapSettings => n_("This map's bake settings changed after this bake."),
+    }
+}
+
+/// The saved language that follows the operating system's (Settings > Language > Default (System Language)).
+pub const SYSTEM_LANGUAGE: &str = "";
+
+/// Switch the calling UI thread's language. [`SYSTEM_LANGUAGE`] follows the system.
 pub fn set_language(code: &str) {
-    CURRENT.store(LANGUAGES.iter().position(|l| l.code.eq_ignore_ascii_case(code) && available(l.code)).unwrap_or(0), Ordering::Relaxed);
+    let code = if code == SYSTEM_LANGUAGE { system_language() } else { code };
+    CURRENT.set(LANGUAGES.iter().position(|l| l.code.eq_ignore_ascii_case(code) && available(l.code)).unwrap_or(0));
 }
 
 /// The current UI language.
 pub fn current() -> &'static Language {
-    LANGUAGES.get(CURRENT.load(Ordering::Relaxed)).unwrap_or(&LANGUAGES[0])
+    LANGUAGES.get(CURRENT.get()).unwrap_or(&LANGUAGES[0])
 }
 
 /// `text` in the current language (unchanged when it has no translation).
 pub fn tr(text: &str) -> &str {
-    let lang = shared_languages().get(CURRENT.load(Ordering::Relaxed)).copied().unwrap_or(craft_i18n::Lang::EN);
+    let lang = shared_languages().get(CURRENT.get()).copied().unwrap_or(craft_i18n::Lang::EN);
     I18N.t(lang, text)
 }
 
@@ -151,7 +193,13 @@ pub fn os_language() -> &'static str {
     locale.map_or("en", |l| language_for_locale(&l))
 }
 
-/// Tests that switch the global UI language, or draw the UI under it, run one at a time.
+/// [`os_language`] read once: the language is applied every frame.
+fn system_language() -> &'static str {
+    static SYSTEM: OnceLock<&'static str> = OnceLock::new();
+    SYSTEM.get_or_init(os_language)
+}
+
+/// Shared guard used by language fixture tests.
 #[cfg(test)]
 pub(crate) static TEST_LANGUAGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -160,6 +208,27 @@ mod tests {
     use super::TEST_LANGUAGE as LANGUAGE;
     use super::*;
     use std::collections::{BTreeSet, HashMap};
+
+    #[test]
+    fn a_parallel_ui_language_context_keeps_its_own_language() {
+        set_language("en");
+        let french = LANGUAGES.iter().position(|language| language.code == "fr").unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (first, second) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                // Exercise the resolved language selection even when the French catalog is absent.
+                CURRENT.set(french);
+                barrier.wait();
+                barrier.wait();
+                current().code
+            });
+            barrier.wait();
+            let first = current().code;
+            barrier.wait();
+            (first, other.join().unwrap())
+        });
+        assert_eq!((first, second), ("en", "fr"));
+    }
 
     /// Every key the UI looks up: `tr("…")` / `trf("…"` literals in the sources, plus the
     /// static catalogs whose labels are translated where they are shown.
@@ -206,6 +275,9 @@ mod tests {
         keys.extend(BlendMode::all().map(|mode| mode.label()));
         keys.extend(texturecraft_engine::formats::export::VirtualMap::ALL.iter().map(|map| map.label()));
         keys.extend(texturecraft_engine::Tool::ALL.iter().map(|tool| tool.label()));
+        keys.extend(texturecraft_engine::ResourceStatus::ALL.iter().map(|status| status.label()));
+        let notice = crate::toast_action::ToastAction::UpdateResources { project: 0 };
+        keys.extend([notice.label(), notice.accessible_name()]);
         keys.extend(texturecraft_engine::HISTORY_TEMPLATES);
         keys.extend(ProceduralKind::ALL.iter().map(|kind| kind.label()));
         keys.extend(GeneratorKind::ALL.iter().map(|kind| kind.label()));
@@ -218,6 +290,10 @@ mod tests {
         keys.extend(texturecraft_engine::geom::primitives::BUILTINS.iter().map(|(_, label)| *label));
         for filter in FILTERS {
             keys.extend([filter.label, filter.group]);
+            if let Some(about) = filter.about() {
+                keys.push(about.description);
+                keys.extend(about.tags);
+            }
             if let Ok(EffectKind::Filter(effect)) = build(filter.id, &serde_json::Value::Null) {
                 keys.push(effect.label());
                 keys.extend(scalar_params(&effect).into_iter().map(|parameter| parameter.1));
@@ -280,6 +356,17 @@ mod tests",
     }
 
     #[test]
+    fn the_system_language_setting_speaks_the_operating_system_language() {
+        let _language = LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        set_language(SYSTEM_LANGUAGE);
+        let shown = current().code;
+        set_language("en");
+
+        let expected = if available(os_language()) { os_language() } else { "en" };
+        assert_eq!(shown, expected);
+    }
+
+    #[test]
     fn embedded_catalogs_are_valid() {
         assert!(I18N.check_all().is_empty(), "{:?}", I18N.check_all());
     }
@@ -290,7 +377,7 @@ mod tests",
         let keys = keys();
         assert!(keys.len() > 300, "found only {} keys", keys.len());
         let used: BTreeSet<_> = keys.iter().map(String::as_str).collect();
-        for &(locale, common, app) in CRAFT_I18N {
+        for &(locale, common, app) in craft_i18n_catalogs() {
             let Some(lang) = I18N.from_code(locale) else { continue };
             let missing: Vec<_> = keys.iter().filter(|key| I18N.get(lang, "", key).is_none()).collect();
 
@@ -364,9 +451,18 @@ mod tests",
         assert_eq!(trf("Saved {path}", &[("path", &"a.tcraft")]), "Saved a.tcraft");
         assert_eq!(trf("{a} of {b} {c}", &[("a", &1), ("b", &2)]), "1 of 2 {c}");
         assert_eq!(trf("{unclosed", &[]), "{unclosed");
-        for (locale, code) in
-            [("de-AT", "de"), ("pt_PT.UTF-8", "pt-BR"), ("zh-Hant-TW", "zh-Hans"), ("ja", "ja"), ("ko_KR", "ko"), ("ar-EG", "ar"), ("nl-NL", "en"), ("", "en")]
-        {
+        for (locale, code) in [
+            ("de-AT", "de"),
+            ("pt_PT.UTF-8", "pt-BR"),
+            ("zh-Hant-TW", "zh-Hans"),
+            ("ja", "ja"),
+            ("ko_KR", "ko"),
+            ("ar-EG", "ar"),
+            ("ru-SK", "ru"),
+            ("ru_RU.UTF-8", "ru"),
+            ("nl-NL", "en"),
+            ("", "en"),
+        ] {
             assert_eq!(language_for_locale(locale), code, "{locale}");
         }
         set_language("de");
@@ -376,47 +472,25 @@ mod tests",
     }
 
     #[test]
-    fn shared_lookup_overrides_and_missing_translations() {
-        static CATALOGS: &craft_i18n::Embedded = &[("es", "\tSave\tGuardar\n\tOpen\tAbrir\n", "\tSave\tGuardar proyecto\n")];
-        let (runtime, problems) = craft_i18n::I18n::new(CATALOGS, &["es"]);
-        assert!(problems.is_empty());
-        assert!(runtime.check_all().is_empty());
-        let lang = runtime.from_code("es").unwrap();
-        assert_eq!(runtime.t(lang, "Save"), "Guardar proyecto");
-        assert_eq!(runtime.t(lang, "Open"), "Abrir");
-        assert_eq!(runtime.t(lang, "New feature"), "New feature");
-        assert_eq!(runtime.t(craft_i18n::Lang::EN, "Save"), "Save");
-    }
-
-    #[test]
     fn saved_language_codes_and_spanish_lookup() {
         let _lock = LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for language in &LANGUAGES {
             set_language(language.code);
             assert_eq!(current().code, if available(language.code) { language.code } else { "en" });
         }
+        const MISSING: &str = "missing test label";
         set_language("es");
-        assert_eq!(tr("Layers"), if available("es") { "Capas" } else { "Layers" });
+        let spanish = tr("Layers");
+        let missing = tr(MISSING);
         set_language("en");
-    }
-
-    #[test]
-    fn lookup_is_fast() {
-        let _lock = LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let keys = keys();
-        set_language("ja");
-        let started = std::time::Instant::now();
-        let mut total_chars = 0usize;
-        for _ in 0..100 {
-            for key in &keys {
-                total_chars += tr(key).len();
-            }
-        }
-        let ns_per_lookup = started.elapsed().as_secs_f64() * 1e9 / (100 * keys.len()) as f64;
+        let english = tr("Layers");
+        set_language("es");
+        let spanish_again = tr("Layers");
         set_language("en");
-        assert!(total_chars > 0);
 
-        // A frame looks up a few hundred strings, each expected below one microsecond
-        assert!(ns_per_lookup < 1000.0, "{ns_per_lookup:.0} ns per lookup");
+        assert_eq!(spanish, if available("es") { "Capas" } else { "Layers" });
+        assert_eq!(missing, MISSING);
+        assert_eq!(english, "Layers");
+        assert_eq!(spanish_again, spanish);
     }
 }

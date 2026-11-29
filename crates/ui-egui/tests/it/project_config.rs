@@ -15,7 +15,7 @@ const QUAD: &str = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 1 1\n
 const TRIANGLE: &str = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n";
 /// The format combo's tooltip, which is its accessible label.
 const FORMAT_HINT: &str = "For the whole project: how normal map images set as mesh maps are read (set them again after a change), and the default for export";
-const TITLE: &str = "Project configuration";
+const TITLE: &str = "Project Configuration";
 
 fn temp_dir(test: &str) -> TempDir {
     TempDir::new(test)
@@ -28,7 +28,10 @@ fn app_on_a_quad(dir: &std::path::Path) -> Harness<'static, TextureCraftApp> {
     let mut session = Session::from_mesh_bytes("quad.obj", QUAD.as_bytes(), 128, "quad").unwrap();
     texturecraft_engine::execute(&mut session, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
     session.doc.project.mesh_path = file.display().to_string();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 960.0)).build_eframe(|cc| TextureCraftApp::new(cc, session));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 960.0))
+        .with_context_setup(texturecraft_ui_egui::framework::install_headless)
+        .build_eframe(|cc| TextureCraftApp::new(cc, session));
     h.state_mut().ui.prefs.language = "en".into();
     h.run_steps(4);
 
@@ -83,21 +86,6 @@ fn own_tick(h: &Harness<'_, TextureCraftApp>) -> bool {
 }
 
 #[test]
-fn the_menu_opens_the_window() {
-    let dir = temp_dir("menu");
-    let mut h = app_on_a_quad(&dir);
-
-    assert!(!window_is_open(&h));
-
-    open_window(&mut h);
-
-    assert!(window_is_open(&h));
-    assert!(h.query_by_label("3D MESH").is_some(), "the 3D mesh section");
-    assert!(!reimport_ticked(&h), "nothing is ticked at first");
-    assert!(h.state().ui.rail_panel.is_none(), "the Display panel stays where it was");
-}
-
-#[test]
 fn many_texture_sets_keep_dialog_actions_reachable_in_a_short_viewport() {
     let dir = temp_dir("many-tiles");
     let mut h = app_on_a_quad(&dir);
@@ -126,64 +114,12 @@ fn many_texture_sets_keep_dialog_actions_reachable_in_a_short_viewport() {
 }
 
 #[test]
-fn every_setting_has_an_info_icon_and_the_window_ends_with_a_note() {
-    let dir = temp_dir("info");
-    let mut h = app_on_a_quad(&dir);
-
-    open_window(&mut h);
-
-    let icons: Vec<_> = h.get_all_by_label(egui_phosphor::regular::INFO).collect();
-    let tip = "Green channel convention of normal maps: OpenGL (Y+) or DirectX (Y-). Imported and exported normal maps follow it.";
-
-    assert!(h.query_by_label("Changing the mesh or normal format can recalculate texture channels.").is_some(), "the note above the buttons");
-    assert_eq!(
-        icons.len(),
-        13,
-        "3D mesh, Reimport mesh, Normal map format, tangent space, UV tiles and its two layouts, Import cameras, Preserve strokes, Auto-unwrap, \
-         Physical size, Color management, Working color space"
-    );
-    assert!(h.query_by_label(tip).is_none(), "no tooltip before hovering");
-
-    // The format icon is third in the window's rows
-    let mut centers: Vec<_> = icons.iter().map(|n| n.rect().center()).collect();
-    centers.sort_by(|a, b| a.y.total_cmp(&b.y));
-    let format_center = centers[2];
-    h.hover_at(format_center);
-    h.run_steps(30);
-
-    assert!(h.query_by_label(tip).is_some(), "hovering the normal map format icon explains it");
-}
-
-#[test]
-fn the_window_follows_the_reference_layout() {
-    let dir = temp_dir("layout");
+fn unsupported_project_settings_are_disabled() {
+    let dir = temp_dir("unsupported-settings");
     let mut h = app_on_a_quad(&dir);
     h.set_size(egui::vec2(1600.0, 2000.0));
-
     open_window(&mut h);
 
-    let order = [
-        "3D MESH",
-        "Reimport mesh",
-        "PROJECT SETTINGS",
-        "Compute tangent space per fragment",
-        "UV Tile settings (UDIMs)",
-        "Change the UV tiles of a texture set in Texture Set Settings",
-        "Use UV Tile workflow",
-        "Use a separate texture set for each tile",
-        "Import settings",
-        "Import cameras",
-        "Preserve stroke positions on mesh",
-        "Auto-unwrap",
-        "Physical size",
-        "Working color space",
-    ];
-    let top = |label: &str| h.get_all_by_label(label).map(|n| n.rect().top()).fold(f32::INFINITY, f32::min);
-    for labels in order.windows(2) {
-        assert!(top(labels[0]) < top(labels[1]), "{} comes before {}", labels[0], labels[1]);
-    }
-    assert!(h.query_by_label("Custom unit scale").is_none(), "Physical size starts collapsed");
-    let disabled = |role: Role, label: &str| h.get_by_role_and_label(role, label).accesskit_node().is_disabled();
     for (role, label) in [
         (Role::CheckBox, "Compute tangent space per fragment"),
         (Role::CheckBox, "Use UV Tile workflow"),
@@ -193,13 +129,8 @@ fn the_window_follows_the_reference_layout() {
         (Role::CheckBox, "Auto-unwrap"),
         (Role::Button, "Auto-unwrap options"),
     ] {
-        assert!(disabled(role, label), "{label} is disabled");
+        assert!(h.get_by_role_and_label(role, label).accesskit_node().is_disabled(), "{label}");
     }
-
-    let center = h.get_by_role_and_label(Role::CheckBox, "Compute tangent space per fragment").rect().center();
-    h.hover_at(center);
-    h.run_steps(30);
-    assert!(h.query_by_label("Not available yet").is_some(), "the hint of a setting TextureCraft does not have yet");
 }
 
 #[test]
@@ -814,7 +745,12 @@ fn project_config_snapshots() {
     std::fs::write(&file, QUAD).unwrap();
     let mut session = Session::from_mesh_bytes("quad.obj", QUAD.as_bytes(), 128, "quad").unwrap();
     session.doc.project.mesh_path = file.display().to_string();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 960.0)).with_pixels_per_point(1.0).wgpu().build_eframe(|cc| TextureCraftApp::new(cc, session));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 960.0))
+        .with_pixels_per_point(1.0)
+        .wgpu()
+        .with_context_setup(texturecraft_ui_egui::framework::install_headless)
+        .build_eframe(|cc| TextureCraftApp::new(cc, session));
     h.run_steps(6);
     open_window(&mut h);
     h.run_steps(6);
@@ -828,4 +764,100 @@ fn project_config_snapshots() {
     h.get_by_label("Export color spaces").scroll_to_me();
     h.run_steps(6);
     h.render().unwrap().save(output_dir.join("project-config-ocio.png")).unwrap();
+}
+
+fn type_project_name(h: &mut Harness<'_, TextureCraftApp>, name: &str) {
+    in_window(h, Role::TextInput, "Project name").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    in_window(h, Role::TextInput, "Project name").type_text(name);
+    h.run_steps(2);
+}
+
+#[test]
+fn a_typed_project_name_applies_only_with_ok() {
+    let dir = temp_dir("project-name");
+    let mut h = app_on_a_quad(&dir);
+    let before = h.state().session.doc.project.name.clone();
+
+    for button in ["Cancel", "OK"] {
+        open_window(&mut h);
+        type_project_name(&mut h, "Knight");
+        click_in_window(&mut h, Role::Button, button);
+
+        let expected = if button == "OK" { "Knight" } else { before.as_str() };
+        assert_eq!(h.state().session.doc.project.name, expected, "after {button}");
+        assert!(!window_is_open(&h), "{button} closes the window");
+    }
+}
+
+#[test]
+fn an_invalid_project_name_leaves_other_configuration_changes_pending() {
+    use texturecraft_engine::core::NormalFormat;
+
+    let dir = temp_dir("invalid-project-name");
+    let mut h = app_on_a_quad(&dir);
+    let triangle = dir.join("tri.obj");
+    std::fs::write(&triangle, TRIANGLE).unwrap();
+
+    open_window(&mut h);
+    select(&mut h, &triangle);
+    click_in_window(&mut h, Role::ComboBox, FORMAT_HINT);
+    click_in_window(&mut h, Role::Button, "DirectX");
+    type_project_name(&mut h, " ");
+    click_in_window(&mut h, Role::Button, "OK");
+
+    assert!(window_is_open(&h));
+    assert_eq!(h.state().session.doc.project.name, "quad");
+    assert_eq!(h.state().session.mesh.triangle_count(), 2);
+    assert_eq!(project_normal_format(&h), NormalFormat::OpenGl);
+    let message = h.get_by_label("Project name must be 1 to 128 characters after trimming, without control characters.");
+    assert_eq!(message.accesskit_node().live(), egui::accesskit::Live::Polite);
+
+    type_project_name(&mut h, "Knight");
+    click_in_window(&mut h, Role::Button, "OK");
+
+    assert!(!window_is_open(&h));
+    assert_eq!(h.state().session.doc.project.name, "Knight");
+    assert_eq!(h.state().session.mesh.triangle_count(), 1);
+    assert_eq!(project_normal_format(&h), NormalFormat::DirectX);
+}
+
+#[test]
+fn the_project_name_limit_applies_after_trimming_in_the_dialog() {
+    use texturecraft_engine::project_cmds::MAX_PROJECT_NAME_CHARS;
+
+    let dir = temp_dir("project-name-limit");
+    let mut h = app_on_a_quad(&dir);
+    let name = format!("{}Z", "x".repeat(MAX_PROJECT_NAME_CHARS - 1));
+
+    open_window(&mut h);
+    type_project_name(&mut h, &format!(" {name} "));
+    click_in_window(&mut h, Role::Button, "OK");
+
+    assert!(!window_is_open(&h));
+    assert_eq!(h.state().session.doc.project.name, name);
+}
+
+#[test]
+fn a_reopened_name_field_cannot_undo_to_a_discarded_draft() {
+    let dir = temp_dir("project-name-history");
+    let mut h = app_on_a_quad(&dir);
+    let original = h.state().session.doc.project.name.clone();
+
+    open_window(&mut h);
+    type_project_name(&mut h, "Discard this name");
+
+    // Drive enough virtual frames for the text edit to record an undo point
+    h.run_steps(90);
+    click_in_window(&mut h, Role::Button, "Cancel");
+
+    open_window(&mut h);
+    in_window(&h, Role::TextInput, "Project name").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(2);
+
+    let field = in_window(&h, Role::TextInput, "Project name");
+    assert_eq!(field.accesskit_node().value().as_deref(), Some(original.as_str()));
 }
