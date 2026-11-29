@@ -291,33 +291,31 @@ fn report_launch_profile_error(error: &str) {
     }
 }
 
-/// Select the immutable launch profile before any startup service or side effect, and answer the
-/// Launcher's version queries before root validation, logging, IPC or a window. `None` means the
-/// launch is already answered and the process returns.
+/// Select the immutable launch profile before any startup service or side effect, and answer
+/// version queries before root validation, logging, IPC or a window. `None` means the launch is
+/// already answered and the process returns.
 fn prepare_launch() -> Option<Vec<OsString>> {
     let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
-    // Plain `--version`, or the Launcher's `--launch-profile nightly-v1 --profile-root <dir>
-    // --version`: both are answered here, with nothing but standard output written.
-    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && (build_flavor::version_query(&argv) || launch_profile::version_query(&argv)) {
+    // Plain `--version` / `-V` is answered immediately with nothing but standard output written,
+    // even in a minimal environment without home/data variables.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && build_flavor::version_query(&argv) {
         use std::io::Write as _;
         let _ = writeln!(std::io::stdout(), "{}", build_flavor::version(build_flavor::COMPILED));
         return None;
     }
-    let early = launch_profile::parse(argv)
-        .and_then(|launch| {
-            build_flavor::require_profile(build_flavor::COMPILED, &launch.profile)?;
-            initialize_nightly_process_identity().map_err(|error| error.to_string())?;
-            Ok(launch)
-        })
-        .and_then(|launch| {
-            launch_profile::prepare(launch, |root| launch_profile::validate_root(root, |key| std::env::var_os(key), std::env::current_exe().ok().as_deref()))
-        })
-        .unwrap_or_else(|error| {
-            report_launch_profile_error(&error);
-            std::process::exit(2)
-        });
+    let early = launch_profile::prepare(build_flavor::COMPILED, argv).unwrap_or_else(|error| {
+        report_launch_profile_error(&error.to_string());
+        std::process::exit(2)
+    });
+    // Launcher's `--launch-profile nightly-v1 --profile-root <dir> --version`: `craft-nightly`
+    // skips root validation and profile installation for version queries.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && early.is_version_query() {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "{}", build_flavor::version(build_flavor::COMPILED));
+        return None;
+    }
     let identity = if early.profile.is_nightly() { LaunchIdentity::NightlyV1 } else { LaunchIdentity::Stable };
-    if let Err(error) = launch_profile::install(early.profile).and_then(|()| os_window::select_identity(identity)) {
+    if let Err(error) = initialize_nightly_process_identity().map_err(|error| error.to_string()).and_then(|()| os_window::select_identity(identity)) {
         report_launch_profile_error(&error);
         std::process::exit(2);
     }
@@ -326,7 +324,7 @@ fn prepare_launch() -> Option<Vec<OsString>> {
         texturecraft_ui_egui::set_data_root(root.clone());
         texturecraft_ui_egui::os_window::set_display_version(build_flavor::BUILT_VERSION.to_owned());
     }
-    Some(early.args)
+    Some(early.passthrough_args)
 }
 
 /// The launch arguments as text. A Nightly protocol argument is a path the app opens, so a value

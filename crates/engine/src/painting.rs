@@ -578,6 +578,9 @@ impl Session {
             self.doc = stroke.before;
             return Ok(());
         }
+        if self.painting_paths {
+            self.path_tiles.extend(stroke.canvas.dirty.iter().copied());
+        }
 
         let gbuf = self.caches.get(stroke.ts).map(|c| c.gbuf.clone());
         if stroke.stencil.is_some() && !with_commit_source(&stroke, gbuf.as_deref(), &self.mesh, &stroke.canvas.dirty, stencil_allows_stroke) {
@@ -695,6 +698,9 @@ impl Session {
 
     /// Commit a one-shot fill with the tool's material (one undo step), or into the quick mask.
     pub(crate) fn commit_fill(&mut self, label: &str, ts: usize, canvas: &StrokeCanvas, gray: &MaskGray) -> Result<()> {
+        if self.painting_paths {
+            self.path_tiles.extend(canvas.dirty.iter().copied());
+        }
         if self.quick_mask.editing {
             return self.paint_fill(ts, canvas, gray);
         }

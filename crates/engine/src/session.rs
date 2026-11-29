@@ -527,8 +527,10 @@ pub struct Session {
     pub quick_mask: crate::quick_mask::QuickMask,
     /// A path sublayer is being repainted from its paths (the only way to paint into one).
     pub(crate) painting_paths: bool,
-    /// Pixels of the paths below the one being edited, so live edits skip repainting them.
+    /// A path sublayer as last painted, so a repaint skips the paths an edit didn't reach.
     pub(crate) path_cache: Option<crate::path_tool::PathCache>,
+    /// Tiles painted since `render_paths` cleared it (the footprint of one path).
+    pub(crate) path_tiles: std::collections::BTreeSet<(u32, u32)>,
     /// A new path's live preview: the path becomes an undo step only when it is applied
     pub(crate) path_draft: Option<crate::path_draft::PathDraft>,
     /// Point changes of the path being edited: (earlier states for undo, undone states for redo)
@@ -620,6 +622,7 @@ impl Session {
             quick_mask: Default::default(),
             painting_paths: false,
             path_cache: None,
+            path_tiles: Default::default(),
             path_draft: None,
             path_steps: Default::default(),
             path: None,
