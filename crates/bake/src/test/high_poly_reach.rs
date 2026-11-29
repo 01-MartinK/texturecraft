@@ -23,7 +23,7 @@ fn bumpy_high_poly() -> (Mesh, Vec<bool>) {
 
     let mut flipped = vec![false; mesh.positions.len()];
     let mut unflipped = vec![false; mesh.positions.len()];
-    for corners in mesh.indices.chunks_exact_mut(3) {
+    for corners in mesh.indices.as_chunks_mut::<3>().0 {
         let center_x = corners.iter().map(|&corner| mesh.positions[corner as usize].x).sum::<f32>() / 3.0;
         if center_x > FLIPPED_FROM_X {
             corners.swap(1, 2);
@@ -32,6 +32,7 @@ fn bumpy_high_poly() -> (Mesh, Vec<bool>) {
             if center_x > FLIPPED_FROM_X { flipped[corner as usize] = true } else { unflipped[corner as usize] = true }
         }
     }
+
     // Vertices on the border face both ways: neither answer is right for them
     let mixed = flipped.iter().zip(&unflipped).map(|(flipped, unflipped)| *flipped && *unflipped).collect();
     (mesh, mixed)
@@ -68,7 +69,9 @@ fn a_vertex_is_missed_exactly_when_the_bake_ray_misses_it() {
                 tiles: (1, 1),
             };
             let reach = HighPolyReach::new(&request).unwrap();
-            let context = BakeContext::new(&request).unwrap();
+            let extent = crate::MeshExtent::of(request.mesh).unwrap();
+            let frame = crate::cage::RayFrame::new(&request, extent).unwrap();
+            let context = BakeContext::with_frame(&request, extent, &frame);
 
             for (vertex, vertex_reach) in reach.vertices.iter().enumerate() {
                 let (vertex_reach, missed) = (vertex_reach.unwrap(), reach.missed(vertex, max_frontal, max_rear).unwrap());
@@ -93,6 +96,7 @@ fn a_vertex_is_missed_exactly_when_the_bake_ray_misses_it() {
             }
         }
     }
+
     assert!(checked[0] > 100 && checked[1] > 100, "both reached and missed vertices were compared: {checked:?}");
 }
 
@@ -172,11 +176,14 @@ fn matching_by_mesh_name_misses_the_parts_with_another_name() {
         tiles: (1, 1),
     };
     let reach = HighPolyReach::new(&request).unwrap();
-    let context = BakeContext::new(&request).unwrap();
+    let extent = crate::MeshExtent::of(request.mesh).unwrap();
+    let frame = crate::cage::RayFrame::new(&request, extent).unwrap();
+    let context = BakeContext::with_frame(&request, extent, &frame);
     let (_, high_keys) = transfer_keys(&request);
 
     for (vertex, vertex_reach) in reach.vertices.iter().enumerate() {
         let (vertex_reach, missed) = (vertex_reach.unwrap(), reach.missed(vertex, 0.02, 0.01).unwrap());
+
         // On the line where the two parts meet, a ray reaches either part's triangles
         if vertex_reach.high_position.x.abs() < BOUNDARY {
             continue;

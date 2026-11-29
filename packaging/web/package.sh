@@ -11,13 +11,13 @@ set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
 HERE="$ROOT/packaging/web"
 
-if [ "${1:-}" != "--skip-build" ]; then
+if [[ "${1:-}" != "--skip-build" ]]; then
   command -v trunk >/dev/null || { echo "error: trunk not found (cargo install trunk --locked)" >&2; exit 1; }
   (cd "$ROOT/apps/texturecraft-web" && trunk build --release)
 fi
 
 SITE="$ROOT/dist/web"
-[ -f "$SITE/index.html" ] || { echo "error: $SITE/index.html missing; run without --skip-build" >&2; exit 1; }
+[[ -f "$SITE/index.html" ]] || { echo "error: $SITE/index.html missing; run without --skip-build" >&2; exit 1; }
 # Paths must be relative so the site works under any prefix (public_url = "./" in Trunk.toml).
 if grep -Eq '(src|href)="/[^/]' "$SITE/index.html"; then
   echo "error: $SITE/index.html has root-absolute URLs; it would break when served from a sub-path" >&2
@@ -27,19 +27,31 @@ fi
 # Size gate: Cloudflare Pages/Workers reject any single file over 25 MiB, and other
 # hosts and CDNs have similar caps. Fail well before that so a regression shows up here, not at
 # upload time. Override with TEXTURECRAFT_WASM_MAX_BYTES only to investigate.
-MAX_WASM_BYTES="${TEXTURECRAFT_WASM_MAX_BYTES:-25165824}" # 24 MiB
+MAX_WASM_BYTES=$((10#${TEXTURECRAFT_WASM_MAX_BYTES:-25165824})) # 24 MiB
 WASM_COUNT=0
 for wasm in "$SITE"/*.wasm; do
-  [ -f "$wasm" ] || continue
+  [[ -f "$wasm" ]] || continue
   WASM_COUNT=$((WASM_COUNT + 1))
   size=$(wc -c <"$wasm" | tr -d ' ')
   echo "$(basename "$wasm"): $size bytes ($((size / 1048576)) MiB; limit $MAX_WASM_BYTES)"
-  if [ "$size" -gt "$MAX_WASM_BYTES" ]; then
+  if [[ "$size" -gt "$MAX_WASM_BYTES" ]]; then
     echo "error: $(basename "$wasm") is $size bytes, over the $MAX_WASM_BYTES-byte limit (Cloudflare's per-file cap is 25 MiB)" >&2
+    # Where the bytes go: the optimized file has no function names, so the crate breakdown reads
+    # cargo's own output (before wasm-bindgen and wasm-opt), which keeps them. Best effort only.
+    report="$HERE/wasm_size_report.py"
+    if command -v python3 >/dev/null && [[ -f "$report" ]]; then
+      echo "--- sections of $(basename "$wasm") ---" >&2
+      python3 "$report" "$wasm" >&2 || true
+      raw="$CARGO_TARGET_DIR/wasm32-unknown-unknown/wasm-release/texturecraft-web.wasm"
+      if [[ -f "$raw" ]]; then
+        echo "--- largest crates and functions in cargo's output (before wasm-opt) ---" >&2
+        python3 "$report" "$raw" >&2 || true
+      fi
+    fi
     exit 1
   fi
 done
-[ "$WASM_COUNT" -gt 0 ] || { echo "error: no .wasm in $SITE" >&2; exit 1; }
+[[ "$WASM_COUNT" -gt 0 ]] || { echo "error: no .wasm in $SITE" >&2; exit 1; }
 
 NAME="texturecraft-web-$VERSION"
 WORK="$CARGO_TARGET_DIR/web-package"
