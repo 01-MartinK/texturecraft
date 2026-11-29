@@ -933,3 +933,76 @@ fn a_press_on_the_2d_view_that_closes_the_layer_pick_list_does_not_paint() {
 
     assert!(h.state().session.history_labels().len() > steps, "the next press paints there");
 }
+
+/// The list holds the spot it was opened on: a view that changed size or camera no longer has it under that point
+#[test]
+fn the_layer_pick_list_closes_when_the_view_changes() {
+    let (mut h, _) = harness();
+    two_fills(&mut h);
+    open_pick_list(&mut h);
+
+    h.state_mut().session.camera.yaw += 0.5;
+    h.run_steps(SETTLE_FRAMES);
+
+    assert!(h.state().layer_pick_list.is_none(), "the camera turned");
+
+    open_pick_list(&mut h);
+    h.set_size(egui::vec2(1300.0, 1000.0));
+    h.run_steps(SETTLE_FRAMES);
+
+    assert!(h.state().layer_pick_list.is_none(), "the view was resized");
+}
+
+#[test]
+fn r_and_a_click_leaves_an_armed_eyedropper_armed() {
+    let (mut h, _) = harness();
+    two_fills(&mut h);
+    h.state_mut().picking_color = Some(egui::Id::unique("armed eyedropper"));
+    h.run_steps(SETTLE_FRAMES);
+    assert!(h.state().picking_color.is_some(), "armed before the list opens");
+
+    open_pick_list(&mut h);
+
+    assert!(h.state().picking_color.is_some());
+
+    h.key_press(egui::Key::Escape);
+    h.run_steps(SETTLE_FRAMES);
+
+    assert!(h.state().layer_pick_list.is_none(), "Escape closes the list first");
+    assert!(h.state().picking_color.is_some(), "and leaves the eyedropper armed");
+}
+
+#[test]
+fn a_stroke_released_while_r_is_held_ends() {
+    let (mut h, _) = harness();
+    execute(&mut h.state_mut().session, "layer.add.paint", &Value::Null).unwrap();
+    h.run_steps(SETTLE_FRAMES);
+    let middle = h.state().viewport_rect.center();
+    let end = middle + egui::vec2(60.0, 0.0);
+    h.drag_at(middle);
+    h.run_steps(1);
+    h.hover_at(middle + egui::vec2(30.0, 0.0));
+    h.run_steps(1);
+    assert!(h.state().session.stroke_active(), "the stroke is under way");
+
+    h.event(egui::Event::Key { key: egui::Key::R, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.hover_at(end);
+    h.run_steps(1);
+    h.drop_at(end);
+    h.run_steps(SETTLE_FRAMES);
+
+    assert!(!h.state().session.stroke_active());
+}
+
+#[test]
+fn the_label_under_the_pointer_is_announced_while_r_is_held() {
+    let (mut h, _) = harness();
+    let view = two_fills(&mut h);
+    h.event(egui::Event::Key { key: egui::Key::R, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.hover_at(view.center());
+    h.run_steps(SETTLE_FRAMES);
+
+    let announced = h.query_all(by().label_contains("Upper fill  +")).any(|node| node.accesskit_node().live() == egui::accesskit::Live::Polite);
+
+    assert!(announced, "the layer's name is announced without moving the focus");
+}

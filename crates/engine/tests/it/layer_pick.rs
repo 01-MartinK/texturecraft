@@ -1,10 +1,10 @@
 //! Picking a layer on the mesh (R + click): the layers laying something down at a spot, top first, and selecting one of them
 
 use serde_json::{Value, json};
-use texturecraft_engine::core::LayerKind;
+use texturecraft_engine::core::{LayerId, LayerKind};
 use texturecraft_engine::geom::glam::Vec2;
 use texturecraft_engine::geom::primitives;
-use texturecraft_engine::{Session, execute};
+use texturecraft_engine::{Session, Solo, execute};
 
 /// The middle of the sphere in the test viewport, where the lower paint layer is painted
 const MIDDLE: [f32; 2] = [200.0, 200.0];
@@ -133,4 +133,16 @@ fn a_pick_of_something_that_is_not_a_layer_id_is_refused() {
 
     assert!(reply.is_err(), "not silently replaced by the top layer: {reply:?}");
     assert_eq!(s.selected_layer(), selected);
+}
+
+#[test]
+fn a_soloed_layer_is_the_only_one_listed_and_picked() {
+    let (mut s, fill, ..) = stack();
+    s.set_solo(Some(Solo { layer: LayerId(fill), ignore_mask: false }));
+    s.update();
+
+    let order: Vec<u64> = layers_at(&mut s, MIDDLE).iter().map(|(layer, _)| *layer).collect();
+
+    assert_eq!(order, [fill], "the layers solo hides are not on screen");
+    assert_eq!(click(&mut s, MIDDLE), Some(fill));
 }

@@ -54,7 +54,8 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
 - **Flatten folder:** a folder's right-click menu (or Ctrl+M) adds a fill layer holding the
   folder's result as one image per channel, with the folder's mask painted into the new layer's
   mask; the folder is kept and hidden. Layers that blend over the layers below the folder are baked
-  as they look over them at that moment. Not available for a texture set with several UV tiles.
+  as they look over them at that moment. Not available for a texture set with several UV tiles, or
+  while a layer outside the folder reads one of its anchor points.
 - **Effect rows:** a generator is named after its kind; the cross removes an effect; the menu's
   Move up / down / to top / to bottom and Alt+Up / Alt+Down reorder its stack.
 - **Smart materials from the Layers panel:** the toolbar's button opens a picker of the built-in

@@ -5666,6 +5666,9 @@ pub fn flatten_folder(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Opt
                 over_below.anchors_below(&below, (id, 0));
                 let stack_below = over_below.below.unwrap_or_else(|| Channel::ALL.map(Channel::default_value));
 
+                // The folder's mask goes first, as in a full render: its children can read its anchor points
+                let folder_mask = over_below.node_mask(node);
+
                 // The layers over an all-0 and an all-1 stack show how much of the stack they hide, and over the real stack what they show there
                 let over = |mut stack: Acc| {
                     let mut texel = over_below.clone();
@@ -5696,7 +5699,7 @@ pub fn flatten_folder(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Opt
                 }
 
                 if let Some(pixel) = mask.as_mut().and_then(|mask| mask.get_mut(offset * 2..offset * 2 + 2)) {
-                    pixel.copy_from_slice(&[to_u16(over_below.node_mask(node)), u16::MAX]);
+                    pixel.copy_from_slice(&[to_u16(folder_mask), u16::MAX]);
                 }
             }
 

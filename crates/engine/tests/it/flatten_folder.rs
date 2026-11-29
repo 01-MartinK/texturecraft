@@ -39,6 +39,8 @@ fn composite(s: &mut Session) -> Vec<[f32; 3]> {
 }
 
 fn largest_difference(a: &[[f32; 3]], b: &[[f32; 3]]) -> f32 {
+    // `f32::max` drops a NaN operand, so a broken composite would compare as equal
+    assert!(a.iter().chain(b).flatten().all(|value| value.is_finite()), "the composite holds only finite values");
     a.iter().zip(b).flat_map(|(a, b)| a.iter().zip(b).map(|(a, b)| (a - b).abs())).fold(0.0, f32::max)
 }
 
@@ -189,4 +191,101 @@ fn flattening_a_folder_over_several_uv_tiles_is_refused() {
     }
     assert!(flattened.is_err(), "refused");
     assert_eq!(s.history_labels().len(), steps, "and nothing is changed");
+}
+
+/// A child reading an anchor point of the folder's own mask keeps what it read
+#[test]
+fn a_flattened_folder_keeps_what_a_child_reads_from_the_folder_mask() {
+    let mut s = session();
+    id(execute(&mut s, "layer.add.fill", &json!({"color": [0.0, 0.0, 1.0]})).unwrap());
+    let folder = id(execute(&mut s, "layer.add.group", &Value::Null).unwrap());
+    let child = id(execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.2, 0.0]})).unwrap());
+    execute(&mut s, "mask.add.black", &json!({"layer": folder})).unwrap();
+    execute(&mut s, "effect.add.fill", &json!({"layer": folder, "target": "mask", "value": 0.4})).unwrap();
+    let anchor = execute(&mut s, "effect.add.anchor", &json!({"layer": folder, "target": "mask"})).unwrap()["effect"].as_u64().unwrap();
+    execute(&mut s, "mask.add.black", &json!({"layer": child})).unwrap();
+    execute(&mut s, "effect.add.fill", &json!({"layer": child, "target": "mask", "anchor": anchor})).unwrap();
+    let before = composite(&mut s);
+
+    execute(&mut s, "layer.flatten", &json!({"layer": folder})).unwrap();
+
+    assert!(largest_difference(&composite(&mut s), &before) < TOLERANCE, "{}", largest_difference(&composite(&mut s), &before));
+}
+
+/// An instance of a folder draws at its source's channel opacity, so it flattens at it
+#[test]
+fn a_flattened_folder_instance_keeps_the_folders_opacity() {
+    let mut s = session();
+    let base = id(execute(&mut s, "layer.add.fill", &json!({"color": [0.0, 0.0, 1.0]})).unwrap());
+    let folder = id(execute(&mut s, "layer.add.group", &Value::Null).unwrap());
+    id(execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.2, 0.0]})).unwrap());
+    execute(&mut s, "layer.blend", &json!({"layer": folder, "channel": "all", "opacity": 0.25})).unwrap();
+
+    // With the folder selected the instance would go inside it
+    execute(&mut s, "layer.select", &json!({"layer": base})).unwrap();
+    let instance = id(execute(&mut s, "layer.instance", &json!({"layer": folder})).unwrap());
+    execute(&mut s, "layer.move", &json!({"layer": instance, "above": folder})).unwrap();
+    execute(&mut s, "layer.visible", &json!({"layer": folder, "visible": false})).unwrap();
+    let before = composite(&mut s);
+
+    execute(&mut s, "layer.flatten", &json!({"layer": instance})).unwrap();
+
+    assert!(largest_difference(&composite(&mut s), &before) < TOLERANCE, "{}", largest_difference(&composite(&mut s), &before));
+}
+
+/// Hiding a folder takes its anchor points with it, so a layer outside reading one would change: refused, nothing touched
+#[test]
+fn flattening_a_folder_whose_anchor_point_is_read_outside_it_is_refused() {
+    let mut s = session();
+    let base = id(execute(&mut s, "layer.add.fill", &json!({"color": [0.0, 0.0, 1.0]})).unwrap());
+    let folder = id(execute(&mut s, "layer.add.group", &Value::Null).unwrap());
+    let child = id(execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.2, 0.0], "roughness": 0.0})).unwrap());
+    let anchor = execute(&mut s, "effect.add.anchor", &json!({"layer": child})).unwrap()["effect"].as_u64().unwrap();
+    execute(&mut s, "layer.select", &json!({"layer": base})).unwrap();
+    let reader = id(execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 1.0, 1.0]})).unwrap());
+    execute(&mut s, "layer.move", &json!({"layer": reader, "above": folder})).unwrap();
+    execute(&mut s, "mask.add.black", &json!({"layer": reader})).unwrap();
+    execute(&mut s, "effect.add.fill", &json!({"layer": reader, "target": "mask", "anchor": anchor, "anchorChannel": "roughness"})).unwrap();
+    let project = s.doc.project.clone();
+
+    assert!(execute(&mut s, "layer.flatten", &json!({"layer": folder})).is_err());
+    assert_eq!(s.doc.project, project, "nothing was added or hidden");
+}
+
+/// An instance's own mask goes with the hidden instance, and an outside layer stays on screen when only an instance of it sits in the folder
+#[test]
+fn flattening_is_refused_for_anchor_points_read_through_instances() {
+    let mut s = session();
+    let base = id(execute(&mut s, "layer.add.fill", &json!({"color": [0.0, 0.0, 1.0]})).unwrap());
+    let folder = id(execute(&mut s, "layer.add.group", &Value::Null).unwrap());
+    let child = id(execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.2, 0.0]})).unwrap());
+    execute(&mut s, "layer.select", &json!({"layer": base})).unwrap();
+    let reader = id(execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 1.0, 1.0]})).unwrap());
+    execute(&mut s, "mask.add.black", &json!({"layer": reader})).unwrap();
+    let read = |s: &mut Session, anchor: u64| {
+        execute(s, "effect.add.fill", &json!({"layer": reader, "target": "mask", "anchor": anchor})).unwrap();
+    };
+    let anchor = |s: &mut Session, layer: u64, target: &str| {
+        execute(s, "effect.add.anchor", &json!({"layer": layer, "target": target})).unwrap()["effect"].as_u64().unwrap()
+    };
+
+    // The anchor point sits in the instance's own mask
+    execute(&mut s, "layer.select", &json!({"layer": base})).unwrap();
+    let instance = id(execute(&mut s, "layer.instance", &json!({"layer": folder})).unwrap());
+    execute(&mut s, "layer.move", &json!({"layer": instance, "above": folder})).unwrap();
+    execute(&mut s, "layer.move", &json!({"layer": reader, "above": instance})).unwrap();
+    execute(&mut s, "mask.add.white", &json!({"layer": instance})).unwrap();
+    let own = anchor(&mut s, instance, "mask");
+    read(&mut s, own);
+
+    assert!(execute(&mut s, "layer.flatten", &json!({"layer": instance})).is_err(), "the instance's own anchor point is read outside it");
+
+    // The reader is also instanced inside the folder, and reads an anchor point there
+    execute(&mut s, "layer.remove", &json!({"layer": instance})).unwrap();
+    execute(&mut s, "layer.select", &json!({"layer": child})).unwrap();
+    execute(&mut s, "layer.instance", &json!({"layer": reader})).unwrap();
+    let inside = anchor(&mut s, child, "content");
+    read(&mut s, inside);
+
+    assert!(execute(&mut s, "layer.flatten", &json!({"layer": folder})).is_err(), "the instanced layer still reads from outside");
 }

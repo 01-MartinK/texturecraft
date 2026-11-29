@@ -275,7 +275,7 @@ fn picker_button(ui: &mut Ui, rect: Rect, label: &str, icon: MenuIcon, popup: Id
     if response.clicked() {
         resource_picker::toggle(ui.ctx(), popup);
     }
-    if response.hovered() || egui::Popup::is_id_open(ui.ctx(), popup) {
+    if response.hovered() || response.has_focus() || egui::Popup::is_id_open(ui.ctx(), popup) {
         ui.painter().rect_filled(rect, CornerRadius::same(CONTROL_ROUNDING), tokens.button);
     }
     button_face(ui.painter(), rect, icon, tokens);

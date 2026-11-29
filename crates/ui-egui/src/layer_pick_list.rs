@@ -4,6 +4,7 @@ use egui::{Color32, Key, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::json;
 use texturecraft_engine::compose::ThumbTarget;
 use texturecraft_engine::core::{Channel, LayerId};
+use texturecraft_engine::geom::OrbitCamera;
 use texturecraft_engine::geom::glam::Vec2;
 use texturecraft_engine::session::ViewMode;
 
@@ -44,6 +45,8 @@ pub struct LayerPickList {
     point: Vec2,
     /// The view the list stays inside
     bounds: Rect,
+    /// The viewport size and camera `point` was taken in: a change to either closes the list
+    viewport_and_camera: (Vec2, OrbitCamera),
     /// The layers there, top first, each with the channels it changes there
     rows: Vec<(LayerId, Vec<Channel>)>,
     /// The document revision the rows were read at: any change, or another project, closes the list
@@ -62,7 +65,16 @@ pub(crate) fn click(app: &mut TextureCraftApp, at: Pos2, point: Vec2, bounds: Re
     let viewport = app.session.viewport;
     match app.session.layers_under(point, viewport) {
         Ok((_, rows)) if rows.len() > 1 => {
-            app.layer_pick_list = Some(LayerPickList { at, point, bounds, rows, revision: app.session.revision, opening: true, closing: false });
+            app.layer_pick_list = Some(LayerPickList {
+                at,
+                point,
+                bounds,
+                viewport_and_camera: (viewport, app.session.camera),
+                rows,
+                revision: app.session.revision,
+                opening: true,
+                closing: false,
+            });
         }
         _ => {
             app.run("layer.pickAt", json!({"x": point.x, "y": point.y, "viewport": [viewport.x, viewport.y]}));
@@ -103,7 +115,7 @@ fn area_id() -> egui::Id {
     egui::Id::unique("layer_pick_list")
 }
 
-/// Draws the open list; a row click selects its layer; Esc, a press outside or a document change closes it
+/// Draws the open list; a row click selects its layer; Esc, a press outside or a document or view change closes it
 pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
     let (any_down, pressed_at, escape) =
         ctx.input(|input| (input.pointer.any_down(), input.pointer.press_origin().filter(|_| input.pointer.any_pressed()), input.key_pressed(Key::Escape)));
@@ -115,6 +127,7 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
                 app.layer_pick_list = None;
             }
         }
+        Some(list) if list.viewport_and_camera != (app.session.viewport, app.session.camera) => app.layer_pick_list = None,
         Some(list) if pressed_at.is_some_and(|at| shown.is_some_and(|rect| !rect.contains(at))) => list.closing = true,
         _ => {}
     }
@@ -193,7 +206,11 @@ fn row(app: &mut TextureCraftApp, ui: &mut Ui, layer: LayerId, channels: &[Chann
     let thumbnail = Rect::from_min_size(pos2(rect.left() + ROW_PADDING, rect.center().y - THUMBNAIL_SIZE * 0.5), vec2(THUMBNAIL_SIZE, THUMBNAIL_SIZE));
     painter.rect_filled(thumbnail, crate::dock::THUMBNAIL_ROUNDING, tokens.field);
     let target = ThumbTarget::Content { layer, channel: app.ui.layer_channel };
-    if let Some(texture) = app.layer_panel.texture_outside(ui.ctx(), &app.session, target) {
+
+    // Rows scrolled out of view ask for no thumbnail
+    if ui.is_rect_visible(thumbnail)
+        && let Some(texture) = app.layer_panel.texture_outside(ui.ctx(), &app.session, target)
+    {
         painter.image(texture, thumbnail, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     }
 

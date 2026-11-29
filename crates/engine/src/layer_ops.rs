@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 use texturecraft_compose::eval::FlatTile;
 use texturecraft_core::{
-    Channel, ChannelKind, ContentsOffset, Effect, EffectKind, Fill, Filtering, Layer, LayerId, LayerKind, Mask, MaskBackground, Sampling, Source,
+    Channel, ChannelKind, ContentsOffset, Effect, EffectKind, Fill, Filtering, Layer, LayerId, LayerKind, Mask, MaskBackground, Project, Sampling, Source,
 };
 use texturecraft_formats::DecodedImage;
 use texturecraft_texel::{TILE, TileImage, from_u16, from_u16_signed, linear_to_srgb, to_u16};
@@ -205,7 +205,7 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     // An instance flattens what it draws into a plain layer of its own
     let content = s.doc.project.content_layer(id).cloned().ok_or_else(|| EngineError::Other("the instance's source is missing".into()))?;
     if content.is_group() {
-        return flatten_folder(s, ts, &layer);
+        return flatten_folder(s, ts, &layer, &content);
     }
 
     s.update();
@@ -238,11 +238,16 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "layer": id.0 }))
 }
 
-/// Flatten `folder` of texture set `ts` into a new fill layer above it, reading one image per channel it lays down, with its mask baked into a painted mask; the folder is hidden and kept, and the new layer shows only if the folder did
-fn flatten_folder(s: &mut Session, ts: usize, folder: &Layer) -> Result<Value> {
+/// Flatten `folder` (drawing `drawn`: itself, or an instance's source) of texture set `ts` into a new fill layer above it, reading one image per channel it lays down, with its mask baked into a painted mask; the folder is hidden and kept, and the new layer shows only if the folder did
+fn flatten_folder(s: &mut Session, ts: usize, folder: &Layer, drawn: &Layer) -> Result<Value> {
     // A fill reads its image again on every UV tile, so an image of several tiles would repeat on each
     if s.doc.project.texture_set(ts)?.uv_tiles.len() > 1 {
         return Err(EngineError::Other("flattening a folder of a texture set with several UV tiles is not supported yet".into()));
+    }
+
+    // Hiding the folder takes its anchor points with it: whatever reads one from outside would change
+    if folder.visible && anchor_read_outside(&s.doc.project, folder.id) {
+        return Err(EngineError::Other("a layer outside the folder reads one of its anchor points: flattening would change it".into()));
     }
 
     s.update();
@@ -273,7 +278,7 @@ fn flatten_folder(s: &mut Session, ts: usize, folder: &Layer) -> Result<Value> {
         let mut layer = Layer::new(s.doc.project.alloc_id(), format!("{} (flattened)", folder.name), LayerKind::Fill(fill), &channels);
         layer.visible = folder.visible;
         for (channel, blend) in &mut layer.channels {
-            blend.opacity = folder.blend(*channel).map_or(1.0, |folder_blend| folder_blend.opacity);
+            blend.opacity = drawn.blend(*channel).map_or(1.0, |folder_blend| folder_blend.opacity);
         }
         if !mask.is_empty() {
             let paint = s.doc.project.alloc_id();
@@ -293,6 +298,27 @@ fn flatten_folder(s: &mut Session, ts: usize, folder: &Layer) -> Result<Value> {
         Ok(flat)
     })?;
     Ok(json!({ "layer": flat.0 }))
+}
+
+/// Whether a layer staying on screen reads an anchor point that hiding folder `folder` (or folder instance) takes away
+fn anchor_read_outside(project: &Project, folder: LayerId) -> bool {
+    // An instance inside draws its source, which stays on screen where it is: the source can be such a reader
+    let mut hidden = std::collections::BTreeSet::new();
+    let mut unvisited = vec![folder];
+    while let Some(id) = unvisited.pop() {
+        if hidden.insert(id) {
+            unvisited.extend(project.layers.get(&id).into_iter().flat_map(|layer| layer.children().iter().copied()));
+        }
+    }
+
+    let anchors = project
+        .render_tree(&[folder])
+        .into_iter()
+        .filter_map(|id| project.layers.get(&id))
+        .flat_map(|layer| layer.mask.iter().flat_map(|mask| mask.effects.iter()).chain(layer.content_effects.iter()))
+        .filter(|effect| matches!(effect.kind, EffectKind::Anchor));
+
+    anchors.flat_map(|anchor| project.anchor_readers(anchor.id)).any(|(reader, _)| !hidden.contains(&reader))
 }
 
 /// One flattened tile of a channel: (tile, value + coverage data)

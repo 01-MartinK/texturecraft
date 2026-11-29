@@ -193,13 +193,16 @@ pub fn check_enabled(spec: &CommandSpec, s: &Session) -> std::result::Result<(),
     (spec.enabled)(s)
 }
 
-/// [`check_enabled`] for a run with `params`, checking a command that takes `layer` as if the named layer were selected
+/// [`check_enabled`] for a run with `params`, checking a command that takes `layer`, or `effect` first, as if the named layer (the effect's own) were selected
 fn check_enabled_for(spec: &CommandSpec, s: &mut Session, params: &Value) -> std::result::Result<(), String> {
     let refused = match check_enabled(spec, s) {
         Ok(()) => return Ok(()),
         Err(why) => why,
     };
-    let named = u64p(params, "layer").map(texturecraft_core::LayerId).filter(|_| spec.params.contains("layer?"));
+    let id_param = |key: &str| u64p(params, key).map(texturecraft_core::LayerId);
+    let named = id_param("layer")
+        .filter(|_| spec.params.contains("layer?"))
+        .or_else(|| id_param("effect").filter(|_| spec.params.starts_with("{effect")).and_then(|effect| s.doc.project.effect(effect).map(|(owner, _)| owner)));
     let Some((id, ts)) = named.and_then(|id| s.doc.project.locate(id).map(|(ts, _, _)| (id, ts))) else { return Err(refused) };
     if ts != s.ts() {
         return Err(refused);

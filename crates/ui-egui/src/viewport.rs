@@ -920,7 +920,7 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
         crate::layer_pick_list::click(app, pointer, local(pointer), rect);
     }
 
-    // R + click and the list it opens come before an armed point or focus pick, including the press that closes the list
+    // R + click and the list it opens come before an armed pick (point, focus, eyedropper, ID color), including the press that closes the list
     let layer_pick_takes_click = r_held || crate::layer_pick_list::blocks_view_input(app);
 
     // A 3D generator's armed point pick: a click sets the point there instead of painting
@@ -984,6 +984,7 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
             crate::screen_pick::SwatchColor::over_model(ui.ctx(), *color);
         }
         if !alt
+            && !layer_pick_takes_click
             && response.clicked_by(PointerButton::Primary)
             && let Some(position) = response.interact_pointer_pos()
         {
@@ -1110,11 +1111,14 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
             app.session.continue_stroke(local(pointer), pressure);
             remember_line_anchor(app, local(pointer));
         }
-        if response.drag_stopped_by(PointerButton::Primary)
-            && let Err(error) = app.session.end_stroke()
-        {
-            app.toast(error.to_string(), true);
-        }
+    }
+
+    // A released drag ends its stroke as one undo step, also when a key held meanwhile blocks painting
+    if response.drag_stopped_by(PointerButton::Primary)
+        && app.session.stroke_active()
+        && let Err(error) = app.session.end_stroke()
+    {
+        app.toast(error.to_string(), true);
     }
 
     let set_hover = app
@@ -1796,7 +1800,7 @@ fn layer_pick_key(app: &TextureCraftApp, ui: &Ui) -> bool {
     app.ui.mode == crate::state::Mode::Painting && ui.input(|input| input.key_down(PICK_LAYER_KEY)) && !ui.ctx().egui_wants_keyboard_input()
 }
 
-/// The pointing hand and a label beside it naming the layer under it while the layer pick key is held
+/// The pointing hand and a label beside it naming the layer under it while the layer pick key is held, announced as it changes
 fn layer_pick_hint(ui: &Ui, rect: Rect, hover: Pos2, label: &str) {
     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     let tokens = Tokens::get(ui.ctx());
@@ -1813,6 +1817,10 @@ fn layer_pick_hint(ui: &Ui, rect: Rect, hover: Pos2, label: &str) {
         egui::StrokeKind::Inside,
     );
     painter.galley(at, galley, tokens.text);
+
+    let announced = ui.interact(frame, egui::Id::unique("layer_pick_hint"), egui::Sense::empty());
+    announced.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, label));
+    ui.ctx().accesskit_node_builder(announced.id, |node| node.set_live(egui::accesskit::Live::Polite));
 }
 
 /// How far the layer pick label sits right of and below the pointer, and the room around its text (points)

@@ -251,3 +251,23 @@ fn the_channel_list_starts_on_material_and_picks_a_channel_or_material_again() {
     assert!(harness.state().ui.layer_material_view, "Material shows the whole material again");
     assert_eq!(harness.state().ui.layer_channel, Channel::Roughness, "the rows keep the last channel's blending");
 }
+
+#[test]
+fn add_smart_material_shows_the_keyboard_focus() {
+    let (mut harness, _) = app();
+    let button = harness.get_by_role_and_label(Role::Button, "Add smart material").rect();
+    let fills = |harness: &Harness<'_, TextureCraftApp>| {
+        harness
+            .output()
+            .shapes
+            .iter()
+            .filter(|clipped| matches!(&clipped.shape, egui::Shape::Rect(shape) if shape.rect == button && shape.fill != egui::Color32::TRANSPARENT))
+            .count()
+    };
+    assert_eq!(fills(&harness), 0, "no face at rest");
+
+    harness.get_by_role_and_label(Role::Button, "Add smart material").focus();
+    harness.run_steps(3);
+
+    assert!(fills(&harness) > 0, "the focused button is drawn");
+}

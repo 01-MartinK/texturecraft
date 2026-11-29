@@ -25,7 +25,14 @@ impl Session {
             ViewMode::Channel(channel) => vec![channel],
             _ => self.doc.project.texture_set(ts).map(|set| set.channel_list()).unwrap_or_default(),
         };
-        self.with_inputs(ts, |inputs| Some(texturecraft_compose::layers_at(inputs, &self.projector_depth_cache, texel, &shown))).unwrap_or_default()
+        // A solo hides layers on screen: they are not there to pick
+        let solo_view = self.solo_view();
+        self.with_inputs(ts, |inputs| {
+            let inputs =
+                texturecraft_compose::Inputs { project: solo_view.as_ref().unwrap_or(inputs.project), block_scales: inputs.block_scales.clone(), ..*inputs };
+            Some(texturecraft_compose::layers_at(&inputs, &self.projector_depth_cache, texel, &shown))
+        })
+        .unwrap_or_default()
     }
 
     /// The texture set under `screen` and the layers laying something down there (see [`Session::layers_at_texel`])

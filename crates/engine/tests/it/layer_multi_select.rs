@@ -539,3 +539,19 @@ fn a_rows_controls_act_on_its_layer_with_no_layer_selected() {
     assert_eq!(s.selected_layer(), None, "the selection stays as it was");
     assert!(execute(&mut s, "layer.visible", &Value::Null).is_err(), "with no layer named, nothing is selected to act on");
 }
+
+#[test]
+fn an_effect_rows_menu_moves_its_effect_with_no_layer_selected() {
+    let mut s = session();
+    let [a, ..] = four(&mut s);
+    let add =
+        |s: &mut Session| execute(s, "effect.add.filter", &json!({"layer": a.0, "target": "content", "filter": "invert"})).unwrap()["effect"].as_u64().unwrap();
+    let (lower, upper) = (add(&mut s), add(&mut s));
+    s.selected.clear();
+
+    execute(&mut s, "effect.move", &json!({"effect": lower, "index": 1})).unwrap();
+
+    let order: Vec<u64> = s.doc.project.layer(a).unwrap().content_effects.iter().map(|effect| effect.id.0).collect();
+    assert_eq!(order, [upper, lower]);
+    assert_eq!(s.selected_layer(), None, "the selection stays as it was");
+}
