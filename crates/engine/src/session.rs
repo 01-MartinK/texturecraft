@@ -708,7 +708,8 @@ impl Session {
     // -----------------------------------------------------------------------------------------
     // History
 
-    /// Run an undoable edit. On error the document is left untouched.
+    /// Run an undoable edit. On error, or if `f` panics, the document is left untouched (other
+    /// session state, such as the selection, is not restored).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
         self.edit_merging(label, self.merge_edits, f)
     }
@@ -724,7 +725,18 @@ impl Session {
         self.end_polygon_fill_box();
 
         let before = self.doc.clone();
-        let result = change(self).and_then(|(value, changed)| {
+        // A panic inside `change` must not leave a half-edited document behind: the automation
+        // servers catch panics and keep serving this session. (On wasm a panic aborts, so
+        // there is nothing to restore.)
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| change(self)));
+        let result = match ran {
+            Ok(result) => result,
+            Err(panic) => {
+                self.restore_after_failed_edit(before);
+                std::panic::resume_unwind(panic);
+            }
+        };
+        let result = result.and_then(|(value, changed)| {
             if changed && let Some(id) = self.doc.project.instance_cycle() {
                 return Err(EngineError::Other(format!("instance layer {} would draw itself", id.0)));
             }
@@ -740,13 +752,19 @@ impl Session {
                 Ok(value)
             }
             Err(error) => {
-                self.doc = before;
-
-                // A failed repaint may have cached tiles from the discarded document
-                self.path_cache = None;
+                self.restore_after_failed_edit(before);
                 Err(error)
             }
         }
+    }
+
+    /// Put `before` back after an edit failed or panicked. The edit may have recomposited the
+    /// discarded document (draining the dirty tiles) or cached path tiles from it, so mark what
+    /// differs between the two dirty again, as undo does.
+    fn restore_after_failed_edit(&mut self, before: Document) {
+        let discarded = std::mem::replace(&mut self.doc, before);
+        self.path_cache = None;
+        self.invalidate_changed(&discarded);
     }
 
     pub(crate) fn push_history(&mut self, label: &str, before: Document) {
