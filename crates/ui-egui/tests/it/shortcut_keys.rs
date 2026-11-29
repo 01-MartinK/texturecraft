@@ -57,6 +57,21 @@ fn a_held_key_runs_its_command_again() {
 }
 
 #[test]
+fn ctrl_shift_z_redoes_the_undone_step() {
+    let mut harness = harness();
+    texturecraft_engine::execute(&mut harness.state_mut().session, "layer.add.fill", &serde_json::Value::Null).unwrap();
+    let labels_after_add = harness.state().session.history_labels();
+    harness.state_mut().session.undo().unwrap();
+    harness.run_steps(2);
+    assert_ne!(harness.state().session.history_labels(), labels_after_add, "the step is undone");
+
+    harness.event(press(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT, false));
+    harness.run_steps(2);
+
+    assert_eq!(harness.state().session.history_labels(), labels_after_add);
+}
+
+#[test]
 fn a_shortcut_stored_in_the_settings_replaces_the_default() {
     let mut h = harness();
     assert_ne!(h.state().ui.layout, ViewLayout::Only3D);
