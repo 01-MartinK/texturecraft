@@ -46,6 +46,8 @@ pub struct LayerPickList {
     bounds: Rect,
     /// The layers there, top first, each with the channels it changes there
     rows: Vec<(LayerId, Vec<Channel>)>,
+    /// The document revision the rows were read at: any change, or another project, closes the list
+    revision: u64,
     /// The list's first frame: its top row takes the keyboard focus
     opening: bool,
     /// Closed by a press outside it: until every button is up, that press neither paints nor reopens it
@@ -59,7 +61,9 @@ type HoverLabel = ((usize, (u32, u32), u64, ViewMode), String);
 pub(crate) fn click(app: &mut TextureCraftApp, at: Pos2, point: Vec2, bounds: Rect) {
     let viewport = app.session.viewport;
     match app.session.layers_under(point, viewport) {
-        Ok((_, rows)) if rows.len() > 1 => app.layer_pick_list = Some(LayerPickList { at, point, bounds, rows, opening: true, closing: false }),
+        Ok((_, rows)) if rows.len() > 1 => {
+            app.layer_pick_list = Some(LayerPickList { at, point, bounds, rows, revision: app.session.revision, opening: true, closing: false });
+        }
         _ => {
             app.run("layer.pickAt", json!({"x": point.x, "y": point.y, "viewport": [viewport.x, viewport.y]}));
         }
@@ -99,13 +103,13 @@ fn area_id() -> egui::Id {
     egui::Id::unique("layer_pick_list")
 }
 
-/// Draws the open list; a row click selects its layer, Esc or a press outside closes it
+/// Draws the open list; a row click selects its layer; Esc, a press outside or a document change closes it
 pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
     let (any_down, pressed_at, escape) =
         ctx.input(|input| (input.pointer.any_down(), input.pointer.press_origin().filter(|_| input.pointer.any_pressed()), input.key_pressed(Key::Escape)));
     let shown = ctx.memory(|memory| memory.area_rect(area_id()));
     match &mut app.layer_pick_list {
-        Some(_) if app.ui.mode != Mode::Painting || escape => app.layer_pick_list = None,
+        Some(list) if app.ui.mode != Mode::Painting || escape || list.revision != app.session.revision => app.layer_pick_list = None,
         Some(list) if list.closing => {
             if !any_down {
                 app.layer_pick_list = None;

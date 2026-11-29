@@ -896,6 +896,19 @@ fn the_layer_pick_list_takes_escape_and_its_closing_press_before_an_armed_point_
     assert!(armed(&h));
 }
 
+/// The list names layers of the stack it was opened on: an edit, an undo or another project closes it
+#[test]
+fn the_layer_pick_list_closes_when_the_document_changes() {
+    let (mut h, _) = harness();
+    two_fills(&mut h);
+    open_pick_list(&mut h);
+
+    execute(&mut h.state_mut().session, "edit.undo", &Value::Null).unwrap();
+    h.run_steps(SETTLE_FRAMES);
+
+    assert!(h.state().layer_pick_list.is_none());
+}
+
 /// In the split view, a press on the 2D view that closes the list paints nothing there
 #[test]
 fn a_press_on_the_2d_view_that_closes_the_layer_pick_list_does_not_paint() {
