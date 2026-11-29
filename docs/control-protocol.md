@@ -860,7 +860,10 @@ steps or an object with an optional input and output (paths relative to the curr
 }
 ```
 
-The CLI is a console program and never opens a window; `render` needs a GPU or software adapter.
+The CLI is a console program and never opens a window; `render` needs a GPU or software adapter, unless it path
+traces (`--samples`). Like the desktop app, it takes the high-performance GPU; `WGPU_ADAPTER_NAME`
+(part of the adapter's name or backend) or `WGPU_POWER_PREF` (`high`, `low` or `none`) picks another.
+`WGPU_BACKEND` narrows the list first, so a name on a backend it leaves out matches nothing.
 
 `texturecraft-cli` follows [RFC-0018](https://github.com/storytold/craft-contrib/blob/main/rfcs/0018-cli-conventions.md)
 (command-line conventions); `texturecraft-cli --help` and `<subcommand> --help` are the reference for every flag.
