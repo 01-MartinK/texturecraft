@@ -28,15 +28,15 @@ fn press(harness: &mut Harness<'_, TextureCraftApp>, key: Key) {
     harness.run_steps(3);
 }
 
-/// The History rows shown as the current step: name and top edge
-fn current_rows(harness: &Harness<'_, TextureCraftApp>) -> Vec<(String, f32)> {
+/// The labels and bounds of the rows marked as current
+fn current_rows(harness: &Harness<'_, TextureCraftApp>) -> Vec<(String, Rect)> {
     let session = &harness.state().session;
     let undone = session.redo_labels().into_iter().map(|label| format!("{label} (undone)"));
     let names: Vec<String> = session.history_labels().into_iter().chain(undone).chain(["Project opened".to_owned()]).collect();
     harness
         .get_all_by_role(egui::accesskit::Role::Button)
         .filter(|node| node.accesskit_node().toggled() == Some(Toggled::True))
-        .filter_map(|node| Some((node.accesskit_node().label()?, node.rect().top())))
+        .filter_map(|node| Some((node.accesskit_node().label()?, node.rect())))
         .filter(|(name, _)| names.contains(name))
         .collect()
 }
@@ -231,7 +231,7 @@ fn only_the_current_step_is_marked_selected() {
     press(&mut harness, Key::Z);
     let after = current_rows(&harness);
     assert_eq!(after.len(), 1);
-    assert!(after[0].1 < before[0].1, "the outline moves up a row");
+    assert!(after[0].1.top() < before[0].1.top(), "the outline moves up a row");
 
     harness.get_by_label("Rename layer (undone)").click();
     harness.run_steps(3);
@@ -250,18 +250,17 @@ fn long_session(steps: usize) -> Session {
     session
 }
 
-/// Whether the current step's row named `name` is on screen
+/// Whether the entire current row is within the History list's viewport
 fn current_shown(harness: &Harness<'_, TextureCraftApp>, name: &str) -> bool {
-    let screen = harness.ctx.content_rect();
-    current_rows(harness).iter().any(|(row, top)| row == name && screen.y_range().contains(*top))
+    let track = harness.get_by_role_and_label(egui::accesskit::Role::ScrollBar, "History scrollbar").rect();
+
+    current_rows(harness).iter().any(|(label, row)| label == name && track.top() <= row.top() && row.bottom() <= track.bottom())
 }
 
 /// Scroll the History list back to its first rows with the mouse wheel
 fn scroll_to_top(harness: &mut Harness<'_, TextureCraftApp>) {
-    // Exactly one row is the current step; its top finds the row under the wheel
-    let (_, top) = current_rows(harness)[0];
-    let over = harness.get_all_by_label("Rename layer").find(|node| node.rect().top() == top).unwrap().rect().center();
-    harness.hover_at(over);
+    let (_, row) = current_rows(harness)[0];
+    harness.hover_at(row.center());
     harness.event(Event::MouseWheel {
         unit: egui::MouseWheelUnit::Point,
         delta: vec2(0.0, 100_000.0),
@@ -393,8 +392,8 @@ fn an_undocked_history_shows_the_newest_step() {
 #[test]
 fn the_keyboard_reaches_rows_scrolled_out_of_view() {
     let mut harness = history_harness(long_session(STEPS_PAST_THE_PANEL));
-    let (_, top) = current_rows(&harness)[0];
-    harness.get_all_by_label("Rename layer").find(|node| node.rect().top() == top).unwrap().focus();
+    let (_, row) = current_rows(&harness)[0];
+    harness.get_all_by_label("Rename layer").find(|node| node.rect() == row).unwrap().focus();
     harness.run_steps(2);
 
     let first_row_focused = |harness: &Harness<'_, TextureCraftApp>| {

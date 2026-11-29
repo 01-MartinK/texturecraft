@@ -173,10 +173,12 @@ pub fn default_workspace() -> Workspace {
     // The Assets split keeps four tiles visible at the reference window width
     const ASSETS_SPLIT_RATIO: f32 = 0.16;
     const VIEWPORT_SPLIT_RATIO: f32 = 0.80;
-    const TEXTURE_SET_SPLIT_RATIO: f32 = 0.125;
+
+    // Three texture set rows show at the default window height
+    const TEXTURE_SET_SPLIT_RATIO: f32 = 0.2;
 
     // Leave room for three layer rows and the fill's channel controls
-    const LAYERS_SPLIT_RATIO: f32 = 0.31;
+    const LAYERS_SPLIT_RATIO: f32 = 0.34;
 
     let column = split(
         Axis::Y,
@@ -616,12 +618,13 @@ pub(crate) fn panel_body(app: &mut TextureCraftApp, ui: &mut Ui, panel: Panel) {
         return;
     }
 
-    // Properties draws full-width bands and tabs and History and Log full-width rows, so they draw their own side margins
+    // Let panels with full-width content set their own side margins
     let margin = match panel {
         Panel::Properties => Margin::ZERO,
         Panel::History | Panel::Log => LIST_PANEL_MARGIN,
         _ => PANEL_BODY_MARGIN,
     };
+
     egui::Frame::new().inner_margin(margin).show(ui, |ui| match panel {
         Panel::MeshMapSettings => crate::bake_mode::mesh_map_settings_panel(app, ui),
         Panel::Assets => crate::shelf::body(app, ui),
@@ -634,7 +637,7 @@ pub(crate) fn panel_body(app: &mut TextureCraftApp, ui: &mut Ui, panel: Panel) {
         Panel::TextureSetSettings => crate::dock::texture_set_settings(app, ui),
         Panel::Properties => crate::dock::properties(app, ui),
 
-        // Display and Shader Settings scroll one page under their section tabs; History and Log scroll their own lists
+        // Each of these panels owns its scroll area
         Panel::Display => crate::display_settings::body(app, ui),
         Panel::Shader => crate::shader_settings::body(app, ui),
         Panel::History => crate::windows::history(app, ui),

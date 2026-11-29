@@ -13,6 +13,12 @@ Everything TextureCraft does is an engine command with a stable id (`layer.add.f
 Programmatic calls never open dialogs: a command runs with its defaults. Only `ui.menu.invoke`
 behaves like a menu click. `session.inspect` shows every layer, mask, effect, fill source and
 painted tile count, so an agent can verify its work without a screenshot.
+
+`project.rename {name}` sets the internal project name used by `$project` in export
+templates and returns `{name}` with the trimmed value. The name must contain 1–128
+characters after trimming and contain no control characters. Renaming is undoable.
+Submitting the current name leaves history unchanged. The project file keeps its own name.
+
 `effect.histogram {effect, channel?, bins?}` counts the values an effect reads (a levels
 effect's input), so an agent can pick its input range from the data. `effect.move {effect,
 index}` reorders an effect within its stack (0 = bottom) and `effect.duplicate {effect}` copies
@@ -164,7 +170,13 @@ sampling at the source point. Changing `cloneAligned` forgets the offset of earl
 procedural Round alpha: 100 is a circle, 0 a square), `alphaContrast` (1..8, 1 leaves the values
 alone) and `alphaInvert` (swaps paint and no paint inside the stamp square). They apply to
 procedural, library and imported alphas alike and are returned by `tool.brush` with the other
-values. The alpha's rotation is the brush `angle`.
+values. The alpha's rotation is the brush `angle`. The Projection settings of the Brush section go
+through `tool.brush` too and come back with it: `angleFade` (`[from, to]` in degrees, 0..90: with
+`backfaceCulling` on, faces turned further than `from` from the view fade out until `to`),
+`screenSpace` (Size Space Viewport: the size follows the view instead of the object) and
+`stampDepth` (0.05..4). `sizePressure` (default `true`) lets pen pressure shrink the size towards
+`minSize`. Setting `sizePressure` to `false` removes pen-pressure scaling. In 3D, `jitterSize`
+still varies stamp size independently.
 
 Bake mode applies an edit in Common Settings or Mesh Map Settings to the texture sets sharing that
 group's settings: Common Settings, and each map's settings, are shared by any set of texture sets
@@ -224,6 +236,27 @@ texture sets are unchanged). It changes only the view: nothing enters the undo h
 project file or an export (`file.exportTextures` and the CLI export the whole stack, then the solo comes
 back), and removing the soloed layer ends it. `session.inspect` reports it as `solo`
 (`{layer, ignoreMask}` or `null`).
+
+### Texture sets
+
+`textureSet.resolution {ts: 0, resolution: 512, height: 256}` resizes the working
+texture set to 512 texels across and 256 down. Each side must be a power of two
+from 128 to 8192. Omitting `height` makes the set square. A set with individual
+UV tile resolution overrides must stay square. Export size overrides set the
+width and preserve the texture set's aspect ratio.
+
+`textureSet.settings {ts: 0, normalMixing: "replace", aoMixing: "none",
+heightToNormal: "sharp", uvPadding: "3d"}` changes those four settings in one
+undo step. `textureSet.inspect {ts: 0}` reports the size, settings and channels.
+Across-seam padding is the default for new sets. Older sets without a padding
+mode keep island-edge padding.
+
+`textureSet.channels {ts: 0, add: ["user0"]}` adds a stored, exportable channel.
+Use `remove` to remove channels and `allSets: true` to apply the same edits to
+every set. Inspect reports `shaded: false` for channels the viewport shader
+does not use. `textureSet.channel.format {ts: 0, channel: "user0", format: "L8"}`
+sets the composite format without lowering the precision of the painted layer
+data. Float format selections currently store 16-bit precision.
 
 ## Control channel (desktop app)
 
@@ -807,7 +840,7 @@ operation returns a busy error and can be retried.
 | `material.link.saveSource` | `{layer?, path}`: the original linked source with its `.mcmat`, `.mcraft` or `.sbs` extension |
 
 For a 1024-pixel texture set, TextureCraft requests `materialcraft-cli export source.mcmat maps --profile maps --size 1024x1024` with repeated `--set` and `--input` arguments. It discovers the published image inputs through `info` when the texture set supplies mesh maps. The desktop worker decodes the returned maps before installing the fill at its original drop target. The executable is resolved from
-`$MATERIALCRAFT_CLI`, else `materialcraft-cli` next to the TextureCraft executable, else on `PATH`
+`$MATERIALCRAFT_CLI`, else `materialcraft-cli` next to the TextureCraft executable, else in a `MaterialCraft` folder beside TextureCraft's own folder (the launcher's layout), else on `PATH`
 (the app is `$MATERIALCRAFT` / `materialcraft`). Baked maps feed graph input nodes whose identifier
 matches the map's shared id (`ambientOcclusion`, `curvature`, `thickness`, `position`,
 `worldNormal`, `normal`, `height`, `id`, `bentNormal`, `opacity`, `colorMap`, `worldDirection`;
@@ -848,7 +881,10 @@ steps or an object with an optional input and output (paths relative to the curr
 }
 ```
 
-The CLI is a console program and never opens a window; `render` needs a GPU or software adapter.
+The CLI is a console program and never opens a window; `render` needs a GPU or software adapter, unless it path
+traces (`--samples`). Like the desktop app, it takes the high-performance GPU; `WGPU_ADAPTER_NAME`
+(part of the adapter's name or backend) or `WGPU_POWER_PREF` (`high`, `low` or `none`) picks another.
+`WGPU_BACKEND` narrows the list first, so a name on a backend it leaves out matches nothing.
 
 `texturecraft-cli` follows [RFC-0018](https://github.com/storytold/craft-contrib/blob/main/rfcs/0018-cli-conventions.md)
 (command-line conventions); `texturecraft-cli --help` and `<subcommand> --help` are the reference for every flag.

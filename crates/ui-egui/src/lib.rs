@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod alpha_choice;
+mod alpha_sheet;
 mod anchor_properties;
 mod angle_dial;
 mod ask;
@@ -20,6 +22,10 @@ pub mod bake_presets;
 mod bake_report;
 mod bake_scene;
 pub mod baking_log;
+mod brush_pictures;
+mod brush_sheet;
+mod brush_stroke_preview;
+mod channel_manager;
 mod color_management;
 mod color_picker;
 mod color_selection_editor;
@@ -79,6 +85,7 @@ mod levels_display;
 mod levels_editor;
 mod levels_handle;
 mod levels_properties;
+mod library_theme;
 mod line_snap;
 mod list_action;
 pub mod log_panel;
@@ -90,6 +97,7 @@ mod mask_preview_image;
 mod mask_source_choice;
 mod material_orb;
 mod material_preview_image;
+mod material_sheet;
 pub mod menus;
 mod mesh_export_options;
 #[cfg(not(target_arch = "wasm32"))]
@@ -109,6 +117,7 @@ pub mod orb_previews;
 mod orb_shape;
 /// The channel's OS identity (app id, window and app names) — see its module docs.
 pub mod os_window;
+mod paint_section;
 mod pane_split;
 pub mod parity;
 mod past_end;
@@ -185,8 +194,13 @@ mod soft_box;
 mod source_choice;
 mod source_slot;
 pub mod state;
+mod stencil_choice;
+mod stencil_sheet;
 mod surface_paint_point;
 pub mod symmetry;
+mod tabbed_page;
+mod texture_set_list;
+mod texture_set_settings;
 pub mod theme;
 pub mod thumbs;
 mod tile_edits;
@@ -383,9 +397,12 @@ pub struct TextureCraftApp {
     /// When the next autosave is due (seconds of app time; desktop only).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     next_autosave: f64,
-    /// The unsaved project (its id) and the suffix of its autosave copy.
+    /// The unsaved project (its id) and the stable filename of its autosave copy.
     #[cfg(not(target_arch = "wasm32"))]
-    unsaved_autosave_suffix: Option<(u64, u64)>,
+    unsaved_autosave_file: Option<(u64, String)>,
+    /// The dialog opening that owns the Project name widget's undo state.
+    #[cfg(not(target_arch = "wasm32"))]
+    project_name_editor_opening: Option<u64>,
     /// The brightness and accent the style was last built for.
     styled: Option<(theme::Brightness, theme::Accent)>,
     /// Whether the window had focus last frame.
@@ -537,7 +554,9 @@ impl TextureCraftApp {
             last_time: 0.0,
             next_autosave,
             #[cfg(not(target_arch = "wasm32"))]
-            unsaved_autosave_suffix: None,
+            unsaved_autosave_file: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            project_name_editor_opening: None,
             styled: None,
             focused: true,
             #[cfg(not(target_arch = "wasm32"))]
@@ -584,6 +603,9 @@ impl TextureCraftApp {
                     Err(error) => app.toast(format!("{}: {error}", i18n::tr("Could not create the session log")), true),
                 }
             }
+
+            // The desktop launcher can supply an already-open autosave copy
+            app.detach_autosave_copy();
 
             // An export folder still at the default follows the data folder
             if app.ui.export.dir == data_folder("").join("export").display().to_string() {
@@ -665,6 +687,9 @@ impl TextureCraftApp {
                     Some(_) => self.camera_glide = None,
                     None => self.settle_camera_glide(id, before),
                 }
+
+                #[cfg(not(target_arch = "wasm32"))]
+                let value = self.recover_file_open(id, value);
 
                 Some(value)
             }
@@ -1055,14 +1080,22 @@ impl TextureCraftApp {
         }
     }
 
-    /// Resize texture set `ts` to `resolution` on a worker thread (the document changes when
-    /// it is done, as one undo step).
-    pub fn start_resize(&mut self, ts: usize, resolution: u32) {
+    /// Resize texture set `ts` to `width` texels across on a worker thread, keeping its shape: one undo step once done
+    pub fn start_resize(&mut self, ts: usize, width: u32) {
+        let height = self.session.doc.project.texture_set(ts).map_or(width, |set| {
+            let scaled = u64::from(set.height()) * u64::from(width) / u64::from(set.resolution.max(1));
+            u32::try_from(scaled).unwrap_or(u32::MAX)
+        });
+        self.start_resize_to(ts, width, height);
+    }
+
+    /// [`Self::start_resize`] to `width` by `height`
+    pub fn start_resize_to(&mut self, ts: usize, width: u32, height: u32) {
         if self.resize.is_some() {
             return;
         }
 
-        match self.session.resize_task(ts, resolution) {
+        match self.session.resize_task_to(ts, width, height) {
             Ok(task) => {
                 let progress = Arc::new(Progress::new());
                 let p = progress.clone();

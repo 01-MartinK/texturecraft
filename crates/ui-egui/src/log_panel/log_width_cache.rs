@@ -12,7 +12,7 @@ pub struct LogWidthCache {
     /// The newest measured line's occurrence id (ids are never reused within a log)
     last_occurrence: u64,
     /// How many lines of both tabs were measured: fewer lines in the log means some were cleared
-    measured: usize,
+    measured_entries: usize,
     widest: [f32; LogChannel::ALL.len()],
 }
 
@@ -27,9 +27,9 @@ impl LogWidthCache {
         channel: LogChannel,
         measure: impl Fn(&LogEntry) -> f32,
     ) -> f32 {
-        let added = log.entries_after(self.last_occurrence).count();
+        let appended_entries = log.entries_after(self.last_occurrence).count();
         let same_measure = self.pixels_per_point == pixels_per_point && self.font_key == font_key;
-        if self.log_id != log_id || !same_measure || self.measured + added != log.len() {
+        if self.log_id != log_id || !same_measure || self.measured_entries + appended_entries != log.len() {
             *self = LogWidthCache { log_id, pixels_per_point, font_key, ..LogWidthCache::default() };
         }
 
@@ -37,8 +37,9 @@ impl LogWidthCache {
             let widest = &mut self.widest[channel_of(entry) as usize];
             *widest = widest.max(measure(entry));
             self.last_occurrence = occurrence;
-            self.measured += 1;
+            self.measured_entries += 1;
         }
+
         self.widest[channel as usize]
     }
 }
@@ -60,6 +61,7 @@ mod tests {
         let wide = cache.widest(&log, 1, 1.0, 1, LogChannel::General, width);
 
         log.retain(|entry| !entry.line().contains("longer"));
+
         assert!(cache.widest(&log, 1, 1.0, 1, LogChannel::General, width) < wide);
     }
 
@@ -72,6 +74,7 @@ mod tests {
 
         let mut next = SessionLog::new();
         next.info("Project", "short");
+
         assert!(cache.widest(&next, 2, 1.0, 1, LogChannel::General, width) < wide);
     }
 
@@ -83,6 +86,7 @@ mod tests {
         let narrow = cache.widest(&log, 1, 1.0, 1, LogChannel::General, width);
 
         let wider = |entry: &LogEntry| 2.0 * width(entry);
+
         assert!(cache.widest(&log, 1, 1.0, 2, LogChannel::General, wider) > narrow);
     }
 }

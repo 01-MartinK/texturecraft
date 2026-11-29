@@ -166,13 +166,11 @@ fn the_log_tabs_split_the_panel_width() {
 fn the_log_scroll_bar_stands_clear_of_the_list_frame() {
     let harness = app();
     let (general, assets) = (harness.get_by_label("GENERAL").rect(), harness.get_by_label("ASSETS").rect());
-    let bars =
-        harness.get_all_by_role(egui::accesskit::Role::ScrollBar).filter(|bar| bar.rect().left() > general.left() && bar.rect().right() <= assets.right());
-    let bar = bars.max_by(|a, b| a.rect().height().total_cmp(&b.rect().height())).expect("the list's scroll bar").rect();
+    let bar = harness.get_by_role_and_label(egui::accesskit::Role::ScrollBar, "Log vertical scrollbar").rect();
 
     // The frame ends where the tab strip ends; its 1 point line and 1 point padding come before its inside
     let frame_inside = assets.right() - 2.0;
-    assert!(bar.right() < frame_inside, "{bar:?} {assets:?}");
+    assert!(general.left() < bar.left() && bar.right() < frame_inside, "{bar:?} {assets:?}");
 }
 
 /// How many rows each painted text containing `part` has
@@ -204,13 +202,37 @@ fn a_long_line_stays_one_row() {
     assert_eq!(painted_rows(&harness, "long long"), vec![1]);
 }
 
-/// A message with a line break is painted on its row, not over the lines around it
 #[test]
-fn a_message_with_a_line_break_is_painted_on_one_row() {
+fn a_multiline_message_scrolls_on_one_row_and_copies_verbatim() {
     let mut harness = app();
-    log_behind_a_newer_line(&mut harness, "broken\nmessage");
+    let message = format!("broken\r\n{}end", "long ".repeat(100));
+    log_behind_a_newer_line(&mut harness, &message);
+    let label = format!("[Exporter] {message}");
 
+    let painted_left = |harness: &Harness<'_, TextureCraftApp>| {
+        harness.output().shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text().starts_with("[Exporter] broken") => Some(text.pos.x),
+            _ => None,
+        })
+    };
     assert_eq!(painted_rows(&harness, "broken"), vec![1]);
+    let before = painted_left(&harness).unwrap();
+    let track = harness.get_by_role_and_label(egui::Role::ScrollBar, "Log horizontal scrollbar").rect();
+    harness.hover_at(egui::pos2(track.right() - 1.0, track.center().y));
+    harness.step();
+    let at = egui::pos2(track.right() - 1.0, track.center().y);
+    for pressed in [true, false] {
+        harness.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        harness.step();
+    }
+    harness.run_steps(3);
+
+    assert!(painted_left(&harness).unwrap() < before);
+    key_click(&mut harness, &label, Modifiers::NONE);
+    harness.event(Event::Copy);
+    harness.step();
+
+    assert!(harness.output().platform_output.commands.contains(&OutputCommand::CopyText(label)));
 }
 
 #[test]

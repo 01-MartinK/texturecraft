@@ -16,8 +16,9 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
   **18 brush presets** (basic, wear and grunge, details) in the shelf's Brushes tab set the
   stroke and keep the size. The Brush section's **Brush presets** popover (and the shelf) also keeps
   your own: save the current brush, click to use it, rename, replace or delete it.
-- **Tools:** paint, eraser, **projection** with image stencils (hold S to move, turn and scale the
-  stencil), polygon fill (triangle, UV island or the whole mesh), **path** (Shift+click places a corner point for hard edges) and **lasso fill**, a
+- **Tools:** paint, eraser, **projection** (paints an image's colors), a **stencil** every brush tool
+  paints through (its gray masks the stroke; hold S to move, turn and scale it; painting the quick mask,
+  or in the 2D UV view with any tool but projection, ignores the stencil), polygon fill (triangle, UV island or the whole mesh), **path** (Shift+click places a corner point for hard edges) and **lasso fill**, a
   **particle brush**, **smudge**, **clone** (V + click sets the source, marked in the 3D and 2D views;
   an Aligned option keeps or restarts the offset per stroke), material picker, Shift+click straight
   lines (Ctrl+Shift+click snaps them to 15 degree steps), and painting directly in the **2D UV view**.
@@ -146,8 +147,14 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
 - **UDIM / UV tiles:** detected on import or switched on later, with a resolution per tile (blurs,
   other filters and height-to-normal slopes keep their size in UV space at any tile resolution)
   and one texture per tile on export (`$udim`).
-- **Texture sets** from 128 to 8192 px per material, resampled when you change them, with 21
-  channel types to add or remove. Show, hide or invert them all at once, or **focus** on the
+- **Texture sets** from 128 to 8192 px per material, square or with a height of their own
+  (`textureSet.resolution {resolution, height}`), resampled when you change them, with 72 channel
+  types to add or remove: the 21 the shader reads, more material channels that are stored and
+  exported, and User0 to User31 (*Add or remove channels*, `textureSet.channels`). Each channel
+  has a storage format (`textureSet.channel.format`), and each set its normal mixing, ambient
+  occlusion mixing, height to normal method and UV padding, across seams (3D) or from island
+  edges (2D) (`textureSet.settings`). Rename a set in the list, or reset it to the mesh
+  material's name. Show, hide or invert them all at once, or **focus** on the
   active one. The project's **normal map format** (OpenGL or DirectX, in Texture Set Settings)
   says how a normal map image set as a mesh map is read, and is the default for export.
 - **Projects** are a single `.tcraft` file: the mesh (with its generated UV layout when *Rebuild mesh UVs* was chosen), every layer (sparse and lossless), baked maps
@@ -308,7 +315,8 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
   the default). Nightly shows its fixed profile path in the same row.
 - **Autosave**: each project keeps its own copy in the data folder's `autosave`, named
   `<name>-copy-<suffix>.tcraft` after its saved file (or, until it is saved, the project), so projects made from
-  one mesh never overwrite each other's copy.
+  one mesh never overwrite each other's copy. Opening a copy from the current desktop profile's
+  autosave folder starts an unsaved project. Save asks where to keep the recovered work.
 - A **Settings window** (Edit › Settings) with General, Shortcuts and Libraries pages; changes
   apply on OK and Cancel drops them. General holds the language (or the system's), the 3D view's
   rotation, zoom and wheel speeds with inverse directions, GPU or CPU bake rays, resource limits

@@ -36,11 +36,12 @@ fn dock_in_left_column(harness: &mut Harness<'_, TextureCraftApp>, panel: &str) 
     harness.state_mut().ui.dock = Dock::from_value(serde_json::from_str(&swapped).unwrap());
 }
 
-/// The height of the list's vertical scroll bar (the taller one, as the Log also scrolls sideways), which runs the visible height of the list
-fn list_height(harness: &Harness<'_, TextureCraftApp>) -> f32 {
-    let bars = harness.get_all_by_role(Role::ScrollBar).filter(|bar| bar.rect().max.x < LEFT_COLUMN_MAX_X);
-    let bar = bars.max_by(|a, b| a.rect().height().total_cmp(&b.rect().height())).expect("a scroll bar in the left column");
-    bar.rect().height()
+/// The named vertical track measures the visible list height
+fn list_height(harness: &Harness<'_, TextureCraftApp>, scrollbar: &str) -> f32 {
+    let track = harness.get_by_role_and_label(Role::ScrollBar, scrollbar).rect();
+    assert!(track.right() < LEFT_COLUMN_MAX_X, "the track must be in the left column");
+
+    track.height()
 }
 
 #[test]
@@ -59,7 +60,7 @@ fn the_history_list_fills_a_tall_panel() {
     harness.run_steps(STARTUP_FRAMES);
 
     assert!(harness.state().ui.dock.is_visible(Panel::History));
-    let height = list_height(&harness);
+    let height = list_height(&harness, "History scrollbar");
     assert!(height > OLD_HISTORY_HEIGHT, "the history list is {height} points tall");
 }
 
@@ -77,6 +78,6 @@ fn the_log_list_fills_a_tall_panel() {
     harness.run_steps(STARTUP_FRAMES);
 
     assert!(harness.state().ui.dock.is_visible(Panel::Log));
-    let height = list_height(&harness);
+    let height = list_height(&harness, "Log vertical scrollbar");
     assert!(height > OLD_LOG_HEIGHT, "the log list is {height} points tall");
 }

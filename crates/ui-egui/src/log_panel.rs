@@ -25,7 +25,7 @@ const LIST_SCROLLBAR_INNER_MARGIN: f32 = 1.0;
 /// A newly focused row of a list scrolls in with a neighbour on each side: only shown rows are laid out, so Tab needs the next one there
 pub(crate) fn reveal_focused_row(ui: &Ui, response: &egui::Response, row: egui::Rect) {
     if response.gained_focus() {
-        // The shown width, so the list never moves sideways
+        // Restrict focus reveal to vertical scrolling
         let around = egui::Rect::from_x_y_ranges(ui.clip_rect().x_range(), row.y_range()).expand2(egui::vec2(0.0, row.height()));
         ui.scroll_to_rect_animation(around, None, egui::style::ScrollAnimation::none());
     }
@@ -52,7 +52,7 @@ pub(crate) fn panel_rows<R>(
 
         let visuals = ui.visuals_mut();
         visuals.extreme_bg_color = tokens.field;
-        // The thumb stands 3:1 or more off its track in every theme, brighter under the pointer
+        // Use text colors to keep the thumb distinct from the track
         visuals.widgets.inactive.bg_fill = tokens.text_dim;
         visuals.widgets.hovered.bg_fill = tokens.text;
         visuals.widgets.active.bg_fill = tokens.text;
@@ -81,13 +81,14 @@ const LINE_TEXT_LEFT: f32 = 6.0;
 
 /// The General and Assets tabs, splitting the panel's width; returns the open tab's rectangle
 fn channel_tabs(app: &mut TextureCraftApp, ui: &mut Ui, tokens: &Tokens) -> Rect {
-    // The panel's own margin is above the tabs; the strip adds the rest of the inset
+    // Count the panel margin toward the tab inset
     ui.add_space(PANEL_INSET - f32::from(crate::docking::LIST_PANEL_MARGIN.top));
     let (strip, _) = ui.allocate_exact_size(vec2(ui.available_width(), TAB_HEIGHT), Sense::hover());
     let strip = strip.shrink2(vec2(PANEL_INSET, 0.0));
     let tab_width = strip.width() / LogChannel::ALL.len() as f32;
     let outline = Stroke::new(1.0, tokens.field_border);
     let mut open_tab = strip;
+
     for (slot, channel) in LogChannel::ALL.into_iter().enumerate() {
         let rect = Rect::from_min_size(strip.min + vec2(slot as f32 * tab_width, 0.0), vec2(tab_width, TAB_HEIGHT));
         let response = ui.interact(rect, ui.make_persistent_id(("log-tab", channel.name())), Sense::click());
@@ -115,16 +116,16 @@ fn channel_tabs(app: &mut TextureCraftApp, ui: &mut Ui, tokens: &Tokens) -> Rect
     open_tab
 }
 
-/// A line as its row shows it: a message's line breaks become spaces, so it stays on its one row
-fn row_text(entry: &LogEntry) -> String {
-    entry.line().replace(['\r', '\n'], " ")
+/// Flatten embedded line breaks for layout while leaving the stored message intact for copy
+fn row_text(line: String) -> String {
+    if line.contains(['\r', '\n']) { line.replace(['\r', '\n'], " ") } else { line }
 }
 
 /// One Log line across the list: one row, never wrapped, banded while selected
 fn log_line(ui: &mut Ui, tokens: &Tokens, index: usize, entry: &LogEntry, selected: bool) -> egui::Response {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), LINE_HEIGHT), Sense::hover());
 
-    // A row is as wide as the widest line: only its shown part takes clicks, so its middle is on screen
+    // Hit testing and accessibility bounds use the visible portion of a wide row
     let response = ui.interact(rect.intersect(ui.clip_rect()), ui.make_persistent_id(("log-line", index)), Sense::click());
     let line = entry.line();
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &line));
@@ -138,7 +139,7 @@ fn log_line(ui: &mut Ui, tokens: &Tokens, index: usize, entry: &LogEntry, select
         painter.rect_filled(rect, 0.0, tokens.accent_dim);
     }
     let text_at = egui::pos2(rect.left() + LINE_TEXT_LEFT, rect.center().y);
-    painter.text(text_at, Align2::LEFT_CENTER, row_text(entry), egui::FontId::proportional(LINE_TEXT_SIZE), level_color(tokens, entry.level));
+    painter.text(text_at, Align2::LEFT_CENTER, row_text(line), egui::FontId::proportional(LINE_TEXT_SIZE), level_color(tokens, entry.level));
     if response.has_focus() {
         crate::property_sheet::paint_focus_outline(painter, rect, tokens.text_strong);
     }
@@ -283,12 +284,14 @@ pub(crate) fn body(app: &mut TextureCraftApp, ui: &mut Ui) {
         app.ui.log_anchor = None;
     }
 
-    // The list's box overlaps the tabs' bottom line, which is then cleared under the open tab; the panel's own margin is below it
+    // Overlap the tab border and count the panel margin toward the bottom inset
     let inset = PANEL_INSET as i8;
     let outer = egui::Margin { left: inset, right: inset, top: -1, bottom: inset - crate::docking::LIST_PANEL_MARGIN.bottom };
-    // The 1 px inner margin keeps the rows and scrollbars off the frame's line
+
+    // Keep rows and scrollbars clear of the frame stroke
     let frame = egui::Frame::new().fill(tokens.field).stroke(Stroke::new(1.0, tokens.field_border)).inner_margin(1).outer_margin(outer);
     frame.show(ui, |ui| entries(app, ui, &tokens));
+
     let joint = Rect::from_min_max(open_tab.left_bottom() + vec2(1.0, -1.0), open_tab.right_bottom() + vec2(-1.0, 0.0));
     ui.painter().rect_filled(joint, 0.0, tokens.field);
 }
@@ -307,7 +310,7 @@ fn entries(app: &mut TextureCraftApp, ui: &mut Ui, tokens: &Tokens) {
     let shown = app.ui.log_channel;
     let rows = listed(app, shown);
 
-    // The empty space under the lines has the same menu as a line; the lines sit on top of it
+    // Put the background menu behind the row hit targets
     let area = ui.available_rect_before_wrap();
     let pass = ui.ctx().cumulative_pass_nr();
     ui.ctx().data_mut(|data| data.insert_temp(rect_id(), (area, ui.layer_id(), pass)));
@@ -320,15 +323,21 @@ fn entries(app: &mut TextureCraftApp, ui: &mut Ui, tokens: &Tokens) {
         }
     }
 
-    // Lines never wrap: the list is as wide as its widest line and scrolls sideways
+    // Measure the widest line to size the horizontal scroll area
     let font = egui::FontId::proportional(LINE_TEXT_SIZE);
-    let measure = |entry: &LogEntry| ui.painter().layout_no_wrap(row_text(entry), font.clone(), tokens.text).size().x;
+    let measure = |entry: &LogEntry| ui.painter().layout_no_wrap(row_text(entry.line()), font.clone(), tokens.text).size().x;
     let widest = app.ui.log_widths.widest(&app.session.log, app.session.log_id, ui.ctx().pixels_per_point(), font_key(ui), shown, measure);
-    let scroll_area = egui::ScrollArea::both().id_salt(("log", shown.name())).auto_shrink([false, false]).stick_to_bottom(true);
+    let scroll_area = egui::ScrollArea::both()
+        .id_salt(("log", shown.name()))
+        .auto_shrink([false, false])
+        .stick_to_bottom(true)
+        .horizontal_scroll_bar_label(tr("Log horizontal scrollbar"))
+        .vertical_scroll_bar_label(tr("Log vertical scrollbar"));
     panel_rows(ui, scroll_area, LINE_HEIGHT, rows.len(), |ui, range| {
         ui.set_min_width(widest + 2.0 * LINE_TEXT_LEFT);
         for index in rows[range].iter().copied() {
             let Some(entry) = app.session.log.get(index) else { continue };
+
             let response = log_line(ui, tokens, index, entry, app.ui.log_selection.contains(&index));
             if response.clicked() || response.secondary_clicked() && !app.ui.log_selection.contains(&index) {
                 let modifiers = ui.input(|input| input.modifiers);

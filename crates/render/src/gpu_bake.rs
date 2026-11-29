@@ -121,9 +121,7 @@ pub fn raytracing_available() -> bool {
 }
 
 fn bake_adapter() -> Result<(wgpu::Adapter, String, wgpu::Limits), String> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let options = wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() };
-    let adapter = pollster::block_on(instance.request_adapter(&options)).map_err(|e| format!("no GPU adapter: {e}"))?;
+    let adapter = crate::headless::adapter()?;
     let info = adapter.get_info();
     let limits = adapter.limits();
     let flags = adapter.get_downlevel_capabilities().flags;
@@ -134,7 +132,7 @@ fn bake_adapter() -> Result<(wgpu::Adapter, String, wgpu::Limits), String> {
     Ok((adapter, info.name, limits))
 }
 
-fn unsupported_adapter(device_type: wgpu::DeviceType, flags: wgpu::DownlevelFlags, limits: &wgpu::Limits) -> Option<&'static str> {
+pub(crate) fn unsupported_adapter(device_type: wgpu::DeviceType, flags: wgpu::DownlevelFlags, limits: &wgpu::Limits) -> Option<&'static str> {
     if device_type == wgpu::DeviceType::Cpu {
         return Some("is a software renderer");
     }

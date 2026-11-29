@@ -18,7 +18,7 @@ pub const HEADLESS: &[(&str, &str, &str, &str)] = &[
     ("ui.saveAsTemplate", "partial", "window", "the dialog is desktop-only; `project.template.save` saves it"),
     ("ui.export", "partial", "window", "the dialog is desktop-only; `file.exportTextures` exports"),
     ("ui.saveReduced", "no", "engine-gap", "a smaller save could be a command"),
-    ("ui.projectConfig", "no", "engine-gap", "project settings could be set by a command"),
+    ("ui.projectConfig", "partial", "window", "the dialog is desktop-only; `project.rename` sets the project name"),
     ("ui.recent.clear", "no", "window", "the desktop recent-projects list"),
     ("ui.quit", "no", "window", "quits the desktop app"),
     ("ui.settings", "no", "window", "the desktop settings window"),
@@ -51,12 +51,15 @@ pub fn headless_of(id: &str, in_engine: bool) -> (&'static str, Option<&'static 
     if in_engine {
         return ("yes", None, "");
     }
+
     if let Some(m) = HEADLESS.iter().find(|m| m.0 == id) {
         return (m.1, Some(m.2), m.3);
     }
+
     if WINDOW_PREFIXES.iter().any(|p| id.starts_with(p)) {
         return ("no", Some("window"), "a desktop panel or toolbar");
     }
+
     ("unknown", None, "")
 }
 
