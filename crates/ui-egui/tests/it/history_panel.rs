@@ -293,7 +293,7 @@ fn scrolling_up_is_not_pulled_back() {
     assert!(!current_shown(&harness, "Rename layer"));
 }
 
-/// Once the history is full, a new step keeps the step count; its new name still brings it into view
+/// Once the history is full, a new step keeps the step count and still comes into view
 #[test]
 fn the_newest_step_shows_past_the_history_cap() {
     let steps = texturecraft_engine::session::MAX_HISTORY + 60;
@@ -309,6 +309,21 @@ fn the_newest_step_shows_past_the_history_cap() {
     let newest = harness.state().session.history_labels().last().cloned().unwrap();
     assert_eq!(harness.state().session.history_labels().len(), capped);
     assert!(current_shown(&harness, &newest));
+}
+
+/// A full history with a new step named like the newest one keeps its counts and names, and still comes into view
+#[test]
+fn a_repeated_step_shows_past_the_history_cap() {
+    let mut harness = history_harness(long_session(texturecraft_engine::session::MAX_HISTORY));
+    let capped = harness.state().session.history_labels();
+    scroll_to_top(&mut harness);
+    assert!(!current_shown(&harness, "Rename layer"));
+
+    execute(&mut harness.state_mut().session, "layer.rename", &json!({"name": "Once more"})).unwrap();
+    harness.run_steps(4);
+
+    assert_eq!(harness.state().session.history_labels(), capped);
+    assert!(current_shown(&harness, "Rename layer"));
 }
 
 /// A History list that moves to another container (rail popup to floating window) still shows the current step

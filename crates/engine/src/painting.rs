@@ -555,7 +555,7 @@ impl Session {
         self.stroke.is_some()
     }
 
-    /// Commit the active stroke (one undo step).
+    /// Commit the active stroke as one undo step
     pub fn end_stroke(&mut self) -> Result<()> {
         let Some(mut stroke) = self.stroke.take() else { return Ok(()) };
         let size = (stroke.canvas.alpha.width(), stroke.canvas.alpha.height());
@@ -586,10 +586,7 @@ impl Session {
                 return Ok(());
             }
         }
-        self.undo.push((stroke.label.clone(), stroke.before));
-        if self.undo.len() > crate::session::MAX_HISTORY {
-            self.undo.remove(0);
-        }
+        self.add_step(stroke.label.clone(), stroke.before);
         self.redo.clear();
         self.mark_modified();
 

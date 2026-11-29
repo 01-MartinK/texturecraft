@@ -263,7 +263,7 @@ pub(crate) fn history(app: &mut TextureCraftApp, ui: &mut Ui) {
     let total_rows = 1 + done.len() + undone.len();
 
     // Only new steps or a new container (with its own scroll) bring the current one into view; a tool change keeps the user's scroll
-    let shown = Some((ui.make_persistent_id("history"), done.len(), undone.len(), done.last().cloned()));
+    let shown = Some((ui.make_persistent_id("history"), app.session.steps_added(), done.len(), undone.len()));
     let follow = app.ui.history_shown != shown;
     app.ui.history_shown = shown;
 
