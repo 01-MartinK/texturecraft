@@ -240,6 +240,11 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Flatten `folder` of texture set `ts` into a new fill layer above it, reading one image per channel it lays down, with its mask baked into a painted mask; the folder is hidden and kept, and the new layer shows only if the folder did
 fn flatten_folder(s: &mut Session, ts: usize, folder: &Layer) -> Result<Value> {
+    // A fill reads its image again on every UV tile, so an image of several tiles would repeat on each
+    if s.doc.project.texture_set(ts)?.uv_tiles.len() > 1 {
+        return Err(EngineError::Other("flattening a folder of a texture set with several UV tiles is not supported yet".into()));
+    }
+
     s.update();
     let size = s.caches.get(ts).ok_or_else(|| EngineError::Other("texture set not ready".into()))?.size;
     let tiles: Vec<(u32, u32)> = s.caches.get(ts).map(|cache| cache.covered_tiles.iter().copied().collect()).unwrap_or_default();
