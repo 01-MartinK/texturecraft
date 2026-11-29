@@ -557,12 +557,13 @@ pub fn shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context) {
             // The open list or export input handles the key
         } else if app.picking_color.is_some() && input.consume_key(Modifiers::NONE, Key::Escape) {
             app.picking_color = None;
+        } else if escape_is_free && app.layer_pick_list.is_some() && input.consume_key(Modifiers::NONE, Key::Escape) {
+            // The list opens over an armed point pick, so it closes first
+            app.layer_pick_list = None;
         } else if point_pick_armed && input.consume_key(Modifiers::NONE, Key::Escape) {
             cancel_point_pick = true;
         } else if !escape_is_free {
             // The picker window handles the key
-        } else if app.layer_pick_list.is_some() && input.consume_key(Modifiers::NONE, Key::Escape) {
-            app.layer_pick_list = None;
         } else if app.properties_popup.is_some() && input.consume_key(Modifiers::NONE, Key::Escape) {
             app.properties_popup = None;
         } else if crate::rail_popup::is_visible(app) && input.consume_key(Modifiers::NONE, Key::Escape) {

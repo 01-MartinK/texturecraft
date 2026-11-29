@@ -920,14 +920,15 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
         crate::layer_pick_list::click(app, pointer, local(pointer), rect);
     }
 
+    // R + click and the list it opens come before an armed point or focus pick, including the press that closes the list
+    let layer_pick_takes_click = r_held || crate::layer_pick_list::blocks_view_input(app);
+
     // A 3D generator's armed point pick: a click sets the point there instead of painting
     let point_pick = crate::generator_point_pick::armed_on(ui.ctx(), &app.session);
     if let Some(pick) = point_pick {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-
-        // R + click still picks a layer while a pick is armed
         if !alt
-            && !r_held
+            && !layer_pick_takes_click
             && response.clicked_by(PointerButton::Primary)
             && let Some(pointer) = response.interact_pointer_pos()
         {
@@ -947,7 +948,7 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
     if picking_focus_distance {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         if !alt
-            && !r_held
+            && !layer_pick_takes_click
             && response.clicked_by(PointerButton::Primary)
             && let Some(pointer) = response.interact_pointer_pos()
         {
@@ -2319,6 +2320,7 @@ fn view_2d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
     let painting = tool_acts(app)
         && !projection_hint
         && app.properties_popup.is_none()
+        && !crate::layer_pick_list::blocks_view_input(app)
         && !crate::rail_popup::blocks_paint_input(app, ui.ctx())
         && !crate::color_picker::blocks_view_press(ui.ctx())
         && !alt
