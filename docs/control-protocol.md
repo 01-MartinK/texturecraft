@@ -237,6 +237,27 @@ project file or an export (`file.exportTextures` and the CLI export the whole st
 back), and removing the soloed layer ends it. `session.inspect` reports it as `solo`
 (`{layer, ignoreMask}` or `null`).
 
+### Texture sets
+
+`textureSet.resolution {ts: 0, resolution: 512, height: 256}` resizes the working
+texture set to 512 texels across and 256 down. Each side must be a power of two
+from 128 to 8192. Omitting `height` makes the set square. A set with individual
+UV tile resolution overrides must stay square. Export size overrides set the
+width and preserve the texture set's aspect ratio.
+
+`textureSet.settings {ts: 0, normalMixing: "replace", aoMixing: "none",
+heightToNormal: "sharp", uvPadding: "3d"}` changes those four settings in one
+undo step. `textureSet.inspect {ts: 0}` reports the size, settings and channels.
+Across-seam padding is the default for new sets. Older sets without a padding
+mode keep island-edge padding.
+
+`textureSet.channels {ts: 0, add: ["user0"]}` adds a stored, exportable channel.
+Use `remove` to remove channels and `allSets: true` to apply the same edits to
+every set. Inspect reports `shaded: false` for channels the viewport shader
+does not use. `textureSet.channel.format {ts: 0, channel: "user0", format: "L8"}`
+sets the composite format without lowering the precision of the painted layer
+data. Float format selections currently store 16-bit precision.
+
 ## Control channel (desktop app)
 
 ```sh
