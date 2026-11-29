@@ -911,6 +911,113 @@ fn fill_effects_copy_one_channels_source_onto_another() {
     assert!(execute(&mut s, "layer.fill.copyChannel", &json!({"effect": hsl.0, "from": "roughness", "to": "metallic"})).is_err(), "not a fill effect");
 }
 
+/// A copied gradient map stays on a colour channel and is dropped on a scalar one, as `layer.fill.set`
+/// normalizes a source set on one channel, for a fill layer and a content fill effect alike.
+#[test]
+fn copying_a_colour_ramp_onto_a_scalar_channel_drops_its_stops() {
+    let mut s = session();
+    let layer = id(execute(&mut s, "layer.add.fill", &Value::Null).unwrap(), "layer");
+    let fill_of = |s: &Session| match &s.doc.project.layer(layer).unwrap().kind {
+        LayerKind::Fill(fill) => fill.clone(),
+        _ => panic!("a fill layer"),
+    };
+    execute(&mut s, "layer.fill.set", &json!({"layer": layer.0, "channel": "baseColor", "procedural": "Clouds", "gradientMap": true})).unwrap();
+    let ramp = fill_of(&s).sources[&Channel::BaseColor].ramp().to_vec();
+    assert!(!ramp.is_empty(), "the colour channel has gradient stops");
+    execute(&mut s, "textureSet.channel.add", &json!({"channel": "emissive"})).unwrap();
+    execute(&mut s, "layer.fill.set", &json!({"layer": layer.0, "channel": "emissive", "value": 0.0})).unwrap();
+
+    execute(&mut s, "layer.fill.copyChannel", &json!({"layer": layer.0, "from": "baseColor", "to": "roughness"})).unwrap();
+    let rough = fill_of(&s).sources[&Channel::Roughness].clone();
+    assert!(rough.ramp().is_empty(), "a scalar channel takes no gradient stops");
+    assert!(matches!(rough, Source::Procedural { .. }), "the pattern still copies over");
+
+    execute(&mut s, "layer.fill.copyChannel", &json!({"layer": layer.0, "from": "baseColor", "to": "emissive"})).unwrap();
+    assert_eq!(fill_of(&s).sources[&Channel::Emissive].ramp(), ramp, "a colour channel keeps the stops");
+
+    // The content fill effect path normalizes the same way
+    execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+    let effect = id(execute(&mut s, "effect.add.fill", &json!({"target": "content"})).unwrap(), "effect");
+    execute(&mut s, "layer.fill.set", &json!({"effect": effect.0, "channel": "baseColor", "procedural": "Clouds", "gradientMap": true})).unwrap();
+    let effect_ramp = match &s.doc.project.effect(effect).unwrap().1.kind {
+        EffectKind::Material(fill) => fill.sources[&Channel::BaseColor].ramp().to_vec(),
+        other => panic!("a content fill effect, got {}", other.name()),
+    };
+    assert!(!effect_ramp.is_empty(), "the effect's colour channel has gradient stops");
+    execute(&mut s, "layer.fill.copyChannel", &json!({"effect": effect.0, "from": "baseColor", "to": "metallic"})).unwrap();
+    let EffectKind::Material(fill) = &s.doc.project.effect(effect).unwrap().1.kind else { panic!("a content fill effect") };
+    assert!(fill.sources[&Channel::Metallic].ramp().is_empty(), "a scalar channel takes no gradient stops");
+}
+
+/// A mask fill has one grayscale source, not material channels, so a copy onto it is refused and
+/// leaves no undo step.
+#[test]
+fn a_copy_refuses_a_mask_fill() {
+    let mut s = session();
+    let paint = id(execute(&mut s, "layer.add.paint", &Value::Null).unwrap(), "layer");
+    let effect = id(execute(&mut s, "effect.add.fill", &json!({"layer": paint.0, "target": "mask"})).unwrap(), "effect");
+    execute(&mut s, "layer.fill.set", &json!({"effect": effect.0, "value": 0.25})).unwrap();
+    let source = |s: &Session| match &s.doc.project.effect(effect).unwrap().1.kind {
+        EffectKind::Fill { source, .. } => source.clone(),
+        other => panic!("a mask fill, got {}", other.name()),
+    };
+    let before = source(&s);
+    let depth = s.history_labels().len();
+
+    let refused = execute(&mut s, "layer.fill.copyChannel", &json!({"effect": effect.0, "from": "baseColor", "to": "roughness"})).unwrap_err();
+
+    assert_eq!(refused.to_string(), "`layer.fill.copyChannel`: a mask fill has no channels");
+    assert_eq!(s.history_labels().len(), depth, "a refused copy adds no undo step");
+    assert_eq!(source(&s), before, "the grayscale source is untouched");
+}
+
+/// A copy sets one channel on its own, so the fill is no longer one whole material; undo restores
+/// both the channel's previous source and the material's identity, for a layer and an effect.
+#[test]
+fn a_copy_clears_the_whole_material_and_undo_restores_the_channel_and_material() {
+    let mut s = session();
+    let layer = id(execute(&mut s, "layer.add.fill", &Value::Null).unwrap(), "layer");
+    let fill_of = |s: &Session| match &s.doc.project.layer(layer).unwrap().kind {
+        LayerKind::Fill(fill) => fill.clone(),
+        _ => panic!("a fill layer"),
+    };
+    execute(&mut s, "layer.fill.material", &json!({"layer": layer.0, "material": "copper_hammered"})).unwrap();
+    let before = fill_of(&s);
+    assert_eq!(before.material.as_deref(), Some("copper_hammered"));
+    let previous = before.sources[&Channel::Metallic].clone();
+
+    execute(&mut s, "layer.fill.copyChannel", &json!({"layer": layer.0, "from": "baseColor", "to": "metallic"})).unwrap();
+
+    let copied = fill_of(&s);
+    assert_eq!(copied.material, None, "a channel set on its own is no longer the whole material");
+    assert_eq!(copied.sources[&Channel::Metallic], copied.sources[&Channel::BaseColor], "the channel's source copied over");
+
+    execute(&mut s, "edit.undo", &Value::Null).unwrap();
+
+    let undone = fill_of(&s);
+    assert_eq!(undone.material.as_deref(), Some("copper_hammered"), "undo restores the material's identity");
+    assert_eq!(undone.sources[&Channel::Metallic], previous, "and the channel's previous source");
+
+    // The content fill effect path clears and restores the same way
+    execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+    let effect = id(execute(&mut s, "effect.add.fill", &json!({"target": "content"})).unwrap(), "effect");
+    let effect_fill = |s: &Session| match &s.doc.project.effect(effect).unwrap().1.kind {
+        EffectKind::Material(fill) => fill.clone(),
+        other => panic!("a content fill effect, got {}", other.name()),
+    };
+    execute(&mut s, "layer.fill.material", &json!({"effect": effect.0, "material": "gold_polished"})).unwrap();
+    let previous = effect_fill(&s).sources[&Channel::Metallic].clone();
+
+    execute(&mut s, "layer.fill.copyChannel", &json!({"effect": effect.0, "from": "baseColor", "to": "metallic"})).unwrap();
+    assert_eq!(effect_fill(&s).material, None, "a channel set on its own is no longer the whole material");
+
+    execute(&mut s, "edit.undo", &Value::Null).unwrap();
+
+    let undone = effect_fill(&s);
+    assert_eq!(undone.material.as_deref(), Some("gold_polished"), "undo restores the effect's material identity");
+    assert_eq!(undone.sources[&Channel::Metallic], previous, "and the channel's previous source");
+}
+
 /// Red texels of the cube's -X face (turned away from where the decals are placed) whose position satisfies `inside`
 fn red_on_minus_x(s: &mut Session, inside: impl Fn(f32, f32) -> bool) -> usize {
     s.update();
