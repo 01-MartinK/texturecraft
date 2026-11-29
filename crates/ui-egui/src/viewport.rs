@@ -917,7 +917,7 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
         app.run("tool.cloneSource", json!({"x": at.x, "y": at.y, "viewport": [viewport.x, viewport.y]}));
     }
 
-    // Layer pick: R + click lists the layers laying something down there (one is selected straight away), whatever the tool
+    // Layer picking takes precedence over the active painting tool
     let r_held = layer_pick_key(app, ui);
     if r_held
         && !alt
@@ -928,7 +928,7 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
         crate::layer_pick_list::click(app, pointer, local(pointer), rect);
     }
 
-    // R + click and the list it opens come before an armed pick (point, focus, eyedropper, ID color), including the press that closes the list
+    // The layer list consumes clicks before any armed picker
     let layer_pick_takes_click = r_held || crate::layer_pick_list::blocks_view_input(app);
 
     // A 3D generator's armed point pick: a click sets the point there instead of painting
@@ -1121,7 +1121,7 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
         }
     }
 
-    // A released drag ends its stroke as one undo step, also when a key held meanwhile blocks painting
+    // Finish a stroke even if a later keypress blocks painting
     if response.drag_stopped_by(PointerButton::Primary)
         && app.session.stroke_active()
         && let Err(error) = app.session.end_stroke()
@@ -1145,7 +1145,7 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
     add_callback(app, ui, rect, frame, sync);
     polygon_fill_box_overlay(ui, rect, fill_box);
 
-    // Over the 3D image: the layer under the pointer while the layer pick key is held
+    // Announce the contributing layer while the pick key is held
     if r_held
         && app.layer_pick_list.is_none()
         && let Some(hover) = response.hover_pos()
@@ -1814,7 +1814,10 @@ fn layer_pick_hint(ui: &Ui, rect: Rect, hover: Pos2, label: &str) {
     let tokens = Tokens::get(ui.ctx());
     let painter = ui.painter_at(rect);
     let font = egui::TextStyle::Small.resolve(ui.style());
-    let galley = painter.layout_no_wrap(label.to_owned(), font, tokens.text);
+    let mut text = egui::text::LayoutJob::simple_singleline(label.to_owned(), font, tokens.text);
+    text.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 2.0 * LAYER_PICK_HINT_PADDING).max(0.0));
+    let galley = painter.layout_job(text);
+
     let frame = layer_pick_hint_frame(rect, hover, galley.size());
     let at = frame.min + vec2(LAYER_PICK_HINT_PADDING, LAYER_PICK_HINT_PADDING);
     painter.rect_filled(frame, egui::CornerRadius::same(LAYER_PICK_HINT_PADDING as u8), tokens.panel);
@@ -1833,12 +1836,11 @@ fn layer_pick_hint(ui: &Ui, rect: Rect, hover: Pos2, label: &str) {
 
 /// The layer pick label's frame around text of `size`: beside the pointer, slid back inside `view` near its edges
 fn layer_pick_hint_frame(view: Rect, hover: Pos2, size: egui::Vec2) -> Rect {
-    let beside = hover + vec2(LAYER_PICK_HINT_OFFSET, LAYER_PICK_HINT_OFFSET);
-    let frame = Rect::from_min_size(beside, size).expand(LAYER_PICK_HINT_PADDING);
-    let frame = frame.translate((view.max - frame.max).min(egui::Vec2::ZERO));
-
-    // A label wider than the view keeps its start
-    frame.translate((view.min - frame.min).max(egui::Vec2::ZERO))
+    let inset = egui::Vec2::splat(LAYER_PICK_HINT_PADDING);
+    let size = (size + 2.0 * inset).min(view.size());
+    let preferred = hover + egui::Vec2::splat(LAYER_PICK_HINT_OFFSET) - inset;
+    let origin = preferred.min(view.max - size).max(view.min);
+    Rect::from_min_size(origin, size)
 }
 
 /// How far the layer pick label sits right of and below the pointer, and the room around its text (points)
@@ -2677,7 +2679,7 @@ mod tests {
 
         let wide = layer_pick_hint_frame(view, view.center(), vec2(600.0, 14.0));
 
-        assert_eq!(wide.left(), view.left(), "a label wider than the view starts inside it");
+        assert!(view.contains_rect(wide), "a label wider than the view still fits: {wide:?}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

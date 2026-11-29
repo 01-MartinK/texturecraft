@@ -112,7 +112,7 @@ pub(crate) fn show(app: &mut TextureCraftApp, ui: &mut Ui) {
     let mut x = bar.left() + SIDE_PADDING;
     let control = |x: f32, top: f32, width: f32| Rect::from_min_size(pos2(x, top), vec2(width, CONTROL_HEIGHT));
 
-    // A tight row takes width from the channel list first; narrower still, it gives up width before a menu button leaves the panel
+    // Keep menu buttons inside by shrinking the channel control first
     let channel_room = if two_rows { width - MENUS_ROW_WIDTH } else { width - MENUS_ROW_WIDTH - GROUP_GAP - LAYER_BUTTONS_WIDTH };
     let channel_width = CHANNEL_WIDTH.min(channel_room).max(0.0);
     channel_list(app, ui, control(x, top, channel_width), &tokens);
@@ -503,7 +503,7 @@ fn bitmap_tabs(session: &Session) -> Vec<PickerTab<BitmapChoice>> {
 
 /// The smart material picker, hanging under `anchor` at its width while open: a pick adds the material above the selection, as a shelf click on a saved one does
 fn smart_material_picker(app: &mut TextureCraftApp, anchor: &Response, popup: Id) {
-    // The saved materials are otherwise read only while the Assets panel shows
+    // Opening the picker can be the first use of the saved library
     if egui::Popup::is_id_open(&anchor.ctx, popup) {
         crate::shelf::scan_library(app);
     }
@@ -534,7 +534,7 @@ fn smart_material_tabs(library: &[PathBuf]) -> Vec<PickerTab<SmartMaterialChoice
         .collect();
     let saved: Vec<_> = library
         .iter()
-        // `material.load` takes the path as text: a file name that isn't text can't be named to it
+        // The load command requires a UTF-8 path
         .filter(|path| !crate::shelf::is_saved_mask(path) && path.to_str().is_some())
         .map(|path| ResourcePickerItem {
             id: SmartMaterialChoice::Saved(path.clone()),

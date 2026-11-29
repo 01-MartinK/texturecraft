@@ -11,6 +11,7 @@ const SMALLEST_WEIGHT: f32 = 1.0 / 65535.0;
 /// The paint and fill layers (and instances) that lay something down at texel (x, y) of texture set `inputs.ts` in any of `shown` channels, top first, each with the shown channels it changes there. Hidden layers, layers masked out there (by their own mask or a folder's) and channels at zero opacity count as laying nothing down. Projection depth maps come from `projectors` when it serves `inputs.mesh`
 pub fn layers_at(inputs: &Inputs, projectors: &ProjectorDepthCache, (x, y): (u32, u32), shown: &[Channel]) -> Vec<(LayerId, Vec<Channel>)> {
     let Ok(set) = inputs.project.texture_set(inputs.ts) else { return Vec::new() };
+
     let gbuf = inputs.gbuf;
     let covered = x < gbuf.width && y < gbuf.height && gbuf.tri.get((y * gbuf.width + x) as usize).is_some_and(|tri| *tri != NO_TRI);
     if !covered {
@@ -31,7 +32,7 @@ pub fn layers_at(inputs: &Inputs, projectors: &ProjectorDepthCache, (x, y): (u32
     let inputs = &inputs;
     let channels = evaluation_channels(inputs, set.channel_list());
 
-    // Filters and anchors can read texels outside this one's tile: the fields cover what it reads
+    // Plan the neighborhood that filters and anchors can read
     let (tile_x, tile_y) = (x / TILE, y / TILE);
     let fields = evaluation_fields(inputs, &channels, &[(tile_x, tile_y)]);
     let nodes = plan(inputs, &set.stack, &channels, tile_x, tile_y, 0, Some(&fields));
@@ -70,8 +71,17 @@ impl Texel<'_, '_> {
             match &node.content {
                 Content::Group(children) => {
                     let mut inner = *stack;
+                    let first_child = found.len();
                     self.layers_laying_down(children, &mut inner, node_weights, shown, found);
                     mix_group(stack, &inner, &node.chans, mask);
+
+                    // The folder instance is the selectable row for its source's children
+                    if found.len() > first_child && self.inp.project.layers.get(&node.draw.0).and_then(|layer| layer.instance_source()).is_some() {
+                        let contributed: Vec<Channel> =
+                            shown.iter().copied().filter(|channel| found[first_child..].iter().any(|(_, channels)| channels.contains(channel))).collect();
+                        found.truncate(first_child);
+                        found.push((node.draw.0, contributed));
+                    }
                 }
                 content => {
                     let changed: Vec<Channel> = shown

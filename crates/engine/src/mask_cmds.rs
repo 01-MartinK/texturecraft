@@ -1122,7 +1122,7 @@ pub(crate) fn set(session: &mut Session, params: &Value) -> Result<Value> {
     session.edit("Edit effect", |session| {
         let edited = session.doc.project.effect_mut(effect).ok_or_else(|| bad(CMD, format!("no effect {}", effect.0)))?;
         if let Some(generator) = swapped_generator {
-            // A name taken from the kind follows the new kind, unless one is given with the change
+            // Preserve custom names when swapping generator kinds
             if let EffectKind::Generator(old) = &edited.kind
                 && (edited.name == old.kind.label() || edited.name == FORMER_GENERATOR_NAME)
             {
@@ -1424,6 +1424,10 @@ fn step_effect(s: &mut Session, p: &Value, step: EffectStep) -> Result<Value> {
         EffectStep::Up => "effect.moveUp",
         EffectStep::Down => "effect.moveDown",
     };
+    if p.get("effect").is_some_and(|effect| !effect.is_null()) && u64p(p, "effect").is_none() {
+        return Err(bad(cmd, "`effect` must be an effect id"));
+    }
+
     let effect = effect_id(s, p, cmd)?;
     let (list, index) = stack_of(&mut s.doc.project, effect).ok_or_else(|| bad(cmd, format!("no effect {}", effect.0)))?;
     let to = match step {
@@ -1432,7 +1436,7 @@ fn step_effect(s: &mut Session, p: &Value, step: EffectStep) -> Result<Value> {
         _ => return Ok(json!({ "moved": false })),
     };
 
-    crate::execute(s, "effect.move", &json!({ "effect": effect.0, "index": to }))?;
+    move_effect(s, &json!({ "effect": effect.0, "index": to }))?;
     Ok(json!({ "moved": true }))
 }
 

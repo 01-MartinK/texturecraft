@@ -1007,3 +1007,18 @@ fn the_label_under_the_pointer_is_announced_while_r_is_held() {
 
     assert!(announced, "the layer's name is announced without moving the focus");
 }
+
+#[test]
+fn a_long_layer_pick_hint_stays_inside_the_viewport() {
+    let (mut harness, _) = harness();
+    let view = two_fills(&mut harness);
+    let layer_name = "Wide fill ".repeat(24);
+    execute(&mut harness.state_mut().session, "layer.rename", &json!({"name": layer_name})).unwrap();
+
+    harness.event(egui::Event::Key { key: egui::Key::R, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    harness.hover_at(view.center());
+    harness.run_steps(SETTLE_FRAMES);
+
+    let hint = harness.query_all(by().label_contains(layer_name.trim())).find(|node| node.accesskit_node().live() == egui::accesskit::Live::Polite).unwrap();
+    assert!(view.contains_rect(hint.rect()), "the whole hint fits in the viewport");
+}

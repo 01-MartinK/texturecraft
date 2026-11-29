@@ -302,9 +302,10 @@ fn new_folder(id: LayerId, name: String, channels: &[Channel]) -> Layer {
 
 fn pick_at(s: &mut Session, p: &Value) -> Result<Value> {
     let (Some(x), Some(y)) = (f32p(p, "x"), f32p(p, "y")) else { return Err(bad("layer.pickAt", "`x` and `y` are required")) };
+
     let viewport = crate::tool_cmds::viewport_of(s, p);
 
-    // A `layer` that is no id is refused rather than read as none
+    // An explicitly supplied layer must parse before falling back to the top layer
     let wanted = match p.get("layer").filter(|layer| !layer.is_null()) {
         Some(_) => Some(u64p(p, "layer").map(LayerId).ok_or_else(|| bad("layer.pickAt", "`layer` must be a layer id"))?),
         None => None,
@@ -315,6 +316,7 @@ fn pick_at(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn layers_at(s: &mut Session, p: &Value) -> Result<Value> {
     let (Some(x), Some(y)) = (f32p(p, "x"), f32p(p, "y")) else { return Err(bad("layer.layersAt", "`x` and `y` are required")) };
+
     let viewport = crate::tool_cmds::viewport_of(s, p);
     let (_, layers) = s.layers_under(texturecraft_geom::glam::Vec2::new(x, y), viewport)?;
     let layers: Vec<Value> = layers

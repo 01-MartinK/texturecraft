@@ -243,12 +243,12 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Flatten `folder` (drawing `drawn`: itself, or an instance's source) of texture set `ts` into a new fill layer above it, reading one image per channel it lays down, with its mask baked into a painted mask; the folder is hidden and kept, and the new layer shows only if the folder did
 fn flatten_folder(s: &mut Session, ts: usize, folder: &Layer, drawn: &Layer) -> Result<Value> {
-    // A fill reads its image again on every UV tile, so an image of several tiles would repeat on each
+    // A single fill image would repeat on each UV tile
     if s.doc.project.texture_set(ts)?.uv_tiles.len() > 1 {
         return Err(EngineError::Other("flattening a folder of a texture set with several UV tiles is not supported yet".into()));
     }
 
-    // Hiding the folder takes its anchor points with it: whatever reads one from outside would change
+    // Protect visible readers that would lose an anchor
     if folder.visible && anchor_read_outside(&s.doc.project, folder.id) {
         return Err(EngineError::Other("a layer outside the folder reads one of its anchor points: flattening would change it".into()));
     }
@@ -270,19 +270,21 @@ fn flatten_folder(s: &mut Session, ts: usize, folder: &Layer, drawn: &Layer) -> 
         return Err(EngineError::Other("the folder shows nothing to flatten".into()));
     }
 
-    let flat = s.edit("Flatten folder", |s| {
+    let (flat, decoded_images) = s.edit("Flatten folder", |s| {
+        let mut decoded_images = Vec::with_capacity(images.len());
         let mut fill = Fill { sampling: Sampling { filtering: Filtering::Nearest, alpha_coverage: true, ..Sampling::default() }, ..Fill::default() };
         for (channel, png, image) in images {
             let file_name = format!("{} flattened {}.png", folder.name, channel.id());
-            let name = s.add_decoded_image_resource(&file_name, png, image)?;
-            fill.sources.insert(channel, Source::image(name));
+            let name = s.add_image_resource_bytes(&file_name, png)?;
+            fill.sources.insert(channel, Source::image(name.clone()));
+            decoded_images.push((name, crate::resource_cmds::decoded(image)));
         }
 
-        // The folders around lay their Scale and Rotation on the new fill too: starting it at the opposite keeps the images in place
+        // Cancel ancestor transforms so baked texels stay in place
         let around = s.doc.project.contents_around(folder.id);
         fill.projection = ContentsOffset::new(around.scale.recip(), -around.rotation).apply(&fill.projection);
 
-        // Only the channels the folder lays down, at its opacity (a folder mixes its result in by opacity alone, whatever its blend mode): a channel without an image would cover the stack with its default
+        // Enabling a channel without an image would cover the stack with its default
         let channels: Vec<Channel> = fill.sources.keys().copied().collect();
         let mut layer = Layer::new(s.doc.project.alloc_id(), format!("{} (flattened)", folder.name), LayerKind::Fill(fill), &channels);
         layer.visible = folder.visible;
@@ -304,20 +306,18 @@ fn flatten_folder(s: &mut Session, ts: usize, folder: &Layer, drawn: &Layer) -> 
         s.doc.project.layer_mut(folder.id)?.visible = false;
         s.select_one(ts, flat);
         s.target = StackTarget::Content;
-        Ok(flat)
-    });
+        Ok((flat, decoded_images))
+    })?;
 
-    // Forget images stored by an edit that rolled back
-    if flat.is_err() {
-        s.sync_images();
-    }
+    // Cache decoded images only after the undoable document edit succeeds
+    s.images.extend(decoded_images);
 
-    Ok(json!({ "layer": flat?.0 }))
+    Ok(json!({ "layer": flat.0 }))
 }
 
 /// Whether a layer staying on screen reads an anchor point that hiding folder `folder` (or folder instance) takes away
 fn anchor_read_outside(project: &Project, folder: LayerId) -> bool {
-    // An instance inside draws its source, which stays on screen where it is: the source can be such a reader
+    // Hiding the folder does not hide an instance's source row elsewhere
     let mut hidden = BTreeSet::new();
     let mut unvisited = vec![folder];
     while let Some(id) = unvisited.pop() {
@@ -326,7 +326,7 @@ fn anchor_read_outside(project: &Project, folder: LayerId) -> bool {
         }
     }
 
-    // An instance staying on screen draws its source again, there with only the anchor points it draws itself
+    // Track masks and content still drawn through outside instances
     let drawn_again: Vec<_> = project
         .locate(folder)
         .into_iter()

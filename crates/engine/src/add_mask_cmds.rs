@@ -4,7 +4,7 @@ use serde_json::Value;
 use texturecraft_core::{BlendMode, Channel, EffectKind, Sampling, Source};
 use texturecraft_paint::alphas;
 
-use crate::commands::{CommandSpec, bad, has_layer, layer_param, strp};
+use crate::commands::{CommandSpec, bad, content_param, has_layer, strp};
 use crate::mask_cmds::{color_selection, mask_target, new_compare, push_effect_as, push_own_mask_effect};
 use crate::{Result, Session, cmd};
 
@@ -42,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// Where a height-combination mask shows the layer, the layer's height replaces the height below instead of mixing with it
 fn height_blends_normal(s: &mut Session, p: &Value) -> Result<()> {
-    let id = layer_param(s, "mask.add.heightCombination", p)?;
+    let id = content_param(s, "mask.add.heightCombination", p)?;
     if let Some(blend) = s.doc.project.layers.get_mut(&id).and_then(|layer| layer.channels.get_mut(&Channel::Height)) {
         blend.mode = BlendMode::Normal;
     }

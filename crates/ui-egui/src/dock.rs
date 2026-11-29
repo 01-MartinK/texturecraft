@@ -990,7 +990,7 @@ fn effect_row(
         painter.line_segment([thumbnail.left_bottom(), thumbnail.right_top()], Stroke::new(HIDDEN_STRIKE_WIDTH, tokens.text_dim));
     }
 
-    // The cross at the right end removes the effect: it ends where a layer row's controls end, and takes clicks left of the panel's floating scroll bar
+    // Keep the remove hitbox clear of the overlay scrollbar
     let remove =
         Rect::from_min_max(pos2(rect.right() - ROW_CONTROL_GAP - EFFECT_REMOVE_WIDTH, rect.top()), pos2(rect.right() - ROW_CONTROL_GAP, rect.bottom()));
     let remove_hit = Rect::from_min_max(remove.min, pos2(remove.right().min(rect.right() - ui.spacing().scroll.bar_width), remove.bottom()));
@@ -999,7 +999,7 @@ fn effect_row(
     let remove_color = if remove_response.hovered() { tokens.text } else { tokens.text_dim };
     painter.text(remove.center(), egui::Align2::CENTER_CENTER, ic::X, egui::FontId::proportional(EYE_FONT_SIZE), remove_color);
 
-    // The name, then the blend mode and opacity side by side left of the cross when the name keeps room to be read
+    // Show blending controls only when the name has room
     let name_left = thumbnail.right() + THUMBNAIL_GAP;
     let controls_left = remove.left() - ROW_CONTROL_GAP - EFFECT_BLEND_WIDTH;
     let show_blend = controls_left - ROW_CONTROL_GAP - name_left >= MIN_NAME_WIDTH;
@@ -2743,12 +2743,12 @@ mod layer_layout_tests {
             for level in 0..=14 {
                 for preview in [18.0, 21.6, 28.0] {
                     let indent = effect_row_indent(width, level, preview);
-                    let eye_right = 7.0 + indent + 16.0;
-                    let preview_left = 7.0 + indent + 22.0;
-                    let name_left = preview_left + preview + 8.0;
-                    assert!(eye_right < preview_left);
-                    // The cross takes the row's right end, so the name ends before it
+                    let eye_right = ROW_LEFT_PADDING + indent + EYE_SIZE;
+                    let preview_left = ROW_LEFT_PADDING + indent + EYE_COLUMN_WIDTH;
+                    let name_left = preview_left + preview + THUMBNAIL_GAP;
                     let name_end = width - ROW_CONTROL_GAP - EFFECT_REMOVE_WIDTH - ROW_RIGHT_PADDING;
+
+                    assert!(eye_right < preview_left);
                     assert!(name_left + MIN_NAME_WIDTH <= name_end + 0.001, "width {width}, level {level}, preview {preview}");
                 }
             }

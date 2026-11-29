@@ -44,7 +44,8 @@ the named layer of the active texture set, so it runs even with nothing selected
 `layer.layersAt {x, y, viewport?}` lists the layers laying something down where the mesh is under a
 viewport point, top first (`{layers: [{layer, name, channels}]}`, in the shown channels).
 `layer.pickAt {x, y, viewport?, layer?}` selects the top one, or `layer` if it is listed there.
-While a layer is soloed, both see only what the solo shows.
+Both commands skip hidden texture sets and respect solo. A folder instance is listed by its own
+row, with the channels drawn by its source.
 `layer.flatten {layer}` on a folder replies with a new fill layer above it holding the folder's
 result as image resources, and hides the folder; it is refused for a texture set with several UV
 tiles, for a visible folder holding an anchor point that a layer outside it reads, and for a

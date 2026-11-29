@@ -146,3 +146,62 @@ fn a_soloed_layer_is_the_only_one_listed_and_picked() {
     assert_eq!(order, [fill], "the layers solo hides are not on screen");
     assert_eq!(click(&mut s, MIDDLE), Some(fill));
 }
+
+#[test]
+fn a_folder_instance_is_listed_once_and_picks_its_own_row() {
+    let mut s = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    s.viewport = Vec2::splat(400.0);
+    let folder = id(execute(&mut s, "layer.add.group", &Value::Null).unwrap());
+    id(execute(&mut s, "layer.add.fill", &json!({"color": [0.5, 0.1, 0.1]})).unwrap());
+    id(execute(&mut s, "layer.add.fill", &json!({"roughness": 0.25})).unwrap());
+    let instance = id(execute(&mut s, "layer.instance", &json!({"layer": folder, "ts": 1})).unwrap());
+    s.update();
+    let point = (100..300)
+        .step_by(10)
+        .flat_map(|y| (100..300).step_by(10).map(move |x| [x as f32, y as f32]))
+        .find(|point| {
+            s.texel_under(Vec2::from(*point), s.viewport).is_some_and(|(ts, (x, y))| {
+                let gbuf = &s.caches[ts].gbuf;
+                ts == 1 && gbuf.surface(&s.mesh, (y * gbuf.width + x) as usize).is_some()
+            })
+        })
+        .expect("a covered texel of the ball's second texture set");
+
+    let listed = layers_at(&mut s, point);
+    let picked = click(&mut s, point);
+
+    assert_eq!(listed.iter().map(|(layer, _)| *layer).collect::<Vec<_>>(), [instance]);
+    assert!(listed[0].1.iter().any(|channel| channel == "baseColor"));
+    assert!(listed[0].1.iter().any(|channel| channel == "roughness"));
+    assert_eq!(picked, Some(instance));
+    assert_eq!(s.ts(), 1);
+    assert_eq!(s.selected_layer(), Some(LayerId(instance)));
+}
+
+#[test]
+fn a_layer_pick_passes_through_hidden_texture_sets() {
+    let rear = primitives::sphere(1.0, 48, 24);
+    let mut mesh = rear.clone();
+    for position in &mut mesh.positions {
+        position.z += 2.5;
+    }
+
+    mesh.append(&rear);
+    let mut s = Session::new_project("t", mesh, "builtin:sphere", None, 128).unwrap();
+    s.viewport = Vec2::splat(400.0);
+    s.camera.yaw = 0.0;
+    s.camera.pitch = 0.0;
+    let near = id(execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap());
+    execute(&mut s, "textureSet.select", &json!({"ts": 1})).unwrap();
+    let far = id(execute(&mut s, "layer.add.fill", &json!({"color": [0.0, 0.0, 1.0]})).unwrap());
+    s.update();
+    assert_eq!(click(&mut s, MIDDLE), Some(near), "the visible near sphere owns this pixel");
+
+    execute(&mut s, "textureSet.visible", &json!({"ts": 0, "visible": false})).unwrap();
+    let listed = layers_at(&mut s, MIDDLE);
+    let picked = click(&mut s, MIDDLE);
+
+    assert_eq!(listed.iter().map(|(layer, _)| *layer).collect::<Vec<_>>(), [far]);
+    assert_eq!(picked, Some(far));
+    assert_eq!(s.ts(), 1);
+}

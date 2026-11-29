@@ -38,7 +38,7 @@ const CHANNELS_FONT_SIZE: f32 = 11.0;
 const FOCUS_EDGE_WIDTH: f32 = 1.0;
 
 /// The list of layers laying something down where R + click landed
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct LayerPickList {
     /// Where the click landed on screen, and in viewport pixels for `layer.pickAt`
     at: Pos2,
@@ -132,12 +132,17 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
         _ => {}
     }
 
-    let Some(list) = app.layer_pick_list.clone().filter(|list| !list.closing) else { return };
+    if app.layer_pick_list.as_ref().is_some_and(|list| list.closing) {
+        return;
+    }
+
+    let Some(mut list) = app.layer_pick_list.take() else { return };
+
     let tokens = Tokens::get(ctx);
     let mut picked = None;
     let width = list_width(app, ctx, &list.rows);
 
-    // Right of and below the click; past the view's right edge it opens left of the click, so it never covers the spot
+    // Open beside the pointer on the side with room
     let bounds = list.bounds.shrink(VIEW_MARGIN);
     let frame_width = width + 2.0 * f32::from(LIST_MARGIN);
     let left = if list.at.x + LIST_OFFSET + frame_width > bounds.right() { list.at.x - LIST_OFFSET - frame_width } else { list.at.x + LIST_OFFSET };
@@ -147,7 +152,7 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
             // A deep stack scrolls inside the view
             egui::ScrollArea::vertical().max_height(bounds.height() - 2.0 * f32::from(LIST_MARGIN)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                // Up and Down move the keyboard focus along the rows (egui's arrow navigation), Enter picks the focused one
+                // Use egui's arrow navigation to move focus between rows
                 for (index, (layer, channels)) in list.rows.iter().enumerate() {
                     let response = row(app, ui, *layer, channels, width);
                     if list.opening && index == 0 {
@@ -161,13 +166,12 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
         });
     });
 
-    if let Some(list) = &mut app.layer_pick_list {
-        list.opening = false;
-    }
     if let Some(layer) = picked {
         let viewport = app.session.viewport;
         app.run("layer.pickAt", json!({"x": list.point.x, "y": list.point.y, "viewport": [viewport.x, viewport.y], "layer": layer.0}));
-        app.layer_pick_list = None;
+    } else {
+        list.opening = false;
+        app.layer_pick_list = Some(list);
     }
 }
 
@@ -194,7 +198,7 @@ fn row(app: &mut TextureCraftApp, ui: &mut Ui, layer: LayerId, channels: &[Chann
     let selected = app.session.selected_layer() == Some(layer);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &name));
 
-    // The pointed or focused row takes the selected layer's tint; focus adds an accent edge
+    // Give keyboard focus a visible border
     let painter = ui.painter();
     if response.hovered() || response.has_focus() {
         painter.rect_filled(rect, tokens.radius, crate::dock::selected_layer_fill(&tokens));

@@ -91,6 +91,26 @@ fn a_height_combination_makes_the_layers_height_blend_normal_in_the_same_step() 
 }
 
 #[test]
+fn an_instances_height_combination_sets_its_shared_height_blend_and_owns_its_mask() {
+    let (mut session, source) = fill();
+    execute(&mut session, "layer.blend", &json!({"layer": source.0, "channel": "height", "enabled": true, "mode": "linearDodge"})).unwrap();
+    let instance = execute(&mut session, "layer.instance", &json!({"layer": source.0})).unwrap()["layer"].as_u64().map(LayerId).unwrap();
+    let original_height_mode = session.doc.project.layer(source).unwrap().blend(Channel::Height).unwrap().mode;
+
+    execute(&mut session, "mask.add.heightCombination", &json!({"layer": instance.0})).unwrap();
+
+    let source_layer = session.doc.project.layer(source).unwrap();
+    assert_eq!(source_layer.blend(Channel::Height).unwrap().mode, BlendMode::Normal);
+    assert!(source_layer.mask.is_none(), "the source keeps its own mask state");
+    assert!(session.doc.project.layer(instance).unwrap().mask.is_some());
+
+    execute(&mut session, "edit.undo", &Value::Null).unwrap();
+
+    assert_eq!(session.doc.project.layer(source).unwrap().blend(Channel::Height).unwrap().mode, original_height_mode);
+    assert!(session.doc.project.layer(instance).unwrap().mask.is_none());
+}
+
+#[test]
 fn color_selections_go_in_the_mask_and_are_selected() {
     let (mut s, layer) = fill();
     let (first, kind) = added(&mut s, "mask.add.colorSelection", json!({"layer": layer.0}));

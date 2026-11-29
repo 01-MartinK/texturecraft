@@ -104,21 +104,23 @@ impl Session {
         self.add_image_resource_prefixed("", file_name, bytes, max_texels)
     }
 
-    /// [`Self::add_image_resource`] for an image whose decoded pixels the caller already has (bit-identical to decoding `bytes`)
-    pub(crate) fn add_decoded_image_resource(&mut self, file_name: &str, bytes: Vec<u8>, image: texturecraft_formats::DecodedImage) -> Result<String> {
+    /// Store encoded pixels in the document during an edit; the caller can cache the decoded pixels after commit
+    pub(crate) fn add_image_resource_bytes(&mut self, file_name: &str, bytes: Vec<u8>) -> Result<String> {
         within_byte_limit(file_name, &bytes)?;
-        Ok(self.insert_image_resource("", file_name, bytes, image))
+        Ok(self.insert_image_resource_bytes("", file_name, bytes))
     }
 
     fn add_image_resource_prefixed(&mut self, prefix: &str, file_name: &str, bytes: Vec<u8>, max_texels: u64) -> Result<String> {
         within_byte_limit(file_name, &bytes)?;
 
         let image = texturecraft_formats::decode_image_within(&bytes, max_texels).map_err(|error| EngineError::Other(format!("{file_name}: {error}")))?;
-        Ok(self.insert_image_resource(prefix, file_name, bytes, image))
+        let name = self.insert_image_resource_bytes(prefix, file_name, bytes);
+        self.images.insert(name.clone(), decoded(image));
+        Ok(name)
     }
 
-    /// Store `bytes` and their decoded `image` under a unique, sanitized name from `file_name` and `prefix`; returns the name
-    fn insert_image_resource(&mut self, prefix: &str, file_name: &str, bytes: Vec<u8>, image: texturecraft_formats::DecodedImage) -> String {
+    /// Store `bytes` under a unique, sanitized name from `file_name` and `prefix`; returns the name
+    fn insert_image_resource_bytes(&mut self, prefix: &str, file_name: &str, bytes: Vec<u8>) -> String {
         let leaf = std::path::Path::new(file_name).file_name().and_then(|name| name.to_str()).unwrap_or("image");
         let mut base = sanitize_resource_name(leaf);
 
@@ -134,7 +136,6 @@ impl Session {
         let name = unique_resource_name(base, |name| self.doc.resources.contains_key(name) || crate::fill_alpha::library_alpha_of(name).is_some());
 
         self.doc.resources.insert(name.clone(), Arc::new(bytes));
-        self.images.insert(name.clone(), decoded(image));
         name
     }
 

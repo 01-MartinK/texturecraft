@@ -201,23 +201,36 @@ fn check_enabled_for(spec: &CommandSpec, s: &mut Session, params: &Value) -> std
     };
     let id_param = |key: &str| u64p(params, key).map(texturecraft_core::LayerId);
     let ts = s.ts();
-    let named = id_param("layer").filter(|_| spec.params.contains("layer?")).filter(|id| s.doc.project.locate(*id).is_some_and(|(found, _, _)| found == ts));
+    let project = &s.doc.project;
+    let in_active_set = |id| project.locate(id).is_some_and(|(found, _, _)| found == ts);
+    let named_layer = id_param("layer").filter(|_| spec.params.contains("layer?")).filter(|id| in_active_set(*id));
+    let named_effect = id_param("effect").filter(|_| spec.params.starts_with("{effect"));
 
     // An effect's layer may sit in another texture set, drawn here by an instance
-    let drawing_effect = || {
-        let effect = id_param("effect").filter(|_| spec.params.starts_with("{effect"))?;
-        let owner = s.doc.project.effect(effect)?.0;
-        s.doc.project.walk(ts).into_iter().map(|(id, _)| id).find(|id| s.doc.project.render_tree(&[*id]).contains(&owner))
+    let layer_drawing_effect = || {
+        let owner = project.effect(named_effect?)?.0;
+        if in_active_set(owner) {
+            return Some(owner);
+        }
+
+        project.texture_set(ts).ok()?.stack.iter().copied().find(|id| project.render_tree(&[*id]).contains(&owner))
     };
-    let Some(id) = named.or_else(drawing_effect) else { return Err(refused) };
+    let Some(id) = named_layer.or_else(layer_drawing_effect) else { return Err(refused) };
 
     let selected = s.selected.insert(ts, id);
-    let named_refused = check_enabled(spec, s);
+    let target = s.target;
+    if let Some(effect) = named_effect {
+        s.target = crate::StackTarget::Effect(effect);
+    }
+
+    let enabled = check_enabled(spec, s);
+
+    s.target = target;
     match selected {
         Some(old) => s.selected.insert(ts, old),
         None => s.selected.remove(&ts),
     };
-    named_refused
+    enabled
 }
 
 pub fn find(id: &str) -> Option<&'static CommandSpec> {
