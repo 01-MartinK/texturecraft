@@ -130,9 +130,10 @@ impl PropertySheet<'_> {
 
         self.paint_dial(pos2(dial_x, center_y), *degrees);
 
-        let show = |angle: f32| if plus { format!("{angle:+.0}°") } else { format!("{angle:.0}°") };
-        self.measure_track_values(&range, show);
-        let shown = show(*degrees);
+        let format_angle = |angle: f32| if plus { format!("{angle:+.0}°") } else { format!("{angle:.0}°") };
+        self.measure_track_values(&range, format_angle);
+        let shown = format_angle(*degrees);
+
         let typed = self.column_value_field(id, &name, center_y, &shown, "°", *degrees, &range, 0);
         Self::apply_typed(degrees, typed, dragged)
     }
@@ -369,5 +370,7 @@ pub(super) fn kept_in(value: f32, range: &RangeInclusive<f32>) -> f32 {
 
 /// `value` as a slider's end reads it
 pub(super) fn shown_value(value: f32, decimals: usize, suffix: &str) -> String {
-    format!("{}{suffix}", shown_number(value, decimals))
+    let mut shown = shown_number(value, decimals);
+    shown.push_str(suffix);
+    shown
 }

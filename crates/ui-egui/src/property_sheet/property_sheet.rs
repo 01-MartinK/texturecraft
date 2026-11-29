@@ -4,11 +4,9 @@ use egui::{Color32, FontId, Id, Rect, Ui, pos2, vec2};
 
 use super::{
     CONTROL_HEIGHT, LABEL_COLUMN_MIN, LABEL_TO_CONTROL, SIDE_PADDING_POINTS, TEXT_SIZE, TRACK_TO_VALUE, TRACK_VALUE_RESERVE_MAX, VALUE_MIN_WIDTH,
-    open_card::OpenCard, section_tabs, sheet_measure::SheetMeasure,
+    open_card::OpenCard, section_tabs, sheet_measure::SheetMeasure, sheet_measurements::SheetMeasurements,
 };
 use crate::theme::{Tokens, semibold};
-
-type SheetMeasures = egui::cache::FramePublisher<Id, SheetMeasure>;
 
 /// The Properties panel being laid out this frame: where the controls column is, which card is open, and what this frame measured for the next one
 pub(crate) struct PropertySheet<'u> {
@@ -40,7 +38,9 @@ impl<'u> PropertySheet<'u> {
     /// Lays out `body` as one panel; when its measured columns change, egui reruns the frame unseen
     pub(crate) fn show<R>(ui: &'u mut Ui, id_salt: impl egui::AsIdSalt, body: impl FnOnce(&mut PropertySheet<'_>) -> R) -> R {
         let id = ui.make_persistent_id(id_salt);
-        let used = ui.memory_mut(|memory| memory.caches.cache::<SheetMeasures>().get(&id).copied()).unwrap_or_default();
+        let viewport = ui.ctx().viewport_id();
+        let measurements = ui.ctx().plugin_or_default::<SheetMeasurements>();
+        let used = measurements.lock().get(viewport, id).unwrap_or_default();
 
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         let rect = ui.available_rect_before_wrap();
@@ -74,15 +74,15 @@ impl<'u> PropertySheet<'u> {
             section_tabs::remember(sheet.ui, section_tabs::SectionTops { tops: std::mem::take(&mut sheet.sections), view_top });
         }
 
-        // Refresh visible sheets so measurements of closed sheets expire
         let mut seen = sheet.seen;
 
-        // A held pointer may be dragging a track: the value column only narrows once it is released
+        // Keep the previous width while a pointer may be dragging a track
         if sheet.ui.input(|input| input.pointer.any_down()) {
             seen.value_width = seen.value_width.max(used.value_width);
         }
 
-        sheet.ui.memory_mut(|memory| memory.caches.cache::<SheetMeasures>().set(id, seen));
+        // Refresh visible sheets so measurements of closed sheets expire
+        measurements.lock().set(viewport, id, seen);
         if seen != used {
             sheet.ui.ctx().request_discard("Properties columns changed");
         }
@@ -106,12 +106,16 @@ impl<'u> PropertySheet<'u> {
         self.seen.value_width = self.seen.value_width.max(width);
     }
 
-    /// Widens the value column for the widest value a track over `range` can read, as `show` writes it, so a drag moves no track
-    pub(super) fn measure_track_values(&mut self, range: &RangeInclusive<f32>, show: impl Fn(f32) -> String) {
+    /// Reserves room for the track's formatted values, up to the limit for unseen values.
+    pub(super) fn measure_track_values(&mut self, range: &RangeInclusive<f32>, format_value: impl Fn(f32) -> String) {
         let widest_digit = self.widest_digit();
-        for end in [*range.start(), *range.end()] {
-            let shown: String = show(end).chars().map(|character| if character.is_ascii_digit() { widest_digit } else { character }).collect();
-            let width = self.text_width(&shown, semibold(TEXT_SIZE)).min(TRACK_VALUE_RESERVE_MAX);
+        let [start, end] = [*range.start(), *range.end()]
+            .map(|limit| format_value(limit).chars().map(|character| if character.is_ascii_digit() { widest_digit } else { character }).collect::<String>());
+
+        let distinct_end = (end != start).then_some(end);
+        let painter = self.ui.painter();
+        for shown in std::iter::once(start).chain(distinct_end) {
+            let width = painter.layout_no_wrap(shown, semibold(TEXT_SIZE), Color32::WHITE).size().x.min(TRACK_VALUE_RESERVE_MAX);
             self.seen.value_width = self.seen.value_width.max(width);
         }
     }
@@ -122,10 +126,12 @@ impl<'u> PropertySheet<'u> {
             return digit;
         }
 
+        let painter = self.ui.painter();
         let widest = ('0'..='9')
-            .map(|digit| (digit, self.text_width(&digit.to_string(), semibold(TEXT_SIZE))))
+            .map(|digit| (digit, painter.layout_no_wrap(digit.to_string(), semibold(TEXT_SIZE), Color32::WHITE).size().x))
             .max_by(|one, other| one.1.total_cmp(&other.1))
             .map_or('0', |(digit, _)| digit);
+
         self.widest_digit = Some(widest);
         widest
     }

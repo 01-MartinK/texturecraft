@@ -6,7 +6,7 @@ use super::PropertySheet;
 use super::slider::{KNOB_RADIUS, kept_in};
 use super::track::Track;
 
-/// Decimals a factor reads with
+/// Decimal places in the displayed factor
 const FACTOR_DECIMALS: usize = 2;
 
 impl PropertySheet<'_> {
@@ -24,9 +24,9 @@ impl PropertySheet<'_> {
             *factor = along.exp2();
         }
 
-        let show = |factor: f32| format!("×{factor:.FACTOR_DECIMALS$}");
-        self.measure_track_values(&track_range, |end| show(end.exp2()));
-        let shown = show(*factor);
+        let format_factor = |factor: f32| format!("×{factor:.FACTOR_DECIMALS$}");
+        self.measure_track_values(&track_range, |end| format_factor(end.exp2()));
+        let shown = format_factor(*factor);
 
         let entered = self.column_value_field(id, &label, center_y, &shown, "", *factor, &typed, FACTOR_DECIMALS);
         Self::apply_typed(factor, entered, dragged)

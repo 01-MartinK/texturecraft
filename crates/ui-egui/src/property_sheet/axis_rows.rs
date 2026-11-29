@@ -169,7 +169,7 @@ impl PropertySheet<'_> {
 
             let dragged = self.track(id, slider.label, &track, slider.value, &slider.range);
 
-            // The column fits what the track reaches; a typed value past it widens the column while it is on show
+            // Reserve for track values while still measuring any wider typed value on display
             self.measure_track_values(&slider.range, |end| shown_value(end, slider.decimals, slider.suffix));
             let shown = shown_value(*slider.value, slider.decimals, slider.suffix);
             let typed = self.column_value_field(id, &slider.label, center_y, &shown, slider.suffix, *slider.value, &slider.typed, slider.decimals);
