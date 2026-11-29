@@ -193,6 +193,23 @@ fn flattening_a_folder_over_several_uv_tiles_is_refused() {
     assert_eq!(s.history_labels().len(), steps, "and nothing is changed");
 }
 
+/// A flatten that fails once its images are stored keeps none of their decoded pixels
+#[test]
+fn a_failed_folder_flatten_keeps_no_decoded_images() {
+    let mut s = session();
+    let folder = id(execute(&mut s, "layer.add.group", &Value::Null).unwrap());
+    id(execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.2, 0.0]})).unwrap());
+    let decoded = s.images.len();
+
+    // The new layer gets a taken id, so placing it in the stack fails after its images are in
+    s.doc.project.next_id = folder;
+    let flattened = execute(&mut s, "layer.flatten", &json!({"layer": folder}));
+
+    let error = flattened.unwrap_err().to_string();
+    assert!(error.contains("already exists"), "failed placing the new layer: {error}");
+    assert_eq!(s.images.len(), decoded);
+}
+
 /// A child reading an anchor point of the folder's own mask keeps what it read
 #[test]
 fn a_flattened_folder_keeps_what_a_child_reads_from_the_folder_mask() {

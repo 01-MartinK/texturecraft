@@ -305,8 +305,14 @@ fn flatten_folder(s: &mut Session, ts: usize, folder: &Layer, drawn: &Layer) -> 
         s.select_one(ts, flat);
         s.target = StackTarget::Content;
         Ok(flat)
-    })?;
-    Ok(json!({ "layer": flat.0 }))
+    });
+
+    // Forget images stored by an edit that rolled back
+    if flat.is_err() {
+        s.sync_images();
+    }
+
+    Ok(json!({ "layer": flat?.0 }))
 }
 
 /// Whether a layer staying on screen reads an anchor point that hiding folder `folder` (or folder instance) takes away
