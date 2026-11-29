@@ -834,7 +834,17 @@ mod tests {
     }
 
     fn gpu() -> Option<(Headless, GpuTracer)> {
-        let Ok(h) = Headless::new() else {
+        gpu_on(Headless::new())
+    }
+
+    /// A tracer on a device whose buffers hold at most 256 MiB, as wgpu's default limits do: a GPU's
+    /// own limits (several GiB on a desktop card) would let an 8192² render succeed.
+    fn small_buffer_gpu() -> Option<(Headless, GpuTracer)> {
+        gpu_on(Headless::with_buffer_cap(256 << 20))
+    }
+
+    fn gpu_on(headless: Result<Headless, String>) -> Option<(Headless, GpuTracer)> {
+        let Ok(h) = headless else {
             eprintln!("skipping: no GPU adapter");
             return None;
         };
@@ -908,7 +918,7 @@ mod tests {
     /// Rejecting an oversized render preserves the image and lets tracing continue.
     #[test]
     fn failed_reset_retains_the_active_render() {
-        let Some((mut headless, mut tracer)) = gpu() else { return };
+        let Some((mut headless, mut tracer)) = small_buffer_gpu() else { return };
         let scene = sphere_scene(&mut headless, crate::ibl::environment("Studio Soft", 32), &WHITE);
         let camera = camera();
         let settings = TraceSettings::default();

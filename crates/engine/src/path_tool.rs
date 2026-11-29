@@ -197,7 +197,8 @@ fn charge(snap: &Snap, seen: &mut BTreeSet<usize>) -> usize {
 /// snapshot) and snapshot k holds every tile as it was after k paths, so each snapshot, newest
 /// first, is charged for the tile buffers no live pixels, kept newer snapshot or `edited` already
 /// hold: what freeing it would release at most. The first (empty) and the last cost nothing.
-fn evict(snaps: &mut [Option<Snap>], budget: usize, edited: usize) {
+/// Returns the bytes the kept snapshots are charged.
+fn evict(snaps: &mut [Option<Snap>], budget: usize, edited: usize) -> usize {
     let mut seen = BTreeSet::new();
     for k in [snaps.len().saturating_sub(1), edited] {
         if let Some(Some(snap)) = snaps.get(k) {
@@ -215,6 +216,32 @@ fn evict(snaps: &mut [Option<Snap>], budget: usize, edited: usize) {
         } else {
             bytes += cost;
             seen = with;
+        }
+    }
+    bytes
+}
+
+/// Runs [`evict`] only when the snapshots may have outgrown the budget. `evict` charges every
+/// kept snapshot, so calling it after each appended path made a repaint of n paths cost n
+/// scans of up to n snapshots. A snapshot differs from the one before it only in the tiles its
+/// path painted, so those tiles bound what it adds: `held` is an upper bound on the bytes
+/// charged, and the scan runs once it passes the budget (then `held` is exact again).
+struct EvictPacer {
+    held: usize,
+}
+
+impl EvictPacer {
+    /// Scan the snapshots kept from the previous repaint once, trimming them to the budget.
+    fn start(snaps: &mut [Option<Snap>], edited: usize) -> Self {
+        Self { held: evict(snaps, CACHE_BYTES, edited) }
+    }
+
+    /// A snapshot was appended after a path that painted `tiles` tile positions of `state`'s images.
+    fn appended(&mut self, snaps: &mut [Option<Snap>], edited: usize, state: &Snap, tiles: usize) {
+        let tile_bytes: usize = state.values().map(|image| texturecraft_texel::TILE_AREA * image.comps() * 2).sum();
+        self.held = self.held.saturating_add(tiles.saturating_mul(tile_bytes));
+        if self.held > CACHE_BYTES {
+            self.held = evict(snaps, CACHE_BYTES, edited);
         }
     }
 }
@@ -1108,52 +1135,69 @@ impl Session {
         let mut snaps = old.as_ref().map_or_else(|| vec![Some(Snap::new())], |c| c.snaps[..=start].to_vec());
         let mut tiles = old.as_ref().map_or_else(Vec::new, |c| c.tiles[..start].to_vec());
         let mut state = snaps[start].clone().unwrap_or_default();
+        let mut pacer = EvictPacer::start(&mut snaps, prefix);
         // Each path goes through the regular stroke and fill code with its own settings; their
         // own history entries are dropped (the caller records one step).
+        let mut out = vec![Value::Null; start];
+        let result = self.while_painting_paths(eid, |s| {
+            let mut result = Ok(());
+            for (j, (sh, _)) in new.iter().enumerate().skip(start) {
+                // Painting is per tile: over the same tiles, an unchanged path paints the same.
+                let o = if j < prefix { Some(j) } else { (j >= new.len() - suffix).then(|| j + old.as_ref().map_or(0, |c| c.shapes.len()) - new.len()) };
+                if let (Some(c), Some(o)) = (&old, o)
+                    && let (Some(below), Some(after)) = (&c.snaps[o], &c.snaps[o + 1])
+                    && same_tiles(&state, below, &c.tiles[o])
+                {
+                    copy_tiles(&mut state, after, &c.tiles[o]);
+                    tiles.push(c.tiles[o].clone());
+                    snaps.push(Some(state.clone()));
+                    pacer.appended(&mut snaps, prefix, &state, c.tiles[o].len());
+                    out.push(Value::Null);
+                    continue;
+                }
+                s.put_snap(eid, &state);
+                s.path_tiles.clear();
+                match s.paint_shape(sh) {
+                    Ok(v) => out.push(v),
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+                state = s.take_snap(eid);
+                tiles.push(std::mem::take(&mut s.path_tiles));
+                snaps.push(Some(state.clone()));
+                pacer.appended(&mut snaps, prefix, &state, tiles.last().map_or(0, BTreeSet::len));
+            }
+            s.put_snap(eid, &state);
+            result
+        });
+        if result.is_ok() {
+            self.path_cache = Some(PathCache { eid, key, shapes: new, snaps, tiles });
+        }
+        result.map(|_| out)
+    }
+
+    /// Run `f` with the session switched into path-painting state (path tool on sublayer `eid`,
+    /// empty history), then put the tool, camera, target, quick-mask flag and the undo/redo
+    /// stacks back. A panic in `f` restores them too before it continues unwinding: the
+    /// automation servers catch panics and keep serving this session, and must not find its
+    /// history gone.
+    fn while_painting_paths<T>(&mut self, eid: LayerId, f: impl FnOnce(&mut Session) -> T) -> T {
         let saved = (self.tool.clone(), self.camera, self.target, self.quick_mask.editing);
         let history = (std::mem::take(&mut self.undo), std::mem::take(&mut self.redo));
         self.target = StackTarget::Effect(eid);
         self.quick_mask.editing = false;
         self.tool.tool = Tool::Path;
         self.painting_paths = true;
-        let mut out = vec![Value::Null; start];
-        let mut result = Ok(());
-        for (j, (sh, _)) in new.iter().enumerate().skip(start) {
-            // Painting is per tile: over the same tiles, an unchanged path paints the same.
-            let o = if j < prefix { Some(j) } else { (j >= new.len() - suffix).then(|| j + old.as_ref().map_or(0, |c| c.shapes.len()) - new.len()) };
-            if let (Some(c), Some(o)) = (&old, o)
-                && let (Some(below), Some(after)) = (&c.snaps[o], &c.snaps[o + 1])
-                && same_tiles(&state, below, &c.tiles[o])
-            {
-                copy_tiles(&mut state, after, &c.tiles[o]);
-                tiles.push(c.tiles[o].clone());
-                snaps.push(Some(state.clone()));
-                evict(&mut snaps, CACHE_BYTES, prefix);
-                out.push(Value::Null);
-                continue;
-            }
-            self.put_snap(eid, &state);
-            self.path_tiles.clear();
-            match self.paint_shape(sh) {
-                Ok(v) => out.push(v),
-                Err(e) => {
-                    result = Err(e);
-                    break;
-                }
-            }
-            state = self.take_snap(eid);
-            tiles.push(std::mem::take(&mut self.path_tiles));
-            snaps.push(Some(state.clone()));
-            evict(&mut snaps, CACHE_BYTES, prefix);
-        }
-        self.put_snap(eid, &state);
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
         self.painting_paths = false;
         (self.tool, self.camera, self.target, self.quick_mask.editing) = saved;
         (self.undo, self.redo) = history;
-        if result.is_ok() {
-            self.path_cache = Some(PathCache { eid, key, shapes: new, snaps, tiles });
+        match ran {
+            Ok(v) => v,
+            Err(panic) => std::panic::resume_unwind(panic),
         }
-        result.map(|_| out)
     }
 
     fn take_snap(&self, eid: LayerId) -> Snap {
@@ -1487,6 +1531,23 @@ mod tests {
     }
 
     #[test]
+    fn appending_paths_scans_the_snapshots_only_when_the_budget_may_be_passed() {
+        let empty: super::Snap = [(Some(texturecraft_core::Channel::BaseColor), texturecraft_texel::TileImage::new(256, 256, 4))].into();
+        let tile_bytes = texturecraft_texel::TILE_AREA * 4 * 2;
+        let mut snaps = vec![Some(empty.clone()), Some(painted(&empty, &[(0, 0)]))];
+        let mut pacer = super::EvictPacer::start(&mut snaps, 0);
+        assert_eq!(pacer.held, 0, "the first and last snapshots are free");
+        // A few small paths add up to an estimate without a scan (a scan would reset it to the exact 0).
+        for n in 1..=3 {
+            pacer.appended(&mut snaps, 0, &empty, 1);
+            assert_eq!(pacer.held, n * tile_bytes, "after {n} paths");
+        }
+        // Past the budget the estimate gives way to an exact scan.
+        pacer.appended(&mut snaps, 0, &empty, super::CACHE_BYTES / tile_bytes + 1);
+        assert!(pacer.held < super::CACHE_BYTES, "scanned: {}", pacer.held);
+    }
+
+    #[test]
     fn a_snapshot_is_charged_only_for_what_no_kept_snapshot_shares() {
         let all: Vec<(u32, u32)> = (0..4).flat_map(|y| (0..4).map(move |x| (x, y))).collect();
         let empty: super::Snap = [(Some(texturecraft_core::Channel::BaseColor), texturecraft_texel::TileImage::new(256, 256, 4))].into();
@@ -1711,5 +1772,28 @@ mod tests {
         let off_mesh = session.path_surface(&[Vec3::new(10.0, 0.0, 0.0), Vec3::new(11.0, 0.0, 0.0)], false, session.camera, Vec2::splat(400.0));
         assert!(!off_mesh.is_empty());
         assert!(off_mesh.iter().flatten().all(Option::is_none));
+    }
+
+    #[test]
+    fn a_panic_while_painting_paths_restores_history_and_tool_state() {
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::sphere(1.0, 24, 12), "builtin:test", None, 128).unwrap();
+        s.update();
+        execute(&mut s, "tool.brush", &json!({"size": 6})).unwrap();
+        let r = execute(&mut s, "tool.path", &json!({"uvPoints": [[0.1, 0.2], [0.9, 0.25]], "commit": true})).unwrap();
+        let eid = texturecraft_core::LayerId(r["committed"]["effect"].as_u64().unwrap());
+        assert!(!s.history_labels().is_empty());
+        let labels = s.history_labels();
+        let (target, tool) = (s.target, s.tool.tool);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            s.while_painting_paths(eid, |s| {
+                s.edit("nested", |_| Ok(())).unwrap();
+                panic!("paint failed");
+            })
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(s.history_labels(), labels);
+        assert_eq!((s.target, s.tool.tool), (target, tool));
+        assert!(!s.painting_paths);
     }
 }
