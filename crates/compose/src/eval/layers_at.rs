@@ -1,8 +1,8 @@
-//! Which layers lay something down at one texel, for the viewport's Pick layer tool
+//! Which layers lay something down at one texel, for R + click on the model
 
 use super::{
-    BlendMode, Channel, Content, EvaluationInputs, Inputs, LayerId, NCH, NO_TRI, Node, ProjectorDepthCache, TILE, Texel, evaluation_channels,
-    evaluation_fields, plan, prepare_generators,
+    Acc, BlendMode, Channel, Content, EvaluationInputs, Inputs, LayerId, NCH, NO_TRI, Node, ProjectorDepthCache, TILE, Texel, evaluation_channels,
+    evaluation_fields, mix_group, plan, prepare_generators,
 };
 
 /// Below this weight a layer leaves the texel unchanged (one 16-bit step)
@@ -38,12 +38,9 @@ pub fn layers_at(inputs: &Inputs, projectors: &ProjectorDepthCache, (x, y): (u32
     let offset = ((y % TILE) * TILE + x % TILE) as usize;
     let mut texel = Texel::new(inputs, x, y, offset, 0.0);
 
-    // The whole stack runs first, so masks and fills that read anchors find them
-    let mut values = Channel::ALL.map(Channel::default_value);
-    texel.eval(&nodes, &mut values);
-
+    let mut stack = Channel::ALL.map(Channel::default_value);
     let mut found = Vec::new();
-    texel.layers_laying_down(&nodes, [1.0; NCH], shown, &mut found);
+    texel.layers_laying_down(&nodes, &mut stack, [1.0; NCH], shown, &mut found);
 
     // The stack runs bottom first
     found.reverse();
@@ -51,11 +48,15 @@ pub fn layers_at(inputs: &Inputs, projectors: &ProjectorDepthCache, (x, y): (u32
 }
 
 impl Texel<'_, '_> {
-    /// Push the leaf layers among `nodes` (bottom first) that lay something down in a `shown` channel, with those channels, each channel weighted by `weights` (the opacity and mask of the folders holding them)
-    fn layers_laying_down(&mut self, nodes: &[Node], weights: [f32; NCH], shown: &[Channel], found: &mut Vec<(LayerId, Vec<Channel>)>) {
+    /// Composite `nodes` (bottom first) over `stack`, pushing the leaf layers that lay something down in a `shown` channel, with those channels, each channel weighted by `weights` (the opacity and mask of the folders holding them)
+    fn layers_laying_down(&mut self, nodes: &[Node], stack: &mut Acc, weights: [f32; NCH], shown: &[Channel], found: &mut Vec<(LayerId, Vec<Channel>)>) {
         for node in nodes {
+            // A mask comparing with the layers below reads the stack under its own layer
+            self.below = Some(*stack);
             let mask = self.node_mask(node);
             if mask <= 0.0 {
+                // A masked-out layer still records its anchor points
+                self.eval(std::slice::from_ref(node), stack);
                 continue;
             }
 
@@ -67,7 +68,11 @@ impl Texel<'_, '_> {
             }
 
             match &node.content {
-                Content::Group(children) => self.layers_laying_down(children, node_weights, shown, found),
+                Content::Group(children) => {
+                    let mut inner = *stack;
+                    self.layers_laying_down(children, &mut inner, node_weights, shown, found);
+                    mix_group(stack, &inner, &node.chans, mask);
+                }
                 content => {
                     let changed: Vec<Channel> = shown
                         .iter()
@@ -87,6 +92,8 @@ impl Texel<'_, '_> {
                     if !changed.is_empty() {
                         found.push((node.draw.0, changed));
                     }
+
+                    self.eval(std::slice::from_ref(node), stack);
                 }
             }
         }

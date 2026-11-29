@@ -100,3 +100,26 @@ fn a_pick_opens_the_collapsed_folders_holding_the_picked_layer() {
     let open = |folder| matches!(s.doc.project.layers[&folder].kind, LayerKind::Group { collapsed: false, .. });
     assert!(open(inner) && open(outer), "both folders holding the picked layer are open");
 }
+
+/// Each height-combination mask compares with the layers below its own layer, not below another's
+#[test]
+fn a_height_combination_mask_is_read_against_the_layers_below_its_own_layer() {
+    let (mut s, ..) = stack();
+    let add = |s: &mut Session, height: f32| id(execute(s, "layer.add.fill", &json!({"color": [1.0, 1.0, 1.0], "height": height})).unwrap());
+    let base = add(&mut s, 0.0);
+    let lower = add(&mut s, 0.3);
+    execute(&mut s, "mask.add.heightCombination", &json!({"layer": lower})).unwrap();
+    let raised = add(&mut s, 0.6);
+    let upper = add(&mut s, 0.9);
+    execute(&mut s, "mask.add.heightCombination", &json!({"layer": upper})).unwrap();
+    for layer in [base, raised] {
+        execute(&mut s, "layer.blend", &json!({"layer": layer, "channel": "height", "mode": "Normal"})).unwrap();
+    }
+    execute(&mut s, "layer.blend", &json!({"layer": raised, "channel": "baseColor", "enabled": false})).unwrap();
+    s.update();
+
+    let listed: Vec<u64> = layers_at(&mut s, MIDDLE).into_iter().map(|(layer, _)| layer).collect();
+
+    assert!(listed.contains(&lower), "the lower combination shows over the base: {listed:?}");
+    assert!(listed.contains(&upper), "and so does the upper one: {listed:?}");
+}
