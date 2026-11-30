@@ -30,8 +30,7 @@ fn recovered_project_opens_with_a_warning_in_the_session_log() {
     std::fs::write(&path, &bytes).unwrap();
     execute(&mut original, "file.open", &json!({"path": path})).unwrap();
 
-    // Both entry points report the same recovery messages. The archive timing has
-    // a different label for path opens, and elapsed times vary between runs.
+    // Both open paths must report recovery independently of their timing labels
     let entries = |log: &texturecraft_engine::SessionLog| {
         log.iter().filter(|entry| entry.source != "Performance").map(|entry| (entry.level, entry.line())).collect::<Vec<_>>()
     };

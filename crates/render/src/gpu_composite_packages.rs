@@ -85,6 +85,7 @@ pub(super) fn lower_filter(filter: &Filter, effect: &Effect, op: &mut Operation,
         inputs.precede_with_stage(&Filter::Blur { radius: 24.0, wrap: false }, 1.0)?;
         return Some((21, [0.0; 3]));
     }
+
     #[cfg(all(test, not(target_arch = "wasm32")))]
     if let (Some(probe), Filter::Smoothstep { min, max }) = (PROBE_LOWERING.get(), filter) {
         match (probe, PROBE_SELECTOR.get()) {
@@ -113,8 +114,8 @@ pub(super) fn lower_filter(filter: &Filter, effect: &Effect, op: &mut Operation,
         }
         return Some((probe, [0.0; 3]));
     }
-    // Test seam: Height To Normal and Color Match as the input probe stage, Color Match with
-    // colour inputs of its source and target colours (the second one in `effects[2]`)
+
+    // Probe both color inputs to Color Match as well as the height input to Height To Normal
     #[cfg(all(test, not(target_arch = "wasm32")))]
     if crate::gpu_neighbourhood::INPUT_PROBE.get() && matches!(filter, Filter::HeightToNormal(_) | Filter::ColorMatch(_)) {
         if let Filter::ColorMatch(matching) = filter {
@@ -126,6 +127,7 @@ pub(super) fn lower_filter(filter: &Filter, effect: &Effect, op: &mut Operation,
         inputs.filters.push((filter.clone(), effect.opacity));
         return Some((super::NEIGHBOURHOOD_OPCODE, [0.0; 3]));
     }
+
     let mut lowered = point::lower(filter, effect, op, inputs);
     if lowered.is_none() {
         lowered = lighting::lower(filter, effect, op, inputs);
@@ -164,6 +166,7 @@ pub(super) fn needs_surface(op: &Operation) -> bool {
     if op.ids[1] == 191 && op.ext[0] != 0 {
         return true;
     }
+
     lighting::needs_surface(op)
 }
 
@@ -175,6 +178,7 @@ pub(super) fn mask_reads_own_layer(op: &Operation) -> bool {
     if op.ids[1] == 188 {
         return true;
     }
+
     stack::reads_own_layer(op)
 }
 
@@ -187,13 +191,25 @@ pub(super) fn order_layer_operations(operations: &mut [Operation]) {
 
 /// Whether the GPU program evaluates texture set `set` (P8: UDIM sets); `mask_preview` picks the message.
 pub(super) fn check_set(set: &TextureSet, mask_preview: bool) -> Result<(), &'static str> {
+    if set.resolution != set.height() {
+        return Err("Rectangular texture sets use CPU compositing.");
+    }
+
+    if set.iter_formats().any(|(channel, format)| {
+        use texturecraft_core::ChannelFormat;
+        !channel.is_shaded()
+            || (channel.components() == 3 && format.is_grey())
+            || matches!(format, ChannelFormat::L8 | ChannelFormat::Rgb8 | ChannelFormat::Srgb8)
+    }) {
+        return Err("These texture set channels or storage formats use CPU compositing.");
+    }
+
     udim::check_set(set, mask_preview)
 }
 
 /// The band uniform's package vec4s.
 pub(super) fn write_band_uniform(program: &CompositeProgram, values: &mut [u32; UNIFORM_WORDS]) {
-    // P4 and P5 run in the neighbourhood shader with their own parameters; their vec4s stay zero
-    // unless P5 writes its own from the prepare loop in `compose`.
+    // Neighbourhood passes supply their own uniforms
     let slots = [
         fill_projection::band_uniform(program),
         point::band_uniform(program),
@@ -209,50 +225,16 @@ pub(super) fn write_band_uniform(program: &CompositeProgram, values: &mut [u32; 
     }
 }
 
-/// Which package WGSL files a program compiles in full; the others compile as stubs so that
-/// Mesa does not inline unused code (gpu_composite_pipelines.rs).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct ShaderFlags {
-    projection: bool,
-    point: bool,
-    stack: bool,
-    lighting: bool,
-    brush: bool,
-    udim: bool,
-}
+#[path = "composite_package/shader_flags.rs"]
+mod shader_flags;
 
-impl ShaderFlags {
-    pub(super) fn of(program: &CompositeProgram) -> Self {
-        Self {
-            projection: fill_projection::uses_shader(program),
-            point: point::uses_shader(program),
-            stack: stack::uses_shader(program),
-            lighting: lighting::uses_shader(program),
-            brush: brush::uses_shader(program),
-            udim: udim::uses_shader(program),
-        }
-    }
-
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(super) const ALL: Self = Self { projection: true, point: true, stack: true, lighting: true, brush: true, udim: true };
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    const NONE: Self = Self { projection: false, point: false, stack: false, lighting: false, brush: false, udim: false };
-    /// Each package's file in full, the others as stubs.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(super) const EACH: [Self; 6] = [
-        Self { projection: true, ..Self::NONE },
-        Self { point: true, ..Self::NONE },
-        Self { stack: true, ..Self::NONE },
-        Self { lighting: true, ..Self::NONE },
-        Self { brush: true, ..Self::NONE },
-        Self { udim: true, ..Self::NONE },
-    ];
-}
+pub(super) use shader_flags::ShaderFlags;
 
 /// The packages' WGSL for the composite shader: this hub's dispatcher, then each package file
 /// or its stub.
 pub(super) fn shader_sources(flags: ShaderFlags) -> [&'static str; 8] {
     let pick = |full: bool, source: &'static str, stub: &'static str| if full { source } else { stub };
+
     // The hooks' test probes only in the tests: the driver compiles every function the shader holds
     let probes = if cfg!(test) {
         include_str!("shaders/composite_probes.wgsl")
@@ -394,6 +376,7 @@ mod tests {
         let staged = compile(&[(Filter::Smoothstep { min: 0.0, max: 1.0 }, 0.77)]);
         super::STAGED_TEST_LOWERING.set(false);
         let separate = compile(&[(Filter::Blur { radius: 24.0, wrap: false }, 1.0), (Filter::Invert, 0.77)]);
+
         // A content stage per channel operation and one for the shared mask; the preview has the mask stage
         assert!(staged[0].1 >= 2 && staged[1].1 == 1, "{:?}", (staged[0].1, staged[1].1));
         assert_eq!(staged, separate);
@@ -439,6 +422,7 @@ mod tests {
             assert!(x0 <= 0 && y0 <= 0 && x1 >= rect[2] as i32 && y1 >= rect[3] as i32, "{rect:?}");
             assert_eq!([x1 - x0, y1 - y0], [128, 96], "the bounds are the set, {rect:?}");
         }
+
         // A wrapping program's field starts 30 texels before the set's corner
         let start = (-30i32) as u32;
         assert_eq!(super::super::field_bounds([start, start, 76, 76], size), [30, 30, 158, 126]);
@@ -522,6 +506,7 @@ mod tests {
             images: &images,
             bounds: mesh.bounds(),
         };
+
         // The stages of the 160 blur wrap; the generator's blur and the 24 blur do not
         let wide = crate::gpu_neighbourhood::NeighbourhoodFilter::new(&Filter::Blur { radius: 160.0, wrap: false }, SIZE, SIZE, 1.0, None).unwrap().radius;
         let mark = |program: &mut CompositeProgram| {
@@ -548,7 +533,7 @@ mod tests {
         gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
         let full = read(&gpu);
         for &(tx, ty) in &tiles {
-            let expected = tile_bytes(&oracle, &baked, DisplayKind::BaseColor, tx, ty);
+            let expected = tile_bytes(&oracle, &baked, texturecraft_core::AoMixing::Multiply, DisplayKind::BaseColor, tx, ty);
             for (y, row) in expected.as_chunks::<{ TILE as usize * 4 }>().0.iter().enumerate() {
                 let start = ((ty * TILE + y as u32) * SIZE + tx * TILE) as usize * 4;
                 for (x, (gpu, cpu)) in full[start..start + row.len()].as_chunks::<4>().0.iter().zip(row.as_chunks::<4>().0).enumerate() {
@@ -662,7 +647,7 @@ mod tests {
                 }
                 let whole = program.filters.whole_set().expect("the Blur 160 stages run in the pre-pass");
                 assert!(whole.outputs.iter().all(|&output| program.filters.stages[output].filter.is_some_and(|filter| filter.radius == wide.radius)));
-                assert!(program.filters.band_reach() < program.filters.reach, "the bands no longer carry the pre-pass's reach");
+                assert!(program.filters.band_reach(Some(&whole)) < program.filters.reach, "the bands no longer carry the pre-pass's reach");
                 program.set_surface_inputs(&mesh, &gbuf, None).unwrap();
                 program
             };
@@ -676,7 +661,7 @@ mod tests {
             gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &compile(None, false)).unwrap();
             let full = read(&gpu);
             for &(tx, ty) in &tiles {
-                let expected = tile_bytes(&oracle, &baked, DisplayKind::BaseColor, tx, ty);
+                let expected = tile_bytes(&oracle, &baked, texturecraft_core::AoMixing::Multiply, DisplayKind::BaseColor, tx, ty);
                 for (y, row) in expected.as_chunks::<{ TILE as usize * 4 }>().0.iter().enumerate() {
                     let start = ((ty * TILE + y as u32) * SIZE + tx * TILE) as usize * 4;
                     for (x, (gpu, cpu)) in full[start..start + row.len()].as_chunks::<4>().0.iter().zip(row.as_chunks::<4>().0).enumerate() {
@@ -685,6 +670,7 @@ mod tests {
                     }
                 }
             }
+
             // A partial update: the pre-pass covers only what the corner region's bands read
             gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &compile(Some(CompositeRegion { min: [0, 0], max: [16, 16] }), false)).unwrap();
             assert!(read(&gpu).iter().zip(&full).all(|(a, b)| a.abs_diff(*b) <= 1), "wrap {wrap}: the corner region changed the result");
@@ -728,6 +714,7 @@ mod tests {
             project.texture_sets.push(TextureSet::new("Plane", 0, size));
             let owner = project.alloc_id();
             let mut layer = Layer::new(owner, "Paint", LayerKind::Paint, &[Channel::BaseColor]);
+
             // A Bevel-like reach: about 411 texels at 4K
             let blur = Filter::Blur { radius: 68.5, wrap: false };
             layer.content_effects.push(Effect::new(project.alloc_id(), EffectKind::Filter(blur.clone())));
@@ -784,6 +771,7 @@ mod tests {
         project.texture_sets.push(TextureSet::new("Plane", 0, SIZE));
         let owner = project.alloc_id();
         let mut layer = Layer::new(owner, "Paint", LayerKind::Paint, &[Channel::BaseColor]);
+
         // Three box passes of 683 texels: a reach of 2049, half the set
         layer.content_effects.push(Effect::new(project.alloc_id(), EffectKind::Filter(Filter::Blur { radius: 341.5, wrap: false })));
         project.insert_layer(0, layer, None, false).unwrap();
@@ -821,6 +809,7 @@ mod tests {
         )]);
         let roughness = super::super::channel_slot(Channel::Roughness);
         let channels = [Channel::BaseColor, Channel::Roughness];
+
         // A lower fill of roughness 0.3, an upper white fill of roughness 0.8 masked by `mask`
         let build = |mask: EffectKind| {
             let mut project = Project::new("Probes", "builtin:plane");
@@ -918,6 +907,7 @@ mod tests {
         let Some(mut gpu) = headless() else { return };
         const SIZE: u32 = 64;
         let channels = [Channel::BaseColor, Channel::Roughness, Channel::Metallic];
+
         // A lower fill of roughness 0.3 and metallic 0.6, an upper white fill masked by `mask`
         let project_with = |mask: EffectKind| {
             let mut project = Project::new("Probes", "builtin:plane");
@@ -941,6 +931,7 @@ mod tests {
             project.insert_layer(0, layer, None, false).unwrap();
             (project, owner)
         };
+
         // The probe as the upper layer's mask, compiled for the mask preview or the material
         let compile_probe = |selector: u32, min: f32, max: f32, preview: bool| {
             let (project, owner) = project_with(EffectKind::Filter(Filter::Smoothstep { min, max }));
@@ -990,8 +981,7 @@ mod tests {
         let plane = Arc::new(primitives::plane(1.0, 1));
         let uniform = |gray: &[u8], expected: u8, what: &str| assert!(gray.iter().all(|&value| value.abs_diff(expected) <= 1), "{what}: {:?}", &gray[..4]);
 
-        // The second stack read: Metallic (0.6) besides Roughness, each in its own capture stage,
-        // as the material's mask against a mask of 0.6
+        // Capture Metallic and Roughness independently for the mask comparison
         let roughness = super::super::channel_slot(Channel::Roughness);
         let metallic = super::super::channel_slot(Channel::Metallic);
         let mut program = compile_probe(5, roughness as f32, metallic as f32, false);
@@ -1024,8 +1014,7 @@ mod tests {
             uniform(&mask_gray(&mut gpu, &program), to_gray(expected), "environment word");
         }
 
-        // The bake rows: the Height (0.4) in the second block, the ambient occlusion (0.7) still
-        // where `baked_at` reads it, and 0.25 from the probe without a baked Height
+        // Exercise both bake row blocks and the fallback for missing height
         let texels = (SIZE * SIZE) as usize;
         let mut baked = BakedMaps { resolution: SIZE, ..Default::default() };
         baked.maps.insert(BakedMap::AmbientOcclusion, Arc::new(vec![0.7; texels]));
@@ -1162,6 +1151,7 @@ mod tests {
         let owner = project.alloc_id();
         let sources = channels.map(|channel| (channel, Source::Uniform([0.4; 3])));
         let mut layer = Layer::new(owner, "Surface", LayerKind::Fill(Fill { sources: sources.into(), ..Default::default() }), &channels);
+
         // Three box passes of 188 texels at 4K: a reach of 564
         layer.content_effects.push(effect(EffectKind::Filter(Filter::Blur { radius: 94.0, wrap: false })));
         project.insert_layer(0, layer, None, false).unwrap();
@@ -1172,11 +1162,13 @@ mod tests {
         let whole = program.filters.whole_set().expect("the Blur runs in the pre-pass");
         assert_eq!((whole.outputs.len(), whole.reach), (4, 564));
         let full = super::super::CompositeRegion { min: [0, 0], max: [SIZE, SIZE] };
-        let pass = super::super::WholeSetPass::plan(whole, (full, 0), (SIZE, SIZE), program.filters.band_reach(), false, 5, program.filters.stages.len());
+        let reach = program.filters.band_reach(Some(&whole));
+        let pass = super::super::WholeSetPass::plan(whole, (full, 0), (SIZE, SIZE), reach, false, 5, program.filters.stages.len());
         let limit = 2047u64 << 20;
         let results = pass.result_bytes();
         let pass = pass.with_stripes(limit - results).expect("the stripes fit beside the results");
         assert!(pass.stripe_bytes() + results <= limit && pass.stripe_rows >= 1);
+
         // Every stripe's field stays inside the set
         for stack in &pass.stages.passes {
             let rect = pass.field_rect(stack, 0, pass.stripe_rows);
@@ -1193,6 +1185,7 @@ mod tests {
                 assert!(block.end <= other.start || other.end <= block.start, "{block:?} overlaps {other:?}");
             }
         }
+
         // Group markers and the Tile Generator stay outside the effects
         for kind in [crate::gpu_tile_pattern::TILE_GENERATOR_OPCODE, super::super::BEGIN_GROUP, super::super::END_GROUP] {
             assert!(!EXTENDED_EFFECTS.contains(&kind), "{kind}");

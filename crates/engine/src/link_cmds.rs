@@ -313,7 +313,8 @@ fn save_source(_: &mut Session, _: &Value) -> Result<Value> {
     Err(EngineError::Other("file paths are not available in the browser".into()))
 }
 
-/// A MaterialCraft executable: `$<env>`, else next to this program, else `name` on `PATH`.
+/// A MaterialCraft executable: `$<env>`, else next to this program, else in the sibling
+/// `MaterialCraft` folder (the launcher's layout), else `name` on `PATH`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn materialcraft_tool(name: &str, env: &str) -> std::path::PathBuf {
     if let Some(p) = std::env::var_os(env).filter(|p| !p.is_empty()) {
@@ -321,7 +322,18 @@ pub fn materialcraft_tool(name: &str, env: &str) -> std::path::PathBuf {
     }
 
     let exe = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join(&exe))).filter(|p| p.is_file()).unwrap_or_else(|| exe.into())
+    let app_dir = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf));
+    app_dir.and_then(|d| find_installed_tool(&d, &exe)).unwrap_or_else(|| exe.into())
+}
+
+/// `exe` in `app_dir` (next to this program), else in the sibling `MaterialCraft` folder beside `app_dir`
+/// (`<root>/TextureCraft` and `<root>/MaterialCraft`, as the ArtCraft Launcher installs them). `None` if neither has it.
+/// Versioned `<app>/<version>/` layouts and macOS `.app` bundles are not searched.
+#[cfg(not(target_arch = "wasm32"))]
+fn find_installed_tool(app_dir: &std::path::Path, exe: &str) -> Option<std::path::PathBuf> {
+    let beside = app_dir.join(exe);
+    let sibling = app_dir.parent().map(|root| root.join("MaterialCraft").join(exe));
+    std::iter::once(beside).chain(sibling).find(|p| p.is_file())
 }
 
 /// A command for a MaterialCraft executable that opens no console window.
@@ -335,12 +347,15 @@ fn quiet(program: &std::path::Path) -> std::process::Command {
 }
 
 /// Open `package` (a published material or authoring package) in the MaterialCraft app (`$MATERIALCRAFT`, next to this
-/// program, or on `PATH`).
+/// program, in the sibling `MaterialCraft` folder, or on `PATH`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_in_materialcraft(package: &std::path::Path) -> Result<()> {
     let app = materialcraft_tool("materialcraft", "MATERIALCRAFT");
     quiet(&app).arg(package).spawn().map(drop).map_err(|e| {
-        EngineError::Other(format!("MaterialCraft ({}) did not start: {e}. Install MaterialCraft next to TextureCraft or set MATERIALCRAFT", app.display()))
+        EngineError::Other(format!(
+            "MaterialCraft ({}) did not start: {e}. Install MaterialCraft next to TextureCraft or in a sibling MaterialCraft folder, or set MATERIALCRAFT",
+            app.display()
+        ))
     })
 }
 
@@ -773,6 +788,70 @@ mod tests {
         assert_eq!(typed(&p, &json!("#aabbccdd")), None);
         assert_eq!(typed(&p, &json!("#+f+f+f")), None);
         assert!(typed(&p, &json!("#ff8000")).is_some());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn touch(dir: &std::path::Path, exe: &str) -> std::path::PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let p = dir.join(exe);
+        std::fs::write(&p, b"").unwrap();
+        p
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn launcher_layout_finds_the_sibling_materialcraft_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("TextureCraft");
+        std::fs::create_dir_all(&app).unwrap();
+        let tool = touch(&root.path().join("MaterialCraft"), "materialcraft-cli");
+        assert_eq!(super::find_installed_tool(&app, "materialcraft-cli"), Some(tool));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_tool_beside_the_program_wins_over_the_sibling_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("TextureCraft");
+        let beside = touch(&app, "materialcraft-cli");
+        touch(&root.path().join("MaterialCraft"), "materialcraft-cli");
+        assert_eq!(super::find_installed_tool(&app, "materialcraft-cli"), Some(beside));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_missing_tool_is_none_so_the_caller_falls_back_to_path() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("TextureCraft");
+        std::fs::create_dir_all(root.path().join("MaterialCraft")).unwrap();
+        assert_eq!(super::find_installed_tool(&app, "materialcraft-cli"), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_folder_named_like_the_tool_is_not_the_tool() {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("TextureCraft");
+        std::fs::create_dir_all(app.join("materialcraft-cli")).unwrap();
+        std::fs::create_dir_all(root.path().join("MaterialCraft").join("materialcraft-cli")).unwrap();
+        assert_eq!(super::find_installed_tool(&app, "materialcraft-cli"), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_app_folder_with_no_parent_does_not_panic() {
+        // The root (or an empty path) has no parent: only the beside-the-program step can apply.
+        assert_eq!(super::find_installed_tool(std::path::Path::new(""), "no-such-materialcraft-tool"), None);
+        let root = std::env::temp_dir().ancestors().last().map(std::path::Path::to_path_buf).unwrap_or_default();
+        assert_eq!(super::find_installed_tool(&root, "no-such-materialcraft-tool"), None);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_missing_app_folder_is_none() {
+        let root = tempfile::tempdir().unwrap();
+        let gone = root.path().join("nowhere").join("TextureCraft");
+        assert_eq!(super::find_installed_tool(&gone, "materialcraft-cli"), None);
     }
 
     #[cfg(not(target_arch = "wasm32"))]

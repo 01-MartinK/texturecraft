@@ -1,5 +1,4 @@
-// Tile Generator parameters and placements follow gpu_tile_pattern.rs in the packed
-// compositor lookup buffer. Shapes, intersections and overlap blending run per texel.
+// Read packed tile placements from the compositor's lookup buffer
 const TILE_NO_IMAGE = 0xffffffffu;
 const TILE_EPSILON = 0.000001;
 const TILE_PLACEMENT_WORDS = 11u;
@@ -76,11 +75,13 @@ fn tile_analytic_shape(kind: u32, p: vec2<f32>, specific: f32) -> f32 {
             if specific <= TILE_EPSILON { return 1.0; }
             return tile_bevel((1.0 - abs(p.x)) / specific) * tile_bevel((1.0 - abs(p.y)) / specific);
         }
+
         case 9u: { return (p.x + 1.0) * 0.5 * (1.0 - specific); }
         case 10u: {
             let cycles = 1.5 + 6.0 * specific;
             return clamp(1.0 - r * r, 0.0, 1.0) * (0.5 + 0.5 * cos(6.283185307179586 * cycles * p.x));
         }
+
         case 11u: {
             let width = 1.24 * (1.0 - specific);
             var cut = 1.0;
@@ -88,22 +89,26 @@ fn tile_analytic_shape(kind: u32, p: vec2<f32>, specific: f32) -> f32 {
             if p.x > 0.0 && width <= TILE_EPSILON { cut = 0.0; }
             return tile_bell(r) * cut;
         }
+
         case 12u: {
             let ridge = 1.0 - abs(p.x);
             return tile_bell(r) * ridge * ridge;
         }
+
         case 13u: {
             if specific >= 1.0 { return 0.0; }
             let shifted = (p.x + 1.0) / (1.0 - specific) - 1.0;
             let ring = clamp(1.0 - r * r, 0.0, 1.0);
             return 6.75 * r * r * ring * ring * tile_bevel((1.0 - shifted) * 0.5);
         }
+
         case 14u: {
             let radius = 0.2225;
             let half_length = specific * (1.0 - radius);
             let distance = length(vec2(max(abs(p.x) - half_length, 0.0), p.y)) / radius;
             return clamp(1.0 - distance * distance, 0.0, 1.0);
         }
+
         case 15u: { return clamp(1.0 - r, 0.0, 1.0); }
         default: { return 0.0; }
     }
@@ -130,6 +135,7 @@ fn tile_shape_sample(shape: TileShapeSettings, point: vec2<f32>, image: u32) -> 
         if image == TILE_NO_IMAGE || any(abs(local) > vec2(1.0)) { return 0.0; }
         return tile_image_at(image, (local + 1.0) * 0.5);
     }
+
     let grid = (local + 1.0) * 0.5 * shape.samples - 0.5;
     let base = floor(grid);
     let fraction = grid - base;
@@ -146,7 +152,8 @@ fn tile_placement(shape: TileShapeSettings, offset: u32, point: vec2<f32>) -> f3
     let size = tile_pair(offset + 2u);
     if any(size <= vec2(TILE_EPSILON)) { return 0.0; }
     let distance = point - tile_pair(offset);
-    // The CPU uses Rust's round-to-nearest with ties away from zero.
+
+    // The CPU uses Rust's round-to-nearest with ties away from zero
     let delta = distance - sign(distance) * floor(abs(distance) + 0.5);
     let radius = tile_pair(offset + 4u);
     let first = vec2<i32>(max(ceil(-radius - delta), vec2(-3.0)));
@@ -174,7 +181,7 @@ fn tile_placement(shape: TileShapeSettings, offset: u32, point: vec2<f32>) -> f3
     return result * tile_float(offset + 10u);
 }
 
-// First cell and number of cells to visit, counting each wrapped tile once.
+// First cell and number of cells to visit, counting each wrapped tile once
 fn tile_near(position: f32, reach: f32, count: i32) -> vec2<i32> {
     let first = floor(position - reach - 0.5);
     let last = ceil(position + reach - 0.5);

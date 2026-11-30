@@ -802,10 +802,10 @@ pub fn rasterize_uv(canvas: &mut StrokeCanvas, gbuf: &UvGBuffer, shape: Shape, s
         }
 
         let (cx, cy, r) = (s.center.x * w as f32, s.center.y * h as f32, s.radius * w as f32);
-        let x0 = (cx - r * 1.42).floor().max(0.0) as u32;
-        let x1 = ((cx + r * 1.42).ceil().max(0.0) as u32).min(w);
-        let y0 = (cy - r * 1.42).floor().max(0.0) as u32;
-        let y1 = ((cy + r * 1.42).ceil().max(0.0) as u32).min(h);
+        let x0 = (cx - r * Stamp::PLANAR_RADIUS_SCALE).floor().max(0.0) as u32;
+        let x1 = ((cx + r * Stamp::PLANAR_RADIUS_SCALE).ceil().max(0.0) as u32).min(w);
+        let y0 = (cy - r * Stamp::PLANAR_RADIUS_SCALE).floor().max(0.0) as u32;
+        let y1 = ((cy + r * Stamp::PLANAR_RADIUS_SCALE).ceil().max(0.0) as u32).min(h);
         let (sn, cs) = s.angle.to_radians().sin_cos();
         let shape = shape.at_radius(r);
         for y in y0..y1 {

@@ -240,10 +240,11 @@ impl StackKey {
                 continue;
             }
 
-            // Unchanged resampled instances do not constrain the grid of another target.
+            // Unchanged resampled instances do not constrain the grid of another target
             if (left_image.width(), left_image.height()) != size {
                 return None;
             }
+
             let target = if left_channel.is_some() { PaintTarget::Layer(*left_id) } else { PaintTarget::Mask(*left_id) };
             for tile_y in 0..left_image.tiles_y() {
                 for tile_x in 0..left_image.tiles_x() {

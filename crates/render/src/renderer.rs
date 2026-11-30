@@ -113,6 +113,7 @@ struct GlobalsRaw {
     bake_neutral: [f32; 4],
     bake_bent_normal: [f32; 4],
     uv_rotation: [f32; 4],
+    height_slope: [f32; 4],
 }
 
 /// The post pass uniform (see `Post` in post.wgsl).
@@ -160,6 +161,12 @@ pub struct Shade {
     pub env_opacity: f32,
     pub ao_intensity: f32,
     pub height_strength: f32,
+    /// How much more the height slope tilts down the texture than across it ([`texturecraft_core::TextureSet::atlas_height_y_factor`])
+    pub height_y_factor: f32,
+    /// The height slope joins the shaded normal (normal mixing Combine; Replace leaves it out)
+    pub height_in_normal: bool,
+    /// How the height becomes normal slopes
+    pub height_to_normal: texturecraft_core::HeightToNormalMethod,
     /// -1 for DirectX normal maps in the normal channel, 1 for OpenGL.
     pub normal_y: f32,
     /// 0 material, 1 channel, 2 mesh map (aux texture), 3 UV checker.
@@ -253,6 +260,7 @@ impl Shade {
             env_blur: d.env_blur,
             env_opacity: d.env_opacity,
             ao_intensity: d.ao_intensity,
+
             // The key light (on with shadows), in environment space
             light: if d.shadows { [0.5, 0.8, 0.4, 2.5] } else { [0.0; 4] },
             shadows: d.shadows,
@@ -301,6 +309,9 @@ impl Default for Shade {
             env_opacity: 0.0,
             ao_intensity: 0.75,
             height_strength: 1.0,
+            height_y_factor: 1.0,
+            height_in_normal: true,
+            height_to_normal: texturecraft_core::HeightToNormalMethod::Smooth,
             normal_y: 1.0,
             view_mode: 0,
             channel: 0,
@@ -417,6 +428,20 @@ fn mask_view_shift(size: (u32, u32)) -> u32 {
 
 impl Tex {
     fn new(device: &wgpu::Device, label: &str, w: u32, h: u32, format: wgpu::TextureFormat, mips: u32) -> Tex {
+        // COPY_SRC: the GPU path tracer copies the display textures into its arrays.
+        let usage =
+            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+        Self::with_usage(device, label, w, h, format, mips, usage)
+    }
+
+    /// The environment map, uploaded from the CPU and sampled, never drawn into. As a render target
+    /// it would need float color buffers, which GLES and WebGL2 may lack (see [`hdr_renderable`]).
+    fn environment(device: &wgpu::Device, w: u32, h: u32) -> Tex {
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        Self::with_usage(device, "tc_env", w, h, wgpu::TextureFormat::Rgba16Float, ENV_LEVELS, usage)
+    }
+
+    fn with_usage(device: &wgpu::Device, label: &str, w: u32, h: u32, format: wgpu::TextureFormat, mips: u32, usage: wgpu::TextureUsages) -> Tex {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -424,17 +449,19 @@ impl Tex {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            // COPY_SRC: the GPU path tracer copies the display textures into its arrays.
-            usage: wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC,
+            usage,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         Tex { texture, view, format, mips }
     }
 }
+
+mod pending_display_seed;
+mod seed_tile;
+
+use pending_display_seed::PendingDisplaySeed;
+use seed_tile::SeedTile;
 
 struct SetGpu {
     /// Texels across and down (a UV-tiled set's whole atlas).
@@ -465,20 +492,6 @@ struct PendingTex {
     /// `None` for success, else what went wrong. (A mutex: the renderer is shared with the
     /// paint callback, so it must be `Sync`.)
     answer: std::sync::Mutex<std::sync::mpsc::Receiver<Option<String>>>,
-}
-
-struct PendingDisplaySeed {
-    textures: Vec<Tex>,
-    answer: std::sync::Mutex<std::sync::mpsc::Receiver<Option<String>>>,
-    tiles: Vec<SeedTile>,
-}
-
-struct SeedTile {
-    kind: DisplayKind,
-    x: u32,
-    y: u32,
-    bytes: Vec<u8>,
-    shift: u32,
 }
 
 /// Replace the material's textures while leaving its aux view in place.
@@ -685,7 +698,7 @@ pub struct Renderer {
     /// The compositor compiles new pipelines on worker threads (`set_asynchronous_compile`)
     asynchronous_compile: bool,
     /// The compositor takes the pipelines the tests on the shared device share
-    /// ([`Renderer::share_test_pipelines`])
+    /// (`Renderer::share_test_pipelines`)
     shared_test_pipelines: bool,
     quick_mask: Option<QuickMaskGpu>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1301,7 +1314,7 @@ impl Renderer {
             layout: &refraction_bind_group_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&black) }],
         });
-        let env = Tex::new(device, "tc_env", PLACEHOLDER_ENV_SIZE[0], PLACEHOLDER_ENV_SIZE[1], wgpu::TextureFormat::Rgba16Float, ENV_LEVELS);
+        let env = Tex::environment(device, PLACEHOLDER_ENV_SIZE[0], PLACEHOLDER_ENV_SIZE[1]);
 
         let mut renderer = Renderer {
             target_format,
@@ -1398,7 +1411,7 @@ impl Renderer {
 
         let levels = ibl::prefilter(&img, ENV_LEVELS);
         if self.env.texture.width() != img.width || self.env.texture.height() != img.height {
-            self.env = Tex::new(device, "tc_env", img.width, img.height, wgpu::TextureFormat::Rgba16Float, ENV_LEVELS);
+            self.env = Tex::environment(device, img.width, img.height);
         }
         for (l, lv) in levels.iter().enumerate() {
             let bytes: Vec<u8> = lv.data.iter().flat_map(|c| [c[0], c[1], c[2], 1.0]).flat_map(|v| half::f16::from_f32(v).to_le_bytes()).collect();
@@ -1424,9 +1437,10 @@ impl Renderer {
         if self.mesh.as_ref().is_some_and(|m| m.id == id) {
             return;
         }
+
         self.quick_mask = None;
-        // A replacement mesh may reuse the same display dimensions. Its textures must
-        // not be replaced by a late overview from the previous mesh.
+
+        // A late overview from the previous mesh must never replace the current textures
         for set in &mut self.sets {
             set.pending_seed = None;
             set.pending.iter_mut().take(DisplayKind::ALL.len()).for_each(|slot| *slot = None);
@@ -1637,6 +1651,7 @@ impl Renderer {
         if !GpuCompositor::supports(device) {
             return Err("adapter limits do not support the GPU brush".into());
         }
+
         let compile = (self.asynchronous_compile, self.shared_test_pipelines);
         let (compositor, brush, stroke) = crate::gpu_trace::scoped(device, "GPU brush startup", || {
             let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
@@ -1694,6 +1709,7 @@ impl Renderer {
         if !self.asynchronous_compile || cfg!(target_arch = "wasm32") || !GpuCompositor::supports(device) {
             return;
         }
+
         let compile = (self.asynchronous_compile, self.shared_test_pipelines);
         self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile)).prewarm(device, program);
     }
@@ -1704,6 +1720,7 @@ impl Renderer {
         if !self.asynchronous_compile || cfg!(target_arch = "wasm32") || !GpuCompositor::supports(device) {
             return Ok(true);
         }
+
         let compile = (true, self.shared_test_pipelines);
         self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile)).pipelines_ready(device, program)
     }
@@ -1715,9 +1732,11 @@ impl Renderer {
         if !program.is_neutral() && !self.composite_pipelines_ready(device, program)? {
             return Err(crate::gpu_composite::GPU_PIPELINES_PENDING.into());
         }
+
         if program.is_mask_preview() {
             return self.composite_mask_preview(device, queue, ts, program);
         }
+
         let set = self.sets.get(ts).ok_or("texture set does not exist")?;
         if program.is_neutral() {
             self.release_composite_inputs(ts);
@@ -1732,6 +1751,7 @@ impl Renderer {
             })?;
             let set = &mut self.sets[ts];
             set.pending_seed = None;
+
             // A replaced slot's earlier allocation failure no longer holds: later tiles may grow it
             for (i, texture) in textures.into_iter().enumerate() {
                 set.tex[i] = texture;
@@ -1743,14 +1763,13 @@ impl Renderer {
             self.content_rev += 1;
             return Ok(());
         }
+
         let size = display_dims(set.size, set.shift);
         if cfg!(target_arch = "wasm32") || !GpuCompositor::supports(device) {
             return Err("GPU composition is unavailable on this device or for this layout".into());
         }
 
-        // A composed map whose texture has another extent (a seeded overview, a placeholder) gets a
-        // new texture: a regional update would leave it neutral outside the region, so it
-        // composes the whole set
+        // Recompose the whole set when a placeholder or overview texture needs replacement
         let resized =
             DisplayKind::ALL.iter().zip(&set.tex).any(|(&kind, old)| program.writes_display(kind) && (old.texture.width(), old.texture.height()) != size);
         let region = if resized { None } else { program.region };
@@ -1766,7 +1785,8 @@ impl Renderer {
                 .map(|((&kind, neutral), old)| {
                     let composed = program.writes_display(kind);
                     let extent = if composed { size } else { (1, 1) };
-                    // At full extent 1×1, even an inactive map's old texel could be painted.
+
+                    // A 1×1 inactive map can still hold a painted texel
                     if extent == (old.texture.width(), old.texture.height()) && (composed || size != (1, 1)) {
                         in_place[kind as usize] = composed;
                         old.clone()
@@ -1825,15 +1845,18 @@ impl Renderer {
         if cfg!(target_arch = "wasm32") || !GpuCompositor::supports(device) {
             return Err("GPU mask preview is unavailable on this device".into());
         }
+
         let set = self.sets.get(ts).ok_or("texture set does not exist")?;
         let slot = DisplayKind::ALL.len();
         let old = set.tex.get(slot).ok_or("The GPU aux texture is missing.")?;
         let shift = mask_view_shift(set.size);
         let (width, height) = mask_view_extent(set.size);
+
         // The GPU reads every 2^shift-th texel: the CPU's nearest texel only when both sides divide
         if (width << shift, height << shift) != set.size {
             return Err("The mask preview layout uses CPU compositing.".into());
         }
+
         let reuse = (old.texture.width(), old.texture.height()) == (width, height);
         let region = if reuse { program.region } else { None };
         let mut submitted = None;
@@ -1877,7 +1900,7 @@ impl Renderer {
         Ok(())
     }
 
-    // A later submission can fail after an earlier window wrote the bound texture.
+    // A later submission can fail after an earlier window wrote the bound texture
     fn invalidate_gpu_writes(&mut self, ts: usize, submitted: Option<CompositeRegion>, slots: impl IntoIterator<Item = usize>) {
         let Some(region) = submitted else { return };
         let set = &mut self.sets[ts];
@@ -1901,12 +1924,13 @@ impl Renderer {
         if size.0 == 0 || size.1 == 0 || size.0.max(size.1) > 256 || size.0 > target.0 || size.1 > target.1 {
             return;
         }
+
         if maps.is_empty() {
-            // A clear is a scene change, not an optional overview. Bind the same
-            // neutral placeholders used to initialise a set.
+            // Clearing the scene must bind neutral placeholders even without an overview
             self.replace_display_seed(device, queue, ts, None);
             return;
         }
+
         for (kind, _) in maps {
             self.ensure_mip_pipeline(device, display_format(*kind));
         }
@@ -1940,13 +1964,14 @@ impl Renderer {
     fn replace_display_seed(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ts: usize, textures: Option<Checked<Vec<Tex>>>) {
         let Some(set) = self.sets.get_mut(ts) else { return };
         let pending = match textures {
-            Some(Checked::Later(textures, answer)) => Some(PendingDisplaySeed { textures, answer: std::sync::Mutex::new(answer), tiles: Vec::new() }),
+            Some(Checked::Later(textures, answer)) => Some(PendingDisplaySeed { textures, answer: std::sync::Mutex::new(answer), tiles: Default::default() }),
             Some(Checked::Done(Ok(textures))) => {
                 set.pending_seed = None;
                 install_display_seed(set, textures, device, &self.set_bgl, &self.sampler);
                 self.content_rev += 1;
                 return;
             }
+
             Some(Checked::Done(Err(_))) | None => None,
         };
         let neutral = DisplayKind::ALL
@@ -1990,22 +2015,34 @@ impl Renderer {
         if source_shift > shift {
             return;
         }
+
         let source_side = TILE >> source_shift;
         let bytes_needed = (source_side * source_side * bytes_per_texel) as usize;
         if x >= set.size.0 || y >= set.size.1 || bytes.len() < bytes_needed {
             return;
         }
+
         if let Some(seed) = &mut set.pending_seed {
-            // Detail uploads may start in the same frame as the overview. Replay them
-            // after acceptance so they overwrite only their own part of the overview.
-            seed.tiles.push(SeedTile { kind, x: tile_x, y: tile_y, bytes: bytes[..bytes_needed].to_vec(), shift: source_shift });
+            // Only the latest detail for each target origin must survive the overview allocation
+            let tile = seed.tiles.entry((kind, x >> set.shift, y >> set.shift)).or_insert_with(|| SeedTile {
+                kind,
+                x: tile_x,
+                y: tile_y,
+                bytes: Vec::new(),
+                shift: source_shift,
+            });
+            tile.x = tile_x;
+            tile.y = tile_y;
+            tile.shift = source_shift;
+            tile.bytes.clear();
+            tile.bytes.extend_from_slice(&bytes[..bytes_needed]);
             return;
         }
 
         let display_size = display_dims(set.size, set.shift);
         let allocation_pending = set.pending.get(kind_index).is_some_and(Option::is_some);
         if !allocation_pending && (texture.texture.width() < display_size.0 || texture.texture.height() < display_size.1) {
-            // A neutral tile can still replace non-neutral pixels from the overview.
+            // A neutral tile can still replace non-neutral pixels from the overview
             let has_overview = texture.texture.width() > 1 || texture.texture.height() > 1;
             if set.failed.get(kind_index).copied().unwrap_or(true) || (!has_overview && bytes.chunks_exact(texel.len()).all(|px| px == texel.as_slice())) {
                 return;
@@ -2108,6 +2145,7 @@ impl Renderer {
         {
             return Err("The Quick Mask coverage does not match the texture set.".into());
         }
+
         let size = aux_size(set.size);
         let slot = DisplayKind::ALL.len();
         let old = set.tex.get(slot).ok_or("The GPU aux texture is missing.")?;
@@ -2154,8 +2192,7 @@ impl Renderer {
             return;
         }
 
-        // A pending allocation of another extent (a mesh map view still allocating when the mask
-        // view takes the slot) is retired: this upload sizes the slot anew
+        // Retire pending mesh-map allocations when a mask takes the slot at another extent
         let pending_extent = set.pending.get(aux_index).and_then(Option::as_ref).map(|p| (p.tex.texture.width(), p.tex.texture.height()));
         if pending_extent.is_some_and(|pending| pending != extent) {
             set.pending[aux_index] = None;
@@ -2243,13 +2280,15 @@ impl Renderer {
         if matches!(verdict, Err(std::sync::mpsc::TryRecvError::Empty)) {
             return;
         }
+
         let Some(seed) = set.pending_seed.take() else { return };
         if matches!(verdict, Ok(None)) {
             install_display_seed(set, seed.textures, device, &self.set_bgl, &self.sampler);
             self.content_rev += 1;
         }
-        // On rejection, the seed is optional and the tiles still refine the neutral set.
-        for tile in seed.tiles {
+
+        // Replay the details even when the overview is rejected
+        for tile in seed.tiles.into_values() {
             self.upload_display_tile(device, queue, ts, tile.kind, tile.x, tile.y, &tile.bytes, tile.shift);
         }
     }
@@ -2683,9 +2722,15 @@ impl Renderer {
             mode: [s.view_mode as f32, s.channel as f32, s.height_strength, s.normal_y],
             bg: [s.env_opacity, s.env_blur * (ENV_LEVELS - 1) as f32, uv_view, s.wireframe_opacity.clamp(0.0, 1.0)],
             uv_xform,
-            uv_rotation,
+            uv_rotation: [
+                uv_rotation[0],
+                uv_rotation[1],
+                uv_rotation[2],
+                f32::from(u8::from(s.height_to_normal == texturecraft_core::HeightToNormalMethod::Smooth)),
+            ],
             light: [light.x, light.y, light.z, lw],
             light_vp: shadow_vp.unwrap_or(Mat4::IDENTITY).to_cols_array_2d(),
+
             // Offset by 1.5 shadow texels to avoid self-shadowing
             shadow: [
                 if shadow_vp.is_some() { 1.0 } else { 0.0 },
@@ -2696,7 +2741,8 @@ impl Renderer {
             material: [if s.spec_gloss { 1.0 } else { 0.0 }, if s.parallax { 1.0 } else { 0.0 }, sample as f32, s.ior],
             scatter: [s.scatter[0], s.scatter[1], s.scatter[2], if sss.is_some() { 1.0 } else { 0.0 }],
             fwd: [fwd.x, fwd.y, fwd.z, 0.0],
-            disp,
+            disp: [disp[0], disp[1], disp[2], if s.height_in_normal { 1.0 } else { 0.0 }],
+            height_slope: [1.0, s.height_y_factor, 0.0, 0.0],
             refr: [if refraction { 1.0 } else { 0.0 }, (BEHIND_LEVELS - 1) as f32, REFRACTION_DEPTH * radius, s.dielectric_f0_scale],
             highlight: highlight_globals(s.highlight, HIGHLIGHT_OPACITY, s, data),
             highlight_shift: highlight_shift(frame.size),
@@ -3221,6 +3267,23 @@ mod tests {
         h.renderer.display_textures()[0][0].width()
     }
 
+    /// The environment map is only uploaded and sampled. A render target usage would ask for float
+    /// color buffers, which GLES and WebGL2 adapters may not have.
+    #[test]
+    fn the_environment_map_is_not_a_render_target() {
+        let Ok(mut h) = Headless::new() else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
+        assert_eq!(h.renderer.env.texture.usage(), usage, "the built-in environment");
+        // An imported image of another size makes a new texture.
+        let image = ImageRes::new(256, 128, vec![[0.5, 0.5, 0.5, 1.0]; 256 * 128], false);
+        h.renderer.set_environment(&h.device, &h.queue, "resource:grey", Some(&image));
+        assert_eq!(h.renderer.env.texture.width(), 256);
+        assert_eq!(h.renderer.env.texture.usage(), usage, "an imported environment");
+    }
+
     fn prepare(h: &mut Headless) {
         let mut enc = h.device.create_command_encoder(&Default::default());
         h.renderer.resolve_pending(&h.device, &h.queue);
@@ -3265,12 +3328,12 @@ mod tests {
         assert!(!h.renderer.awaiting_gpu());
     }
 
-    fn pending_overview(h: &mut Headless) -> std::sync::mpsc::Sender<Option<String>> {
+    fn pending_overview(h: &mut Headless, texture_set: usize) -> std::sync::mpsc::Sender<Option<String>> {
         let maps = [(DisplayKind::BaseColor, [255, 0, 0, 255].repeat(64 * 64))];
-        h.renderer.seed_display(&h.device, &h.queue, 0, (64, 64), &maps);
-        let textures = h.renderer.sets[0].tex[..DisplayKind::ALL.len()].to_vec();
+        h.renderer.seed_display(&h.device, &h.queue, texture_set, (64, 64), &maps);
+        let textures = h.renderer.sets[texture_set].tex[..DisplayKind::ALL.len()].to_vec();
         let (tx, rx) = std::sync::mpsc::channel();
-        h.renderer.replace_display_seed(&h.device, &h.queue, 0, Some(Checked::Later(textures, rx)));
+        h.renderer.replace_display_seed(&h.device, &h.queue, texture_set, Some(Checked::Later(textures, rx)));
         tx
     }
 
@@ -3285,7 +3348,7 @@ mod tests {
     fn late_overview_keeps_detail_tiles_over_the_coarse_background() {
         let Ok(mut h) = Headless::new() else { return };
         h.renderer.set_texture_sets(&h.device, &h.queue, &[((256, 256), 0)], 1);
-        let tx = pending_overview(&mut h);
+        let tx = pending_overview(&mut h, 0);
         let kind = DisplayKind::BaseColor;
         let neutral = kind.default_texel();
         let green = [0, 255, 0, 255];
@@ -3308,7 +3371,7 @@ mod tests {
         let Ok(mut h) = Headless::new() else { return };
         let kind = DisplayKind::BaseColor;
         h.renderer.set_texture_sets(&h.device, &h.queue, &[((256, 256), 0)], 1);
-        let tx = pending_overview(&mut h);
+        let tx = pending_overview(&mut h, 0);
         let green = [0, 255, 0, 255];
         h.renderer.upload_tile(&h.device, &h.queue, 0, kind, 1, 0, &green.repeat(64 * 64));
         tx.send(Some("overview allocation rejected".into())).unwrap();
@@ -3323,10 +3386,11 @@ mod tests {
         let kind = DisplayKind::BaseColor;
         let layout = [((256, 256), 0)];
         h.renderer.set_texture_sets(&h.device, &h.queue, &layout, 1);
-        let tx = pending_overview(&mut h);
+        let tx = pending_overview(&mut h, 0);
         h.renderer.upload_tile(&h.device, &h.queue, 0, kind, 1, 0, &[255, 0, 0, 255].repeat(64 * 64));
         assert!(h.renderer.set_texture_sets(&h.device, &h.queue, &layout, 1).is_empty());
-        // This is the explicit clear used before submitting details for the new view.
+
+        // This is the explicit clear used before submitting details for the new view
         h.renderer.seed_display(&h.device, &h.queue, 0, (1, 1), &[]);
         assert!(tx.send(None).is_err(), "the old overview can no longer be accepted");
         let green = [0, 255, 0, 255];
@@ -3334,6 +3398,46 @@ mod tests {
         prepare(&mut h);
         assert_eq!(base_pixel(&h, 32, 32), green);
         assert_eq!(base_pixel(&h, 96, 32).as_slice(), kind.default_texel().as_slice());
+    }
+
+    #[test]
+    fn waiting_for_overviews_keeps_only_the_latest_upload_of_each_detail_tile() {
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        const SET_COUNT: usize = 2;
+        const UPDATE_COUNT: u8 = 16;
+        let kind = DisplayKind::BaseColor;
+        let extent = (4 * TILE, 4 * TILE);
+        let texels = (TILE * TILE) as usize;
+        let sets = [(extent, 0), (extent, 1)];
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &sets, SET_COUNT);
+        let [accept, reject] = std::array::from_fn(|set| pending_overview(&mut gpu, set));
+        let detail = |round: u8, set: usize, x: u32| [round, set as u8 + 1, x as u8 + 1, 255];
+
+        for round in 1..=UPDATE_COUNT {
+            for set in 0..SET_COUNT {
+                for x in 0..2 {
+                    let bytes = detail(round, set, x).repeat(texels);
+                    gpu.renderer.upload_tile(&gpu.device, &gpu.queue, set, kind, x, 0, &bytes);
+                }
+            }
+        }
+        let queued_tiles: usize = gpu.renderer.sets.iter().map(|set| set.pending_seed.as_ref().unwrap().tiles.len()).sum();
+        eprintln!("retained detail tiles: {queued_tiles}; payload bytes: {}", queued_tiles * texels * kind.bytes_per_texel());
+
+        accept.send(None).unwrap();
+        reject.send(Some("overview allocation rejected".into())).unwrap();
+        prepare(&mut gpu);
+
+        assert!(!gpu.renderer.awaiting_gpu());
+        let maps = gpu.renderer.display_textures();
+        for (set, maps) in maps.iter().enumerate() {
+            let (_, _, bytes) = crate::readback::Readback::blocking_level(&gpu.device, &gpu.queue, maps[kind as usize], 0).unwrap();
+            for x in 0..2 {
+                let index = (x * TILE) as usize * kind.bytes_per_texel();
+                assert_eq!(bytes[index..index + 4], detail(UPDATE_COUNT, set, x), "the newest upload wins for each tile");
+            }
+        }
+        assert_eq!(queued_tiles, SET_COUNT * 2, "each distinct tile needs only one queued upload");
     }
 
     #[test]
@@ -3426,6 +3530,49 @@ mod tests {
 
         assert_eq!(headless.renderer.content_rev, revision);
         assert_eq!(headless.renderer.display_textures()[0][0].width(), 1);
+    }
+
+    #[test]
+    fn a_regional_gpu_update_populates_the_whole_texture_when_replacing_an_overview() {
+        use crate::gpu_composite::CompositeRegion;
+        use crate::readback::Readback;
+        use std::collections::BTreeMap;
+        use texturecraft_compose::PixelStore;
+        use texturecraft_core::{Channel, Fill, Layer, LayerKind, Project, Source, TextureSet};
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        const DETAIL_SIDE: u32 = 2 * TILE;
+        const OVERVIEW_SIDE: u32 = TILE / 2;
+        let mut project = Project::new("Regional overview replacement", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, DETAIL_SIDE));
+        let id = project.alloc_id();
+        let sources = BTreeMap::from([(Channel::BaseColor, Source::Uniform([0.8, 0.2, 0.1]))]);
+        let fill = Layer::new(id, "Color", LayerKind::Fill(Fill { sources, ..Fill::default() }), &[Channel::BaseColor]);
+        project.insert_layer(0, fill, None, false).unwrap();
+        let region = CompositeRegion { min: [0, 0], max: [TILE, TILE] };
+        let mut program = CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, Some(region)).unwrap();
+        let kind = DisplayKind::BaseColor;
+        let overview = [0, 0, 255, 255].repeat((OVERVIEW_SIDE * OVERVIEW_SIDE) as usize);
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((DETAIL_SIDE, DETAIL_SIDE), 0)], 1);
+        gpu.renderer.seed_display(&gpu.device, &gpu.queue, 0, (OVERVIEW_SIDE, OVERVIEW_SIDE), &[(kind, overview)]);
+        assert_eq!(base_width(&gpu), OVERVIEW_SIDE, "the regional update starts from an installed overview");
+
+        gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+        let read_detail = |gpu: &Headless| {
+            let texture = gpu.renderer.display_textures()[0][kind as usize];
+            let (width, height, pixels) = Readback::blocking_level(&gpu.device, &gpu.queue, texture, 0).unwrap();
+            assert_eq!((width, height), (DETAIL_SIDE, DETAIL_SIDE));
+            pixels
+        };
+        let regional = read_detail(&gpu);
+
+        program.region = None;
+        gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+        let full = read_detail(&gpu);
+        let outside = ((DETAIL_SIDE * DETAIL_SIDE - 1) as usize) * kind.bytes_per_texel();
+        assert_ne!(&full[outside..], kind.default_texel(), "the material reaches outside the requested region");
+        assert_eq!(&regional[outside..], &full[outside..], "the replacement must populate the far corner");
+        assert!(regional == full, "the replacement matches a full composite");
     }
 
     #[test]

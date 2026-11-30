@@ -27,13 +27,9 @@ pub struct QuickMask {
     pub revision: u64,
 }
 
-/// Live brush coverage for the temporary mask (never written into document layers).
-pub struct QuickMaskStroke<'a> {
-    pub alpha: &'a TileImage,
-    pub device: Option<&'a dyn crate::brush_device::DeviceStroke>,
-    pub opacity: f32,
-    pub erase: bool,
-}
+mod quick_mask_stroke;
+
+pub use quick_mask_stroke::QuickMaskStroke;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -103,10 +99,10 @@ impl Session {
     }
 
     /// What limits a paint stroke on `ts`: the mask and whether it is inverted (None when the
-    /// quick mask is off or being edited).
+    /// quick mask is off or being edited, and for paths, which repaint from what they store).
     pub(crate) fn stroke_limit(&self, ts: usize, size: (u32, u32)) -> Option<(TileImage, bool)> {
         let q = &self.quick_mask;
-        (q.enabled && !q.editing).then(|| (self.quick_mask_image(ts, size), q.inverted))
+        (q.enabled && !q.editing && !self.painting_paths).then(|| (self.quick_mask_image(ts, size), q.inverted))
     }
 
     /// Commit a stroke into the quick mask of `ts`.

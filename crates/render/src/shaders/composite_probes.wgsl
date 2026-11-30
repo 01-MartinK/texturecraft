@@ -1,4 +1,4 @@
-// Test probes of the hooks above (opcodes 188..192, emitted only by the render crate's tests).
+// Test probes of the hooks above (opcodes 188..192, emitted only by the render crate's tests)
 const PROBE_OPCODES_START: u32 = 188u;
 fn probe_mask_effect(effect: Operation, texel: LayerTexel) -> f32 {
     switch effect.ids.y {
@@ -9,16 +9,13 @@ fn probe_mask_effect(effect: Operation, texel: LayerTexel) -> f32 {
             if effect.ext.x != 0u {
                 return probe_late_hooks(effect, texel);
             }
+
             return effect_input(effect, texel);
         }
     }
 }
 
-// Opcode 191 with a selector in its first side-table word probes the P0h hooks: 1..4 the surface
-// tangent's x, y, z and sign as 0.5 + 0.5 v, 5 the second stack read, 6 environment word
-// param_word(effect, 2u) of the block at param_word(effect, 1u), 7 the baked Height of the bake
-// rows (0.25 without one), 8 the baked ambient occlusion where baked_at reads it, 9 the image
-// "probe" read bilinearly without wrapping.
+// Probe tangent, both stack reads, environment words, baked channels and clamped images
 fn probe_late_hooks(effect: Operation, texel: LayerTexel) -> f32 {
     let selector = param_word(effect, 0u);
     switch selector {
@@ -31,8 +28,8 @@ fn probe_late_hooks(effect: Operation, texel: LayerTexel) -> f32 {
             if !bake_has(BAKED_HEIGHT) {
                 return 0.25;
             }
+
             return bitcast<f32>(baked_block_at(texel.pixel, 1u).x);
         }
     }
 }
-

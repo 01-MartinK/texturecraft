@@ -72,11 +72,32 @@ fn the_view_shows_each_map_as_it_lands_and_the_previous_mode_comes_back() {
 
 #[test]
 fn cancelling_before_a_map_finishes_restores_the_view_and_leaves_the_document_alone() {
+    use std::sync::{Arc, atomic::Ordering, mpsc};
+    use texturecraft_engine::bake::Progress;
+    use texturecraft_ui_egui::RunningBake;
+
     let mut harness = harness();
     let before = harness.state().session.doc.baked.get(&0).cloned();
+    let progress = Arc::new(Progress::new());
 
-    // One frame starts the worker; a finished map shows only from the next one
-    harness.state_mut().start_bake(vec![0]);
+    // Keep both worker channels open and empty so cancellation precedes the first map
+    let (_map_sender, maps) = mpsc::channel();
+    let (_result_sender, receiver) = mpsc::channel();
+    let app = harness.state_mut();
+    app.start_bake(vec![0]);
+    let job = app.bake.as_mut().unwrap();
+    let set_index = job.queue.remove(0);
+    job.current = Some(RunningBake {
+        set_index,
+        progress: Arc::clone(&progress),
+        receiver,
+        maps,
+        maps_done: Default::default(),
+        maps_total: MAPS.len(),
+        finished: Default::default(),
+        sources: Default::default(),
+        painted_stroke: 0,
+    });
     harness.run_steps(1);
 
     assert!(harness.state().session.bake_preview_active());
@@ -87,6 +108,7 @@ fn cancelling_before_a_map_finishes_restores_the_view_and_leaves_the_document_al
     harness.state_mut().cancel_bake();
     harness.run_steps(2);
 
+    assert!(progress.cancel.load(Ordering::Relaxed), "cancellation reaches the running worker");
     assert_eq!(harness.state().session.view, ViewMode::UvChecker);
     assert!(!harness.state().session.bake_preview_active() && harness.state().bake.is_none());
     assert_eq!(harness.state().session.doc.baked.get(&0).cloned(), before);

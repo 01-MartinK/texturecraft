@@ -1,5 +1,4 @@
-// Periodic geometry, organic, fabric and wood patterns.
-// CPU formulas are in compose/src/{pattern,organic,fabric,timber}.rs.
+// Keep periodic pattern math aligned with the CPU pattern evaluators
 
 const PATTERN_PI: f32 = 3.141592653589793;
 const PATTERN_TAU: f32 = 6.283185307179586;
@@ -13,7 +12,7 @@ fn pattern_hash(cell: vec2<i32>, component: i32, seed: u32) -> f32 {
 }
 
 fn pattern_step(start: f32, end: f32, value: f32) -> f32 {
-    // The CPU's smoothstep also supports a descending interval.
+    // The CPU's smoothstep also supports a descending interval
     let t = clamp((value - start) / (end - start), 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);
 }
@@ -52,7 +51,7 @@ fn lattice_fbm3(at: vec2<f32>, cells: vec3<i32>, weights: vec3<f32>, seed: u32) 
 }
 
 fn round_pattern(p: vec2<f32>) -> vec2<f32> {
-    // Rust round resolves half-integers away from zero.
+    // Rust round resolves half-integers away from zero
     return sign(p) * floor(abs(p) + 0.5);
 }
 
@@ -79,6 +78,7 @@ fn wave_scales(uv: vec2<f32>) -> f32 {
         if abs(dy) > 0.5 {
             continue;
         }
+
         let shift = select(0.0, 0.5, (circle_row & 1) == 1);
         let shifted = uv.x - shift;
         let dx = uv.x - (sign(shifted) * floor(abs(shifted) + 0.5) + shift);
@@ -163,12 +163,13 @@ fn smooth_fur(uv: vec2<f32>, seed: u32) -> f32 {
         for (var column = -5; column <= 5; column++) {
             let root_cell = cell + vec2(column, row);
             let delta_center = point - (vec2<f32>(root_cell) + 0.5);
-            // A root moves by at most 0.35 on each axis. Discard unreachable roots
-            // before hashing their positions and tangents.
+
+            // Reject roots beyond the maximum displacement before hashing their tangents
             let nearest_root = max(abs(delta_center) - 0.35, vec2(0.0));
             if dot(nearest_root, nearest_root) > 16.0 {
                 continue;
             }
+
             let wrapped = wrap_cell(root_cell, vec2(6));
             let salt = seed ^ 0x6du;
             let jitter = (vec2(pattern_hash(wrapped, 1, salt), pattern_hash(wrapped, 2, salt)) - 0.5) * 0.7;
@@ -192,6 +193,7 @@ fn smooth_fur(uv: vec2<f32>, seed: u32) -> f32 {
             if along < 0.0 || along > 1.0 {
                 continue;
             }
+
             let radius = 1.55 * 0.5 * pow(1.0 - along, 0.65);
             let offset = length(vec2(local.x - arc_radius, local.y)) - abs(arc_radius);
             if radius <= 1e-6 || abs(offset) >= radius {
@@ -349,6 +351,7 @@ fn flesh(uv: vec2<f32>, seed: u32) -> f32 {
     if decay == 0.0 {
         return clamp(healthy, 0.0, 1.0);
     }
+
     let mottle = lattice_fbm2(warped, vec2(24, 48), vec2(0.5), seed ^ 0x77u);
     let point = warped * 14.0;
     let cell = vec2<i32>(floor(point));
@@ -361,6 +364,7 @@ fn flesh(uv: vec2<f32>, seed: u32) -> f32 {
             if pattern_hash(wrapped, 0, salt) > 0.55 {
                 continue;
             }
+
             let center = vec2<f32>(blister_cell) + vec2(pattern_hash(wrapped, 1, salt), pattern_hash(wrapped, 2, salt));
             let radial = length(point - center) / (0.3 + 0.4 * pattern_hash(wrapped, 3, salt));
             blister = max(blister, pattern_step(1.0, 0.0, radial));
@@ -413,6 +417,7 @@ fn knit(uv: vec2<f32>, seed: u32) -> f32 {
                 if distance >= 0.21 {
                     continue;
                 }
+
                 let across = distance / 0.21;
                 let twist = 0.5 + 0.5 * cos(PATTERN_TAU * (along * 2.5 + f32(side) * across * 0.3));
                 let leg = sqrt(1.0 - across * across) * (0.82 + 0.18 * twist) * yarn;
@@ -536,6 +541,7 @@ fn knotty_wood(uv: vec2<f32>, seed: u32) -> f32 {
             if pattern_hash(wrapped, 0, salt) > 0.45 {
                 continue;
             }
+
             let jitter = vec2(pattern_hash(wrapped, 1, salt), pattern_hash(wrapped, 2, salt)) * 0.6;
             let center = vec2<f32>(knot) + 0.2 + jitter;
             let radius = 0.04 + 0.035 * pattern_hash(wrapped, 3, salt);
@@ -544,6 +550,7 @@ fn knotty_wood(uv: vec2<f32>, seed: u32) -> f32 {
             if distance >= 2.2 {
                 continue;
             }
+
             if !with_noise {
                 ring_noise = (lattice_noise(uv, vec2(24), seed ^ 0x66u) - 0.5) * 0.8;
                 with_noise = true;
@@ -582,6 +589,7 @@ fn extended_pattern(kind: u32, p: vec3<f32>, seed: u32) -> f32 {
             let cell = vec3<i32>(floor(p));
             return select(0.0, 1.0, ((cell.x + cell.y + cell.z) & 1) == 0);
         }
+
         case 49u: { return select(0.0, 1.0, fract(p.x) < 0.5); }
         case 50u: {
             let row = i32(floor(p.y * 2.0));
@@ -591,12 +599,14 @@ fn extended_pattern(kind: u32, p: vec3<f32>, seed: u32) -> f32 {
             let tone = cell_value(vec3(i32(floor(x)), row, 0), seed) * 0.6 + noise(p * 9.0, seed, false) * 0.4;
             return smoothstep(0.02, 0.045, d) * (0.85 + 0.15 * tone);
         }
+
         case 51u: {
             let cell = vec2<i32>(floor(p.xy));
             let local = fract(p.xy);
             let d = min(min(local.x, 1.0 - local.x), min(local.y, 1.0 - local.y));
             return smoothstep(0.015, 0.035, d) * (0.9 + 0.1 * cell_value(vec3(cell, 0), seed));
         }
+
         case 52u: { return woven(p, seed, false); }
         case 53u: { return woven(p, seed, true); }
         case 54u: {
@@ -607,16 +617,19 @@ fn extended_pattern(kind: u32, p: vec3<f32>, seed: u32) -> f32 {
             let fine = noise(p * 7.0, seed ^ 0x13u, false);
             return clamp(crease * pebble * (0.85 + 0.15 * fine), 0.0, 1.0);
         }
+
         case 55u: {
             let first = min(cells(p, seed) * 1.25, 1.0);
             let second = min(cells(p * 2.3 + 5.1, seed ^ 0x5au) * 1.25, 1.0);
             return clamp(first * first * 0.75 + second * second * 0.25, 0.0, 1.0);
         }
+
         case 56u: {
             let a = noise(p * vec3(1.5, 60.0, 1.0), seed, false);
             let b = noise(p * vec3(0.4, 18.0, 1.0), seed ^ 0x77u, false);
             return clamp(a * 0.6 + b * 0.4, 0.0, 1.0);
         }
+
         case 57u: { return cellular(p, seed, true).z; }
         case 58u: {
             let w = noise(p * 1.3, seed ^ 0x61u, true) - 0.5;
@@ -628,6 +641,7 @@ fn extended_pattern(kind: u32, p: vec3<f32>, seed: u32) -> f32 {
             let smudge = clamp((fbm(p * 1.7, 4u, seed ^ 0x33u, false) - 0.55) * 3.0, 0.0, 1.0);
             return clamp(print * ridges * 0.9 + smudge * 0.4, 0.0, 1.0);
         }
+
         case 60u: { return hexagon_tiles(uv, seed); }
         case 61u: { return wave_scales(uv); }
         case 62u: { return herringbone_planks(uv, seed); }

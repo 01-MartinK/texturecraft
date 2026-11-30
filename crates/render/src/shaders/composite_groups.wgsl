@@ -1,5 +1,4 @@
-// Folder-local state uses spare space after the display and spatial filter
-// outputs in the band buffer. The flat material pipeline specializes this off.
+// Group snapshots follow display and filter outputs in the band buffer
 override composite_groups: bool = false;
 const BEGIN_GROUP: u32 = 200u;
 const END_GROUP: u32 = 201u;
@@ -13,7 +12,7 @@ struct MaterialValues {
 }
 
 fn group_word(depth: u32, channel_word: u32, index: u32) -> u32 {
-    // Interleave adjacent pixels so a workgroup writes contiguous words.
+    // Interleave adjacent pixels so a workgroup writes contiguous words
     return params.filter_stage.y + (depth * params.filter_stage.z + channel_word) * params.band.w + index;
 }
 

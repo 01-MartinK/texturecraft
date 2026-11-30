@@ -1,4 +1,4 @@
-// Deterministic lattice noise shared with the CPU kernels in texel/src/noise.rs.
+// Deterministic lattice noise shared with the CPU kernels in texel/src/noise.rs
 
 fn pcg3d(cell: vec3<u32>) -> vec3<u32> {
     var v = cell * 1664525u + 1013904223u;
@@ -31,6 +31,7 @@ fn corner(cell: vec3<i32>, seed: u32, offset: vec3<i32>, local: vec3<f32>, gradi
     if gradient {
         return dot(GRADIENTS[hash(cell + offset, seed * 0x85ebca6bu).y % 12u], local - vec3<f32>(offset));
     }
+
     return f32(hash(cell + offset, seed * 0x9e3779b9u).x) / 4294967296.0;
 }
 

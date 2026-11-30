@@ -1,4 +1,4 @@
-// Shared by live material compositing and projected stroke commit.
+// Shared by live material compositing and projected stroke commit
 struct StencilProjection {
     view_proj: mat4x4<f32>,
     center_half: vec4<f32>,
@@ -21,6 +21,7 @@ fn stencil_sample(image: texture_2d<f32>, placement: StencilProjection, position
     if clip.w <= 1e-6 {
         return vec4(0.0);
     }
+
     let d = clip.xy / clip.w - placement.center_half.xy;
     let sn = placement.rotation_flags.x;
     let cs = placement.rotation_flags.y;
@@ -28,15 +29,17 @@ fn stencil_sample(image: texture_2d<f32>, placement: StencilProjection, position
     if placement.rotation_flags.z == 0.0 && any(abs(local) > vec2(1.0)) {
         return vec4(0.0);
     }
+
     let uv = local * vec2(0.5, -0.5) + 0.5;
     let size = textureDimensions(image);
     let grid = uv * vec2<f32>(size) - 0.5;
     if !all(abs(grid) <= vec2(3.402823466e38)) {
         return vec4(0.0);
     }
+
     let floor_grid = floor(grid);
-    // The usual image positions fit in i32. Reduce huge tiled coordinates first
-    // so that the signed conversion and neighbouring texel remain in range.
+
+    // Reduce huge tiled coordinates before converting them and their neighbours to signed texels
     var base_grid = floor_grid;
     if any(abs(base_grid) >= vec2(2147483520.0)) {
         base_grid = base_grid % vec2<f32>(size);
@@ -54,6 +57,7 @@ fn stencil_sample(image: texture_2d<f32>, placement: StencilProjection, position
     if alpha == 0.0 {
         return vec4(0.0);
     }
+
     var color = rgba.rgb;
     if placement.rotation_flags.w != 0.0 {
         let srgb = clamp(color, vec3(0.0), vec3(1.0));

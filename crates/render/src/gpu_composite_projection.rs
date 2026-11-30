@@ -178,6 +178,7 @@ pub(super) fn place_image(projection: &Projection, _sampling: Sampling, op: &mut
             op.procedural[3] = 1;
             op.balance[3] = sharpness.max(1.0);
         }
+
         // Framed projections read everything from P1's side table
         Projection::Planar { placed: Some(_), .. } | Projection::Warp { .. } => {}
         Projection::Planar { scale, axis, offset, .. } => {
@@ -838,6 +839,7 @@ mod tests {
         let nearest = Sampling { filtering: Filtering::Nearest, ..Sampling::SAVED_BEFORE };
         let triplanar =
             Projection::Triplanar { scale: 0.7, sharpness: 3.0, offset: [0.1, -0.2, 0.05], uv: UvTransform::default(), projector: Projector::default() };
+
         // Off the mesh's poles, where a whole texel row would sit on the projection's pole
         let spherical = Projection::Spherical { scale: 1.2, uv: UvTransform::default(), offset: [0.3, 0.1, -0.2], projector: Projector::default() };
         let cylindrical =
@@ -1022,6 +1024,7 @@ mod tests {
         let default = Backface { on: true, ..Backface::default() };
         let culled = |backface| Projector { backface, ..Projector::default() };
         let turned = |backface| Projector { rotation: [10.0, -25.0, 15.0], crop: ShapeCrop::Cropped, backface, ..Projector::default() };
+
         // Each culling mode once, on planar and cylindrical projections, plain and turned inside a crop
         let cases = [
             ("hard planar X", Projection::Planar { scale: 0.9, axis: 0, offset: [0.0; 3], uv, projector: culled(hard), placed: None }),
@@ -1438,7 +1441,7 @@ mod tests {
 
     /// Compositing cost of P1's heaviest settings, and of a plain Bilinear HQ fill against the
     /// CPU evaluator that composited it before:
-    /// `cargo test -p texturecraft-render --release --lib -- --ignored --nocapture --test-threads=1 bench_fill_sampling`
+    /// `cargo test -p texturecraft-render --release --lib -- --ignored --nocapture bench_fill_sampling`
     #[test]
     #[ignore]
     fn bench_fill_sampling() {
@@ -1449,6 +1452,7 @@ mod tests {
         let radial = FillSymmetry { on: true, kind: SymmetryKind::Radial, axis: 1, count: 64, position: OFF_POLE, ..FillSymmetry::OFF };
         let triplanar = Projection::Triplanar { scale: 2.5, sharpness: 4.0, offset: [0.0; 3], uv: UvTransform::default(), projector: Projector::default() };
         let hq = Sampling { filtering: Filtering::BilinearHq, ..Sampling::SAVED_BEFORE };
+
         // Cropped small, no copy covers a texel alone, so every texel evaluates all 64
         let cropped = Projector { crop: ShapeCrop::Cropped, ..Projector::default() };
         let small = Projection::Planar { scale: 3.0, axis: 2, offset: [0.0; 3], uv: UvTransform::default(), projector: cropped, placed: None };

@@ -27,538 +27,21 @@ const CHUNK: usize = 256;
 const PROJECTION_TILE_BYTES: u64 = (TILE * TILE) as u64 * size_of::<[f32; 4]>() as u64;
 const PROJECTION_READBACK_TILES: usize = 64;
 
-pub struct BrushInput {
-    pub mesh: Arc<Mesh>,
-    pub bvh: Arc<Bvh>,
-    pub uv: Arc<UvGBuffer>,
-    pub material: usize,
-    pub depth: Option<Arc<EyeDepth>>,
-    pub settings: BrushSettings,
-    pub stencil: Option<Stencil>,
-    pub limit: Option<(TileImage, bool)>,
-}
+mod brush_input;
+mod brush_pipeline;
+mod dab;
+mod gpu_brush_stroke;
+mod parameters;
+mod visibility;
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct Parameters {
-    camera: [[f32; 4]; 4],
-    eye: [f32; 4],
-    view_scale: [f32; 4],
-    mesh: [f32; 4],
-    ortho: [f32; 4],
-    shape: [f32; 4],
-    flags: [u32; 4],
-}
+pub use brush_input::BrushInput;
+pub(crate) use brush_pipeline::BrushPipeline;
+use dab::Dab;
+pub use gpu_brush_stroke::GpuBrushStroke;
+use parameters::Parameters;
+use visibility::Visibility;
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct Dab {
-    center: [f32; 4],
-    normal: [f32; 4],
-    tangent: [f32; 4],
-    bitangent: [f32; 4],
-    seed: u32,
-    padding: [u32; 3],
-    /// A symmetry copy's source origin with w 1, zero for any other dab.
-    source: [f32; 4],
-    /// The columns of the copy's `StampSource::to_source`.
-    to_source: [[f32; 4]; 3],
-}
-
-struct Visibility {
-    nodes: wgpu::Buffer,
-    triangles: wgpu::Buffer,
-    depth: wgpu::TextureView,
-}
-
-pub(crate) struct BrushPipeline {
-    shader: wgpu::ShaderModule,
-    layout: wgpu::PipelineLayout,
-    pipelines: BTreeMap<u32, wgpu::ComputePipeline>,
-    rays: Option<(Weak<Bvh>, wgpu::Buffer, wgpu::Buffer)>,
-    depth: Option<(Weak<EyeDepth>, wgpu::TextureView)>,
-    stencil_image: Option<(Weak<ImageRes>, wgpu::TextureView)>,
-    projection_readback: Option<wgpu::ComputePipeline>,
-    spare_alpha: SpareAlpha,
-}
-
-impl BrushPipeline {
-    pub(crate) fn clear_visibility(&mut self) {
-        self.rays = None;
-        self.depth = None;
-        self.stencil_image = None;
-    }
-
-    pub fn new(device: &wgpu::Device) -> Self {
-        use crate::gpu_trace::{entry, storage};
-        let texture_entry = |binding, sample_type| {
-            entry(binding, wgpu::BindingType::Texture { sample_type, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false })
-        };
-        let inputs = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("tc_brush_inputs"),
-            entries: &[
-                entry(0, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }),
-                storage(1, true),
-                storage(2, true),
-                texture_entry(3, wgpu::TextureSampleType::Uint),
-                storage(4, true),
-                texture_entry(5, wgpu::TextureSampleType::Uint),
-                texture_entry(6, wgpu::TextureSampleType::Float { filterable: false }),
-                storage(7, true),
-                storage(8, true),
-                storage(9, false),
-            ],
-        });
-        let layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("tc_brush"), bind_group_layouts: &[Some(&inputs)], immediate_size: 0 });
-        let source = concat!(include_str!("shaders/rays.wgsl"), "\n", include_str!("shaders/noise.wgsl"), "\n", include_str!("shaders/brush.wgsl"));
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tc_brush"), source: wgpu::ShaderSource::Wgsl(source.into()) });
-        Self {
-            shader,
-            layout,
-            pipelines: BTreeMap::new(),
-            rays: None,
-            depth: None,
-            stencil_image: None,
-            projection_readback: None,
-            spare_alpha: SpareAlpha::default(),
-        }
-    }
-
-    fn pipeline(&mut self, device: &wgpu::Device, alpha: BrushAlpha) -> wgpu::ComputePipeline {
-        // Specialize by shape so the simple brushes keep their smaller GPU kernels.
-        let alpha_kind = match alpha {
-            BrushAlpha::Round => 0,
-            BrushAlpha::Square => 1,
-            BrushAlpha::Spray => 2,
-            BrushAlpha::Grunge => 3,
-            BrushAlpha::Cloud => 4,
-            BrushAlpha::Star => 5,
-            BrushAlpha::Streaks => 6,
-        };
-        self.pipelines
-            .entry(alpha_kind)
-            .or_insert_with(|| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some("tc_brush"),
-                    layout: Some(&self.layout),
-                    module: &self.shader,
-                    entry_point: Some("brush"),
-                    compilation_options: wgpu::PipelineCompilationOptions { constants: &[("alpha_kind", f64::from(alpha_kind))], ..Default::default() },
-                    cache: None,
-                })
-            })
-            .clone()
-    }
-
-    fn visibility(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, input: &BrushInput) -> Result<Visibility, String> {
-        let key = Arc::downgrade(&input.bvh);
-        if self.rays.as_ref().is_none_or(|(last, ..)| !last.ptr_eq(&key)) {
-            let (nodes, triangles) = crate::gpu_trace::bvh_rows(&input.bvh, (0, 0), |_| ([0; 3], [0; 4]));
-            let bytes = (nodes.len().max(triangles.len()) * 16) as u64;
-            if bytes > device.limits().max_storage_buffer_binding_size.min(device.limits().max_buffer_size) {
-                return Err("mesh visibility buffers exceed this adapter's limits".into());
-            }
-            self.rays = Some((key, storage(device, "tc_brush_nodes", &nodes), storage(device, "tc_brush_triangles", &triangles)));
-        }
-        let (_, nodes, triangles) = self.rays.as_ref().ok_or("brush meshes are missing")?;
-        let depth = if let Some(depth) = &input.depth {
-            let key = Arc::downgrade(depth);
-            if self.depth.as_ref().is_none_or(|(last, _)| !last.ptr_eq(&key)) {
-                let surface = texture(device, [depth.width, depth.height], wgpu::TextureFormat::R32Float);
-                queue.write_texture(
-                    surface.as_image_copy(),
-                    bytemuck::cast_slice(&depth.dist),
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(depth.width * 4), rows_per_image: None },
-                    extent(depth.width, depth.height),
-                );
-                self.depth = Some((key, surface.create_view(&Default::default())));
-            }
-            self.depth.as_ref().ok_or("brush depth is missing")?.1.clone()
-        } else {
-            texture(device, [1, 1], wgpu::TextureFormat::R32Float).create_view(&Default::default())
-        };
-        Ok(Visibility { nodes: nodes.clone(), triangles: triangles.clone(), depth })
-    }
-
-    pub fn begin(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        input: BrushInput,
-        surface: (wgpu::TextureView, wgpu::Buffer),
-    ) -> Result<GpuBrushStroke, String> {
-        let size = [input.uv.width, input.uv.height];
-        if size.into_iter().any(|edge| !edge.is_multiple_of(TILE) || edge > device.limits().max_texture_dimension_2d) {
-            return Err("unsupported GPU brush texture size".into());
-        }
-        if input.limit.as_ref().is_some_and(|(mask, _)| [mask.width(), mask.height()] != size || mask.comps() != 1) {
-            return Err("The quick mask does not match the GPU brush texture size.".into());
-        }
-        let visibility = self.visibility(device, queue, &input)?;
-        let spare = self.spare_alpha.lock().ok().and_then(|mut spare| spare.take());
-        let alpha = match spare {
-            Some((alpha, written)) if [alpha.width(), alpha.height()] == size => {
-                clear_tiles(queue, &alpha, &written);
-                alpha
-            }
-            _ => texture(device, size, wgpu::TextureFormat::R16Uint),
-        };
-        let view = alpha.create_view(&Default::default());
-        let (lo, hi) = input.mesh.bounds();
-        let center = (lo + hi) * 0.5;
-        let radius = (hi - lo).length().mul_add(0.5, 0.0).max(1e-4);
-        self.stencil_image.take_if(|(source, _)| source.strong_count() == 0);
-        let projection = if let Some(stencil) = &input.stencil {
-            let key = Arc::downgrade(&stencil.image);
-            if self.stencil_image.as_ref().is_none_or(|(previous, _)| !previous.ptr_eq(&key)) {
-                self.stencil_image = None;
-                self.stencil_image = Some((key, gpu_stencil::upload_image(device, queue, &stencil.image)?));
-            }
-            let (_, image) = self.stencil_image.as_ref().ok_or("projection image missing")?;
-            let stencil = GpuStencil::new(device, image.clone(), stencil, center, radius);
-            let readback = self.projection_readback.get_or_insert_with(|| gpu_stencil::readback_pipeline(device)).clone();
-            Some((stencil, readback))
-        } else {
-            None
-        };
-        let settings = &input.settings;
-        let pipeline = self.pipeline(device, settings.alpha);
-        let mut params = Parameters {
-            camera: Mat4::IDENTITY.to_cols_array_2d(),
-            eye: [0.0; 4],
-            view_scale: [0.0, settings.angle_fade.1.to_radians().cos(), settings.angle_fade.0.to_radians().cos(), 0.0],
-            mesh: center.extend(radius).to_array(),
-            ortho: [0.0; 4],
-            shape: [settings.alpha_params.size_x, settings.alpha_params.size_y, settings.alpha_params.roundness, settings.alpha_params.contrast],
-            flags: [
-                0,
-                u32::from(settings.backface_culling),
-                u32::from(settings.alpha_params.invert),
-                input.limit.as_ref().map_or(0, |(_, invert)| 1 + u32::from(*invert)),
-            ],
-        };
-        if let Some(depth) = &input.depth {
-            params.camera = depth.view_proj.to_cols_array_2d();
-            params.eye = depth.eye.extend(depth.bias).to_array();
-            params.view_scale[0] = (depth.height as f32 * depth.view_proj.row(1).truncate().length()).max(f32::EPSILON);
-            params.view_scale[3] = 1.0;
-            if let Some(to_eye) = depth.orthographic_to_eye {
-                params.ortho = to_eye.extend(1.0).to_array();
-            }
-        }
-        Ok(GpuBrushStroke {
-            input,
-            pipeline,
-            device: device.clone(),
-            queue: queue.clone(),
-            surface,
-            visibility,
-            alpha,
-            view,
-            params,
-            scratch: None,
-            projection,
-            written: Tiles::new(),
-            spare_alpha: self.spare_alpha.clone(),
-        })
-    }
-}
-
-pub struct GpuBrushStroke {
-    input: BrushInput,
-    pipeline: wgpu::ComputePipeline,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    surface: (wgpu::TextureView, wgpu::Buffer),
-    visibility: Visibility,
-    alpha: wgpu::Texture,
-    view: wgpu::TextureView,
-    params: Parameters,
-    scratch: Option<wgpu::Buffer>,
-    projection: Option<(GpuStencil, wgpu::ComputePipeline)>,
-    /// The alpha tiles the stroke wrote, cleared when the next stroke reuses its map
-    written: Tiles,
-    spare_alpha: SpareAlpha,
-}
-
-impl Drop for GpuBrushStroke {
-    fn drop(&mut self) {
-        if let Ok(mut spare) = self.spare_alpha.lock() {
-            *spare = Some((self.alpha.clone(), std::mem::take(&mut self.written)));
-        }
-    }
-}
-
-impl GpuBrushStroke {
-    pub fn view(&self) -> wgpu::TextureView {
-        self.view.clone()
-    }
-
-    pub fn stencil(&self) -> Option<GpuStencil> {
-        self.projection.as_ref().map(|(stencil, _)| stencil.clone())
-    }
-
-    pub fn append_world(&mut self, stamps: &[Stamp]) -> Result<Tiles, String> {
-        let mut bins = TileDabs::new();
-        let input = &self.input;
-        let size = Vec2::new(input.uv.width as f32, input.uv.height as f32);
-        let mut dabs = Vec::new();
-        for stamp in stamps {
-            if !stamp.radius.is_finite() || stamp.radius <= 0.0 || !stamp.center.is_finite() {
-                continue;
-            }
-            let (source, to_source) = match stamp.source {
-                Some(source) => (source.origin.extend(1.0).to_array(), source.to_source.to_cols_array_2d().map(|[x, y, z]| [x, y, z, 0.0])),
-                None => ([0.0; 4], [[0.0; 4]; 3]),
-            };
-            let index = dabs.len() as u32;
-            dabs.push(Dab {
-                center: stamp.center.extend(stamp.radius).to_array(),
-                normal: stamp.normal.extend(stamp.depth).to_array(),
-                tangent: stamp.tangent.extend(stamp.flow).to_array(),
-                bitangent: stamp.bitangent.extend(stamp.hardness).to_array(),
-                seed: stamp.seed,
-                padding: [0; 3],
-                source,
-                to_source,
-            });
-            let extent = stamp.world_extent();
-            let mut touched = Tiles::new();
-            input.bvh.query_box(stamp.center - extent, stamp.center + extent, |triangle| {
-                if input.mesh.material_of(triangle as usize) == Some(input.material)
-                    && let Some((lo, hi)) = footprint(&input.mesh, triangle, stamp)
-                {
-                    add_tiles(&mut touched, lo * size, hi * size, size);
-                }
-            });
-            for tile in touched {
-                bins.entry(tile).or_default().push(index);
-            }
-        }
-        self.dispatch(&bins, &dabs, false)?;
-        Ok(bins.into_keys().collect())
-    }
-
-    pub fn append_uv(&mut self, stamps: &[UvStamp]) -> Result<Tiles, String> {
-        let mut bins = TileDabs::new();
-        let size = Vec2::new(self.input.uv.width as f32, self.input.uv.height as f32);
-        let mut dabs = Vec::new();
-        for stamp in stamps {
-            if !stamp.radius.is_finite() || stamp.radius <= 0.0 || !stamp.center.is_finite() {
-                continue;
-            }
-            let center = stamp.center * size;
-            let radius = stamp.radius * size.x;
-            let (sin, cos) = stamp.angle.to_radians().sin_cos();
-            let index = dabs.len() as u32;
-            dabs.push(Dab {
-                center: [center.x, center.y, 0.0, radius],
-                normal: [0.0; 4],
-                tangent: [cos, sin, 0.0, stamp.flow],
-                bitangent: [0.0, 0.0, 0.0, stamp.hardness],
-                seed: stamp.seed,
-                padding: [0; 3],
-                source: [0.0; 4],
-                to_source: [[0.0; 4]; 3],
-            });
-            let reach = Vec2::splat(radius * 1.42);
-            let mut touched = Tiles::new();
-            add_tiles(&mut touched, center - reach, center + reach, size);
-            for tile in touched {
-                bins.entry(tile).or_default().push(index);
-            }
-        }
-        self.dispatch(&bins, &dabs, true)?;
-        Ok(bins.into_keys().collect())
-    }
-
-    fn dispatch(&mut self, tiles: &TileDabs, dabs: &[Dab], uv: bool) -> Result<(), String> {
-        if tiles.is_empty() || dabs.is_empty() {
-            return Ok(());
-        }
-        let mut params = self.params;
-        params.flags[0] = u32::from(uv);
-        self.written.extend(tiles.keys());
-        let coordinates: Vec<_> = tiles.iter().collect();
-        let (device, queue) = (&self.device, &self.queue);
-        crate::gpu_trace::scoped(device, "GPU brush dispatch", || {
-            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("tc_brush_parameters"),
-                contents: bytemuck::bytes_of(&params),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
-            let dabs = storage(device, "tc_brush_dabs", dabs);
-            let bytes = coordinates.len().min(CHUNK) as u64 * TILE_BYTES;
-            if self.scratch.as_ref().is_none_or(|buffer| buffer.size() < bytes) {
-                self.scratch = Some(buffer(device, "tc_brush_scratch", bytes.next_power_of_two(), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC));
-            }
-            let scratch = self.scratch.as_ref().ok_or("brush scratch buffer missing")?;
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_brush") });
-            for chunk in coordinates.chunks(CHUNK) {
-                // Origins, dab offsets/counts and optional quick-mask offsets.
-                let mut cells = vec![0; chunk.len() * 5];
-                for (tile, (&(x, y), indices)) in chunk.iter().copied().enumerate() {
-                    let first = cells.len() as u32;
-                    cells.extend(indices);
-                    let mask = self.input.limit.as_ref().and_then(|(mask, _)| mask.tile(x, y));
-                    let limit = mask.map_or(0, |mask| {
-                        let offset = cells.len() as u32;
-                        cells.extend(mask.as_chunks::<2>().0.iter().map(|&[lo, hi]| u32::from(lo) | (u32::from(hi) << 16)));
-                        offset
-                    });
-                    cells[tile * 5..tile * 5 + 5].copy_from_slice(&[x * TILE, y * TILE, first, indices.len() as u32, limit]);
-                }
-                let cells = storage(device, "tc_brush_tiles", &cells);
-                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("tc_brush_inputs"),
-                    layout: &self.pipeline.get_bind_group_layout(0),
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: self.visibility.nodes.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: self.visibility.triangles.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.surface.0) },
-                        wgpu::BindGroupEntry { binding: 4, resource: self.surface.1.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.view) },
-                        wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.visibility.depth) },
-                        wgpu::BindGroupEntry { binding: 7, resource: dabs.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 8, resource: cells.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 9, resource: scratch.as_entire_binding() },
-                    ],
-                });
-                {
-                    let mut pass = encoder.begin_compute_pass(&Default::default());
-                    pass.set_pipeline(&self.pipeline);
-                    pass.set_bind_group(0, &bind, &[]);
-                    pass.dispatch_workgroups(TILE / 16, TILE / 8, chunk.len() as u32);
-                }
-                for (i, (&(x, y), _)) in chunk.iter().copied().enumerate() {
-                    encoder.copy_buffer_to_texture(buffer_copy(scratch, i), tile_copy(&self.alpha, x * TILE, y * TILE), extent(TILE, TILE));
-                }
-            }
-            queue.submit([encoder.finish()]);
-            Ok::<_, String>(())
-        })?
-    }
-
-    pub fn read_alpha(&self, tiles: &Tiles) -> Result<TileImage, String> {
-        let mut alpha = TileImage::new(self.input.uv.width, self.input.uv.height, 1);
-        if tiles.is_empty() {
-            return Ok(alpha);
-        }
-        let (device, queue) = (&self.device, &self.queue);
-        let read = crate::gpu_trace::scoped(device, "GPU brush readback buffer", || {
-            buffer(device, "tc_brush_read_alpha", tiles.len().min(CHUNK) as u64 * TILE_BYTES, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ)
-        })?;
-        let coords: Vec<_> = tiles.iter().copied().collect();
-        for chunk in coords.chunks(CHUNK) {
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_brush_read_alpha") });
-            for (i, &(x, y)) in chunk.iter().enumerate() {
-                encoder.copy_texture_to_buffer(tile_copy(&self.alpha, x * TILE, y * TILE), buffer_copy(&read, i), extent(TILE, TILE));
-            }
-            let index = queue.submit([encoder.finish()]);
-            let slice = read.slice(..chunk.len() as u64 * TILE_BYTES);
-            let (send, receive) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |result| {
-                let _ = send.send(result);
-            });
-            device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None }).map_err(|e| e.to_string())?;
-            receive.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-            {
-                let mapped = slice.get_mapped_range().map_err(|e| e.to_string())?;
-                for (bytes, &(x, y)) in mapped.as_chunks::<{ TILE_BYTES as usize }>().0.iter().zip(chunk) {
-                    let samples: Vec<_> = bytes
-                        .as_chunks::<{ ROW_BYTES as usize }>()
-                        .0
-                        .iter()
-                        .flat_map(|row| row[..(TILE * 2) as usize].as_chunks::<2>().0.iter().map(|&value| u16::from_le_bytes(value)))
-                        .collect();
-                    if samples.iter().any(|&a| a != 0) {
-                        alpha.set_tile(x, y, Some(Arc::new(samples)));
-                    }
-                }
-            }
-            read.unmap();
-        }
-        Ok(alpha)
-    }
-    /// Read the projected linear RGB and image alpha of the touched tiles.
-    /// The stroke's geometric coverage remains in the separate alpha map.
-    pub fn read_projection(&self, tiles: &Tiles) -> Result<ProjectedTiles, String> {
-        let Some((stencil, pipeline)) = &self.projection else { return Err("The stroke has no GPU projection.".into()) };
-        if tiles.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let (device, queue) = (&self.device, &self.queue);
-        let limits = device.limits();
-        let tiles_per_batch = PROJECTION_READBACK_TILES
-            .min((limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) / PROJECTION_TILE_BYTES) as usize)
-            .min(limits.max_compute_workgroups_per_dimension as usize);
-        if tiles_per_batch == 0 {
-            return Err("The GPU projection readback exceeds the adapter's buffer limits.".into());
-        }
-        let coords: Vec<_> = tiles.iter().copied().collect();
-        if coords.iter().any(|&(x, y)| x >= self.input.uv.width / TILE || y >= self.input.uv.height / TILE) {
-            return Err("A GPU projection tile is outside the texture set.".into());
-        }
-        let bytes = tiles.len().min(tiles_per_batch) as u64 * PROJECTION_TILE_BYTES;
-        let (output, read) = crate::gpu_trace::scoped(device, "GPU projection readback buffers", || {
-            (
-                buffer(device, "tc_projected_tiles", bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC),
-                buffer(device, "tc_read_projected_tiles", bytes, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ),
-            )
-        })?;
-        let layout = pipeline.get_bind_group_layout(0);
-        let mut samples = BTreeMap::new();
-        for chunk in coords.chunks(tiles_per_batch) {
-            let bytes = chunk.len() as u64 * PROJECTION_TILE_BYTES;
-            let origins: Vec<_> = chunk.iter().map(|&(x, y)| [x * TILE, y * TILE]).collect();
-            let submitted = crate::gpu_trace::scoped(device, "GPU projection readback", || {
-                let tile_origins = storage(device, "tc_projected_tile_origins", &origins);
-                let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("tc_projected_tiles"),
-                    layout: &layout,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&self.view) },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&self.surface.0) },
-                        wgpu::BindGroupEntry { binding: 2, resource: self.surface.1.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&stencil.image) },
-                        wgpu::BindGroupEntry { binding: 4, resource: stencil.uniforms.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 5, resource: tile_origins.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 6, resource: output.as_entire_binding() },
-                    ],
-                });
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_read_projected_tiles") });
-                {
-                    let mut pass = encoder.begin_compute_pass(&Default::default());
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, &bindings, &[]);
-                    pass.dispatch_workgroups(TILE / 8, TILE / 8, chunk.len() as u32);
-                }
-                encoder.copy_buffer_to_buffer(&output, 0, &read, 0, Some(bytes));
-                queue.submit([encoder.finish()])
-            })?;
-            let slice = read.slice(..bytes);
-            let (sender, receiver) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |result| {
-                let _ = sender.send(result);
-            });
-            device.poll(wgpu::PollType::Wait { submission_index: Some(submitted), timeout: None }).map_err(|e| e.to_string())?;
-            receiver.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-            {
-                let mapping = slice.get_mapped_range().map_err(|e| e.to_string())?;
-                let rgba: &[[f32; 4]] = bytemuck::try_cast_slice(&mapping).map_err(|e| e.to_string())?;
-                for (&tile, texels) in chunk.iter().zip(rgba.as_chunks::<{ texturecraft_texel::TILE_AREA }>().0) {
-                    samples.insert(tile, texels.to_vec());
-                }
-            }
-            read.unmap();
-        }
-        Ok(samples)
-    }
-}
-
-// Clip the triangle to the dab's enclosing volume before binning its projected texels.
+// Clip the triangle to the dab's enclosing volume before binning its projected texels
 fn footprint(mesh: &Mesh, triangle: u32, stamp: &Stamp) -> Option<(Vec2, Vec2)> {
     let corners = mesh.tri(triangle as usize)?;
     let mut polygon = Vec::with_capacity(9);
@@ -567,7 +50,7 @@ fn footprint(mesh: &Mesh, triangle: u32, stamp: &Stamp) -> Option<(Vec2, Vec2)> 
     }
     let mut next = Vec::with_capacity(9);
     let r = stamp.radius;
-    for (axis, limit) in [(stamp.tangent, r * 1.42), (stamp.bitangent, r * 1.42), (stamp.normal, r * stamp.depth)] {
+    for (axis, limit) in [(stamp.tangent, r * Stamp::PLANAR_RADIUS_SCALE), (stamp.bitangent, r * Stamp::PLANAR_RADIUS_SCALE), (stamp.normal, r * stamp.depth)] {
         for axis in [axis, -axis] {
             next.clear();
             let mut prev = *polygon.last()?;
@@ -591,14 +74,12 @@ fn footprint(mesh: &Mesh, triangle: u32, stamp: &Stamp) -> Option<(Vec2, Vec2)> 
     Some(polygon.iter().fold((first, first), |(lo, hi), &(_, uv)| (lo.min(uv), hi.max(uv))))
 }
 
-fn add_tiles(tiles: &mut Tiles, lo: Vec2, hi: Vec2, size: Vec2) {
+fn covered_tiles(lo: Vec2, hi: Vec2, size: Vec2) -> impl Iterator<Item = (u32, u32)> {
     let lo = (lo - Vec2::ONE).floor().max(Vec2::ZERO).as_uvec2() / TILE;
     let hi = (hi + Vec2::ONE).ceil().min(size).max(Vec2::ZERO).as_uvec2();
-    for y in lo.y..hi.y.div_ceil(TILE) {
-        for x in lo.x..hi.x.div_ceil(TILE) {
-            tiles.insert((x, y));
-        }
-    }
+    let end_y = hi.y.div_ceil(TILE);
+
+    (lo.x..hi.x.div_ceil(TILE)).flat_map(move |x| (lo.y..end_y).map(move |y| (x, y)))
 }
 
 /// Zero `tiles` of a reused alpha map, so a new stroke starts with no coverage.
@@ -674,6 +155,7 @@ mod tests {
                 half: [0.18, 0.23],
                 rotation: 0.37,
                 tile,
+                colors: true,
             };
             let input = BrushInput {
                 mesh: mesh.clone(),
@@ -703,6 +185,7 @@ mod tests {
                         skipped += 1;
                         continue;
                     }
+
                     let cpu = uv.surface(&mesh, (y * SIZE + x) as usize).and_then(|surface| stencil.sample_world(surface.pos));
                     if let Some(([r, g, b], alpha)) = cpu.filter(|&(_, alpha)| alpha > 0.0) {
                         assert!(gpu.iter().zip([r, g, b, alpha]).all(|(gpu, cpu)| (gpu - cpu).abs() <= 1e-5), "{x}, {y}: {gpu:?} vs {cpu:?}");
@@ -716,6 +199,55 @@ mod tests {
             assert!(sampled > 0 && skipped > 0);
             assert!(tile || clipped > 0);
         }
+    }
+
+    #[test]
+    fn brush_start_rejects_incomplete_uv_surfaces() {
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let grid = UvGBuffer::new(&mesh, 0, TILE, TILE);
+        let mut empty = grid.clone();
+        empty.width = 0;
+        let mut incomplete = grid.clone();
+        incomplete.bary.pop();
+
+        for invalid in [empty, incomplete] {
+            let input = BrushInput {
+                bvh: Arc::new(Bvh::new(&mesh)),
+                mesh: mesh.clone(),
+                uv: Arc::new(invalid),
+                material: 0,
+                depth: None,
+                settings: BrushSettings::default(),
+                stencil: None,
+                limit: None,
+            };
+            assert!(gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).is_err());
+        }
+    }
+
+    #[test]
+    fn readback_rejects_tiles_outside_a_rectangular_brush_surface() {
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let input = BrushInput {
+            bvh: Arc::new(Bvh::new(&mesh)),
+            uv: Arc::new(UvGBuffer::new(&mesh, 0, 2 * TILE, TILE)),
+            mesh,
+            material: 0,
+            depth: None,
+            settings: BrushSettings::default(),
+            stencil: None,
+            limit: None,
+        };
+        let stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).unwrap();
+
+        for outside in [(2, 0), (0, 1)] {
+            let tiles = Tiles::from([(1, 0), outside]);
+            assert!(stroke.read_alpha(&tiles).is_err());
+        }
+
+        assert!(stroke.read_alpha(&Tiles::from([(1, 0)])).is_ok());
     }
 
     #[test]
@@ -833,8 +365,8 @@ mod tests {
             }
         }
         assert!(covered > 0, "{alpha:?} must stamp in {view}");
-        // Barycentric quantization and different floating-point math can move a few texels
-        // across a shape edge or the spray threshold.
+
+        // Quantized barycentrics can move an edge texel across the spray threshold
         assert!(differing * 100 <= covered, "{alpha:?} in {view}: {differing}/{covered} alpha values differ");
     }
 
@@ -881,7 +413,8 @@ mod tests {
             seed: 0,
             source: None,
         };
-        // The second island fits in the rotated dab, but lies outside the old 1.42-radius world box.
+
+        // The second island fits in the rotated dab, but lies outside the old 1.42-radius world box
         let positions =
             [Vec3::ZERO, Vec3::X * 1.6].into_iter().flat_map(|center| [center, center + Vec3::X * 0.01, center + Vec3::Y * 0.01]).collect::<Vec<_>>();
         for far_island_x in [24, 88] {
@@ -925,7 +458,8 @@ mod tests {
         let settings = BrushSettings { backface_culling: true, ..Default::default() };
         let camera = OrbitCamera { pitch: 0.0, ..OrbitCamera::default() };
         let (cpu, actual) = world_brush_coverage(&mut gpu, mesh, settings, Some(camera), &[back, front]);
-        // Exact weights (1/2, 1/4, 1/4) cancel here. Only the front-facing dab should paint.
+
+        // Exact weights (1/2, 1/4, 1/4) cancel here. Only the front-facing dab should paint
         let expected = cpu.get(32, 32)[0];
         assert!(expected > 0 && expected < u16::MAX);
         assert_eq!(actual.get(32, 32)[0], expected);

@@ -1,8 +1,5 @@
-// Each scratch texel holds four float components followed by UV coverage, and a sixth word (the
-// stage's input, FilterStage::input in Rust) when params.field_layout.y is set, or three words
-// (the input's colour) when the stride is eight.
-// A whole-set pre-pass keeps only its own stages and the working fields (whole_compact): a slot
-// outside them has no field there (u32 max).
+// Optional input words follow the four components and UV coverage
+// Compact pre-passes expose only their own slots and working fields
 fn field_word(slot: u32, local: vec2<u32>) -> u32 {
     let size = params.filter_region.zw;
     var compact = slot;
@@ -19,32 +16,29 @@ fn field_word(slot: u32, local: vec2<u32>) -> u32 {
     return params.filter_stage.x + (compact * size.x * size.y + local.y * size.x + local.x) * params.field_layout.x;
 }
 
-// The fields' origin in source texels. It lies below zero when the program has a wrapping
-// stage (FilterPlan::wraps in Rust), so read it signed.
+// Read the field origin as signed when a wrapping halo extends below zero
 fn field_origin() -> vec2<i32> {
     return bitcast<vec2<i32>>(params.filter_region.xy);
 }
 
-// The field texel a periodic prepare pass writes (u32 max otherwise): there every field read
-// (lower stages, anchors, generator ramps) takes the same copy of the set, not the pixel's
-// position inside the set.
+// All reads during periodic preparation must use the same copy of the set
 var<private> periodic_local: vec2<u32> = vec2(0xffffffffu);
 
-// The texel of a field at source pixel `pixel`, or None (u32 max) outside the field.
+// The texel of a field at source pixel `pixel`, or None (u32 max) outside the field
 fn field_local(pixel: vec2<u32>) -> vec2<u32> {
     if periodic_local.x != 0xffffffffu {
         return periodic_local;
     }
+
     let local = vec2<i32>(pixel) - field_origin();
     if any(local < vec2(0)) || any(local >= vec2<i32>(params.filter_region.zw)) {
         return vec2(0xffffffffu);
     }
+
     return vec2<u32>(local);
 }
 
-// The first word of stage `slot` at source pixel `pixel`, or u32 max outside its field. A
-// whole-set stage (whole_slots) reads the pre-pass result at the pixel, also in a periodic
-// prepare pass; any other stage its band field.
+// Whole-set stages read pre-pass results while local stages read the current band
 fn slot_word(stage_slot: u32, pixel: vec2<u32>) -> u32 {
     // P8: a texel of a smaller UV tile reads its tile scale's level stage
     let slot = udim_level_slot(stage_slot, pixel);
@@ -55,6 +49,7 @@ fn slot_word(stage_slot: u32, pixel: vec2<u32>) -> u32 {
                 if any(local < vec2(0)) || any(local >= vec2<i32>(params.whole_rect.zw)) {
                     return 0xffffffffu;
                 }
+
                 // P8: a level stage's result follows its base stage's
                 let result = (slot - stage_slot) * params.whole_rect.z * params.whole_rect.w;
                 return params.whole_bases[k] + (result + u32(local.y) * params.whole_rect.z + u32(local.x)) * params.field_layout.x;
@@ -65,6 +60,7 @@ fn slot_word(stage_slot: u32, pixel: vec2<u32>) -> u32 {
     if local.x == 0xffffffffu {
         return 0xffffffffu;
     }
+
     return field_word(slot, local);
 }
 
@@ -73,27 +69,28 @@ fn filter_value(slot: u32, pixel: vec2<u32>) -> vec4<f32> {
     if start == 0xffffffffu {
         return vec4(0.0);
     }
+
     return bitcast<vec4<f32>>(vec4(output[start], output[start + 1u], output[start + 2u], output[start + 3u]));
 }
 
-// The field the layer_content or layer_mask loop resumed from (its preceding stage), or none.
+// The field the layer_content or layer_mask loop resumed from (its preceding stage), or none
 var<private> preceding_field: u32 = 0xffffffffu;
 
-// Word 4 of the preceding stage's output field at `pixel`: a stage's output keeps its coverage
-// there, which no reader uses, so a stage can leave a second value in it (P4's pre-blur gray
-// for P2's gradient after `precede_with_stage`). Zero outside the field or without a stage.
+// A stage may reuse its unused output coverage word for pre-blur gray
 fn preceding_stage_word(pixel: vec2<u32>) -> f32 {
     if preceding_field == 0xffffffffu {
         return 0.0;
     }
+
     let start = slot_word(preceding_field, pixel);
     if start == 0xffffffffu {
         return 0.0;
     }
+
     return bitcast<f32>(output[start + 4u]);
 }
 
-// The most recent prepared field already contains all the effects below it.
+// The most recent prepared field already contains all the effects below it
 fn previous_field(start: u32, count: u32) -> u32 {
     for (var i = count; i > 0u; i--) {
         if layers[start + i - 1u].ids.y == SPATIAL_FILTER_OPCODE {
@@ -103,8 +100,7 @@ fn previous_field(start: u32, count: u32) -> u32 {
     return 0u;
 }
 
-// Bits of the prepare pass's params.field_layout.w besides bit 0 (the stage wraps): how it reads
-// its input (FilterStage::input_kind in Rust)
+// The prepare flags encode wrapping and input kind
 const INPUT_LAYER: u32 = 2u;
 const INPUT_COLOR: u32 = 4u;
 const OWN_VIEW: u32 = 8u;
@@ -116,10 +112,10 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.filter_chunk.zw) {
         return;
     }
+
     let local = params.filter_chunk.xy + id.xy;
-    // A field can start below zero. In a wrapping program (field_layout.w bit 0) every stage's
-    // field holds periodic copies of the set there, and reads the lower fields at the same copy;
-    // otherwise the field lies inside the set.
+
+    // Periodic copies must read lower stages in the same copy of the set
     let position = field_origin() + vec2<i32>(local);
     var pixel = vec2<u32>(max(position, vec2(0)));
     var covered = all(position >= vec2(0)) && all(pixel < params.source.xy);
@@ -149,8 +145,8 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
         let texel = LayerTexel(pixel, uv, surface, baked, projected);
         let layer = layers[params.filter_stage.z];
         let count = params.filter_stage.w & 0x0fffffffu;
-        // Every mask and every content goes through one layer_mask and one layer_content call
-        // below, which the driver inlines once each (the call sites, not the paths, set the size)
+
+        // Share mask and content call sites so each is inlined once
         let flags = params.filter_stage.w;
         let capture = enable_anchor_reads && (flags & 0x20000000u) != 0u;
         let anchor_mask = enable_anchor_reads && !capture && (flags & 0x10000000u) != 0u;
@@ -164,9 +160,8 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
             let source = layers[params.program.x + layer.effects.x + count];
             prepared = vec4(generator_ramp(source, texel), 0.0, 0.0, 1.0);
         }
-        // One loop evaluates what the stage needs: a capture's layers below (their masks and
-        // contents blended as the anchor capture does), the stage's mask or its content, and a
-        // layer operation's content as its input (Height To Normal's own Height, INPUT_LAYER)
+
+        // Use the same stack traversal for lower layers, capture and input reads
         let input_layer = params.field_layout.z != 0u && (params.field_layout.w & INPUT_LAYER) != 0u;
         var first = params.filter_stage.z;
         var end = first + select(1u, 0u, generator);
@@ -194,10 +189,12 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
                     result = mix(parents[depth], result, weight);
                     continue;
                 }
+
                 if !(composite_groups && source.ids.y == BEGIN_GROUP) && source.ids.x != channel {
                     continue;
                 }
             }
+
             // The mask: a capture's folders and layers (with their height masks), or the stage's
             var value = 1.0;
             if !input && (capture || mask) {
@@ -212,16 +209,19 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
                     prepared = select(vec4(value, 0.0, 0.0, 1.0), vec4(vec3(value), 1.0), anchor_mask);
                     continue;
                 }
+
                 if composite_groups && source.ids.y == BEGIN_GROUP {
                     parents[depth] = result;
                     group_masks[depth] = value;
                     depth += 1u;
                     continue;
                 }
+
                 if value <= 0.0 {
                     continue;
                 }
             }
+
             // The content
             var source_count = count;
             if input {
@@ -229,8 +229,7 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
             } else if capture {
                 source_count = select(source.effects.w, min(source.effects.w, params.anchor.z), i >= params.anchor.y);
             } else {
-                // A view of the layer for its mask (This Layer): its own material as the
-                // defaults (OWN_VIEW), its stages as identity (NO_FIELDS)
+                // A mask's own-layer view reads default material with identity stages
                 reading_own_layer = (params.field_layout.w & OWN_VIEW) != 0u;
                 if (params.field_layout.w & NO_FIELDS) != 0u {
                     source.spatial.y = 0u;
@@ -258,8 +257,8 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
         if capture {
             prepared = vec4(result, 1.0);
         }
-        // The input sources: the first (unless a layer operation), and a second one (INPUT2,
-        // its colour); one base_content call (P3's stage_input_value is its base content's x)
+
+        // Read both input sources through one base-content call site
         let second = (params.field_layout.w & INPUT2) != 0u;
         let sources = select(1u, 2u, second);
         for (var k = select(0u, 1u, params.field_layout.z == 0u || input_layer); k < sources; k++) {

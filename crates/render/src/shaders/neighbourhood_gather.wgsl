@@ -1,7 +1,4 @@
-// P5, the gather and whole-set filters (gpu_neighbourhood_gather.rs): kinds 32..48 (gather) and
-// 48..56 (whole set). Owned by the P5 agent. Always part of the neighbourhood shader; extra
-// passes (structure tensor, reductions) get their own entry points here, created in
-// gather::Pipelines.
+// Create dedicated pipelines for gather reductions and structure tensors
 
 // The P5 kinds (gpu_neighbourhood_gather.rs)
 const GATHER_FXAA: u32 = 32u;
@@ -18,6 +15,7 @@ const GATHER_FXAA_SEARCH: i32 = 8;
 const GATHER_FXAA_EDGE_MIN: f32 = 0.0312;
 const GATHER_FXAA_EDGE_RELATIVE: f32 = 0.125;
 const GATHER_FXAA_SUBPIXEL: f32 = 0.75;
+
 // Flag bit of an FXAA stage's words[0]: Affect Alpha Channel
 const GATHER_FXAA_ALPHA: u32 = 1u;
 
@@ -31,12 +29,14 @@ const GATHER_MIRROR_DEBUG: u32 = 16u;
 // Flag bits of a Color Match stage's words[0]: the source is the set's mean, and Custom Color Variation
 const GATHER_COLOR_MATCH_AVERAGE: u32 = 1u;
 const GATHER_COLOR_MATCH_CUSTOM_VARIATION: u32 = 2u;
+
 // The source (Input) or the target (Image Input) read at the texel from a linked input
 const GATHER_COLOR_MATCH_SOURCE_INPUT: u32 = 4u;
 const GATHER_COLOR_MATCH_TARGET_INPUT: u32 = 8u;
 
 // Flag bit of a Height To Normal stage's words[0]: Overwrite Existing Normal
 const GATHER_HEIGHT_TO_NORMAL_OVERWRITE: u32 = 1u;
+
 // The height of a Height To Normal stage without the layer's Height (eval.rs filter_region)
 const GATHER_FLAT_HEIGHT: f32 = 1.0;
 
@@ -46,6 +46,7 @@ const GATHER_KUWAHARA_SECTORS: u32 = 8u;
 const GATHER_MIN_TENSOR: f32 = 1e-12;
 const GATHER_KUWAHARA_FALLOFF: f32 = 2.0;
 const GATHER_KUWAHARA_SPREAD_SCALE: f32 = 255.0;
+
 // Flag bit of a Kuwahara stage's words[0]: Extract Direction Custom Input
 const GATHER_KUWAHARA_CUSTOM_INPUT: u32 = 1u;
 const GATHER_PI: f32 = 3.141592653589793;
@@ -59,6 +60,7 @@ const GATHER_DIRECTION_COUNT_SHIFT: u32 = 4u;
 const GATHER_SOURCE_MODE_SHIFT: u32 = 8u;
 const GATHER_SOURCE_TILED: u32 = 1024u;
 const GATHER_READ_COUNT_SHIFT: u32 = 16u;
+
 // A repeating source's seed word (gather::source_seed): its block's side below, its tile's above
 const GATHER_TILE_SIDE_SHIFT: u32 = 16u;
 const GATHER_BLOCK_SIDE_MASK: u32 = 0xffffu;
@@ -71,17 +73,23 @@ const GATHER_SLOPE_BLENDING_BLUR: u32 = 0u;
 const GATHER_SLOPE_BLENDING_MAX: u32 = 2u;
 const GATHER_SOURCE_DEFAULT_NOISE: u32 = 0u;
 const GATHER_SOURCE_CUSTOM_NOISE: u32 = 2u;
+
 // Mid gray moves nothing; noise is stretched from it (WarpSource in core)
 const GATHER_MID_GRAY: f32 = 0.5;
 const GATHER_NOISE_STRETCH: f32 = 1.5;
+
 // Octaves of a warp's default noise (texel_noise in eval.rs)
 const GATHER_NOISE_OCTAVES: u32 = 3u;
+
 // The source's slope (rise per UV tile) that moves a texel the whole way (SourceWarp::FULL_SLOPE)
 const GATHER_FULL_SLOPE: f32 = 4.0;
+
 // A source rising less than this across a texel is flat (slope_texel.rs)
 const GATHER_FLAT_STEEPNESS: f32 = 1e-6;
+
 // A content read covering less alpha than this has no colour (MIN_ALPHA in eval.rs)
 const GATHER_MIN_ALPHA: f32 = 1e-5;
+
 // An unlinked image input's gray (ImageInput's default); linked inputs stay on the CPU
 const GATHER_INPUT_DEFAULT: f32 = 0.5;
 
@@ -224,8 +232,7 @@ fn gather_finite_unit(value: f32) -> f32 {
     return select(0.0, clamp(value, 0.0, 1.0), gather_finite(value));
 }
 
-// The stage's input words at `home`, bilinear over the covered texels in the texel's copy, as
-// (value, 1), or (0, 0) where none is covered (the input closure of gather in eval.rs)
+// Interpolate covered samples within the texel's own copy and return their support
 fn gather_input_read(home: vec2<f32>, clamped: bool) -> vec2<f32> {
     let point = home + gather_shift;
     if !all(abs(point) <= vec2(GATHER_LARGEST_FINITE)) {
@@ -246,9 +253,11 @@ fn gather_input_read(home: vec2<f32>, clamped: bool) -> vec2<f32> {
         if share <= 0.0 || any(texel < vec2(0)) || any(texel >= vec2<i32>(params.rect.zw)) {
             continue;
         }
+
         if !stage_wraps() && any(copy_of(texel) != output_copy) {
             continue;
         }
+
         if original_at(vec2<u32>(texel)).coverage <= 0.0 {
             continue;
         }
@@ -261,6 +270,7 @@ fn gather_input_read(home: vec2<f32>, clamped: bool) -> vec2<f32> {
     if weight > MIN_WEIGHT {
         return vec2(sum / weight, 1.0);
     }
+
     return vec2(0.0);
 }
 
@@ -269,9 +279,11 @@ fn gather_input(home: vec2<f32>) -> vec2<f32> {
     if stage_linked() {
         return gather_input_read(home, true);
     }
+
     if gather_read(home).coverage > MIN_WEIGHT {
         return vec2(GATHER_INPUT_DEFAULT, 1.0);
     }
+
     return vec2(0.0);
 }
 
@@ -280,9 +292,11 @@ fn gather_height(home: vec2<f32>) -> vec2<f32> {
     if stage_linked() {
         return gather_input_read(home, false);
     }
+
     if gather_read(home).coverage > MIN_WEIGHT {
         return vec2(GATHER_FLAT_HEIGHT, 1.0);
     }
+
     return vec2(0.0);
 }
 
@@ -371,8 +385,10 @@ fn gather_source_raw(texel: vec2<f32>, position: vec2<f32>) -> vec2<f32> {
             let color = found.value.xyz / found.value.w;
             return vec2(0.3 * color.x + 0.59 * color.y + 0.11 * color.z, 1.0);
         }
+
         return vec2(0.0);
     }
+
     if found.coverage > MIN_WEIGHT {
         return vec2(found.value.x / found.coverage, 1.0);
     }
@@ -493,6 +509,7 @@ fn gather_source_warp(home: vec2<f32>) -> Texel {
         }
         return gather_extreme_texel(extreme);
     }
+
     var acc = EMPTY;
     for (var index = 0u; index < count; index++) {
         acc = gather_sample(acc, home + gather_direction(index) * moved);
@@ -526,6 +543,7 @@ fn gather_source_slope_blur(home: vec2<f32>) -> Texel {
         }
         return acc;
     }
+
     var extreme = GatherExtreme(vec4(0.0), false);
     for (var taken = 0u; taken <= reads; taken++) {
         extreme = gather_extreme_add(extreme, home + along * (f32(taken) * spacing), blending == GATHER_SLOPE_BLENDING_MAX);
@@ -838,8 +856,7 @@ fn gather_color_match(point: vec2<f32>, original: vec4<f32>) -> vec4<f32> {
     }
     var goal = params.extra[1].xyz;
 
-    // A linked Input or Image Input gives the texel its own source or target; with both, the
-    // Image Input is the second input
+    // With both links present, Image Input supplies the second input
     if stage_linked() {
         let local = vec2<u32>(vec2<i32>(point) - field_origin());
         let linked = gather_color_reference(input_color_at(local), polar);
@@ -910,6 +927,7 @@ fn gather_mirror(home: vec2<f32>, original: vec4<f32>) -> Texel {
     let axes = params.extra[0].xy;
     let line = params.extra[0].z;
     let side = params.extra[0].w;
+
     // The tile at its atlas block's stride (a UV tile atlas's smaller tile fills part of it)
     let origin = gather_tile_origin(home, params.extra[1].x);
     let local = home - origin;
@@ -948,6 +966,7 @@ fn gather_transform(home: vec2<f32>) -> Texel {
     let shift = params.extra[1].xy;
     let side = params.extra[1].z;
     let repeats = params.field_layout.z != 0u;
+
     // The tile at its atlas block's stride (a UV tile atlas's smaller tile fills part of it)
     let origin = gather_tile_origin(home, params.extra[1].w);
     let local = home - origin;
@@ -988,18 +1007,17 @@ fn gather_transform(home: vec2<f32>) -> Texel {
     return total;
 }
 
-// Whether a P5 kind runs the three box passes first (gather::uses_box must agree).
+// Whether a P5 kind runs the three box passes first (gather::uses_box must agree)
 fn gather_family_uses_box(kind: u32) -> bool {
     return false;
 }
 
-// A P5 kind after the box passes.
+// A P5 kind after the box passes
 fn gather_family_filtered(original: vec4<f32>, blurred: vec4<f32>) -> vec4<f32> {
     return blurred;
 }
 
-// A P5 kind at absolute texel position point: sample_field and normalized_or read the original
-// field, input_at the sixth word.
+// Gather in absolute coordinates and read stage input from the original field
 fn gather_family_gathered(point: vec2<f32>, original: vec4<f32>) -> vec4<f32> {
     let kind = params.mode.y;
     if kind == GATHER_COLOR_MATCH {

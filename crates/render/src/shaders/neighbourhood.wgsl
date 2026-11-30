@@ -1,21 +1,16 @@
-// Match the CPU neighbourhood filters in compose/src/eval.rs. Keep the
-// material alpha separate from the geometric UV weight throughout the filter.
+// Keep material alpha separate from geometric UV coverage
 struct Params {
     rect: vec4<u32>,       // Absolute origin and extent in source texels.
     buffers: vec4<u32>,    // Original, input, output word offsets, and vertical flag.
     mode: vec4<u32>,       // Radius, filter kind, seed, and first box pass.
     weights: vec4<f32>,    // Opacity, amount, noise frequency, and high-pass middle.
     direction: vec4<f32>,
-    // Words per field texel (5, or 6 with the input word), input word present, and two words of
-    // the GPU port packages (NeighbourhoodFilter::words).
+    // The field stride includes optional input words
     field_layout: vec4<u32>,
     extra: array<vec4<f32>, 2>, // The packages' parameters (NeighbourhoodFilter::extra).
-    // What the stage filters (stage_context), whether it wraps (bit 0), the first row of an apply
-    // dispatch split by rows (NeighbourhoodGpu::run), reserved.
+    // The apply origin selects the first row of this dispatch
     stage: vec4<u32>,
-    // The set in field-local texels [x0, y0, x1, y1] (NeighbourhoodRegion::bounds). In a wrapping
-    // program the field holds periodic copies past the set's edges; a stage that does not wrap
-    // never reads across these bounds, as the CPU's region stops at the set's edge.
+    // Clamp nonwrapping stages to the bounds of their own periodic copy
     bounds: vec4<i32>,
 }
 
@@ -35,15 +30,13 @@ fn word_at(offset: u32, position: vec2<u32>) -> u32 {
     return offset + (position.y * params.rect.z + position.x) * params.field_layout.x;
 }
 
-// The optional sixth word of an original-field texel (FilterStage::input in Rust): an input's
-// gray or the layer's Height, zero when the program's fields have no input word.
+// An absent sixth word supplies zero input
 fn input_at(position: vec2<u32>) -> f32 {
     if params.field_layout.y == 0u { return 0.0; }
     return bitcast<f32>(fields[word_at(params.buffers.x, position) + 5u]);
 }
 
-// Whether this stage has an input of its own (a linked image input or the layer's Height), not
-// only the program's input word (NeighbourhoodRegion::input bit 1).
+// The stage can lack an input even when the shared fields have input words
 fn stage_linked() -> bool {
     return (params.field_layout.y & 2u) != 0u;
 }
@@ -53,22 +46,21 @@ fn stage_has_second_input() -> bool {
     return (params.field_layout.y & 8u) != 0u;
 }
 
-// The stage's second input's colour at an original-field texel (words 8..11), zero without one.
+// The stage's second input's colour at an original-field texel (words 8..11), zero without one
 fn input2_color_at(position: vec2<u32>) -> vec3<f32> {
     if !stage_has_second_input() { return vec3(0.0); }
     let i = word_at(params.buffers.x, position);
     return bitcast<vec3<f32>>(vec3(fields[i + 8u], fields[i + 9u], fields[i + 10u]));
 }
 
-// The input's colour at an original-field texel: words 5..8 when the fields carry colour
-// (NeighbourhoodRegion::input bit 2, ProceduralInputs::register_color_input), else its gray.
+// Use color input words when present and replicate gray otherwise
 fn input_color_at(position: vec2<u32>) -> vec3<f32> {
     if (params.field_layout.y & 4u) == 0u { return vec3(input_at(position)); }
     let i = word_at(params.buffers.x, position);
     return bitcast<vec3<f32>>(vec3(fields[i + 5u], fields[i + 6u], fields[i + 7u]));
 }
 
-// What the stage filters (NeighbourhoodFilter::context): a mask, or content by channel kind.
+// What the stage filters (NeighbourhoodFilter::context): a mask, or content by channel kind
 const STAGE_MASK: u32 = 0u;
 const STAGE_COLOR: u32 = 1u;
 const STAGE_SCALAR: u32 = 2u;
@@ -83,13 +75,12 @@ fn stage_wraps() -> bool {
     return (params.stage.y & 1u) != 0u;
 }
 
-// Which copy of the set a field-local texel lies in, per axis: -1 before, 0 in, 1 past the set.
+// Which copy of the set a field-local texel lies in, per axis: -1 before, 0 in, 1 past the set
 fn copy_of(point: vec2<i32>) -> vec2<i32> {
     return select(select(vec2(0), vec2(1), point >= params.bounds.zw), vec2(-1), point < params.bounds.xy);
 }
 
-// How many set periods field-local `point` lies from the set, per axis (any distance: a wrapping
-// field reaches as far as its stages do): `copy_of` past one period
+// Count whole periods on each axis even when the halo spans multiple copies
 fn periodic_copy(point: vec2<i32>) -> vec2<i32> {
     let period = max(params.bounds.zw - params.bounds.xy, vec2(1));
     let offset = point - params.bounds.xy;
@@ -97,30 +88,28 @@ fn periodic_copy(point: vec2<i32>) -> vec2<i32> {
     return truncated - select(vec2(0), vec2(1), (offset < vec2(0)) & (truncated * period != offset));
 }
 
-// The texels [x0, y0, x1, y1) of the field a stage reads around field-local `point`: the whole
-// field for a wrapping stage, else the copy of the set the point lies in (clipped to the field)
+// Nonwrapping stages can read only the clipped bounds of this copy
 fn copy_segment(point: vec2<i32>) -> vec4<i32> {
     let size = vec2<i32>(params.rect.zw);
     if stage_wraps() {
         return vec4(vec2(0), size);
     }
+
     let copy = copy_of(point);
     let start = select(select(params.bounds.xy, params.bounds.zw, copy > vec2(0)), vec2(0), copy < vec2(0));
     let end = select(select(params.bounds.zw, size, copy > vec2(0)), params.bounds.xy, copy < vec2(0));
     return vec4(clamp(start, vec2(0), size), clamp(end, vec2(0), size));
 }
 
-// The copy of the set the texel being written lies in (apply_neighbourhood).
+// The copy of the set the texel being written lies in (apply_neighbourhood)
 var<private> output_copy: vec2<i32> = vec2(0);
 
-// The field's origin in source texels. It can lie below zero (a wrapping stage's field: the
-// prepare pass then fills it periodically), so read it signed.
+// Decode the origin as signed because a wrapping halo can extend below zero
 fn field_origin() -> vec2<i32> {
     return bitcast<vec2<i32>>(params.rect.xy);
 }
 
-// Kinds 16..32 are P4's (neighbourhood_box.wgsl), 32..56 P5's (neighbourhood_gather.wgsl).
-// Whether a kind runs the box passes; NeighbourhoodFilter::uses_box in Rust must agree.
+// Keep the box-pass classification in sync with NeighbourhoodFilter::uses_box
 fn uses_box_kind(kind: u32) -> bool {
     if kind <= 4u { return true; }
     if kind >= 16u && kind < 32u { return box_family_uses_box(kind); }
@@ -169,8 +158,7 @@ struct BoxSum {
     covered: i32,
 }
 
-// Compensated updates keep the sliding sum stable even where only tiny
-// geometric support remains at the edge of an island.
+// Compensate sliding sums where geometric support falls close to zero
 fn add_box_sample(acc: BoxSum, texel: Texel, weight: f32) -> BoxSum {
     let rgb = texel.value * weight - acc.correction.value;
     let coverage = texel.coverage * weight - acc.correction.coverage;
@@ -180,8 +168,7 @@ fn add_box_sample(acc: BoxSum, texel: Texel, weight: f32) -> BoxSum {
     return BoxSum(sum, Texel((sum.value - acc.sum.value) - rgb, (sum.coverage - acc.sum.coverage) - coverage), nonzero, covered);
 }
 
-// One running window per line segment [start, end). Its initial sum visits at most the length
-// of the segment, and every subsequent pixel adds and removes at most one sample.
+// Reuse the row segment's initial sum as its window advances
 fn box_segment(line: u32, vertical: bool, start: u32, end: u32) {
     let radius = params.mode.x;
     let reciprocal = 1.0 / f32(radius * 2u + 1u);
@@ -192,8 +179,8 @@ fn box_segment(line: u32, vertical: bool, start: u32, end: u32) {
     }
     for (var index = start; index < end; index++) {
         let point = vec2(index, line);
-        // Preserve exact zeros outside the filter footprint. A residual in alpha
-        // would make sparse Replace blend an otherwise empty texel.
+
+        // Exact zero coverage prevents sparse Replace from blending an empty texel
         let value = select(vec4(0.0), round_fixed(acc.sum.value * reciprocal * FIX) / FIX, acc.nonzero > vec4(0));
         let coverage = select(0.0, round_fixed(vec4(max(acc.sum.coverage, 0.0) * reciprocal * FIX)).x / FIX, acc.covered > 0);
         write_at(params.buffers.z, select(point, point.yx, vertical), Texel(value, coverage));
@@ -209,12 +196,12 @@ fn box_segment(line: u32, vertical: bool, start: u32, end: u32) {
     }
 }
 
-// A stage that does not wrap sums each copy of the set apart (the field lies inside the set
-// unless the program wraps, so this is one segment then).
+// Compute sums separately for each nonwrapping copy
 @compute @workgroup_size(64)
 fn box_blur(@builtin(global_invocation_id) id: vec3<u32>) {
     let vertical = params.buffers.w != 0u;
     let size = select(params.rect.zw, params.rect.wz, vertical);
+
     // A dispatch split by lines (NeighbourhoodGpu::run under a work budget) starts at line stage.z
     let line = id.x + params.stage.z;
     if line >= size.y { return; }
@@ -222,6 +209,7 @@ fn box_blur(@builtin(global_invocation_id) id: vec3<u32>) {
         box_segment(line, vertical, 0u, size.x);
         return;
     }
+
     let length = i32(size.x);
     let first = u32(clamp(select(params.bounds.x, params.bounds.y, vertical), 0, length));
     let last = u32(clamp(select(params.bounds.z, params.bounds.w, vertical), 0, length));
@@ -239,6 +227,7 @@ fn filtered_box(original: vec4<f32>, blurred: vec4<f32>) -> vec4<f32> {
             let distance = abs(original.rgb);
             return vec4(side * min(distance, max(2.0 * blurred.rgb * side - distance, vec3(0.0))), original.a);
         }
+
         case 4u: { return vec4(original.rgb + params.weights.y * blurred.rgb, original.a); }
         case 0u: { return blurred; }
         default: {
@@ -252,19 +241,18 @@ fn filtered_box(original: vec4<f32>, blurred: vec4<f32>) -> vec4<f32> {
 
 fn add_weighted(acc: Texel, point: vec2<i32>, weight: f32) -> Texel {
     if weight <= 0.0 || any(point < vec2(0)) || any(point >= vec2<i32>(params.rect.zw)) { return acc; }
+
     // A stage that does not wrap reads nothing across the set's edges
     if !stage_wraps() && any(copy_of(point) != output_copy) { return acc; }
     let texel = original_at(vec2<u32>(point));
     return Texel(acc.value + texel.value * weight, acc.coverage + texel.coverage * weight);
 }
 
-// Bilinear samples use absolute texel positions so a cropped dispatch or a
-// paint-window split does not shift filter effects.
+// Use absolute coordinates so cropping or splitting a dispatch preserves the sample position
 fn sample_field(acc: Texel, point: vec2<f32>) -> Texel {
     if !all(abs(point) <= vec2(3.402823466e38)) { return acc; }
-    // The weights from the same floor as the texels: a compiler may fuse the point's multiply-add
-    // for one of floor and fract and round it for the other (llvmpipe does), which at a point just
-    // below an integer reads the next texel at full weight
+
+    // Derive weights from the same floor used for lookup to avoid fused multiply-add disagreement
     let cell = floor(point);
     let base = vec2<i32>(cell) - field_origin();
     let fraction = clamp(point - cell, vec2(0.0), vec2(1.0));
@@ -293,8 +281,8 @@ fn gathered(point: vec2<f32>, original: vec4<f32>) -> vec4<f32> {
     let n = i32(clamp(params.mode.x, 1u, 24u));
     let step = radius / f32(n);
     let seed = params.mode.z;
-    // The texel's home in the set: in a wrapping program a periodic copy past the set's edges
-    // takes its noise and cells there, as the CPU's wrapped read of the lower stage does
+
+    // Generate periodic noise and cell coordinates in the texel's home period
     let shift = vec2<f32>(periodic_copy(vec2<i32>(point) - field_origin()) * (params.bounds.zw - params.bounds.xy));
     let home = point - shift;
     var acc = EMPTY;
@@ -321,6 +309,7 @@ fn gathered(point: vec2<f32>, original: vec4<f32>) -> vec4<f32> {
             let gradient = min(sqrt(dx * dx + dy * dy), vec3(1.0));
             return vec4(gradient * original.a, original.a);
         }
+
         case 9u: {
             let d = vec2(
                 height_noise(home, vec2(-0.01, 0.0), seed) - height_noise(home, vec2(0.01, 0.0), seed),
@@ -331,11 +320,13 @@ fn gathered(point: vec2<f32>, original: vec4<f32>) -> vec4<f32> {
                 acc = sample_field(acc, point + direction * (f32(i) * step));
             }
         }
+
         // Test probe (INPUT_PROBE in Rust): the stage's input colours at the texel, summed
         case 15u: {
             let local = vec2<u32>(vec2<i32>(point) - field_origin());
             return vec4((input_color_at(local) + input2_color_at(local)) * original.a, original.a);
         }
+
         case 10u: {
             let center = (floor(home / radius) + 0.5) * radius - 0.5 + shift;
             acc = sample_field(acc, center);
@@ -409,8 +400,7 @@ fn average_cells(@builtin(global_invocation_id) id: vec3<u32>) {
     write_at(params.buffers.y, id.xy, Texel(vec4(value, 0.0, 0.0, 1.0), select(0.0, 1.0, count != 0u)));
 }
 
-// Cells clamp to those of the texel's copy of the set (`cells`: first and last), as the CPU clamps to its region's.
-// Set sides are multiples of the generators' cells, so no cell straddles two copies
+// Clamp generator cells to the current copy of the set
 fn cell_corner(point: vec2<i32>, weight: f32, cells: vec4<i32>) -> vec2<f32> {
     let cell = vec2<u32>(clamp(point, cells.xy, cells.zw));
     let sample = read_at(params.buffers.y, cell);
@@ -424,6 +414,7 @@ fn interpolate_cells(@builtin(global_invocation_id) id: vec3<u32>) {
     var value = original.value.x;
     if original.coverage > 0.0 {
         let position = (vec2<f32>(field_origin() + vec2<i32>(id.xy)) + 0.5) / f32(params.mode.x) - 0.5 - vec2<f32>(first_cell());
+
         // The weights from the same floor as the cells (sample_field)
         let floored = floor(position);
         let cell = vec2<i32>(floored);
@@ -444,10 +435,7 @@ fn interpolate_cells(@builtin(global_invocation_id) id: vec3<u32>) {
     write_at(params.buffers.z, id.xy, Texel(vec4(value, original.value.yzw), original.coverage));
 }
 
-// Copy a stage output out of a pre-pass field into the whole-set result (the composite's
-// `whole_slots`): `mode.y` × `mode.z` texels from field texel `rect.xy` of the field at
-// `buffers.x` (`rect.z` texels wide) to row `mode.w` of the result at `buffers.z` (`mode.x`
-// texels wide), `field_layout.x` words each.
+// Copy the compact stage field into its persistent whole-set output stripe
 @compute @workgroup_size(8, 8)
 fn copy_field(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= params.mode.y || id.y >= params.mode.z { return; }

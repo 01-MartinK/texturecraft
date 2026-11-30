@@ -84,6 +84,7 @@ fn point_content_effect(effect: Operation, content: vec4<f32>, channel: u32, tex
     let filtered = point_effect_color(effect, content.rgb, channel, texel.surface, texel.baked.x);
     return vec4(content.rgb + (filtered - content.rgb) * effect.low.w, content.a);
 }
+
 fn point_mask_effect(effect: Operation, mask: f32, texel: LayerTexel) -> f32 { return point_scalar_filter(effect, mask); }";
 
 /// A filter as a P2 point operation: (opcode, three parameters), or None.
@@ -405,6 +406,7 @@ mod tests {
         let hard = [Filter::HistogramScan { position: 0.45, contrast: 1.0, invert_position: true }];
 
         assert_filters_match_cpu(&soft, Tolerance::POINT);
+
         // Full contrast is a threshold; the painted values sit away from it
         assert_filters_match_cpu(&hard, Tolerance::POINT.with_flips(4));
     }
@@ -434,6 +436,7 @@ mod tests {
         let step = [Filter::Smoothstep { min: 0.55, max: 0.55 }];
 
         assert_filters_match_cpu(&soft, Tolerance::POINT);
+
         // Equal bounds are a step; the painted values sit away from it
         assert_filters_match_cpu(&step, Tolerance::POINT.with_flips(4));
     }
@@ -452,6 +455,7 @@ mod tests {
         let steps = [curve(CurvePreset::Stairs), Filter::GradientCurve { preset: CurvePreset::Round, invert: false, balance: 0.5, contrast: 1.0 }];
 
         assert_filters_match_cpu(&filters, Tolerance::POINT);
+
         // Stairs and full contrast are hard decisions; the painted values sit away from them
         assert_filters_match_cpu(&steps, Tolerance::POINT.with_flips(4));
     }
@@ -473,6 +477,7 @@ mod tests {
     fn grayscale_conversion_matches_the_cpu() {
         let library = GrayscaleConversion::LIBRARY;
         let mut conversions: Vec<GrayscaleConversion> = ConversionMode::ALL.into_iter().map(|mode| GrayscaleConversion { mode, ..library }).collect();
+
         // Alpha weighs the content's coverage, and 1 in a mask
         conversions.push(GrayscaleConversion { weights: [0.2, 0.3, 0.1, 0.4], ..library });
         conversions.push(GrayscaleConversion { invert: true, balance: 0.6, contrast: 0.3, ..library });
@@ -480,6 +485,7 @@ mod tests {
         let hard = [Filter::GrayscaleConversion(GrayscaleConversion { contrast: 1.0, mode: ConversionMode::Average, ..library })];
 
         assert_filters_match_cpu(&filters, Tolerance::POINT);
+
         // Full contrast is a step at mid gray; the painted values sit away from it
         assert_filters_match_cpu(&hard, Tolerance::POINT.with_flips(4));
     }
@@ -496,6 +502,7 @@ mod tests {
             debug: false,
         };
         let luma = GradientInput::default();
+
         // The library default: black, mid gray and white placed at 0, 0.5 and 1 of ten colours, the average gray
         let mut library_colors = vec![[0.0; 3], [0.214; 3]];
         library_colors.resize(10, [1.0; 3]);
@@ -522,6 +529,7 @@ mod tests {
         ];
 
         assert_filters_match_cpu(&filters, Tolerance::POINT);
+
         // The jump and full contrast are hard decisions; the painted values sit away from them
         assert_filters_match_cpu(&hard, Tolerance::POINT.with_flips(4));
     }
@@ -565,6 +573,7 @@ mod tests {
             blurred(GradientInput { blur: 4.0, ..GradientInput::LIBRARY }, true),
             blurred(GradientInput { blur: 12.0, balance: 0.6, contrast: 0.3, invert: true, ..GradientInput::default() }, false),
         ];
+
         // A region inside the tile, so the blur's halo reaches past it
         let region = CompositeRegion { min: [21, 17], max: [43, 39] };
 

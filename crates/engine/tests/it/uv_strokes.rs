@@ -202,3 +202,19 @@ fn filtered_stroke_refreshes_the_neighbour_on_preview_cancel_commit_and_history(
     assert!(!s.caches[0].dirty.contains(&(3, 3)), "redo leaves distant tiles alone");
     assert!(compare_full(&mut s, "redo") == committed);
 }
+
+#[test]
+fn a_light_pen_paints_at_full_size_with_size_pressure_off() {
+    let painted_across = |size_pressure: bool| {
+        let mut session = red_brush_session(json!({"size": 10.0, "minSize": 0.0, "sizePressure": size_pressure, "hardness": 90}));
+        session.begin_stroke_uv([0.5, 0.5].into(), 0.2).unwrap();
+        session.continue_stroke_uv([0.5, 0.5001].into(), 0.2);
+        session.end_stroke().unwrap();
+        session.update();
+        (0..RESOLUTION).filter(|x| red_at(&session, *x as f32 / RESOLUTION as f32, 0.5)).count()
+    };
+
+    let (pressed, ignored) = (painted_across(true), painted_across(false));
+    assert!(pressed > 0, "a light pen still paints");
+    assert!(ignored > pressed, "with size pressure off a light pen paints wider ({ignored} vs {pressed} texels)");
+}

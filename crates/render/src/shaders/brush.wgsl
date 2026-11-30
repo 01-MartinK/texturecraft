@@ -1,3 +1,6 @@
+// Match the CPU bound for a rotated square dab
+const PLANAR_RADIUS_SCALE: f32 = 1.42;
+
 struct Params {
     camera: mat4x4<f32>,
     eye: vec4<f32>, // world position, depth bias
@@ -22,7 +25,8 @@ struct Dab {
     // The columns of StampSource::to_source
     to_source: array<vec4<f32>, 3>,
 }
-// Corresponds to the BrushAlpha mapping in BrushPipeline::pipeline.
+
+// Corresponds to the BrushAlpha mapping in BrushPipeline::pipeline
 override alpha_kind: u32 = 0u;
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(3) var uv_surface: texture_2d<u32>;
@@ -40,12 +44,13 @@ fn unit(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     return select(fallback, v / max(l, 1e-20), l > 1e-20);
 }
 
-// Visible from the conservative near depth, and uncertain where the BVH must resolve it.
+// Visible from the conservative near depth, and uncertain where the BVH must resolve it
 fn depth_test(point: vec3<f32>) -> vec2<bool> {
     let clip = params.camera * vec4(point, 1.0);
     if clip.w <= 1e-6 || any(abs(clip.xy) > vec2(clip.w)) {
         return vec2(false);
     }
+
     let uv = clip.xy / clip.w * vec2(0.5, -0.5) + 0.5;
     let size = vec2<i32>(textureDimensions(depth));
     let pixel = min(vec2<i32>(uv * vec2<f32>(size)), size - 1);
@@ -90,6 +95,7 @@ fn visible(point: vec3<f32>, geometric: vec3<f32>, direction: vec3<f32>, facing:
     if test.x {
         return reach <= 0.0 || depth_test(point).x || ray_visible(point, geometric, direction);
     }
+
     return test.y && ray_visible(point, geometric, direction);
 }
 
@@ -107,6 +113,7 @@ fn procedural_alpha(p: vec2<f32>, hardness: f32, seed: u32) -> f32 {
             let k = abs(cos(atan2(p.y, p.x) * 5.0 / 2.0));
             return falloff(radius / (0.45 + 0.55 * k * k), hardness);
         }
+
         default: {}
     }
 
@@ -118,17 +125,21 @@ fn procedural_alpha(p: vec2<f32>, hardness: f32, seed: u32) -> f32 {
             let n = noise(vec3(p * 14.0, seed_position * 0.37), seed, false);
             return select(0.0, fall, n > 0.72);
         }
+
         case 3u: {
             let n = fbm(vec3(p.x * 2.5 + seed_position * 0.13, p.y * 2.5, 0.5), 5u, seed, true);
             return fall * clamp((n - 0.42) * 5.0, 0.0, 1.0);
         }
+
         case 4u: {
             return fall * fbm(vec3(p * 1.8, seed_position * 0.21), 4u, seed, false);
         }
+
         case 6u: {
             let n = noise(vec3(p.x * 0.8, p.y * 18.0, seed_position * 0.7), seed, false);
             return fall * clamp((n - 0.35) * 3.0, 0.0, 1.0);
         }
+
         default: { return fall; }
     }
 }
@@ -180,6 +191,7 @@ fn copy_visible(dab: Dab, point: vec3<f32>, view: BrushView) -> bool {
     if test.x {
         return reach <= 0.0 || depth_test(allowed).x || ray_visible(allowed, view.geometric, view.direction);
     }
+
     return test.y && ray_visible(allowed, view.geometric, view.direction);
 }
 
@@ -216,8 +228,8 @@ fn stroke_alpha(pixel: vec2<u32>, first: u32, count: u32, mask: u32) -> u32 {
         let b = vertices[v + 1u];
         let c = vertices[v + 2u];
         var interpolated = a.normal.xyz * weights.x + b.normal.xyz * weights.y + c.normal.xyz * weights.z;
-        // Packed barycentrics can leave a residual normal where the vertex normals cancel.
-        // Recover the full weights near cancellation before deciding whether a dab normal is needed.
+
+        // Recover full barycentric weights near normal cancellation before using the dab normal
         let packed_error = 4.0 / 65535.0;
         if dot(interpolated, interpolated) <= packed_error * packed_error {
             let size = vec2<f32>(textureDimensions(uv_surface));
@@ -238,6 +250,7 @@ fn stroke_alpha(pixel: vec2<u32>, first: u32, count: u32, mask: u32) -> u32 {
         has_normal = dot(normal, normal) > 0.0;
         if has_normal {
             view = brush_view(point, geometric, normal);
+
             // Symmetry copies see the texel from their source's side
             back_facing = params.flags.y != 0u && view.facing <= 0.0;
         }
@@ -251,11 +264,12 @@ fn stroke_alpha(pixel: vec2<u32>, first: u32, count: u32, mask: u32) -> u32 {
         var dab_view = view;
         let symmetry_copy = !uv_mode && dab.source.w != 0.0;
         if uv_mode {
-            let reach = dab.center.w * 1.42;
+            let reach = dab.center.w * PLANAR_RADIUS_SCALE;
             let p = vec2<f32>(pixel);
             if any(p < floor(dab.center.xy - reach)) || any(p >= ceil(dab.center.xy + reach)) {
                 continue;
             }
+
             let d = (p + 0.5 - dab.center.xy) * vec2(1.0, -1.0) / dab.center.w;
             local = vec2(dot(d, dab.tangent.xy), dot(d, vec2(-dab.tangent.y, dab.tangent.x)));
         } else {
@@ -264,6 +278,7 @@ fn stroke_alpha(pixel: vec2<u32>, first: u32, count: u32, mask: u32) -> u32 {
             if dot(local, local) > 2.0 || abs(dot(offset, dab.normal.xyz)) > dab.center.w * dab.normal.w {
                 continue;
             }
+
             if has_normal && dot(normal, dab.normal.xyz) <= 0.0 { continue; }
             if symmetry_copy {
                 dab_view = copy_view(dab, point, geometric, select(dab.normal.xyz, normal, has_normal));
@@ -288,6 +303,7 @@ fn stroke_alpha(pixel: vec2<u32>, first: u32, count: u32, mask: u32) -> u32 {
                 hidden = has_normal;
                 continue;
             }
+
             tested_visibility = has_normal;
         }
         let old = f32(coverage) / 65535.0;

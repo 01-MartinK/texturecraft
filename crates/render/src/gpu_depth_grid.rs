@@ -31,55 +31,10 @@ type CachedViews = Vec<(ViewKey, Option<FillGrids>)>;
 /// The last mesh's grids, so a recompiled program keeps its atlas planes
 static CACHE: Mutex<(Weak<Mesh>, CachedViews)> = Mutex::new((Weak::new(), Vec::new()));
 
-/// One projector depth grid as the shader reads it: its plane (per cell, row by row from the
-/// lower corner: the nearest surface's nearness and its slope across and up) and the numbers
-/// `ProjectorDepth::cover` reads it with.
-#[derive(Clone, Debug)]
-pub(crate) struct DepthGrid {
-    pub(crate) plane: RawPlane,
-    origin: Vec2,
-    cell: Vec2,
-    side: u32,
-    unit: f32,
-    bias: f32,
-    max_slope_bias: f32,
-    fade: f32,
-}
+#[path = "gpu_depth_grid/depth_grid.rs"]
+mod grid;
 
-impl DepthGrid {
-    fn of(depth: &ProjectorDepth) -> Self {
-        let grid = depth.grid();
-        let side = grid.grid_side as u32;
-        let texels: Vec<f32> = grid.front.iter().flatten().copied().collect();
-        Self {
-            plane: RawPlane { size: [side * 3, side], texels: Arc::new(texels) },
-            origin: grid.origin,
-            cell: grid.cell,
-            side,
-            unit: grid.nearness_unit,
-            bias: grid.bias,
-            max_slope_bias: grid.max_slope_bias,
-            fade: grid.fade,
-        }
-    }
-
-    /// The grid's directory entry with its plane at atlas descriptor `plane`
-    /// (composite_projection.wgsl `p1_depth_cover`).
-    pub(crate) fn entry(&self, plane: u32) -> [u32; ENTRY_WORDS] {
-        [
-            plane,
-            self.origin.x.to_bits(),
-            self.origin.y.to_bits(),
-            self.cell.x.to_bits(),
-            self.cell.y.to_bits(),
-            self.side,
-            self.unit.to_bits(),
-            self.bias.to_bits(),
-            self.max_slope_bias.to_bits(),
-            self.fade.to_bits(),
-        ]
-    }
-}
+pub(crate) use grid::DepthGrid;
 
 /// The directory entry of a copy without a grid: it culls nothing.
 pub(crate) fn missing_entry() -> [u32; ENTRY_WORDS] {
@@ -139,6 +94,7 @@ fn build(mesh: &Mesh, (view, copies): ViewKey) -> Option<FillGrids> {
     let Some((symmetry, center, radius)) = copies else {
         return ProjectorDepth::build(view, mesh).map(|depth| Arc::from([Some(DepthGrid::of(&depth))]));
     };
+
     let maps = ProjectorDepth::build_copies(view, mesh, &symmetry, center, radius);
     maps.iter().any(Option::is_some).then(|| maps.iter().map(|map| map.as_ref().map(DepthGrid::of)).collect())
 }

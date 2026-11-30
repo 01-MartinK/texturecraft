@@ -33,6 +33,7 @@ impl Readback {
         if format.block_dimensions() != (1, 1) || format.is_depth_stencil_format() {
             return None;
         }
+
         let size = ((texture.width() >> level).max(1), (texture.height() >> level).max(1));
         Some(Readback::encode(device, encoder, texture, level, size, format.block_copy_size(None)?))
     }
@@ -89,18 +90,26 @@ impl Readback {
 
     /// [`Readback::blocking`] for mip `level` (None also when `texture` has no such level).
     pub fn blocking_level(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, level: u32) -> Option<(u32, u32, Vec<u8>)> {
+        // Browser mapping callbacks need the event loop to continue
+        if cfg!(target_arch = "wasm32") {
+            return None;
+        }
+
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_read") });
         let r = Readback::new_level(device, &mut enc, texture, level)?;
         let submitted = queue.submit([enc.finish()]);
         r.map();
+
         // Another thread polling the same device may run the map callback: wait until it ran
         loop {
             if device.poll(wgpu::PollType::Wait { submission_index: Some(submitted.clone()), timeout: None }).is_err() {
                 return None;
             }
+
             if let Some(pixels) = r.take() {
                 return pixels;
             }
+
             std::thread::yield_now();
         }
     }

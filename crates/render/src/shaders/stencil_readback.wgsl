@@ -17,7 +17,7 @@ fn projection_edge(a: vec2<f32>, b: vec2<f32>, p: vec2<f32>) -> f32 {
     return ab.x * ap.y - ab.y * ap.x;
 }
 
-// One 64×64 document tile per dispatch layer, sampled only where the stroke has ink.
+// One 64×64 document tile per dispatch layer, sampled only where the stroke has ink
 @compute @workgroup_size(8, 8)
 fn read_projection(@builtin(global_invocation_id) id: vec3<u32>) {
     let pixel = projection_tiles[id.z] + id.xy;
@@ -27,15 +27,18 @@ fn read_projection(@builtin(global_invocation_id) id: vec3<u32>) {
         projected[index] = vec4(0.0);
         return;
     }
+
     let hit = textureLoad(projection_uv, coords, 0).xy;
     if hit.x == 0xffffffffu {
         projected[index] = vec4(0.0);
         return;
     }
+
     let a = projection_vertices[hit.x * 3u];
     let b = projection_vertices[hit.x * 3u + 1u];
     let c = projection_vertices[hit.x * 3u + 2u];
-    // Match the live compositor's reconstruction from unquantized vertex UVs.
+
+    // Match the live compositor's reconstruction from unquantized vertex UVs
     let size = vec2<f32>(textureDimensions(projection_uv));
     let uv_a = vec2(a.position.w, a.normal.w) * size;
     let uv_b = vec2(b.position.w, b.normal.w) * size;

@@ -1,4 +1,4 @@
-// UV fill compositor. Noise and color conversions follow texel/src/{noise,tile}.rs.
+// UV fill compositor. Noise and color conversions follow texel/src/{noise,tile}.rs
 struct Operation {
     ids: vec4<u32>,
     low: vec4<f32>,
@@ -8,56 +8,48 @@ struct Operation {
     balance: vec4<f32>,
     effects: vec4<u32>,
     procedural: vec4<u32>,
-    // Layer: first content field slot, content and mask field flags. Marker:
-    // relative content slot or absolute mask field slot.
+    // Layer fields carry content and mask flags
+    // Markers address relative content slots or absolute mask slots
     spatial: vec4<u32>,
-    // Geometry lookup offset, Height operation plus one, contrast and offset.
+    // Geometry lookup offset, Height operation plus one, contrast and offset
     constraints: vec4<u32>,
-    // GPU port packages: side-table offset (0: none, read with `param`), P1 projection flags,
-    // P2/P3/P6/P7 flag bytes, P8 word. Zero for every operation the packages do not emit.
+    // The optional side-table offset and package flags match the Rust Operation layout
     ext: vec4<u32>,
 }
 
 struct Params {
-    // Width, row count, top row, reserved texels per map.
+    // Width, row count, top row, reserved texels per map
     band: vec4<u32>,
-    // Source width, source height, display sampling step, output mode (roughness or glossiness).
+    // Source width, source height, display sampling step, output mode (roughness or glossiness)
     source: vec4<u32>,
-    // Layer count, scratch row pitch, DisplayKind output bits, left column.
+    // Layer count, scratch row pitch, DisplayKind output bits, left column
     program: vec4<u32>,
     coverage: vec4<u32>,
-    // Origin and size in tiles, or a sentinel in x for per-image windows.
+    // Origin and size in tiles, or a sentinel in x for per-image windows
     paint_window: vec4<u32>,
-    // Source origin and size of the neighborhood fields.
+    // Source origin and size of the neighborhood fields
     filter_region: vec4<u32>,
-    // Field word offset, destination slot, layer index, first excluded effect.
-    // The high bit of the last word selects the mask stack.
+    // The high effect-index bit selects the mask stack
     filter_stage: vec4<u32>,
     filter_chunk: vec4<u32>,
-    // Original ID bake dimensions, both zero when absent; bake rows per block (0: one block, the
-    // whole texture) and the second block's presence bits (bake_has).
+    // Zero dimensions mark an absent ID bake
+    // The second block uses the presence bits from bake_has
     id_bake: vec4<u32>,
-    // Channel, start of anchor owner's draws, content cut, mask preview draw.
+    // Channel, start of anchor owner's draws, content cut, mask preview draw
     anchor: vec4<u32>,
     anchor_default: vec4<f32>,
-    // Words per field texel (5, or 6 with the input word), input word present, the prepare
-    // pass's input operation plus one, the prepare pass's stage flags (bit 0: the stage wraps).
-    // The fields' origin, filter_region.xy, is i32 bits: it lies below zero with a wrapping stage.
+    // The field stride includes any optional input words
+    // Wrapping field origins use signed coordinates
     field_layout: vec4<u32>,
-    // One vec4 per GPU port package, P1 to P8, written by its `band_uniform` in Rust.
+    // One vec4 per GPU port package, P1 to P8, written by its `band_uniform` in Rust
     packages: array<vec4<u32>, 8>,
-    // The whole-set pre-pass's outputs the bands read instead of a band field: stage slot plus
-    // one (0: none), their first word in the scratch buffer, and the region they cover in source
-    // texels (origin as i32 bits, size). FilterPlan::whole_set in Rust.
+    // Whole-set slots encode the stage plus one, scratch offset and signed source region
     whole_slots: vec4<u32>,
     whole_bases: vec4<u32>,
     whole_rect: vec4<u32>,
-    // In a pre-pass with compact slots (WholePass::compact in Rust): its first stage slot, its
-    // stage count, the program's first working field, and 1 when active. Zero in the bands.
+    // Compact pre-passes reuse field slots starting at their first stage
     whole_compact: vec4<u32>,
-    // While preparing a lit Base Color's material and its first mask (FilterPlan::
-    // add_lit_mask_views): the layer's mask base plus one, the first mask's base plus one, and
-    // the This Layer stages (plus one) of the first and of the layer's mask. Zero otherwise.
+    // Mask-view slots are one-based so zero can mark an inactive view
     mask_view: vec4<u32>,
 }
 
@@ -72,8 +64,8 @@ struct SurfaceVertex {
     position: vec4<f32>,
     normal: vec4<f32>,
 }
-// Three vertices per triangle (position and U, normal and V), then their tangents (xyz and the
-// bitangent sign) two per element: GpuCompositor::uv_surface.
+
+// Surface vertices store position, UV and normal before the packed tangents
 @group(0) @binding(7) var<storage, read> surface_vertices: array<SurfaceVertex>;
 @group(0) @binding(8) var bake_maps: texture_2d<u32>;
 @group(0) @binding(9) var brush_alpha: texture_2d<u32>;
@@ -84,6 +76,7 @@ struct SurfaceVertex {
 const NO_PAINT_IMAGE = 0xffffffffu;
 const PROJECTED_BRUSH: u32 = 4u;
 const GEOMETRY_MASKS: u32 = 8u;
+const MIX_BAKED_AO: u32 = 16u;
 const IMAGE_SOURCE_OPCODE: u32 = 14u;
 const DECAL_PROJECTION: u32 = 9u;
 const UV_TILE_PROJECTION: u32 = 10u;
@@ -94,21 +87,20 @@ struct Surface {
     position: vec3<f32>,
     normal: vec3<f32>,
     valid: bool,
-    // The MikkTSpace tangent (unit xyz) and the bitangent sign in w, as the CPU g-buffer's
-    // surface_at gives them: xyz interpolated and normalised, the sign of the triangle's first vertex.
+    // Interpolate and normalize tangent xyz but keep the first vertex's bitangent sign
     tangent: vec4<f32>,
 }
 
 const NO_SURFACE = Surface(vec3(0.0), vec3(0.0, 1.0, 0.0), false, vec4(1.0, 0.0, 0.0, 1.0));
 
-// The tangent of vertex `vertex` from the block after the vertices.
+// The tangent of vertex `vertex` from the block after the vertices
 fn surface_tangent(vertex: u32) -> vec4<f32> {
     let vertices = arrayLength(&surface_vertices) * 2u / 3u;
     let pair = surface_vertices[vertices + vertex / 2u];
     return select(pair.position, pair.normal, (vertex & 1u) == 1u);
 }
 
-// glam's Vec3::any_orthonormal_vector: the tangent the CPU takes where the interpolated one vanishes.
+// glam's Vec3::any_orthonormal_vector: the tangent the CPU takes where the interpolated one vanishes
 fn any_orthonormal(n: vec3<f32>) -> vec3<f32> {
     let sign = select(1.0, -1.0, (bitcast<u32>(n.z) >> 31u) == 1u);
     let a = -1.0 / (sign + n.z);
@@ -126,15 +118,17 @@ fn surface_at(pixel: vec2<u32>) -> Surface {
     if (params.coverage.w & 1u) == 0u || any(pixel >= params.source.xy) {
         return NO_SURFACE;
     }
+
     let hit = textureLoad(surface_uv, vec2<i32>(pixel), 0).xy;
     if hit.x == 0xffffffffu {
         return NO_SURFACE;
     }
+
     let a = surface_vertices[hit.x * 3u];
     let b = surface_vertices[hit.x * 3u + 1u];
     let c = surface_vertices[hit.x * 3u + 2u];
-    // Reconstruct the working position from the original UVs. Packed barycentrics can
-    // cross a hard procedural cell boundary at high frequencies.
+
+    // Recover position from UVs to avoid crossing hard procedural boundaries
     let size = vec2<f32>(params.source.xy);
     let uv_a = vec2(a.position.w, a.normal.w) * size;
     let uv_b = vec2(b.position.w, b.normal.w) * size;
@@ -156,8 +150,7 @@ fn surface_at(pixel: vec2<u32>) -> Surface {
     return Surface(position, unit, true, vec4(direction, select(1.0, -1.0, ta.w < 0.0)));
 }
 
-// One row block of the bake texture: the whole texture, or params.id_bake.z rows when the
-// program has the second block (BakedInputs::blocks in Rust).
+// A zero block height selects the entire bake texture
 fn bake_block_size() -> vec2<u32> {
     let size = textureDimensions(bake_maps);
     return vec2(size.x, select(params.id_bake.z, size.y, params.id_bake.z == 0u));
@@ -165,12 +158,13 @@ fn bake_block_size() -> vec2<u32> {
 
 fn bake_pixel_at(pixel: vec2<u32>) -> vec2<u32> {
     let size = bake_block_size();
+
     // P8: a UV tile smaller than its atlas block reads its own share of the bake (BlockScales::bake_uv)
     let uv = udim_bake_uv((vec2<f32>(pixel) + 0.5) / vec2<f32>(params.source.xy)).xy;
     return min(vec2<u32>(uv * vec2<f32>(size)), size - 1u);
 }
 
-// The second bake row block's maps (ProceduralInputs::read_bake_rows): bits of params.id_bake.w.
+// The second bake row block's maps (ProceduralInputs::read_bake_rows): bits of params.id_bake.w
 const BAKED_HEIGHT: u32 = 1u;
 const BAKED_WORLD_NORMAL: u32 = 2u;
 
@@ -178,17 +172,18 @@ fn bake_has(maps: u32) -> bool {
     return (params.id_bake.w & maps) == maps;
 }
 
-// Row block `block` at the texel: 0 the built-in maps (baked_at), 1 the baked Height in x and the
-// stored World Normal in yzw (f32 bits; zeros where bake_has says a map is missing).
+// The second block packs height and world normal as float bits
 fn baked_block_at(pixel: vec2<u32>, block: u32) -> vec4<u32> {
     // P8: no bake where a smaller UV tile leaves its block empty
     if !udim_bake_valid(pixel) {
         return udim_absent_bake(block);
     }
+
     // P8: maps of different heights in rows of their own (params.packages[7].y)
     if params.packages[7].y != 0u {
         return udim_separate_bake(pixel, block);
     }
+
     let at = bake_pixel_at(pixel) + vec2(0u, block * bake_block_size().y);
     return textureLoad(bake_maps, vec2<i32>(at), 0);
 }
@@ -217,7 +212,7 @@ fn gradient_color(op: Operation, t: f32) -> vec3<f32> {
 }
 
 fn wrap_coordinate(coordinate: i32, period: i32) -> i32 {
-    // Use unsigned remainder so negative operands are consistent across shader backends.
+    // Use unsigned remainder so negative operands are consistent across shader backends
     let bits = bitcast<u32>(coordinate);
     let negative = coordinate < 0;
     let magnitude = select(bits, 0u - bits, negative);
@@ -230,32 +225,32 @@ fn azimuth(y: f32, x: f32) -> f32 {
     return atan2(y, x) / 6.283185307 + 0.5;
 }
 
-// acos within about one ulp of Rust's f32 acos (Cephes acosf). A backend's own acos can be far
-// coarser (llvmpipe's is off by about 1e-5), which moves a nearest texel read across a texel edge
+// Use accurate polar angles to keep nearest sampling on the same row as the CPU
 fn polar_angle(cosine: f32) -> f32 {
     let x = clamp(cosine, -1.0, 1.0);
-    if x > 0.5 {
-        return 2.0 * asin_small(sqrt(0.5 * (1.0 - x)));
+    if abs(x) <= 0.5 {
+        return 1.570796327 - asin_small(x);
     }
-    if x < -0.5 {
-        return 3.141592654 - 2.0 * asin_small(sqrt(0.5 * (1.0 + x)));
-    }
-    return 1.570796327 - asin_small(x);
+
+    let acute = 2.0 * asin_small(sqrt(0.5 * (1.0 - abs(x))));
+    return select(acute, 3.141592654 - acute, x < 0.0);
 }
 
-// asin of |x| <= 0.5 (Cephes asinf's polynomial)
+// Interpolate (asin(x) - x) / x³ at five Chebyshev nodes in x² over [0, 1/4]
 fn asin_small(x: f32) -> f32 {
     let z = x * x;
-    let p = (((4.2163199048e-2 * z + 2.4181311049e-2) * z + 4.5470025998e-2) * z + 7.4953002686e-2) * z + 1.6666752422e-1;
-    return p * z * x + x;
+    let correction = (((0.03808502356 * z + 0.026554542206) * z + 0.04500138007) * z + 0.074988550726) * z + 0.16666672415;
+    return correction * z * x + x;
 }
+
 fn triplanar_weights(normal: vec3<f32>, sharpness: f32) -> vec3<f32> {
     let axes = abs(normal);
     let strongest = max(axes.x, max(axes.y, axes.z));
     if strongest <= 0.0 {
         return vec3(0.0);
     }
-    // Keep the strongest axis at one to preserve normalized blends at high sharpness.
+
+    // Keep the strongest axis at one to preserve normalized blends at high sharpness
     let weights = pow(axes / strongest, vec3(sharpness));
     return weights / (weights.x + weights.y + weights.z);
 }
@@ -273,28 +268,35 @@ fn value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec3<f32> {
             let t = select(lightness, lightness * 0.5 + 0.5, (layer.ids.w & 2u) != 0u);
             return gradient_color(layer, t);
         }
+
         return select(color, vec3(luminance(color)), (layer.ids.w & 1u) != 0u);
     }
+
     if layer.ids.y == 0u {
         return layer.low.rgb;
     }
+
     if enable_authored_images && layer.ids.y == IMAGE_SOURCE_OPCODE {
         return authored_image_value(layer, uv, surface);
     }
+
     return procedural_value(layer, uv, surface);
 }
 
 fn fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> {
     // P8: a reduced pattern's texels per repeat follow the UV tile at the texel
     let placed = udim_placed(layer, uv);
+
     // P1 (composite_projection.wgsl) evaluates fills that carry projection or sampling flags
     if placed.ext.y != 0u {
         return projection_fill_value(placed, uv, surface);
     }
+
     if !enable_authored_images || placed.procedural.w != DECAL_PROJECTION {
         // P8: the mesh's own UV on a UV tile atlas, so projections repeat per tile
         return vec4(value(placed, udim_value_uv(placed, uv), surface), 1.0);
     }
+
     return decal_fill_value(placed, uv, surface);
 }
 
@@ -303,21 +305,25 @@ fn stored_sample(layer: Operation, table: u32, origin: vec2<u32>, size: vec2<u32
     if any(atlas_tile < origin) {
         return empty;
     }
+
     let tile = atlas_tile - origin;
     if any(tile >= size) {
         return empty;
     }
+
     let local = pixel % 64u;
     let offset = paint[table + tile.y * size.x + tile.x];
     if offset == 0u {
         return empty;
     }
+
     let texel = offset + (local.y * 64u + local.x) * (layer.ids.w / 2u);
     let first = paint[texel];
     if layer.ids.w == 4u {
         let second = paint[texel + 1u];
         return vec4<f32>(vec4(first & 65535u, first >> 16u, second & 65535u, second >> 16u));
     }
+
     return vec4(vec3(f32(first & 65535u)), f32(first >> 16u));
 }
 
@@ -329,7 +335,9 @@ fn resampled_sample(layer: Operation, image: u32, pixel: vec2<u32>, empty: vec4<
     if all(texels == params.source.xy) {
         return stored_sample(layer, table, origin, window, pixel, empty);
     }
+
     let pos = max((vec2<f32>(pixel) + 0.5) * vec2<f32>(texels) / vec2<f32>(params.source.xy) - 0.5, vec2(0.0));
+
     // The weights from the same floor as the texels (sample_field in neighbourhood.wgsl)
     let cell = floor(pos);
     let base = vec2<u32>(cell);
@@ -346,7 +354,8 @@ fn resampled_sample(layer: Operation, image: u32, pixel: vec2<u32>, empty: vec4<
 
 fn stored_paint(layer: Operation, pixel: vec2<u32>) -> vec4<f32> {
     let signed = layer.ids.x == 6u;
-    // An empty signed texel holds the rounded 16-bit encoding of signed zero.
+
+    // An empty signed texel holds the rounded 16-bit encoding of signed zero
     let empty = vec4(vec3(select(0.0, 32768.0, signed)), 0.0);
     var raw = empty;
     if layer.ids.z != NO_PAINT_IMAGE {
@@ -384,12 +393,11 @@ fn painted(layer: Operation, pixel: vec2<u32>, projected: ProjectedBrush) -> vec
             m = brush_coverage(pixel) * layer.uv.w;
         }
         if m > 0.0 && (layer.ext.z & BRUSH_OP_BITS) != 0u {
-            // P7 (composite_brush.wgsl) previews the live stroke modes it flags, at the texel's
-            // pixel and UV (a mask stroke's image value, MaskGray::at)
+            // Live mask strokes sample the mask image at the texel center
             let uv = (vec2<f32>(pixel) + 0.5) / vec2<f32>(params.source.xy);
             stored = live_brush_paint(layer, stored, m, projected, pixel, uv);
         } else if m > 0.0 {
-            // Match the paint commit's premultiplied over and 16-bit channel encoding.
+            // Match the paint commit's premultiplied over and 16-bit channel encoding
             let value = select(layer.uv.xxx, layer.uv.xyz, layer.ids.w == 4u);
             let pigment = select(value, projected.rgba.rgb, layer.projection.w == 2.0);
             let remaining = 1.0 - m;
@@ -405,6 +413,7 @@ fn painted(layer: Operation, pixel: vec2<u32>, projected: ProjectedBrush) -> vec
     if stored.a == 0.0 {
         return vec4(0.0);
     }
+
     return vec4(stored.rgb / stored.a, stored.a);
 }
 
@@ -482,6 +491,7 @@ fn scalar_filter(op: Operation, x: f32) -> f32 {
             }
             return lerp(op.high.x, op.high.y, t);
         }
+
         case 21u: { return 1.0 - x; }
         case 22u: {
             // Threshold: ids.z picks at or above, above, below, or at or below the level
@@ -491,17 +501,20 @@ fn scalar_filter(op: Operation, x: f32) -> f32 {
             if op.ids.z == 3u { passes = x <= op.low.x; }
             return select(0.0, 1.0, passes);
         }
+
         case 23u: { return clamp((x - 0.5) * (1.0 + clamp(op.low.x, -1.0, 1.0)) + 0.5 + op.low.y, 0.0, 1.0); }
         case 24u: {
             let steps = max(floor(clamp(op.low.x, 2.0, 64.0) + 0.5) - 1.0, 1.0);
             return floor(clamp(x, 0.0, 1.0) * steps + 0.5) / steps;
         }
+
         case 25u: { return clamp(x, op.low.x, op.low.y); }
         case 26u: {
             if op.low.y >= 1.0 { return select(0.0, 1.0, x >= op.low.x); }
             let width = max(1.0 - clamp(op.low.y, 0.0, 1.0), 1e-3);
             return clamp((x - op.low.x) / width + 0.5, 0.0, 1.0);
         }
+
         case 27u: { return clamp(op.low.y + (x - op.low.y) * op.low.x, 0.0, 1.0); }
         case 28u: {
             var t = clamp(x, 0.0, 1.0) + clamp(op.low.x, -1.0, 1.0);
@@ -509,21 +522,25 @@ fn scalar_filter(op: Operation, x: f32) -> f32 {
             if t < 0.0 { t += 1.0; }
             return clamp(t, 0.0, 1.0);
         }
+
         case 31u: { return shift_unit(clamp(x, 0.0, 1.0), op.low.z); }
         case 32u: {
             let shift = color_balance_shift(op, x);
             return filter_unit(x + (shift.x + shift.y + shift.z) / 3.0);
         }
+
         case 33u: {
             if op.procedural.z > 0u { return luminance(gradient_color(op, x)); }
             return x;
         }
+
         case 37u: {
             var passes = abs(x - op.low.x) <= op.low.y;
             if op.ids.z == 0u { passes = x < op.low.x; }
             if op.ids.z == 2u { passes = x > op.low.x; }
             return select(0.0, 1.0, passes);
         }
+
         // Opcodes without a scalar form here, and the GPU port packages' opcodes
         default: { return extended_scalar_filter(op, x); }
     }
@@ -533,6 +550,7 @@ fn effect_color(op: Operation, c: vec3<f32>, channel: u32, surface: Surface, bak
     if is_extended_effect(op.ids.y) {
         return extended_effect_color(op, c, channel, surface, baked_ao);
     }
+
     if op.ids.y == 35u {
         if channel != 0u { return c; }
         let facing = max(0.0, dot(surface.normal, op.high.xyz));
@@ -541,9 +559,11 @@ fn effect_color(op: Operation, c: vec3<f32>, channel: u32, surface: Surface, bak
         let factor = select(1.0, max(0.0, light), abs(light) <= 3.402823466e38);
         return clamp(c * factor, vec3(0.0), vec3(1.0));
     }
+
     if channel == 7u || channel == 11u {
         return select(c, vec3(c.x, 1.0 - c.y, c.z), op.ids.y == 30u);
     }
+
     if channel == 0u || (channel >= 8u && channel <= 10u) {
         if op.ids.y == 29u { return vec3(dot(c, vec3(0.3, 0.59, 0.11))); }
         if op.ids.y == 31u { return hsl_adjust(c, op.low.xyz); }
@@ -551,16 +571,20 @@ fn effect_color(op: Operation, c: vec3<f32>, channel: u32, surface: Surface, bak
             let color = c + color_balance_shift(op, luminance(c));
             return vec3(filter_unit(color.r), filter_unit(color.g), filter_unit(color.b));
         }
+
         if op.ids.y == 33u {
             if op.procedural.z > 0u { return gradient_color(op, luminance(c)); }
             return c;
         }
+
         if op.ids.y == 34u { return replace_color(op, c); }
         return vec3(scalar_filter(op, c.r), scalar_filter(op, c.g), scalar_filter(op, c.b));
     }
+
     if channel == 6u {
         return vec3(scalar_filter(op, c.x * 0.5 + 0.5) * 2.0 - 1.0);
     }
+
     return vec3(scalar_filter(op, c.x));
 }
 
@@ -580,8 +604,7 @@ fn overlay(a: f32, b: f32) -> f32 {
     return select(1.0 - 2.0 * (1.0 - a) * (1.0 - b), 2.0 * a * b, a < 0.5);
 }
 
-// Most stacks only use the basic modes. Keep the other blend math out
-// of those pipelines, where it would be inlined at every blend site.
+// Keep uncommon blend math out of the inlined basic pipeline
 override enable_extended_blend_modes: bool = false;
 
 fn blend_scalar(mode: u32, a: f32, b: f32) -> f32 {
@@ -614,6 +637,7 @@ fn blend_scalar(mode: u32, a: f32, b: f32) -> f32 {
                 let d = select(sqrt(x), ((16.0 * x - 12.0) * x + 4.0) * x, x <= 0.25);
                 return x + (2.0 * y - 1.0) * (d - x);
             }
+
             case 20u: { return overlay(b, a); }
             case 21u: { return select(dodge(a, 2.0 * (b - 0.5)), burn(a, 2.0 * b), b < 0.5); }
             case 22u: { return select(max(a, 2.0 * b - 1.0), min(a, 2.0 * b), b < 0.5); }
@@ -655,6 +679,7 @@ fn blend_rgb(mode: u32, a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
                 if width > 1e-6 { saturated = (a - lo) * (maximum(b) - minimum(b)) / width; }
                 return with_luminance(saturated, luminance(a));
             }
+
             case 25u: { return with_luminance(b, luminance(a)); }
             case 26u: {
                 let max_a = maximum(a);
@@ -662,12 +687,14 @@ fn blend_rgb(mode: u32, a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
                 if max_a <= 1e-6 { return vec3(max_b); }
                 return a * max_b / max_a;
             }
+
             case 27u: {
                 let p = a * 2.0 - 1.0;
                 let q = b * 2.0 - 1.0;
                 let n = vec3(p.xy + q.xy, p.z * q.z);
                 return n / max(length(n), 1e-6) * 0.5 + 0.5;
             }
+
             case 28u: { return rnm(a,b); }
             case 29u: { return rnm(b,a); }
             default: {}
@@ -700,6 +727,7 @@ fn base_content(layer: Operation, texel: LayerTexel) -> vec4<f32> {
     if layer.ids.y == 10u {
         return painted(layer, texel.pixel, texel.projected);
     }
+
     return fill_value(layer, texel.uv, texel.surface);
 }
 
@@ -733,15 +761,13 @@ fn writes_display(kind: u32) -> bool {
 }
 
 fn display_index(kind: u32, index: u32) -> u32 {
-    // Normal (2) and Height (3) use two words per pixel. The remaining display
-    // outputs use one. The Rust band layout omits all inactive outputs.
+    // Normal and Height need two words per texel while other active outputs need one
     let earlier = params.program.z & ((1u << kind) - 1u);
     let offset = countOneBits(earlier) + countOneBits(earlier & 12u);
     return offset * params.band.w + select(index, 2u * index, kind == 2u || kind == 3u);
 }
 
-// Find a covered source within the padding radius. The CPU padding's breadth-first
-// search breaks equal Chebyshev distances in row-major source order.
+// Resolve equal padding distances in the CPU search's row-major order
 fn padded_source(pixel: vec2<u32>) -> vec2<u32> {
     let pitch = params.coverage.y;
     let radius = params.coverage.z;
@@ -766,6 +792,7 @@ fn padded_source(pixel: vec2<u32>) -> vec2<u32> {
         if dy >= distance {
             continue;
         }
+
         let index = row * pitch + start_word;
         var bits = uv_coverage[index] >> start_bit;
         if right / 32u != start_word {
@@ -795,7 +822,7 @@ fn padded_source(pixel: vec2<u32>) -> vec2<u32> {
     return best;
 }
 
-// Keep mask preview evaluation out of the material pipeline.
+// Keep mask preview evaluation out of the material pipeline
 override composite_mask_preview: bool = false;
 
 @compute @workgroup_size(8, 8)
@@ -803,6 +830,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= params.band.x || id.y >= params.band.y {
         return;
     }
+
     let display_pixel = vec2(id.x + params.program.w, id.y + params.band.z);
     let sample_pixel = display_pixel * params.source.z;
     var pixel = sample_pixel;
@@ -822,7 +850,9 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     if (params.coverage.w & 2u) != 0u {
         let display_bake = baked_at(sample_pixel);
         let scalars = bitcast<vec3<f32>>(display_bake.xyz);
-        display_ao = scalars.x;
+        if (params.coverage.w & MIX_BAKED_AO) != 0u {
+            display_ao = scalars.x;
+        }
         baked_normal = display_bake.w;
         if covered {
             mask_bakes = scalars;
@@ -835,10 +865,12 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         output[index] = 0xff000000u;
         return;
     }
+
     var base = vec3(0.5);
     var normal = vec3(0.5, 0.5, 1.0);
     var scalars = array<f32, 6>(1.0, 1.0, 0.5, 0.0, 0.5, 0.0);
-    // Grouped by the destination slots assigned by Rust.
+
+    // Grouped by the destination slots assigned by Rust
     var lobe_colors = array<vec3<f32>, 4>(vec3(1.0), vec3(0.04), vec3(0.0), vec3(0.5, 0.5, 1.0));
     var lobe_values = array<f32, 9>(0.0, 0.5, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.5);
     var last_mask = 0xffffffffu;
@@ -848,8 +880,8 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         triangle = textureLoad(surface_uv, vec2<i32>(pixel), 0).x;
     }
     var group_depth = 0u;
-    // The mask preview runs the loop over its one layer, for its mask alone: every mask goes
-    // through the one layer_mask call below, which the driver inlines once
+
+    // Share the mask call site to avoid inlining a separate copy for each mask
     var first = 0u;
     var end = params.program.x;
     if composite_mask_preview {
@@ -869,7 +901,9 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
             lobe_values = mixed.lobe_values;
             continue;
         }
+
         if !group && (layer.ids.x == 0xffffffffu || !geometry_allows(layer.constraints.x, triangle)) && !composite_mask_preview { continue; }
+
         // A folder's mask, or a layer's mask when its mask range changes
         if composite_mask_preview || group || (layer.effects.y != 0u && last_mask != layer.effects.x) {
             var mask = 0.0;
@@ -883,15 +917,17 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
                 output[index] = (u32(mask * 255.0 + 0.5) * 0x00010101u) | 0xff000000u;
                 return;
             }
+
             if !group {
                 last_mask = layer.effects.x;
                 mask_value = mask;
             } else {
                 if mask <= 0.0 {
-                    // The instruction stores the first operation after its END_GROUP.
+                    // The instruction stores the first operation after its END_GROUP
                     i = layer.ids.w - 1u;
                     continue;
                 }
+
                 save_group_parent(group_depth, index, mask, MaterialValues(base, normal, scalars, lobe_colors, lobe_values));
                 group_depth += 1u;
                 continue;

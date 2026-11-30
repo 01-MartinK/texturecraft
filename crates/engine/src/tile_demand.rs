@@ -25,6 +25,7 @@ impl Session {
         if w == 0 || h == 0 {
             return TileDemand::default();
         }
+
         let size = Vec2::new(w as f32, h as f32);
         let to_tile = |pixel: Vec2| ((pixel.x as u32).min(w - 1) / TILE, (pixel.y as u32).min(h - 1) / TILE);
         let brush = self.stroke.as_ref().filter(|s| s.ts == ts && s.target.is_some()).and_then(|s| {
@@ -41,12 +42,15 @@ impl Session {
             if !lo.is_finite() || !hi.is_finite() {
                 return None;
             }
+
             let (lo, hi) = (lo.max(Vec2::ZERO), hi.min(Vec2::ONE));
             if !lo.cmplt(hi).all() {
                 return None;
             }
+
             let bounds = (to_tile(lo * size), to_tile((hi * size).ceil() - Vec2::ONE));
-            // A view of the entire atlas benefits from the usual block ordering.
+
+            // A view of the entire atlas benefits from the usual block ordering
             (bounds != ((0, 0), ((w - 1) / TILE, (h - 1) / TILE))).then_some(bounds)
         });
         let brush = if self.stroke.is_some() { brush } else { cache.finished_dab.as_ref().and_then(crate::session::ReleasedDab::pending_tile) };
@@ -72,6 +76,7 @@ impl TileDemand {
         if limit == 0 || pending.len() <= limit {
             return tiles;
         }
+
         if let Some((x, y)) = self.brush {
             if pending.remove(&(x, y)) {
                 tiles.push((x, y));
@@ -89,7 +94,7 @@ fn take_rect(pending: &mut BTreeSet<Tile>, lo: Tile, hi: Tile, limit: usize, til
     let mut left = lo.0;
     let start = tiles.len();
     while left <= hi.0 && tiles.len() < limit {
-        // Seek to the next occupied column, then read only the requested rows in it.
+        // Seek to the next occupied column, then read only the requested rows in it
         let Some(&(x, _)) = pending.range((left, lo.1)..=(hi.0, hi.1)).next() else { break };
         tiles.extend(pending.range((x, lo.1)..=(x, hi.1)).take(limit - tiles.len()).copied());
         let Some(next) = x.checked_add(1) else { break };

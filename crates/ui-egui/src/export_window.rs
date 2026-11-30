@@ -400,9 +400,15 @@ fn size_label(size: u32) -> String {
     }
 }
 
-/// A size as a texture set page shows it: "1024x1024", marked when it is the set's own
-fn set_size_label(size: u32, own: u32) -> String {
-    if size == own { trf("{n}x{n} (Texture Set size)", &[("n", &size)]) } else { format!("{size}x{size}") }
+/// The displayed block dimensions at an export width
+fn scaled_block_size(width: u32, native: (u32, u32)) -> (u32, u32) {
+    (width, texturecraft_engine::formats::export::scale_export_side(native.1, native.0, Some(width)))
+}
+
+/// Display both dimensions and mark the texture set's own size
+fn set_size_label(size: (u32, u32), native: (u32, u32)) -> String {
+    let (width, height) = size;
+    if size == native { trf("{width}x{height} (Texture Set size)", &[("width", &width), ("height", &height)]) } else { format!("{width}x{height}") }
 }
 
 /// The largest texture set's resolution
@@ -448,22 +454,22 @@ fn start_export(app: &mut TextureCraftApp) {
         texturecraft_engine::formats::export::validate_export_paths(paths).err().map(|error| trf("Export stopped: {error}", &[("error", &error)]))
     });
 
-    let e = &mut app.ui.export;
-    e.tab = 2;
-    e.console = vec![ConsoleLine::Step(tr("Preparing texture export").into())];
+    let export = &mut app.ui.export;
+    export.tab = 2;
+    export.console = vec![ConsoleLine::Step(tr("Preparing texture export").into())];
     if let Some(error) = error {
-        e.console.push(ConsoleLine::Step(error.clone()));
+        export.console.push(ConsoleLine::Step(error.clone()));
         app.toast(error, true);
         return;
     }
 
-    e.job = Some(crate::state::ExportJob {
+    export.job = Some(crate::state::ExportJob {
         total: pending.len(),
         pending,
         preview,
         directory: dir,
-        usd_asset: e.usd_asset,
-        shader_parameters: e.shader_parameters,
+        usd_asset: export.usd_asset,
+        shader_parameters: export.shader_parameters,
         ..Default::default()
     });
 }
@@ -493,8 +499,8 @@ fn planned_names(plan: &serde_json::Value) -> impl Iterator<Item = &str> {
     plan.as_array().into_iter().flatten().filter_map(|file| file.get("file").and_then(serde_json::Value::as_str))
 }
 
-fn planned_file_shapes(plan: &serde_json::Value) -> impl Iterator<Item = (&serde_json::Value, &serde_json::Value)> {
-    plan.as_array().into_iter().flatten().map(|file| (&file["file"], &file["size"]))
+fn planned_file_shapes(plan: &serde_json::Value) -> impl Iterator<Item = [&serde_json::Value; 3]> {
+    plan.as_array().into_iter().flatten().map(|file| [&file["file"], &file["size"], &file["height"]])
 }
 
 /// In the browser the textures download (one zip for several files).
@@ -774,6 +780,8 @@ fn map_rows(app: &TextureCraftApp, ts: usize) -> Vec<MapRow> {
 /// The Output maps section of texture set `ts`'s page: its header, then its rows scrolling in `area`
 fn output_maps(app: &mut TextureCraftApp, ui: &mut Ui, ts: usize, place: PagePlace, area: egui::Rect) {
     let look = ExportLook::get(ui.ctx());
+    let Some(set) = app.session.doc.project.texture_sets.get(ts) else { return };
+    let native = set.block_size();
     let rows = map_rows(app, ts);
     let template = set_template(app, ts);
     let overrides = app.ui.export.sets.entry(ts).or_default();
@@ -806,7 +814,7 @@ fn output_maps(app: &mut TextureCraftApp, ui: &mut Ui, ts: usize, place: PagePla
             let (rows_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
             for (index, row) in rows.iter().enumerate() {
                 let y = rows_rect.top() + (index as f32 + 0.5) * MAP_ROW_PITCH;
-                map_row(ui, place, y, ts, row, overrides.maps.entry(row.map).or_default());
+                map_row(ui, place, y, ts, native, row, overrides.maps.entry(row.map).or_default());
             }
         });
     });
@@ -826,7 +834,7 @@ fn output_maps(app: &mut TextureCraftApp, ui: &mut Ui, ts: usize, place: PagePla
 }
 
 /// One Output maps row at `y`: tick, file name cut at the front, override pen, file type, the map's own size
-fn map_row(ui: &mut Ui, place: PagePlace, y: f32, ts: usize, row: &MapRow, map_export: &mut MapExport) {
+fn map_row(ui: &mut Ui, place: PagePlace, y: f32, ts: usize, native: (u32, u32), row: &MapRow, map_export: &mut MapExport) {
     let look = ExportLook::get(ui.ctx());
     let check_left = place.x(MAP_CHECK_LEFT);
     let hit = egui::Rect::from_center_size(egui::pos2(check_left + CHECK_HIT_SIZE / 2.0 - CHECK_HIT_OVERHANG, y), vec2(CHECK_HIT_SIZE, CHECK_HIT_SIZE));
@@ -853,7 +861,7 @@ fn map_row(ui: &mut Ui, place: PagePlace, y: f32, ts: usize, row: &MapRow, map_e
         }
         None => inherited_file_type(ui, place, y, &row.inherited),
     }
-    map_size_combo(ui, size_rect, ("exp_map_size", ts, row.map), &mut map_export.size);
+    map_size_combo(ui, size_rect, ("exp_map_size", ts, row.map), native, &mut map_export.size);
 }
 
 /// A map's inherited file type: "png" and "8 bits" in their columns, one text to assistive technology
@@ -869,13 +877,17 @@ fn inherited_file_type(ui: &mut Ui, place: PagePlace, y: f32, inherited: &FileTy
 }
 
 /// An output map's size in `rect`: the export's, or its own, which wins over it
-fn map_size_combo(ui: &mut Ui, rect: egui::Rect, id: (&str, usize, usize), size: &mut Option<u32>) {
-    let shown = size.map_or_else(|| tr("Export size").to_string(), |side| format!("{side}x{side}"));
+fn map_size_combo(ui: &mut Ui, rect: egui::Rect, id: (&str, usize, usize), native: (u32, u32), size: &mut Option<u32>) {
+    let label = |width| {
+        let (_, height) = scaled_block_size(width, native);
+        format!("{width}x{height}")
+    };
+    let shown = size.map_or_else(|| tr("Export size").to_string(), label);
     drawn::combo(ui, rect, id, shown, |ui| {
         ui.selectable_value(size, None, tr("Export size"));
         ui.separator();
         for side in SIZES {
-            ui.selectable_value(size, Some(side), format!("{side}x{side}"));
+            ui.selectable_value(size, Some(side), label(side));
         }
     })
     .response
@@ -1227,17 +1239,14 @@ fn toggle(o: &mut SetExport, row: usize, from: &InheritedSettings) {
 /// A texture set's page from `place`: its overrides, then its output maps scrolling down to `bottom`
 fn set_page(app: &mut TextureCraftApp, ui: &mut Ui, ts: usize, place: PagePlace, bottom: f32, builtins: &[ExportPreset]) {
     let Some(set) = app.session.doc.project.texture_sets.get(ts) else { return };
-    let own = set.block_resolution();
-    let mut from = InheritedSettings::for_texture_set(app, own);
+    let native = set.block_size();
+    let mut from = InheritedSettings::for_texture_set(app, native.0);
 
     let (first, rest) = template_groups(app, builtins);
     let first: Vec<(&str, bool)> = first.into_iter().filter(|(name, _)| !NOT_PER_SET.contains(name)).collect();
     let global = &app.ui.export;
     let inherited_file_type = if global.format.is_empty() { tr("Based on output template").to_string() } else { file_type_text(&from.file_type) };
-    let inherited_size = match global.size {
-        0 => set_size_label(own, own),
-        _ => set_size_label(from.size, own),
-    };
+    let inherited_size = set_size_label(scaled_block_size(from.size, native), native);
     let inherited_padding = tr(padding_label(&global.padding)).to_string();
 
     let look = ExportLook::get(ui.ctx());
@@ -1274,9 +1283,9 @@ fn set_page(app: &mut TextureCraftApp, ui: &mut Ui, ts: usize, place: PagePlace,
     }
     if override_row(ui, place, row_y(2), tr("Size"), overrides.size.is_some(), &inherited_size, |ui, rect| {
         if let Some(size) = &mut overrides.size {
-            drawn::combo(ui, rect, "exp_set_size", set_size_label(*size, own), |ui| {
+            drawn::combo(ui, rect, "exp_set_size", set_size_label(scaled_block_size(*size, native), native), |ui| {
                 for side in SIZES {
-                    ui.selectable_value(size, side, set_size_label(side, own));
+                    ui.selectable_value(size, side, set_size_label(scaled_block_size(side, native), native));
                 }
             });
         }
@@ -1340,9 +1349,9 @@ fn success(tk: &Tokens) -> egui::Color32 {
 }
 
 /// The LIST OF EXPORTS tab in `body`: the file tree with each file's path as tooltip, the fold strip and the console
-fn list_tab(app: &mut TextureCraftApp, ui: &mut Ui, body: egui::Rect) {
+fn list_tab(app: &mut TextureCraftApp, ui: &mut Ui, body: egui::Rect, idle_plans: Option<&[ExportSetPlan]>) {
     let look = ExportLook::get(ui.ctx());
-    let tk = Tokens::get(ui.ctx());
+    let tokens = Tokens::get(ui.ctx());
     let hidden = app.ui.export.console_hidden;
 
     // The console keeps at least its least width, the tree at least its own
@@ -1353,7 +1362,7 @@ fn list_tab(app: &mut TextureCraftApp, ui: &mut Ui, body: egui::Rect) {
     let tree = egui::Rect::from_min_max(egui::pos2(body.left(), body.top() + 1.0), egui::pos2(strip.left() - STRIP_GAP, body.bottom()));
     ui.painter().rect_filled(tree, 0.0, look.chrome);
     ui.scope_builder(egui::UiBuilder::new().max_rect(tree), |ui| {
-        egui::ScrollArea::both().id_salt("exp_list").auto_shrink([false; 2]).show(ui, |ui| export_tree(app, ui, &tk));
+        egui::ScrollArea::both().id_salt("exp_list").auto_shrink([false; 2]).show(ui, |ui| export_tree(app, ui, &tokens, idle_plans));
     });
 
     // The strip at the console's left edge: a click hides or shows the console, a drag resizes it
@@ -1391,8 +1400,8 @@ fn list_tab(app: &mut TextureCraftApp, ui: &mut Ui, body: egui::Rect) {
             for (index, line) in app.ui.export.console.iter().enumerate() {
                 let response = match line {
                     ConsoleLine::Step(text) => ui.label(text),
-                    ConsoleLine::Done(text) => ui.label(RichText::new(text).color(success(&tk))),
-                    ConsoleLine::Set(name) => ui.label(set_line(ui, name, &tk)),
+                    ConsoleLine::Done(text) => ui.label(RichText::new(text).color(success(&tokens))),
+                    ConsoleLine::Set(name) => ui.label(set_line(ui, name, &tokens)),
                 };
 
                 if index + 1 == app.ui.export.console.len() {
@@ -1417,19 +1426,30 @@ fn set_line(ui: &Ui, name: &str, tk: &Tokens) -> egui::text::LayoutJob {
 }
 
 /// One foldable node per ticked texture set, a row per file; the columns start after the longest file name
-fn export_tree(app: &mut TextureCraftApp, ui: &mut Ui, tk: &Tokens) {
-    let (sets, directory): (Vec<(usize, ExportSetPlan)>, String) = match &app.ui.export.job {
-        Some(job) if !job.preview.is_empty() => (job.preview.iter().cloned().enumerate().collect(), job.directory.clone()),
+fn export_tree(app: &mut TextureCraftApp, ui: &mut Ui, tokens: &Tokens, idle_plans: Option<&[ExportSetPlan]>) {
+    let planned: Vec<ExportSetPlan>;
+    let (sets, directory) = match (&app.ui.export.job, idle_plans) {
+        (Some(job), _) if !job.preview.is_empty() => (job.preview.as_slice(), job.directory.as_str()),
+        (_, Some(plans)) => (plans, app.ui.export.dir.as_str()),
         _ => {
-            let planned = export_selection(app).into_iter().filter_map(|ts| {
-                let params = set_params(app, ts);
-                plan_set(app, ts, &params).map(|set| (ts, set))
-            });
-            (planned.collect(), app.ui.export.dir.clone())
+            planned = selected_plans(app);
+            (planned.as_slice(), app.ui.export.dir.as_str())
         }
     };
-    let rows: Vec<Vec<TreeFile>> = sets.iter().map(|(_, set)| tree_files(set, &directory)).collect();
-    let longest = |text: fn(&TreeFile) -> &str| rows.iter().flatten().map(|file| drawn::text_width(ui, text(file), false)).fold(0.0, f32::max);
+
+    let rows: Vec<Vec<TreeFile>> = sets.iter().map(|set| tree_files(set, directory)).collect();
+    let longest = |column: fn(&TreeFile) -> &str| {
+        let mut widest = 0.0_f32;
+        let mut previous = None;
+        for value in rows.iter().flatten().map(column) {
+            if previous != Some(value) {
+                widest = widest.max(drawn::text_width(ui, value, false));
+                previous = Some(value);
+            }
+        }
+
+        widest
+    };
     let columns = {
         let size = TREE_FILE_INDENT + longest(|f| &f.name) + TREE_COLUMN_GAP;
         let format = size + longest(|f| &f.size) + TREE_COLUMN_GAP;
@@ -1437,27 +1457,38 @@ fn export_tree(app: &mut TextureCraftApp, ui: &mut Ui, tk: &Tokens) {
     };
 
     // Each set takes its header row, its files when open and a blank row
-    let open: Vec<bool> = sets.iter().map(|(index, _)| ui.data(|d| d.get_temp::<bool>(tree_id(ui, *index))).unwrap_or(true)).collect();
+    let disclosure: Vec<_> = sets
+        .iter()
+        .enumerate()
+        .map(|(row, set)| {
+            let id = match set.index {
+                Some(index) => ui.scope_id().with(("exp_tree", index)),
+                None => ui.scope_id().with(("removed_export_set", row)),
+            };
+            let open = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(true);
+            (id, open)
+        })
+        .collect();
     let row_count: usize = sets
         .iter()
         .zip(&rows)
-        .zip(&open)
-        .map(|(((_, set), files), open)| 1 + 1 + if *open { files.len().max(usize::from(set.files.is_err())) } else { 0 })
+        .zip(&disclosure)
+        .map(|((set, files), (_, open))| 2 + if *open { files.len().max(usize::from(set.files.is_err())) } else { 0 })
         .sum();
     let width = ui.available_width().max(columns[2] + longest(|file| &file.bits) + TREE_BITS_GAP);
     let height = TREE_TOP_PADDING + row_count as f32 * TREE_ROW_HEIGHT;
     let (area, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
 
     let mut y = area.top() + TREE_TOP_PADDING;
-    for (((index, set), files), open) in sets.iter().zip(&rows).zip(open) {
+    for ((set, files), (id, open)) in sets.iter().zip(&rows).zip(disclosure) {
         let header = egui::Rect::from_min_max(egui::pos2(area.left(), y), egui::pos2(area.right(), y + TREE_ROW_HEIGHT));
-        if tree_header(ui, header, &set.name, open, tree_id(ui, *index)) {
-            ui.data_mut(|d| d.insert_temp(tree_id(ui, *index), !open));
+        if tree_header(ui, header, &set.name, open, id) {
+            ui.data_mut(|data| data.insert_temp(id, !open));
         }
         y += TREE_ROW_HEIGHT;
         if open {
             if let Err(error) = &set.files {
-                drawn::label_at(ui, area.left() + TREE_FILE_INDENT, y + TREE_ROW_HEIGHT / 2.0, error, tk.danger, false);
+                drawn::label_at(ui, area.left() + TREE_FILE_INDENT, y + TREE_ROW_HEIGHT / 2.0, error, tokens.danger, false);
                 y += TREE_ROW_HEIGHT;
             }
             for file in files {
@@ -1469,17 +1500,22 @@ fn export_tree(app: &mut TextureCraftApp, ui: &mut Ui, tk: &Tokens) {
     }
 }
 
+fn selected_plans(app: &mut TextureCraftApp) -> Vec<ExportSetPlan> {
+    export_selection(app)
+        .into_iter()
+        .filter_map(|index| {
+            let params = set_params(app, index);
+            plan_set(app, index, &params)
+        })
+        .collect()
+}
+
 fn plan_set(app: &mut TextureCraftApp, index: usize, params: &serde_json::Value) -> Option<ExportSetPlan> {
     let set = app.session.doc.project.texture_sets.get(index)?;
     let name = set.name.clone();
     let files = texturecraft_engine::execute(&mut app.session, "export.plan", params).map_err(|error| error.to_string());
 
     Some(ExportSetPlan { index: Some(index), name, files })
-}
-
-/// Where a texture set's node keeps whether it is open
-fn tree_id(ui: &Ui, index: usize) -> egui::Id {
-    ui.scope_id().with(("exp_tree", index))
 }
 
 /// The texts of each file `set` plans: name, size, file type, bit depth and its whole path
@@ -1491,8 +1527,10 @@ fn tree_files(set: &ExportSetPlan, directory: &str) -> Vec<TreeFile> {
         let format = FileFormat::from_extension(output.get("format").and_then(serde_json::Value::as_str).unwrap_or_default());
         let depth = output.get("bitDepth").and_then(serde_json::Value::as_u64).unwrap_or(8) as u8;
         let dithering = output.get("dithering").and_then(serde_json::Value::as_bool).unwrap_or(false);
-        let size = output["size"].as_u64().unwrap_or_default() as u32;
-        let source_size = output["sourceSize"].as_u64().unwrap_or_default() as u32;
+        let dimension = |key: &str| output[key].as_u64().unwrap_or_default() as u32;
+        let size = (dimension("size"), dimension("height"));
+        let source_size = (dimension("sourceSize"), dimension("sourceHeight"));
+
         TreeFile {
             name: file.to_string(),
             size: set_size_label(size, source_size),
@@ -1511,6 +1549,7 @@ fn tree_header(ui: &mut Ui, rect: egui::Rect, name: &str, open: bool, id: egui::
 
     // Expose the hand-drawn header as a disclosure control
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::DisclosureTriangle, true, name));
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_expanded(open));
 
     let y = rect.center().y;
     let chevron = if open {
@@ -1734,7 +1773,7 @@ pub(crate) fn keys_in(app: &mut TextureCraftApp, input: &mut egui::InputState) {
 }
 
 /// The bottom bar: Export, Save settings, Cancel and the texture count, Reset all on SETTINGS; while exporting, progress
-fn footer(app: &mut TextureCraftApp, ui: &mut Ui, window: egui::Rect, y: f32, do_export: &mut bool, canceled: &mut bool) {
+fn footer(app: &mut TextureCraftApp, ui: &mut Ui, window: egui::Rect, y: f32, do_export: &mut bool, canceled: &mut bool) -> Option<Vec<ExportSetPlan>> {
     let slot = |k: f32| {
         let right = window.right() - RIGHT_MARGIN - k * (FOOTER_BUTTON_WIDTH + FOOTER_BUTTON_GAP);
         drawn::control_rect(right - FOOTER_BUTTON_WIDTH, right, y)
@@ -1749,7 +1788,7 @@ fn footer(app: &mut TextureCraftApp, ui: &mut Ui, window: egui::Rect, y: f32, do
         let look = ExportLook::get(ui.ctx());
         let response = ui.put(bar, egui::ProgressBar::new(progress).fill(look.outline).text(format!("{:.0}%", progress * 100.0)));
         ui.ctx().accesskit_node_builder(response.id, |node| node.set_live(egui::accesskit::Live::Polite));
-        return;
+        return None;
     }
 
     // OUTPUT TEMPLATES shows no count; a template edit that does not validate holds Save and Export
@@ -1770,9 +1809,20 @@ fn footer(app: &mut TextureCraftApp, ui: &mut Ui, window: egui::Rect, y: f32, do
     if cancel.on_hover_text(tr("Close the window and go back to the settings it opened with")).clicked() {
         *canceled = true;
     }
+    let list_plans = (app.ui.export.tab == 2).then(|| selected_plans(app));
     if !templates_tab {
+        let texture_count = match &list_plans {
+            Some(plans) => plans
+                .iter()
+                .try_fold(0, |count, set| {
+                    let files = set.files.as_ref().ok()?;
+                    Some(count + files.as_array().map_or(0, Vec::len))
+                })
+                .unwrap_or(0),
+            None => selected_texture_count(app),
+        };
         let look = ExportLook::get(ui.ctx());
-        let count = trf("{n} textures selected for export", &[("n", &selected_texture_count(app))]);
+        let count = trf("{n} textures selected for export", &[("n", &texture_count)]);
         let left = slot(2.0).left() - COUNT_GAP - drawn::text_width(ui, &count, false);
         drawn::label_at(ui, left, y, &count, look.text_dim, false);
     }
@@ -1782,10 +1832,12 @@ fn footer(app: &mut TextureCraftApp, ui: &mut Ui, window: egui::Rect, y: f32, do
         && drawn::button(ui, reset_rect, tr("Reset all"), false, true).on_hover_text(tr("Restore the export defaults and select every texture")).clicked()
     {
         // Keep ownership so Cancel can restore the opening settings
-        let e = &mut app.ui.export;
-        let (opened_with, owner, owner_id) = (e.opened_with.take(), std::mem::take(&mut e.owner), e.owner_id);
+        let export = &mut app.ui.export;
+        let (opened_with, owner, owner_id) = (export.opened_with.take(), std::mem::take(&mut export.owner), export.owner_id);
         app.ui.export = ExportUi { opened_with, owner, owner_id, ..ExportUi::default() };
     }
+
+    list_plans
 }
 
 /// The SETTINGS tab in `body`: the texture set list, a divider, then the selected page
@@ -1826,13 +1878,13 @@ pub fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
         crate::export_templates::clear_map_previews(ctx);
 
         // The window opens on SETTINGS again; an export stops with it
-        let e = &mut app.ui.export;
-        e.job = None;
-        e.ask = None;
-        e.pending_drop = None;
-        e.opened_with = None;
-        e.tab = 0;
-        e.page = None;
+        let export = &mut app.ui.export;
+        export.job = None;
+        export.ask = None;
+        export.pending_drop = None;
+        export.opened_with = None;
+        export.tab = 0;
+        export.page = None;
         return;
     }
 
@@ -1921,7 +1973,7 @@ pub fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
 
         let footer_y = window.bottom() - FOOTER_MIDDLE_FROM_BOTTOM;
         drawn::divider(ui, egui::Rect::from_min_max(body.left_bottom(), body.right_bottom() + vec2(0.0, 1.0)));
-        footer(app, ui, window, footer_y, &mut do_export, &mut canceled);
+        let list_plans = footer(app, ui, window, footer_y, &mut do_export, &mut canceled);
 
         // The tabs lay out from the body; a child clips what an overflow would draw past it
         let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body));
@@ -1929,7 +1981,7 @@ pub fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
         let ui = &mut body_ui;
         match app.ui.export.tab {
             1 => crate::export_templates::tab(app, ui, body, presets),
-            2 => list_tab(app, ui, body),
+            2 => list_tab(app, ui, body, list_plans.as_deref()),
             _ => settings_tab(app, ui, body, presets),
         }
     });

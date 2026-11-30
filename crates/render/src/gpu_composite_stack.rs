@@ -57,6 +57,7 @@ fn stack_content_effect(effect: Operation, content: vec4<f32>, channel: u32, tex
     let filtered = stack_effect_color(effect, content.rgb, channel, texel.surface, texel.baked.x);
     return vec4(content.rgb + (filtered - content.rgb) * effect.low.w, content.a);
 }
+
 fn stack_mask_effect(effect: Operation, mask: f32, texel: LayerTexel) -> f32 { return stack_scalar_filter(effect, mask); }
 fn stage_input_value(op: Operation, texel: LayerTexel) -> f32 { return base_content(op, texel).x; }
 fn stack_soft_compare(op: Operation, mask: f32) -> f32 { return mask; }
@@ -192,6 +193,7 @@ pub(super) fn attach_distance_map(effect: &Effect, op: &mut Operation, inputs: &
 /// tile settings, from the input of the effect's filter that reads a Tile Generator.
 pub(super) fn bind_input_tiles(effect: &Effect, sources: &mut [Operation], patterns: &mut TilePatterns) {
     let EffectKind::Filter(filter) = &effect.kind else { return };
+
     // Color Match registers its Input and its Image Input in this order: each with its own tiles
     if let Filter::ColorMatch(_) = filter {
         let (_, texel_inputs) = crate::gpu_neighbourhood::gather::bind_inputs(effect, filter);
@@ -203,6 +205,7 @@ pub(super) fn bind_input_tiles(effect: &Effect, sources: &mut [Operation], patte
         }
         return;
     }
+
     let Some(source) = ImageInput::of(filter).iter().map(|input| effect.input(input)).find(|source| matches!(source, Source::Procedural { .. })) else {
         return;
     };
@@ -233,6 +236,7 @@ pub(super) fn attach_gather_input(effect: &Effect, op: &mut Operation, inputs: &
     else {
         return Some(());
     };
+
     if op.ids[1] != NEIGHBOURHOOD_OPCODE {
         return Some(());
     }
@@ -291,6 +295,7 @@ mod tests {
         let image = Source::Image { name: "Pattern".into(), normal_format: NormalFormat::default() };
         image_input.inputs.insert(texturecraft_core::ImageInput::CUSTOM_INPUT.id.into(), image);
         assert!(compile_effects(Some(image_input.clone()), Some(image_input.clone()), ContentsOffset::NONE).0.is_ok());
+
         // No layer below: the image read is the path under test
         let (project, pixels, owner) = compare_stack_in(vec![image_input.clone()], (false, 0, false, vec![image_input], false));
         let mut case = OracleCase::new(&project, &pixels, &baked, &images, &mesh);
@@ -638,6 +643,7 @@ mod tests {
         cases.push(vec![compare(CompareOp::LesserThan, 0.7, BlendMode::Multiply, 0.8)]);
         cases.push(vec![compare(CompareOp::WithinTolerance, 0.7, BlendMode::Disable, 0.8)]);
         cases.push(vec![invert.clone(), compare(CompareOp::GreaterThan, 0.5, BlendMode::Screen, 0.9), invert.clone()]);
+
         // The constant on the left: its authored order
         let mut constant_first = compare(CompareOp::LesserThan, 0.5, BlendMode::Normal, 1.0);
         if let EffectKind::Compare { left, right, .. } = &mut constant_first.kind {
@@ -662,8 +668,7 @@ mod tests {
         let mesh = Arc::new(primitives::plane(1.0, 1));
         let images = ImageStore::default();
 
-        // ID colours on, at and just past the tolerance of the picked ones, and far from them; the
-        // hard selections read IDs clear of the tolerance, where one ulp cannot flip a whole cell
+        // Keep hard ID selections clear of the rounding boundary
         let picked = vec![[0.40101, 0.69217, 0.05289], [0.375; 3], [0.21875, 0.78125, 0.09375]];
         let ids = |boundary: bool| {
             let [at, past, below] =
@@ -959,6 +964,7 @@ mod tests {
     #[test]
     fn mask_comparisons_reading_layers_match_the_cpu() {
         let invert = effect(EffectKind::Filter(Filter::Invert));
+
         // Each side pair, channel kind and comparison once: they are parameters of one compare path
         let channels = [Channel::BaseColor, Channel::Roughness, Channel::Height, Channel::Normal];
         let mut cases: Vec<Vec<Effect>> = SIDES

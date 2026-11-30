@@ -273,15 +273,15 @@ fn prepare_cpu_materials(session: &mut texturecraft_engine::Session, height_only
     if pending.is_empty() {
         return true;
     }
+
     #[cfg(not(target_arch = "wasm32"))]
     let ready = {
         let waiting = |cache: &texturecraft_engine::SetCache| cache.size.0.max(cache.size.1) > 1024 && !cache.dilation.is_ready();
-        let mut ready: Vec<_> = pending.iter().copied().filter(|&ts| !waiting(&session.caches[ts])).collect();
-        if let Some(&ts) = pending.iter().find(|&&ts| waiting(&session.caches[ts]))
-            && session.caches[ts].dilation.prepare_on_worker()
-        {
-            ready.push(ts);
+        let ready: Vec<_> = pending.iter().copied().filter(|&ts| !waiting(&session.caches[ts])).collect();
+        if let Some(&ts) = pending.iter().find(|&&ts| waiting(&session.caches[ts])) {
+            session.caches[ts].dilation.prepare_on_worker();
         }
+
         ready
     };
     #[cfg(target_arch = "wasm32")]
@@ -314,10 +314,17 @@ fn trace_scene(app: &TextureCraftApp, cpu_materials: bool) -> TraceScene {
             let composite = if cpu_materials || (need_height && height_strength != 0.0 && cache.composite.channels.contains_key(&Channel::Height)) {
                 cache.composite.clone()
             } else {
-                // The GPU tracer copies material textures from the viewport.
+                // The GPU tracer copies material textures from the viewport
                 Composite::with_size(&[], cache.size.0, cache.size.1)
             };
-            Some(TraceSet { material: set.material, composite, height_strength })
+            Some(TraceSet {
+                material: set.material,
+                composite,
+                height_strength,
+                height_y_factor: set.atlas_height_y_factor(),
+                height_in_normal: set.height_in_normal(),
+                height_to_normal: set.height_to_normal,
+            })
         })
         .collect();
     let (mesh, bvh) = match geometry {
@@ -380,7 +387,13 @@ fn composite_revisions(session: &texturecraft_engine::Session, composites: bool)
 /// compositing runs on the GPU, where the CPU cache's revision does not advance.
 fn scene_key(session: &texturecraft_engine::Session, composites: bool) -> String {
     let revisions = composite_revisions(session, composites);
-    let sets: Vec<_> = session.doc.project.texture_sets.iter().map(|set| (set.material, set.atlas_height_strength())).collect();
+    let sets: Vec<_> = session
+        .doc
+        .project
+        .texture_sets
+        .iter()
+        .map(|set| (set.material, set.atlas_height_strength(), set.atlas_height_y_factor(), set.height_in_normal(), set.height_to_normal))
+        .collect();
 
     let display = &session.doc.project.display;
     let env_image = display.environment_resource().and_then(|name| session.images.get(name)).map(Arc::as_ptr);
@@ -449,6 +462,7 @@ fn show_cpu(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect) {
         ctx.request_repaint();
         return;
     }
+
     let size = render_size(rect);
 
     // The CPU tracer reads the composites themselves: every change restarts it
@@ -522,6 +536,7 @@ fn show_gpu(app: &mut TextureCraftApp, ui: &Ui, rect: Rect) -> bool {
         ui.ctx().request_repaint();
         return true;
     }
+
     let scene_key = gpu_scene_key(&app.session);
     app.render.gpu_error = None;
     if app.render.job.take().is_some() {
