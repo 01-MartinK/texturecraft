@@ -946,6 +946,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         if weight <= 0.0 { continue; }
         let source = content.rgb;
         let destination = layer.ids.x;
+        // FXC tries to unroll the layer loop if its local array writes use dynamic indices.
         if destination == 0u {
             base += (blend_rgb(mode, base, source) - base) * weight;
         } else if destination == 7u {
@@ -953,14 +954,39 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         } else if destination >= 12u {
             let slot = destination - 12u;
             let old = lobe_values[slot];
-            lobe_values[slot] = lerp(old, blend_scalar(mode, old, source.x), weight);
+            let value = lerp(old, blend_scalar(mode, old, source.x), weight);
+            switch slot {
+                case 0u: { lobe_values[0] = value; }
+                case 1u: { lobe_values[1] = value; }
+                case 2u: { lobe_values[2] = value; }
+                case 3u: { lobe_values[3] = value; }
+                case 4u: { lobe_values[4] = value; }
+                case 5u: { lobe_values[5] = value; }
+                case 6u: { lobe_values[6] = value; }
+                case 7u: { lobe_values[7] = value; }
+                default: { lobe_values[8] = value; }
+            }
         } else if destination >= 8u {
             let slot = destination - 8u;
             let old = lobe_colors[slot];
-            lobe_colors[slot] = mix(old, blend_rgb(mode, old, source), weight);
+            let color = mix(old, blend_rgb(mode, old, source), weight);
+            switch slot {
+                case 0u: { lobe_colors[0] = color; }
+                case 1u: { lobe_colors[1] = color; }
+                case 2u: { lobe_colors[2] = color; }
+                default: { lobe_colors[3] = color; }
+            }
         } else {
             let old = scalars[destination - 1u];
-            scalars[destination - 1u] = lerp(old, blend_scalar(mode, old, source.x), weight);
+            let value = lerp(old, blend_scalar(mode, old, source.x), weight);
+            switch destination - 1u {
+                case 0u: { scalars[0] = value; }
+                case 1u: { scalars[1] = value; }
+                case 2u: { scalars[2] = value; }
+                case 3u: { scalars[3] = value; }
+                case 4u: { scalars[4] = value; }
+                default: { scalars[5] = value; }
+            }
         }
     }
     output[index] = pack_srgb(base, scalars[0]);
