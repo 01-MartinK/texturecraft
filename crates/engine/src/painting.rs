@@ -231,9 +231,8 @@ impl Session {
         let pickup = if quick_mask { None } else { self.pickup_mode(first_uv)? };
         let smudge_reads_layer = tool == Tool::Smudge && !self.paints_mask() && !self.smudge_reads_stack();
         let composite_pickup = (tool == Tool::Smudge && !smudge_reads_layer) || (tool == Tool::Clone && self.tool.clone_from == CloneFrom::Composite);
-        if pickup.is_some() && (composite_pickup || smudge_reads_layer) && !self.paints_mask() && self.solo.is_none() {
-            // A composite pickup reads the viewport cache, and a smudge of the layer needs its
-            // earlier strokes in the layer before it flattens it
+        if pickup.is_some() && composite_pickup && !self.paints_mask() && self.solo.is_none() {
+            // A composite pickup reads the viewport cache
             self.update();
         }
 
@@ -243,8 +242,12 @@ impl Session {
             Some(id) if pickup.is_some() && tool == Tool::Clone && self.tool.clone_from == CloneFrom::Layer && !self.paints_mask() => {
                 Some(self.flatten(ts, id).ok_or_else(|| EngineError::Other("clone from a paint or fill layer (folders have no content of their own)".into()))?)
             }
-            // A folder or a missing layer has nothing to drag: the stroke target check reports it
-            Some(id) if pickup.is_some() && smudge_reads_layer => self.flatten(ts, id),
+            _ => None,
+        };
+        // A smudge reads the layer's tiles as the stroke reaches them. A folder or a missing
+        // layer has nothing to drag: the stroke target check reports it
+        let smudge_layer = match self.selected_layer() {
+            Some(id) if pickup.is_some() && smudge_reads_layer && self.doc.project.content_layer(id).is_some_and(|l| !l.is_group()) => Some(id),
             _ => None,
         };
 
@@ -316,6 +319,19 @@ impl Session {
                     Pickup::from_snapshot(mode, snapshot, cache.gbuf.clone(), [])
                 }
                 (Some(flat), None) => Pickup::from_layer(mode, flat, size, cache.gbuf.clone(), values.keys().copied()),
+                (None, None) if let Some(id) = smudge_layer => {
+                    let snapshot = texturecraft_paint::pickup::PickupSnapshot {
+                        project: self.doc.project.clone(),
+                        ts,
+                        target: PaintTarget::Layer(id),
+                        mesh: self.mesh.clone(),
+                        bounds: self.mesh.bounds(),
+                        pixels: self.doc.pixels.clone(),
+                        baked: self.doc.baked.get(&ts).cloned().unwrap_or_default(),
+                        images: self.images.clone(),
+                    };
+                    Pickup::from_snapshot(mode, snapshot, cache.gbuf.clone(), values.keys().copied())
+                }
                 (None, None) => Pickup::new(
                     mode,
                     self.document_composite(ts, &cache.covered_tiles).ok_or_else(|| EngineError::Other("texture set not ready".into()))?.into_owned(),
@@ -860,5 +876,14 @@ fn with_commit_source<R>(
     let carried = stroke.canvas.pickup.as_ref().map(|pickup| &pickup.values);
     let carried_mask = stroke.canvas.pickup.as_ref().and_then(|pickup| pickup.mask_values());
     let carried_alpha = stroke.canvas.pickup.as_ref().and_then(|pickup| pickup.channel_alphas());
-    f(CommitSource { alpha: &stroke.canvas.alpha, tiles, opacity: stroke.stroke.settings.opacity, erase: stroke.erase, per_texel, carried, carried_alpha, carried_mask })
+    f(CommitSource {
+        alpha: &stroke.canvas.alpha,
+        tiles,
+        opacity: stroke.stroke.settings.opacity,
+        erase: stroke.erase,
+        per_texel,
+        carried,
+        carried_alpha,
+        carried_mask,
+    })
 }
