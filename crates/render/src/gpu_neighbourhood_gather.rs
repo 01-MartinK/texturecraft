@@ -28,7 +28,7 @@
 //!   fields hold periodic copies past the set's edges, and noise, tiles and mirrors follow the
 //!   home position as the CPU's wrapped lower stages do.
 //!
-//! Tables: [`LIBRARY_STILL_ON_CPU`] and `still_on_cpu` in the tests below. Every port gets a CPU
+//! Tables: [`LIBRARY_STILL_ON_CPU`]. Every port gets a CPU
 //! oracle test (`crate::gpu_composite::oracle`, `Tolerance::TRANSCENDENTAL`, normals by dot
 //! product) on paint and in a mask, chained, and with a partial region.
 
@@ -673,23 +673,6 @@ mod tests {
 
     /// Paint across the set's edges.
     const EDGE_PAINT: Fixture = (true, SIZE);
-
-    /// P5's filters that still composite on the CPU, in content and in masks. Port one: delete
-    /// its row (this test fails while a ported row stays) and add its oracle test.
-    fn still_on_cpu() -> Vec<Filter> {
-        Vec::new()
-    }
-
-    #[test]
-    fn gather_filters_still_on_the_cpu_fall_back() {
-        let none = ContentsOffset::NONE;
-        for filter in still_on_cpu() {
-            let (material, _) = compile_effects(Some(effect(EffectKind::Filter(filter.clone()))), None, none);
-            assert!(material.is_err(), "content {filter:?}");
-            let (material, mask) = compile_effects(None, Some(effect(EffectKind::Filter(filter.clone()))), none);
-            assert!(material.is_err() && mask.is_err(), "mask {filter:?}");
-        }
-    }
 
     /// Every filter and setting P5 ported, as content and in the mask.
     fn ported() -> Vec<Filter> {

@@ -2,7 +2,7 @@ use texturecraft_compose::{DisplayKind, ImageRes};
 use texturecraft_core::DisplaySettings;
 use texturecraft_geom::glam::{Quat, Vec3};
 use texturecraft_geom::{OrbitCamera, primitives};
-use texturecraft_render::headless::{Headless, TestGpuTurn};
+use texturecraft_render::headless::Headless;
 use texturecraft_render::renderer::TAA_SAMPLES;
 use texturecraft_render::{BakeOverlay, BakeVisualization, CageGeometry, Frame, NeutralMaterial, Shade, ViewKind};
 
@@ -652,10 +652,8 @@ fn bake_visualization_draws_the_high_poly_and_the_cage() {
 
 #[test]
 fn oversized_bake_high_poly_leaves_the_view_renderable() {
-    let _turn = TestGpuTurn::take();
-
     // The WebGPU default buffer limit (256 MiB) keeps the oversized mesh small enough to build
-    let Some((mut headless, frame)) = setup_with(|| Headless::with_limits(|_| texturecraft_render::wgpu::Limits::default())) else { return };
+    let Some((mut headless, frame)) = setup_with(|| Headless::for_tests_with_limits(|_| texturecraft_render::wgpu::Limits::default())) else { return };
 
     let high = primitives::sphere(0.5, 16, 8);
     headless.renderer.set_bake_high(&headless.device, &headless.queue, Some(&high), 1).unwrap();

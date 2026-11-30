@@ -41,9 +41,9 @@
 //! - Band-wide values go in [`band_uniform`] (`params.packages[0]` in WGSL).
 //! - Keep [`uses_shader`] true for every program that needs the full WGSL file.
 //!
-//! Tables: [`LIBRARY_STILL_ON_CPU`] (no library filter is P1's) and `still_on_cpu` in the tests
-//! below. Every port gets a CPU oracle test (`crate::gpu_composite::oracle`) per context (colour,
-//! other channel, mask), per setting value, with opacity below 1 and a non-Normal blend.
+//! Tables: [`LIBRARY_STILL_ON_CPU`] (no library filter is P1's). Every port gets a CPU oracle test
+//! (`crate::gpu_composite::oracle`) per context (colour, other channel, mask), per setting value,
+//! with opacity below 1 and a non-Normal blend.
 
 use texturecraft_compose::frame_placement::warp_reach;
 use texturecraft_compose::pattern::{MIN_CYLINDER_ANGLE, cylinder_axis_index, decal_axes, projector_stretch};
@@ -793,13 +793,6 @@ mod tests {
         Projection::Planar { scale: 0.8, axis: 2, offset: [0.1, -0.05, 0.0], uv: UvTransform::default(), projector, placed: None }
     }
 
-    /// P1's cases that still composite on the CPU, as mask effects (the content and the mask
-    /// preview both compile them). Port one: delete its row (this test fails while a ported row
-    /// stays) and add its oracle test. Every row is ported.
-    fn still_on_cpu() -> Vec<EffectKind> {
-        Vec::new()
-    }
-
     /// The placement hooks (P0b) leave every source kind's operation as before: no package
     /// word, no side-table words, the same projection selector, images registered as material.
     #[test]
@@ -1505,14 +1498,6 @@ mod tests {
                 composite_tiles(&inputs, &mut Composite::new(&channels, size), &tiles);
                 println!("{size}²  {label}: CPU {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
             }
-        }
-    }
-
-    #[test]
-    fn fill_sampling_and_projections_still_on_the_cpu_fall_back() {
-        for kind in still_on_cpu() {
-            let (material, mask) = compile_effects(None, Some(effect(kind.clone())), ContentsOffset::NONE);
-            assert!(material.is_err() && mask.is_err(), "{kind:?}");
         }
     }
 }

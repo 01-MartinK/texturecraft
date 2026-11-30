@@ -107,7 +107,7 @@ mod tests {
         use crate::gpu_composite::{CompositeProgram, GPU_PIPELINES_PENDING};
 
         // A device of its own: the tests share their pipelines per device
-        let Ok(mut gpu) = crate::headless::Headless::with_limits(crate::device_limits) else { return };
+        let Ok(mut gpu) = crate::headless::Headless::for_tests_with_limits(crate::device_limits) else { return };
         let project = |radius: f32| {
             let mut project = Project::new("Asynchronous", "builtin:plane");
             project.texture_sets.push(TextureSet::new("Plane", 0, 64));

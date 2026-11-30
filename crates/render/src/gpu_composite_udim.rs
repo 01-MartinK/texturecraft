@@ -537,11 +537,14 @@ mod tests {
             ("Mirror", vec![(mirror.clone(), 1.0, normal)]),
             ("Transform", vec![(transform, 1.0, normal)]),
             ("Warp from a repeating source", vec![(warp, 1.0, normal)]),
+        ];
+        let blend_and_blur = [
             ("Mirror under Multiply", vec![(mirror.clone(), 0.7, BlendMode::Multiply)]),
             ("Mirror after a blur", vec![(Filter::Blur { radius: 24.0, wrap: false }, 1.0, normal), (mirror, 0.85, normal)]),
         ];
 
         check_stacks(&mut gpu, &cases, DECISIONS);
+        check_stacks(&mut gpu, &blend_and_blur, DECISIONS);
 
         // Tiles whose sides do not divide their block: each starts at its block, not at a multiple of its side
         let (baked, images) = (BakedMaps::default(), ImageStore::default());

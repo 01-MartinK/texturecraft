@@ -32,7 +32,7 @@
 //!   opacity, and word 4 stays 0. P2's `lower` queues it with
 //!   `ProceduralInputs::precede_with_stage` before the gradient; [`supports`] stays false for it.
 //!
-//! Tables: [`LIBRARY_STILL_ON_CPU`] and `still_on_cpu` in the tests below. Every port gets a CPU
+//! Tables: [`LIBRARY_STILL_ON_CPU`]. Every port gets a CPU
 //! oracle test (`crate::gpu_composite::oracle`, `Tolerance::NEIGHBOURHOOD`) on paint and in a
 //! mask, chained, and with a partial region (the halo); distance filters also compare the raw
 //! distance field exactly.
@@ -549,23 +549,6 @@ mod tests {
     const CORNER: CompositeRegion = CompositeRegion { min: [120, 2], max: [128, 18] };
     /// [`MIDDLE`] in a [`SMOOTHING_SIZE`] set.
     const SMOOTHING_MIDDLE: CompositeRegion = CompositeRegion { min: [122, 114], max: [150, 146] };
-
-    /// P4's filters and settings that still composite on the CPU, in content and in masks. Port
-    /// one: delete its row (this test fails while a ported row stays) and add its oracle test.
-    fn still_on_cpu() -> Vec<Filter> {
-        Vec::new()
-    }
-
-    #[test]
-    fn box_and_distance_filters_still_on_the_cpu_fall_back() {
-        let none = ContentsOffset::NONE;
-        for filter in still_on_cpu() {
-            let (material, _) = compile_effects(Some(effect(EffectKind::Filter(filter.clone()))), None, none);
-            assert!(material.is_err(), "content {filter:?}");
-            let (material, mask) = compile_effects(None, Some(effect(EffectKind::Filter(filter.clone()))), none);
-            assert!(material.is_err() && mask.is_err(), "mask {filter:?}");
-        }
-    }
 
     /// Every filter and setting P4 ported compiles for the GPU, in content and in the mask.
     #[test]

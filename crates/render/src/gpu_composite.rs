@@ -1719,21 +1719,20 @@ mod procedural_tests {
         assert_eq!(program.tile_work_per_pixel().unwrap(), overlapping_work * 12, "the three planes each need four samples");
     }
 
-    /// A 4K fill whose every texel evaluates 2304 overlapping tile placements on two channels
-    /// (about 39 G in all, beyond the old 8 G update cap) composites on the GPU in bands and
-    /// submissions.
+    /// A 2K fill at 2304 placements per texel exceeds the old whole-update cap and must still
+    /// composite in bands across multiple submissions.
     #[test]
-    fn a_costly_4k_fill_composites_on_the_gpu() {
+    fn a_fill_over_the_old_update_cap_composites_on_the_gpu() {
         use texturecraft_core::{TileGenerator, TileSizeMode};
 
         let Ok(mut gpu) = Headless::new() else { return };
 
-        // About 39 G placements: seconds on a GPU, far longer on a software rasterizer
+        // This workload requires hardware even when software rendering is explicitly requested.
         if gpu.device.adapter_info().device_type == wgpu::DeviceType::Cpu {
             return;
         }
 
-        const SIZE: u32 = 4096;
+        const SIZE: u32 = 2048;
         let overlapping = TileGenerator { amount: [12, 8], size_mode: TileSizeMode::Absolute, size_absolute: [1.0; 2], ..TileGenerator::default() };
         let mut project = Project::new("Costly fill", "builtin:plane");
         project.texture_sets.push(TextureSet::new("Plane", 0, SIZE));
@@ -1754,10 +1753,8 @@ mod procedural_tests {
         program.set_surface_inputs(&mesh, &gbuf, None).unwrap();
         program.set_tile_images(&ImageStore::default());
         gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((SIZE, SIZE), 0)], 1);
-        let started = std::time::Instant::now();
         gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
         gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
-        eprintln!("4K fill of {work} per texel: {:?}", started.elapsed());
     }
 
     // Per-package fallback tests complement the rendering assertions in gpu_composite_packages

@@ -28,7 +28,7 @@
 //!   Height operation again for the height mask (`height_op`) and writes the constraints.
 //! - Lighting and PBR Validate are skipped in masks on both sides (`compile_mask`), keep it so.
 //!
-//! Tables: [`LIBRARY_STILL_ON_CPU`] and `still_on_cpu` in the tests below. Every port gets a CPU
+//! Tables: [`LIBRARY_STILL_ON_CPU`]. Every port gets a CPU
 //! oracle test (`crate::gpu_composite::oracle`) on Base Color with the other channels present,
 //! with and without bakes, chained after and before other filters, at opacity below 1.
 
@@ -209,20 +209,6 @@ mod tests {
     use texturecraft_core::{ContentsOffset, EffectKind, Filter};
 
     use crate::gpu_composite::oracle::{compile_effects, effect};
-
-    /// P6's filters that still composite on the CPU in content (a mask skips lighting on both
-    /// sides). Port one: delete its row (this test fails while a ported row stays) and add its
-    /// oracle test.
-    fn still_on_cpu() -> Vec<Filter> {
-        Vec::new()
-    }
-
-    #[test]
-    fn lighting_still_on_the_cpu_falls_back() {
-        for filter in still_on_cpu() {
-            assert!(compile_effects(Some(effect(EffectKind::Filter(filter.clone()))), None, ContentsOffset::NONE).0.is_err(), "content {filter:?}");
-        }
-    }
 
     /// PBR Validate checks the base color against the metal of the layer's material: the metal
     /// below with the layer's own Metallic laid on, which needs its Base Color operation last.

@@ -30,10 +30,8 @@
 //!   or the blurred first component on scalar and signed channels and masks. The WGSL reads it
 //!   with `preceding_stage_word`, maps it through the gradient and mixes the result over the
 //!   unblurred content by the opacity, keeping its coverage, as `map_blurred` does on the CPU.
-//!   Until P4 builds that stage the call fails and the gradient stays on the CPU (its row in
-//!   `still_on_cpu`).
 //!
-//! Tables: [`LIBRARY_STILL_ON_CPU`] and `still_on_cpu` in the tests below. Every port gets a CPU
+//! Tables: [`LIBRARY_STILL_ON_CPU`]. Every port gets a CPU
 //! oracle test (`crate::gpu_composite::oracle`) in colour, another content channel and the mask,
 //! for each setting value, set to Disable too, at opacity below 1 with a non-Normal blend.
 
@@ -597,23 +595,5 @@ mod tests {
         ];
 
         assert_filters_match_cpu(&filters, Tolerance::POINT);
-    }
-
-    /// P2's filters and settings that still composite on the CPU, in content and in masks. Port
-    /// one: delete its row (this test fails while a ported row stays) and add its oracle test.
-    fn still_on_cpu() -> Vec<Filter> {
-        // Grayscale Conversion's Custom Input moved to P3's image inputs (gpu_composite_stack.rs)
-        Vec::new()
-    }
-
-    #[test]
-    fn point_filters_still_on_the_cpu_fall_back() {
-        let none = ContentsOffset::NONE;
-        for filter in still_on_cpu() {
-            let (material, _) = compile_effects(Some(effect(EffectKind::Filter(filter.clone()))), None, none);
-            assert!(material.is_err(), "content {filter:?}");
-            let (material, mask) = compile_effects(None, Some(effect(EffectKind::Filter(filter.clone()))), none);
-            assert!(material.is_err() && mask.is_err(), "mask {filter:?}");
-        }
     }
 }

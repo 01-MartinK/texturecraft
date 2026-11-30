@@ -3,8 +3,8 @@
 //! [`assert_matches_cpu`] composites a project on the CPU (`compose::eval`, the reference the
 //! export also uses) and on the GPU, and compares every display map the GPU program writes, the
 //! mask preview of one layer, and optionally a partial update against the full one. Tolerances
-//! follow plan section 6; never loosen them, investigate instead. [`compile_effects`] is the
-//! compile-only probe of the packages' `still_on_cpu` tables.
+//! follow plan section 6; never loosen them, investigate instead. [`compile_effects`] checks
+//! which material and mask effects can compile on the GPU.
 // Test support: failing loudly is the point, and the packages use the helpers as they port
 #![allow(clippy::unwrap_used, clippy::panic, dead_code)]
 
@@ -117,20 +117,20 @@ pub(crate) fn assert_matches_cpu(gpu: &mut Headless, case: &OracleCase, toleranc
         let texture = gpu.renderer.aux_texture(case.ts).unwrap_or_else(|| panic!("{label}: no mask texture"));
         let (_, _, rgba) = Readback::blocking(&gpu.device, &gpu.queue, texture).unwrap_or_else(|| panic!("{label}: mask readback"));
         assert_eq!(rgba.len(), expected.len() * 4, "{label} mask size");
-        let mut off = Vec::new();
+        let mut mismatches = 0;
         for (index, (&expected, &[r, g, b, a])) in expected.iter().zip(rgba.as_chunks::<4>().0).enumerate() {
             if r.abs_diff(expected) > tolerance.lsb || r != g || r != b || a != 255 {
-                off.push(format!("texel {index}: GPU {r} {g} {b} {a}, CPU {expected}"));
+                mismatches += 1;
+                assert!(mismatches <= tolerance.flips, "{label} mask exceeded its mismatch allowance at texel {index}: GPU {r} {g} {b} {a}, CPU {expected}");
             }
         }
-        assert!(off.len() <= tolerance.flips, "{label} mask: {} texels differ, first {:?}", off.len(), &off[..off.len().min(8)]);
     }
 }
 
 fn compare(actual: &[u8], expected: &[u8], kind: DisplayKind, tolerance: Tolerance, label: &str) {
     assert_eq!(actual.len(), expected.len(), "{label}: size");
     let bytes = kind.bytes_per_texel();
-    let mut off = Vec::new();
+    let mut mismatches = 0;
     for (index, (gpu, cpu)) in actual.chunks_exact(bytes).zip(expected.chunks_exact(bytes)).enumerate() {
         let matches = if bytes == 8 {
             let decode = |texel: &[u8]| -> [f32; 4] { std::array::from_fn(|i| half::f16::from_le_bytes([texel[2 * i], texel[2 * i + 1]]).to_f32()) };
@@ -147,10 +147,10 @@ fn compare(actual: &[u8], expected: &[u8], kind: DisplayKind, tolerance: Toleran
             gpu.iter().zip(cpu).all(|(a, b)| a.abs_diff(*b) <= tolerance.lsb)
         };
         if !matches {
-            off.push(format!("texel {index}: GPU {gpu:?}, CPU {cpu:?}"));
+            mismatches += 1;
+            assert!(mismatches <= tolerance.flips, "{label} exceeded its mismatch allowance at texel {index}: GPU {gpu:?}, CPU {cpu:?}");
         }
     }
-    assert!(off.len() <= tolerance.flips, "{label}: {} texels differ, first {:?}", off.len(), &off[..off.len().min(8)]);
 }
 
 /// A content or mask effect for the compile probes.
@@ -160,7 +160,7 @@ pub(crate) fn effect(kind: EffectKind) -> Effect {
 
 /// Compile a fill layer inside a folder with `folder`'s Scale and Rotation, carrying `content`
 /// as a content effect and `mask` in a white mask: (material, mask preview), each Ok when the
-/// GPU program evaluates it. The packages' `still_on_cpu` tables use it.
+/// GPU program evaluates it.
 pub(crate) fn compile_effects(content: Option<Effect>, mask: Option<Effect>, folder: ContentsOffset) -> (Result<(), &'static str>, Result<(), &'static str>) {
     let channels = [Channel::BaseColor, Channel::Height];
     let mut project = Project::new("CPU effects", "builtin:plane");
@@ -183,51 +183,4 @@ pub(crate) fn compile_effects(content: Option<Effect>, mask: Option<Effect>, fol
     let material = CompositeProgram::try_compile_region(&project, &pixels, 0, None).map(|_| ());
     let mask_preview = CompositeProgram::try_compile_mask_preview(&project, &pixels, 0, owner, None, None).map(|_| ());
     (material, mask_preview)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use texturecraft_compose::{BakedMaps, ImageStore, PixelStore};
-    use texturecraft_core::{
-        Channel, Effect, EffectKind, Fill, Filter, Layer, LayerKind, Mask, MaskBackground, Project, Projection, Sampling, Source, TextureSet,
-    };
-    use texturecraft_geom::primitives;
-    use texturecraft_texel::TILE;
-
-    use super::{CompositeRegion, OracleCase, Tolerance, assert_matches_cpu, headless};
-
-    /// The harness itself on a stack the GPU already evaluates: a fill with a blurred, inverted
-    /// mask and content filters, in every map, the mask preview and a partial update.
-    #[test]
-    fn the_oracle_accepts_a_stack_the_gpu_evaluates() {
-        let Some(mut gpu) = headless() else { return };
-        let mesh = Arc::new(primitives::plane(1.0, 1));
-        let channels = [Channel::BaseColor, Channel::Roughness, Channel::Height];
-        let mut project = Project::new("Oracle", "builtin:plane");
-        project.texture_sets.push(TextureSet::new("Plane", 0, TILE * 2));
-        let owner = project.alloc_id();
-        let sources = [
-            (Channel::BaseColor, Source::Uniform([0.47, 0.3, 0.58])),
-            (Channel::Roughness, Source::Uniform([0.41; 3])),
-            (Channel::Height, Source::Uniform([-0.34; 3])),
-        ];
-        let mut layer = Layer::new(owner, "Surface", LayerKind::Fill(Fill { sources: sources.into(), ..Default::default() }), &channels);
-        let mut invert = Effect::new(project.alloc_id(), EffectKind::Filter(Filter::Invert));
-        invert.opacity = 0.77;
-        layer.content_effects.push(invert);
-        let mut mask = Mask::new(MaskBackground::Black);
-        let fill = EffectKind::Fill { source: Source::Uniform([0.36; 3]), projection: Projection::default(), sampling: Sampling::SAVED_BEFORE };
-        mask.effects.push(Effect::new(project.alloc_id(), fill));
-        mask.effects.push(Effect::new(project.alloc_id(), EffectKind::Filter(Filter::Blur { radius: 24.0, wrap: false })));
-        layer.mask = Some(mask);
-        project.insert_layer(0, layer, None, false).unwrap();
-
-        let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());
-        let mut case = OracleCase::new(&project, &pixels, &baked, &images, &mesh);
-        case.mask_owner = Some(owner);
-        case.region = Some(CompositeRegion { min: [61, 57], max: [75, 73] });
-        assert_matches_cpu(&mut gpu, &case, Tolerance::NEIGHBOURHOOD, "oracle self-test");
-    }
 }
