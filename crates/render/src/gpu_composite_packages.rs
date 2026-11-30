@@ -232,7 +232,7 @@ pub(super) use shader_flags::ShaderFlags;
 
 /// The packages' WGSL for the composite shader: this hub's dispatcher, then each package file
 /// or its stub.
-pub(super) fn shader_sources(flags: ShaderFlags) -> [&'static str; 8] {
+pub(super) fn shader_sources(flags: ShaderFlags) -> [&'static str; 9] {
     let pick = |full: bool, source: &'static str, stub: &'static str| if full { source } else { stub };
 
     // The hooks' test probes only in the tests: the driver compiles every function the shader holds
@@ -245,6 +245,13 @@ pub(super) fn shader_sources(flags: ShaderFlags) -> [&'static str; 8] {
         include_str!("shaders/composite_packages.wgsl"),
         probes,
         pick(flags.projection, fill_projection::WGSL, fill_projection::WGSL_STUB),
+        if !flags.projection {
+            ""
+        } else if flags.projection_uv_images {
+            "fn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return p1_uv_image_fill(layer, uv); }"
+        } else {
+            "fn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return p1_projected_fill(layer, uv, surface); }"
+        },
         pick(flags.point, point::WGSL, point::WGSL_STUB),
         pick(flags.stack, stack::WGSL, stack::WGSL_STUB),
         pick(flags.lighting, lighting::WGSL, lighting::WGSL_STUB),

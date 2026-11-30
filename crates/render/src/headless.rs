@@ -100,7 +100,7 @@ impl Headless {
     /// destroys its device while another records commands on its own. A thread that already
     /// holds a turn takes another at once.
     ///
-    /// CPU adapters run GPU tests only when explicitly requested with `TC_CI_LAVAPIPE`.
+    /// CPU adapters run GPU tests only when explicitly requested for Lavapipe or DX12/FXC.
     /// In the render crate's tests and with the `test-support` feature, the tests of a process
     /// also share one device and its compiled pipelines on a software adapter (llvmpipe, lavapipe:
     /// compiling dominates their time, and llvmpipe keeps what it compiled until the process ends).
@@ -124,13 +124,14 @@ impl Headless {
         Self::from_adapter(test_adapter()?, crate::device_limits, Some(turn))
     }
 
-    /// [`Headless::for_tests`] for an adapter-backed assertion. Set `TC_CI_LAVAPIPE` when the
-    /// test environment provides Lavapipe and a missing adapter should fail the test.
+    /// [`Headless::for_tests`] for an adapter-backed assertion. Set `TC_CI_LAVAPIPE` or
+    /// `TC_CI_DX12_FXC` when a missing adapter should fail the test.
     pub fn for_required_tests() -> Option<Headless> {
         match Self::for_tests() {
             Ok(gpu) => Some(gpu),
             Err(error) => {
-                assert!(std::env::var_os("TC_CI_LAVAPIPE").is_none(), "TC_CI_LAVAPIPE is set but the GPU is unavailable: {error}");
+                let required = required_test_adapter();
+                assert!(required.is_none(), "{} is set but the GPU is unavailable: {error}", required.unwrap_or_default());
                 eprintln!("skipping GPU assertions: {error}");
                 None
             }
@@ -184,11 +185,15 @@ impl Headless {
     }
 }
 
+fn required_test_adapter() -> Option<&'static str> {
+    ["TC_CI_LAVAPIPE", "TC_CI_DX12_FXC"].into_iter().find(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
 /// Keep driver compilation and readback off CPU-only hosts during ordinary GPU tests.
 fn test_adapter() -> Result<wgpu::Adapter, String> {
     let adapter = adapter()?;
     let info = adapter.get_info();
-    if info.device_type == wgpu::DeviceType::Cpu && std::env::var_os("TC_CI_LAVAPIPE").is_none() {
+    if info.device_type == wgpu::DeviceType::Cpu && required_test_adapter().is_none() {
         return Err(format!("{} is a software renderer", info.name));
     }
 

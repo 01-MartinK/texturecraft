@@ -788,7 +788,17 @@ mod tests {
     /// what lies below it.
     #[test]
     fn layer_comparisons_in_transformed_nested_folders_match_the_cpu_for_owner_and_instance() {
+        let require_fxc = std::env::var_os("TC_CI_DX12_FXC").filter(|value| !value.is_empty());
+        if let Some(value) = &require_fxc {
+            assert_eq!(value, "1", "TC_CI_DX12_FXC must be unset, empty or 1");
+            assert!(matches!(wgpu::Dx12Compiler::from_env(), Some(wgpu::Dx12Compiler::Fxc)), "TC_CI_DX12_FXC requires WGPU_DX12_COMPILER=Fxc");
+        }
         let Some(mut gpu) = crate::headless::Headless::for_required_tests() else { return };
+        let adapter = gpu.device.adapter_info();
+        if require_fxc.is_some() {
+            assert_eq!(adapter.backend, wgpu::Backend::Dx12, "TC_CI_DX12_FXC requires a DX12 adapter: {adapter:?}");
+        }
+        eprintln!("Folder parity renderer adapter: {adapter:?}");
         let mesh = Arc::new(primitives::plane(1.0, 1));
         let (baked, images, pixels) = (BakedMaps::default(), pattern_images(), PixelStore::default());
         let channels = [Channel::BaseColor, Channel::Roughness];
@@ -832,6 +842,9 @@ mod tests {
             case.mask_owner = Some(mask_owner);
 
             assert_matches_cpu(&mut gpu, &case, Tolerance::BILINEAR, &format!("layer comparison in transformed folders, mask of {mask_owner:?}"));
+        }
+        if require_fxc.is_some() {
+            eprintln!("DX12/FXC folder parity passed on {adapter:?}");
         }
     }
 

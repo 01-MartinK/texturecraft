@@ -29,6 +29,7 @@ mod tests {
             extended_patterns: true,
             tile_generator: true,
             authored_images: true,
+            built_in_image_fills: true,
             mask_preview: false,
             extended_blend_modes: true,
             generators: true,

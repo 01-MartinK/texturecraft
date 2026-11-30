@@ -62,10 +62,6 @@ fn decode_image_sample(layer: Operation, rgb: vec3<f32>) -> vec3<f32> {
 fn image_projection(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> {
     let image = layer.ids.z;
     let mode = layer.procedural.w;
-    if mode == P1_POINT_PROJECTION {
-        return p1_image_at(image, uv, layer);
-    }
-
     let p = surface.position * layer.projection.w + layer.projection.xyz;
     if mode == 1u {
         // The three planes through one material_image_at call (the driver inlines each call site)

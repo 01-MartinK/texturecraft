@@ -5,6 +5,7 @@ use super::{CompositeProgram, brush, fill_projection, lighting, point, stack, ud
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(in super::super) struct ShaderFlags {
     pub(super) projection: bool,
+    pub(super) projection_uv_images: bool,
     pub(super) point: bool,
     pub(super) stack: bool,
     pub(super) lighting: bool,
@@ -16,6 +17,7 @@ impl ShaderFlags {
     pub(in super::super) fn of(program: &CompositeProgram) -> Self {
         Self {
             projection: fill_projection::uses_shader(program),
+            projection_uv_images: fill_projection::uses_only_uv_images(program),
             point: point::uses_shader(program),
             stack: stack::uses_shader(program),
             lighting: lighting::uses_shader(program),
@@ -25,9 +27,11 @@ impl ShaderFlags {
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(in super::super) const ALL: Self = Self { projection: true, point: true, stack: true, lighting: true, brush: true, udim: true };
+    pub(in super::super) const ALL: Self =
+        Self { projection: true, projection_uv_images: false, point: true, stack: true, lighting: true, brush: true, udim: true };
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(super) const NONE: Self = Self { projection: false, point: false, stack: false, lighting: false, brush: false, udim: false };
+    pub(super) const NONE: Self =
+        Self { projection: false, projection_uv_images: false, point: false, stack: false, lighting: false, brush: false, udim: false };
     /// Each package's file in full, the others as stubs.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(in super::super) const EACH: [Self; 6] = [

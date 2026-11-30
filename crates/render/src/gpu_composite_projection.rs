@@ -65,8 +65,7 @@ pub(super) const WGSL: &str = concat!(include_str!("shaders/composite_projection
 /// projected point.
 pub(super) const WGSL_STUB: &str = concat!(
     include_str!("shaders/composite_projection_shared.wgsl"),
-    "fn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return vec4(value(layer, uv, surface), 1.0); }\n",
-    "fn p1_image_at(image: u32, uv: vec2<f32>, layer: Operation) -> vec4<f32> { return vec4(0.0); }"
+    "fn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return vec4(value(layer, uv, surface), 1.0); }\n"
 );
 
 /// `procedural[3]` of a tri-planar projection
@@ -575,6 +574,16 @@ pub(super) fn work_per_texel(op: &Operation, own: u64) -> u64 {
 /// Whether a program needs the full `composite_projection.wgsl`.
 pub(super) fn uses_shader(program: &CompositeProgram) -> bool {
     program.operations.iter().any(|op| op.ext[1] != 0 || PROJECTION_SELECTORS.contains(&op.procedural[3]))
+}
+
+/// Whether every fill that reaches P1 is a UV image with no projector coverage or symmetry.
+pub(super) fn uses_only_uv_images(program: &CompositeProgram) -> bool {
+    let sampling = FLAG_ROUTED | FLAG_NEAREST | FLAG_HQ | FLAG_CLAMP_U | FLAG_CLAMP_V;
+    program.operations.iter().all(|op| {
+        let flags = op.ext[1];
+        flags == 0
+            || flags & FLAG_ROUTED != 0 && flags & !sampling == 0 && op.ids[1] == IMAGE_SOURCE_OPCODE && matches!(op.procedural[3], 0 | UV_TILE_PROJECTION)
+    })
 }
 
 /// P1's vec4 of the band uniform (`params.packages[0]`): the mesh's centre and radius, which turn

@@ -2,6 +2,7 @@ use super::super::packages::{self, ShaderFlags};
 use super::super::{
     ANCHOR_PUBLISH_LAYER, ANCHOR_SOURCE, COLOR_SELECTION_OPCODE, CompositeProgram, FIRST_EXTENDED_PATTERN, FIRST_GENERATOR, TILE_GENERATOR_OPCODE,
 };
+use crate::gpu_image_source::{DECAL_PROJECTION, IMAGE_SOURCE_OPCODE};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct PipelineFeatures {
@@ -9,6 +10,7 @@ pub(super) struct PipelineFeatures {
     pub(super) extended_patterns: bool,
     pub(super) tile_generator: bool,
     pub(super) authored_images: bool,
+    pub(super) built_in_image_fills: bool,
     pub(super) mask_preview: bool,
     pub(super) extended_blend_modes: bool,
     pub(super) generators: bool,
@@ -48,6 +50,10 @@ impl PipelineFeatures {
         // Include sources referenced by generator overrides and mask preview fills
         for op in &program.operations {
             let kind = op.ids[1];
+            // Routed images already sample through P1. Keep the driver's inlined legacy image
+            // filters out of those stacks unless a fill or decal actually needs them.
+            features.built_in_image_fills |=
+                features.authored_images && op.ext[1] == 0 && (kind == IMAGE_SOURCE_OPCODE || op.procedural[3] == DECAL_PROJECTION);
             features.extended_blend_modes |= op.balance[2] > 8.0;
             features.anchors |= kind == ANCHOR_SOURCE;
             features.color_selection |= kind == COLOR_SELECTION_OPCODE;
@@ -158,7 +164,7 @@ impl PipelineFeatures {
 
     pub(super) fn constants(self, grouped: bool) -> [(&'static str, f64); 8] {
         [
-            ("enable_authored_images", f64::from(u8::from(self.authored_images))),
+            ("enable_authored_images", f64::from(u8::from(self.built_in_image_fills))),
             ("enable_generators", f64::from(u8::from(self.generators))),
             ("enable_curvature_detail", f64::from(u8::from(self.curvature))),
             ("enable_spatial_fields", f64::from(u8::from(self.spatial))),

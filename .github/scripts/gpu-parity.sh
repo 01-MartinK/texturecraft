@@ -1,18 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Use Lavapipe on the hosted runner and require the GPU assertions.
-shopt -s nullglob
-icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
-if (( ${#icds[@]} != 1 )); then
-    printf 'Expected one Lavapipe ICD manifest, found %s\n' "${#icds[@]}" >&2
-    exit 1
-fi
-export VK_DRIVER_FILES="${icds[0]}"
-unset VK_ICD_FILENAMES
-export WGPU_BACKEND=vulkan
-export WGPU_ADAPTER_NAME=llvmpipe
-export TC_CI_LAVAPIPE=1
 export RUST_MIN_STACK=8388608
 
 log=$(mktemp)
@@ -28,6 +16,41 @@ run_tests() {
         exit 1
     fi
 }
+
+# The hosted Windows runner uses the system software adapter. Select FXC explicitly
+# and require a completion record from the test after both comparisons.
+if [[ ${1:-} == --dx12-fxc && $# == 1 ]]; then
+    unset TC_CI_LAVAPIPE
+    export WGPU_BACKEND=dx12
+    export WGPU_ADAPTER_NAME='Microsoft Basic Render Driver'
+    export WGPU_DX12_COMPILER=Fxc
+    export TC_CI_DX12_FXC=1
+    run_tests texturecraft-render gpu_composite::stack::tests::layer_comparisons_in_transformed_nested_folders_match_the_cpu_for_owner_and_instance
+    if ! grep -Eq 'DX12/FXC folder parity passed on .*Microsoft Basic Render Driver.*device_type: Cpu.*backend: Dx12' "$log"; then
+        printf 'The folder comparisons did not report success on the DX12 software adapter with FXC\n' >&2
+        exit 1
+    fi
+    exit 0
+fi
+
+if (( $# != 0 )); then
+    printf 'Expected no arguments or --dx12-fxc\n' >&2
+    exit 1
+fi
+
+# Use Lavapipe on the hosted runner and require the GPU assertions.
+shopt -s nullglob
+icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+if (( ${#icds[@]} != 1 )); then
+    printf 'Expected one Lavapipe ICD manifest, found %s\n' "${#icds[@]}" >&2
+    exit 1
+fi
+export VK_DRIVER_FILES="${icds[0]}"
+unset VK_ICD_FILENAMES
+export WGPU_BACKEND=vulkan
+export WGPU_ADAPTER_NAME=llvmpipe
+export TC_CI_LAVAPIPE=1
+unset TC_CI_DX12_FXC
 
 run_tests texturecraft-render headless::tests::ci_uses_lavapipe
 if ! grep -Eq 'CI renderer adapter: .*llvmpipe.*backend: Vulkan' "$log"; then
