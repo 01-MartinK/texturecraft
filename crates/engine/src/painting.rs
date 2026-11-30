@@ -351,16 +351,16 @@ impl Session {
 
         let settings = &stroke.settings;
 
-        // A 3D view projection without a stencil was refused above; the 2D view paints without one. A path repaints its curve as a stroke
-        let gpu_tool = matches!(tool, Tool::Paint | Tool::Projection | Tool::Path) || erase;
+        // A projection can omit the stencil in the 2D view
+        // A path repaints its curve as a stroke
+        let gpu_tool = matches!(tool, Tool::Paint | Tool::Eraser | Tool::Projection | Tool::Path);
 
         // Resolved once: staging, both previews and the commit paint this gray
         let mask_gray = self.mask_gray();
 
-        // Symmetry copies reach the device with the stamps (a 3D copy carries its source for visibility); an Eraser with particles stays on the CPU
+        // Symmetry copies reach the device with their stamps and 3D source visibility
         let device = if gpu_tool
             && canvas.pickup.is_none()
-            && !(erase && settings.particles.enabled)
             && settings.alpha_image.is_none()
             && settings.alpha_library.is_none()
             && stencil.as_ref().is_none_or(|stencil| stencil.colors)
