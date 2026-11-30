@@ -2402,6 +2402,36 @@ mod procedural_tests {
         assert!(result.is_err());
     }
 
+    /// A composite that fails for one texture set (here a program that asks for UV surface
+    /// inputs it was never given) must not discard the compositor every set shares: its
+    /// pipelines, the other sets' uploaded inputs and its working buffer stay for the next update.
+    #[test]
+    fn a_failed_composite_keeps_the_shared_compositor() {
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        const SIDE: u32 = 64;
+        let mut project = Project::new("Failure isolation", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, SIDE));
+        let id = project.alloc_id();
+        let sources = BTreeMap::from([(Channel::BaseColor, Source::Uniform([0.8, 0.2, 0.1]))]);
+        project.insert_layer(0, Layer::new(id, "Color", LayerKind::Fill(Fill { sources, ..Fill::default() }), &[Channel::BaseColor]), None, false).unwrap();
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, SIDE, SIDE));
+        let baked = BakedMaps { resolution: SIDE, maps: BTreeMap::from([(BakedMap::AmbientOcclusion, Arc::new(vec![0.5; (SIDE * SIDE) as usize]))]) };
+        let mut good = CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
+        good.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+        let mut bad = CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
+        bad.needs_surface = true;
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((SIDE, SIDE), 0), ((SIDE, SIDE), 0)], 1);
+        gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &good).unwrap();
+        let before = gpu.renderer.composite_update_bytes();
+        assert_ne!(before, [0; 2], "the compositor holds set 0's working buffer");
+
+        let failed = gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 1, &bad);
+
+        assert!(failed.is_err(), "the program without its surface inputs must fail");
+        assert_eq!(gpu.renderer.composite_update_bytes(), before, "one set's failure discarded the compositor every set shares");
+    }
+
     #[test]
     fn dropping_sets_and_curvature_readers_releases_gpu_inputs() {
         let Some(gpu) = Headless::for_required_tests() else { return };

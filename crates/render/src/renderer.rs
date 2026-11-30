@@ -1776,8 +1776,8 @@ impl Renderer {
         let mut submitted = None;
         let mut in_place = [false; DisplayKind::ALL.len()];
         let compile = (self.asynchronous_compile, self.shared_test_pipelines);
+        let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
         let result = crate::gpu_trace::scoped(device, "viewport GPU composite", || {
-            let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
             let mut maps: Vec<_> = DisplayKind::ALL
                 .iter()
                 .zip(&self.default_texels)
@@ -1806,18 +1806,16 @@ impl Renderer {
                 &mut submitted,
             )?;
             maps.extend(set.tex.last().cloned());
-            Ok::<_, String>((compositor, maps))
-        })
-        .and_then(|output| output);
-        let (compositor, textures) = match result {
-            Ok(output) => output,
+            Ok::<_, String>(maps)
+        });
+        let textures = match Self::keep_compositor_unless_gpu_failed(&mut self.compositor, compositor, result) {
+            Ok(textures) => textures,
             Err(error) => {
                 let slots = in_place.into_iter().enumerate().filter_map(|(slot, reused)| reused.then_some(slot));
                 self.invalidate_gpu_writes(ts, submitted, slots);
                 return Err(error);
             }
         };
-        self.compositor = Some(compositor);
         if let Some(set) = self.sets.get_mut(ts) {
             let region = region.map(|r| r.viewport(set.shift, size));
             for ((mips, old), new) in set.mips_dirty.iter_mut().zip(&set.tex).zip(&textures).take(DisplayKind::ALL.len()) {
@@ -1861,25 +1859,23 @@ impl Renderer {
         let region = if reuse { program.region } else { None };
         let mut submitted = None;
         let compile = (self.asynchronous_compile, self.shared_test_pipelines);
+        let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
         let result = crate::gpu_trace::scoped(device, "viewport GPU mask preview", || {
-            let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
             let tex = if reuse {
                 old.clone()
             } else {
                 Tex::new(device, "tc_gpu_mask_preview", width, height, wgpu::TextureFormat::Rgba8Unorm, mip_count(width.max(height)))
             };
             compositor.compose((device, queue), program, (ts, set.size, shift, region), &[&tex.texture], &mut submitted)?;
-            Ok::<_, String>((compositor, tex))
-        })
-        .and_then(|output| output);
-        let (compositor, tex) = match result {
-            Ok(output) => output,
+            Ok::<_, String>(tex)
+        });
+        let tex = match Self::keep_compositor_unless_gpu_failed(&mut self.compositor, compositor, result) {
+            Ok(tex) => tex,
             Err(error) => {
                 self.invalidate_gpu_writes(ts, submitted, reuse.then_some(slot));
                 return Err(error);
             }
         };
-        self.compositor = Some(compositor);
         let set = &mut self.sets[ts];
         set.pending[slot] = None;
         set.failed[slot] = false;
@@ -1898,6 +1894,24 @@ impl Renderer {
         }
         self.content_rev += 1;
         Ok(())
+    }
+
+    /// Put the compositor back after a composite unless the device reported an error during it.
+    /// A refusal (a layout for the CPU, a budget the program exceeds) leaves its caches valid, and
+    /// every texture set shares them with their compiled pipelines; only a GPU error (out of
+    /// memory, validation) may have left an invalid object in a cache, so only that resets it.
+    fn keep_compositor_unless_gpu_failed<T>(
+        slot: &mut Option<GpuCompositor>,
+        compositor: GpuCompositor,
+        result: Result<Result<T, String>, String>,
+    ) -> Result<T, String> {
+        match result {
+            Ok(output) => {
+                *slot = Some(compositor);
+                output
+            }
+            Err(gpu_error) => Err(gpu_error),
+        }
     }
 
     // A later submission can fail after an earlier window wrote the bound texture
