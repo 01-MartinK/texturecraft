@@ -254,15 +254,20 @@ mod tests {
     /// better than allowed 0".
     #[test]
     fn an_adapter_without_compute_shaders_gets_a_device() {
-        let noop = wgpu::NoopBackendOptions { enable: true, limits: Some(wgpu::Limits::downlevel_webgl2_defaults()), ..Default::default() };
+        // A larger texture limit reveals a device silently capped at the WebGL2 defaults
+        let limits = wgpu::Limits { max_texture_dimension_2d: 8192, ..wgpu::Limits::downlevel_webgl2_defaults() };
+        let noop = wgpu::NoopBackendOptions { enable: true, limits: Some(limits), ..Default::default() };
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::NOOP,
             backend_options: wgpu::BackendOptions { noop, ..Default::default() },
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
-        assert_eq!(adapter.limits().max_compute_workgroups_per_dimension, 0);
-        device(&adapter).unwrap();
+        let advertised = adapter.limits();
+        assert_eq!(advertised.max_compute_workgroups_per_dimension, 0);
+
+        let headless = Headless::from_adapter(adapter, crate::device_limits, None).unwrap();
+        assert_eq!(headless.device.limits(), advertised);
     }
 
     fn info(name: &str, device_type: wgpu::DeviceType, backend: wgpu::Backend) -> wgpu::AdapterInfo {
