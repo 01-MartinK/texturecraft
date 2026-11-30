@@ -125,12 +125,16 @@ impl Headless {
     }
 
     /// [`Headless::for_tests`] for an adapter-backed assertion. Set `TC_CI_LAVAPIPE` when the
-    /// test environment provides Lavapipe and a missing adapter should fail the test.
+    /// test environment provides Lavapipe and a missing adapter should fail the test. A run under
+    /// GitHub Actions fails too, so a hosted gate never passes without running the assertions.
     pub fn for_required_tests() -> Option<Headless> {
         match Self::for_tests() {
             Ok(gpu) => Some(gpu),
             Err(error) => {
                 assert!(std::env::var_os("TC_CI_LAVAPIPE").is_none(), "TC_CI_LAVAPIPE is set but the GPU is unavailable: {error}");
+                // A hosted run must not turn green by skipping the assertions: without a usable
+                // adapter the gate fails, and the log names the adapter that was refused.
+                assert!(std::env::var_os("GITHUB_ACTIONS").is_none(), "CI has no GPU adapter for the render assertions: {error}");
                 eprintln!("skipping GPU assertions: {error}");
                 None
             }
