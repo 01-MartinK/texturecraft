@@ -889,15 +889,13 @@ pub fn save_library(app: &TextureCraftApp, storage: &mut dyn eframe::Storage) {
 fn outputs(app: &mut TextureCraftApp, ui: &mut Ui, column: Rect, top: f32) {
     let look = ExportLook::get(ui.ctx());
     let tokens = Tokens::get(ui.ctx());
-    let (mut preset, editable) = match (&app.ui.export.draft, selected(app)) {
-        (Some(d), _) => (d.clone(), true),
-        (None, Some(b)) => (b, false),
-        (None, None) => {
-            MapPreviewCache::clear(ui.ctx());
-            drawn::label_at(ui, column.left(), top + CURRENT_PRESET_Y, tr("Select an output template"), look.text_dim, false);
-            return;
-        }
+    let editable = app.ui.export.draft.is_some();
+    let Some(mut preset) = app.ui.export.draft.clone().or_else(|| selected(app)) else {
+        MapPreviewCache::clear(ui.ctx());
+        drawn::label_at(ui, column.left(), top + CURRENT_PRESET_Y, tr("Select an output template"), look.text_dim, false);
+        return;
     };
+
     let params = plan_params(app, &preset);
     let preview = match &params {
         Ok(params) => MapPreviewCache::plan(app, ui.ctx(), params),
@@ -1043,9 +1041,10 @@ fn outputs(app: &mut TextureCraftApp, ui: &mut Ui, column: Rect, top: f32) {
     if acted {
         pending = None;
     }
-    let e = &mut app.ui.export;
-    e.draft_split = split;
-    e.pending_drop = pending;
+
+    app.ui.export.draft_split = split;
+    app.ui.export.pending_drop = pending;
+
     if acted || changed {
         commit(app, preset, origin);
     }
@@ -1119,7 +1118,7 @@ fn planned_outputs(app: &mut TextureCraftApp, params: &Value) -> Result<Vec<Opti
                     _ => display_name.to_owned(),
                 },
                 tiled,
-                size: file.get("size").and_then(Value::as_u64).unwrap_or(0),
+                dimensions: (file["size"].as_u64().unwrap_or(0), file["height"].as_u64().unwrap_or(0)),
                 format: file.get("format").and_then(Value::as_str).and_then(FileFormat::from_extension),
                 bit_depth: file.get("bitDepth").and_then(Value::as_u64).and_then(|depth| u8::try_from(depth).ok()).unwrap_or(0),
                 dithering: file.get("dithering").and_then(Value::as_bool).unwrap_or(false),
@@ -1508,7 +1507,8 @@ fn output_preview(ui: &mut Ui, index: usize, map: &MapSpec, planned: Option<&Pla
 
     let file_type = planned.format.map_or("", FileFormat::extension);
     let depth = crate::export_window::depth_label(planned.format, planned.bit_depth, planned.dithering);
-    let details = if planned.tiled { format!("{file_type} {depth}") } else { format!("{size} x {size} · {file_type} {depth}", size = planned.size) };
+    let (width, height) = planned.dimensions;
+    let details = if planned.tiled { format!("{file_type} {depth}") } else { format!("{width} x {height} · {file_type} {depth}") };
     ui.label(RichText::new(details).color(tokens.text_dim));
 }
 
@@ -1782,7 +1782,8 @@ fn source_channel_popup(ui: &Ui, pending: &mut Option<PendingDrop>, maps: &mut [
 
 /// The maps the selected template's outputs read, with their colours, for the panes' markers
 fn marked_sources(app: &TextureCraftApp) -> Vec<(SourceRef, Color32)> {
-    let Some(preset) = app.ui.export.draft.clone().or_else(|| selected(app)) else { return Vec::new() };
+    let draft = app.ui.export.draft.as_ref().map(std::borrow::Cow::Borrowed);
+    let Some(preset) = draft.or_else(|| selected(app).map(std::borrow::Cow::Owned)) else { return Vec::new() };
 
     let sources = preset.maps.iter().flat_map(|map| map.channels.iter().map(|(_, source)| source));
     sources.filter_map(|source| source_color(source).map(|color| (source.clone(), color))).collect()
@@ -1894,6 +1895,7 @@ mod tests {
         let mut harness = Harness::builder().with_context_setup(crate::framework::install_headless).build_eframe(|cc| TextureCraftApp::new(cc, session));
         let app = harness.state_mut();
         let ts = app.session.ts();
+        app.session.doc.project.texture_sets[ts].set_size(256, 128);
         let saved = app.session.export_preset("Unreal Engine (Packed)").unwrap();
         let mut draft = saved.clone();
         draft.maps = vec![saved.maps[1].clone(), new_map(Layout::Gray, "New"), saved.maps[0].clone()];
@@ -1915,7 +1917,7 @@ mod tests {
         let outputs = planned_outputs(app, &params).unwrap();
 
         assert!(outputs[0].is_none(), "the disabled map stays disabled in its new position");
-        assert_eq!(outputs[2].as_ref().unwrap().size, 128);
+        assert_eq!(outputs[2].as_ref().unwrap().dimensions, (128, 64));
         assert_eq!(params["maps"].as_array().unwrap().len(), 2, "the new map and the removed map get no override");
     }
 
