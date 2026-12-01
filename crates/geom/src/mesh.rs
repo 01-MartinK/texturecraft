@@ -254,20 +254,49 @@ impl Mesh {
         self.normals = normals.into_iter().map(|v| v.try_normalize().unwrap_or(Vec3::Y)).collect();
     }
 
-    /// Area-weighted smooth normals over welded positions, so UV and material seams do not split shading.
+    /// Area-weighted smooth normals over welded positions, separating opposite-facing shells so
+    /// UV and material seams smooth without cancelling double-sided geometry.
     pub fn smooth_normals(&self) -> Vec<Vec3> {
+        // Group welded triangles by side relative to the first face direction at each welded vertex
+        const OPPOSITE_SIDE_COS: f32 = -0.5;
+        let count = self.positions.len();
         let welded_vertices = crate::unwrap::weld_ids(&self.positions);
-        let mut normals = vec![Vec3::ZERO; self.positions.len()];
+        let mut vertex_normals = vec![Vec3::ZERO; count];
+        let mut anchor_dirs = vec![Vec3::ZERO; count];
+        let mut sides = vec![[Vec3::ZERO; 2]; count];
+
         for triangle in self.indices.as_chunks::<3>().0 {
             let p = |i: u32| self.positions.get(i as usize).copied().unwrap_or_default();
             let face = (p(triangle[1]) - p(triangle[0])).cross(p(triangle[2]) - p(triangle[0]));
-            for v in triangle {
-                if let Some(accumulated) = welded_vertices.get(*v as usize).and_then(|welded| normals.get_mut(*welded as usize)) {
-                    *accumulated += face;
+            let Some(face_dir) = face.try_normalize() else { continue };
+
+            for &v in triangle {
+                let index = v as usize;
+                if let Some(normal) = vertex_normals.get_mut(index) {
+                    *normal += face;
+                }
+                let Some(&welded) = welded_vertices.get(index) else { continue };
+                let Some(anchor) = anchor_dirs.get_mut(welded as usize) else { continue };
+
+                if *anchor == Vec3::ZERO {
+                    *anchor = face_dir;
+                }
+                let side = usize::from(face_dir.dot(*anchor) <= OPPOSITE_SIDE_COS);
+                if let Some(bucket) = sides.get_mut(welded as usize) {
+                    bucket[side] += face;
                 }
             }
         }
-        welded_vertices.iter().map(|welded| normals.get(*welded as usize).and_then(|normal| normal.try_normalize()).unwrap_or(Vec3::Y)).collect()
+
+        welded_vertices
+            .iter()
+            .zip(&vertex_normals)
+            .map(|(&welded, own_normal)| {
+                let w = welded as usize;
+                let side = own_normal.try_normalize().zip(anchor_dirs.get(w)).map_or(0, |(dir, anchor)| usize::from(dir.dot(*anchor) <= OPPOSITE_SIDE_COS));
+                sides.get(w).and_then(|bucket| bucket[side].try_normalize()).or_else(|| own_normal.try_normalize()).unwrap_or(Vec3::Y)
+            })
+            .collect()
     }
 
     /// Replace normals with [`Mesh::smooth_normals`] on this mesh.
@@ -991,6 +1020,26 @@ mod tests {
             m.compute_tangents();
             assert_eq!(m.tangents.len(), 2);
             assert!(m.tangents.iter().all(|t| t.is_finite()), "{:?}", m.tangents);
+        }
+    }
+
+    #[test]
+    fn smooth_normals_keeps_opposite_faces_on_double_sided_geometry() {
+        let front_positions = vec![Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y];
+        let mut positions = front_positions.clone();
+        positions.extend(front_positions);
+        let mut uvs = vec![Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y];
+        uvs.extend(vec![Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y]);
+        // Front faces +Z (CCW), back faces -Z (reversed winding at identical positions)
+        let indices = vec![0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6];
+        let mut card = Mesh::from_parts(positions, None, uvs, indices, "Card").unwrap();
+        card.compute_smooth_normals();
+
+        for normal in &card.normals[..4] {
+            assert!((*normal - Vec3::Z).length() < 1e-5, "front side should face +Z: {normal:?}");
+        }
+        for normal in &card.normals[4..] {
+            assert!((*normal + Vec3::Z).length() < 1e-5, "back side should face -Z: {normal:?}");
         }
     }
 }

@@ -1365,7 +1365,11 @@ fn write_materialx(
 #[cfg(not(target_arch = "wasm32"))]
 fn export_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     let path = native::path_param(p, "path", "file.exportMesh")?;
-    let out = s.mesh_export_with_normals(path, strp(p, "format"), crate::commands::boolp(p, "recomputeNormals").unwrap_or(false))?;
+    let recompute_normals = match p.get("recomputeNormals") {
+        None | Some(Value::Null) => false,
+        Some(value) => value.as_bool().ok_or_else(|| bad("file.exportMesh", "`recomputeNormals` must be true or false"))?,
+    };
+    let out = s.mesh_export_with_normals(path, strp(p, "format"), recompute_normals)?;
     let dir = std::path::Path::new(&out.path).parent().unwrap_or(std::path::Path::new(""));
     let texture_paths: Vec<std::path::PathBuf> = out.textures.iter().map(|(name, _)| dir.join(name)).collect();
     let main_path = std::path::PathBuf::from(&out.path);
@@ -1680,6 +1684,25 @@ f 1/1 2/2 3/3
             assert!(normals.len() >= 2, "{point:?}: the UV seam must still have two exported vertices");
             assert!(normals.windows(2).all(|pair| (pair[0] - pair[1]).length() < 1e-5), "{point:?}: UV split normals disagree: {normals:?}");
         }
+    }
+
+    #[test]
+    fn mesh_export_rejects_non_boolean_recompute_normals() {
+        let mut s = Session::new_project("t", primitives::cube(1.0), "builtin:cube", None, 128).unwrap();
+        let dir = std::env::temp_dir().join(format!("tc_bad_recompute_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cube.glb");
+
+        for bad_value in [json!("true"), json!(1)] {
+            let error = crate::execute(&mut s, "file.exportMesh", &json!({ "path": path, "recomputeNormals": bad_value })).unwrap_err();
+            assert!(error.to_string().contains("`recomputeNormals` must be true or false"), "{error}");
+            assert!(!path.exists(), "invalid option must not write a file");
+        }
+
+        crate::execute(&mut s, "file.exportMesh", &json!({ "path": path, "recomputeNormals": Value::Null })).unwrap();
+        assert!(path.exists(), "null keeps the default behavior");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
