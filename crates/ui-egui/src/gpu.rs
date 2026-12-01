@@ -279,6 +279,24 @@ const UPLOAD_CHUNK: usize = 64;
 /// display kind, measured at ~5.5 µs on a desktop GPU), counted against the frame budget.
 const UPLOAD_MS_PER_TILE: f64 = 0.006;
 
+/// Environment variable that lets the GPU compositor run on Direct3D 12, for people with the DXC
+/// compiler, or to test the Direct3D 12 path.
+const DX12_OVERRIDE_ENV: &str = "TEXTURECRAFT_GPU_COMPOSITE_DX12";
+
+/// Why the GPU compositor stays off on an adapter (None: it may run). Software and GL adapters
+/// always use the CPU path. Direct3D 12 does too unless `dx12_override`: its FXC compile of the
+/// compositor shader took minutes (about 320 s for the sample project's first material, where the
+/// CPU compositor needs about 10 s), so the GPU path stays off there unless asked for.
+fn gpu_composite_refusal(backend: wgpu::Backend, device_type: wgpu::DeviceType, dx12_override: bool) -> Option<&'static str> {
+    if device_type == wgpu::DeviceType::Cpu || backend == wgpu::Backend::Gl {
+        Some("software and GL adapters composite on the CPU")
+    } else if backend == wgpu::Backend::Dx12 && !dx12_override {
+        Some("Direct3D 12 compiles the compositor shader too slowly (set TEXTURECRAFT_GPU_COMPOSITE_DX12=1 to use it anyway)")
+    } else {
+        None
+    }
+}
+
 pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
     let reset = Arc::new(AtomicBool::new(false));
     let recreated = Arc::new(Mutex::new(BTreeMap::new()));
@@ -303,6 +321,11 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
     renderer.set_asynchronous_compile(!cfg!(test));
     rs.renderer.write().callback_resources.insert(GpuState { renderer, recreated: recreated.clone(), reports: reports.clone(), ctx: ctx.clone() });
     let info = rs.adapter.get_info();
+    let dx12_override = std::env::var(DX12_OVERRIDE_ENV).as_deref() == Ok("1");
+    let composite_refusal = gpu_composite_refusal(info.backend, info.device_type, dx12_override);
+    if let Some(reason) = composite_refusal {
+        log::info!("GPU compositing is off on {} ({:?}): {reason}", info.name, info.backend);
+    }
     GpuLink {
         reset,
         recreated,
@@ -322,8 +345,7 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         pending_overviews: BTreeSet::new(),
         active_overviews: BTreeSet::new(),
         gpu_composite_enabled: !cfg!(target_arch = "wasm32")
-            && info.device_type != wgpu::DeviceType::Cpu
-            && info.backend != wgpu::Backend::Gl
+            && composite_refusal.is_none()
             && std::env::var("TEXTURECRAFT_GPU_COMPOSITE").as_deref() != Ok("0"),
         #[cfg(not(target_arch = "wasm32"))]
         brush_device: Some(Arc::new(ViewportBrushDevice(rs.clone()))),
@@ -1157,6 +1179,20 @@ pub(crate) mod tests {
     mod headless_brush;
     #[cfg(not(target_arch = "wasm32"))]
     use headless_brush::HeadlessBrush;
+
+    /// The GPU compositor is refused on Direct3D 12 (its FXC shader compile takes minutes) unless
+    /// the override is set, and stays refused on software and GL adapters either way.
+    #[test]
+    fn gpu_composite_is_refused_on_dx12_unless_overridden() {
+        use wgpu::{Backend, DeviceType};
+        let refusal = |backend, device_type, dx12_override| gpu_composite_refusal(backend, device_type, dx12_override);
+        assert!(refusal(Backend::Dx12, DeviceType::DiscreteGpu, false).is_some_and(|reason| reason.contains("TEXTURECRAFT_GPU_COMPOSITE_DX12")));
+        assert_eq!(refusal(Backend::Dx12, DeviceType::DiscreteGpu, true), None);
+        assert_eq!(refusal(Backend::Vulkan, DeviceType::DiscreteGpu, false), None);
+        assert_eq!(refusal(Backend::Metal, DeviceType::IntegratedGpu, false), None);
+        assert!(refusal(Backend::Vulkan, DeviceType::Cpu, true).is_some(), "software adapters stay on the CPU path");
+        assert!(refusal(Backend::Gl, DeviceType::DiscreteGpu, true).is_some(), "GL stays on the CPU path");
+    }
 
     pub(crate) fn link() -> GpuLink {
         GpuLink {
