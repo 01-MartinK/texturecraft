@@ -89,6 +89,10 @@ const BAKE_ROW_MAPS: [BakedMap; 2] = [BakedMap::Height, BakedMap::WorldNormal];
 /// Side-table words of the environment's diffuse light (`ProceduralInputs::reserve_environment`)
 const ENVIRONMENT_WORDS: usize = 28;
 const MAX_ID_BAKE_BYTES: u64 = 1 << 30;
+/// Most bytes of one texture set's baked-map atlas (16 bytes per texel, both row blocks counted):
+/// 8192 x 8192 texels with the second block is 2 GiB, so the largest set the app bakes fits and
+/// anything bigger takes the CPU path instead of asking the device for an allocation it may refuse.
+const MAX_BAKED_INPUT_BYTES: u64 = 2 << 30;
 const MAX_ID_UPLOAD_BYTES: usize = 64 << 20;
 
 mod anchor_inputs;

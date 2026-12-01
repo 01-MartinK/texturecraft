@@ -5,11 +5,11 @@ use super::{
     Arc, BAKE_ROW_MAPS, BTreeMap, BakeCache, BakedInputs, COLOR_SELECTION_OPCODE, CompositePaintWindow, CompositePipelines, CompositeProgram, CompositeRegion,
     Cow, CurvatureCache, CurvatureGpu, CurvatureInput, CurvatureLevels, CurvatureResources, DECAL_PROJECTION, DeviceExt, DisplayKind, ENVIRONMENT_WORDS,
     FIELD_WORDS, GPU_PIPELINES_PENDING, GpuStencil, IMAGE_SOURCE_OPCODE, INPUT2, IdBake, IdBakeCache, IndexedParallelIterator, IntoParallelIterator,
-    IntoParallelRefIterator, LOOKUP_WORDS, LateEnvironment, MAX_ID_BAKE_BYTES, MAX_ID_UPLOAD_BYTES, MAX_PAINT_WORDS, MAX_TILE_WORK_PER_SUBMISSION, Mesh,
-    NeighbourhoodFilter, NeighbourhoodGpu, NeighbourhoodRegion, Operation, ParallelIterator, ParallelSlice, ROWS, SEPARATE_MAPS, SurfaceCache,
-    TILE_GENERATOR_OPCODE, TileImageAtlas, UvGBuffer, Vec3, WORKGROUP, Weak, WholeSetPass, Zeroable, channel_slot, check_texel_work, chunk_paint,
-    composite_band_size, coverage_word, encode_baked_normal, field_bounds, input_texture, packages, paint_windows, pipelines, pre_pass_budget,
-    pre_pass_paint_words, scratch_limit, udim, validate_triangle_grid, write_input, write_separate_bakes,
+    IntoParallelRefIterator, LOOKUP_WORDS, LateEnvironment, MAX_BAKED_INPUT_BYTES, MAX_ID_BAKE_BYTES, MAX_ID_UPLOAD_BYTES, MAX_PAINT_WORDS,
+    MAX_TILE_WORK_PER_SUBMISSION, Mesh, NeighbourhoodFilter, NeighbourhoodGpu, NeighbourhoodRegion, Operation, ParallelIterator, ParallelSlice, ROWS,
+    SEPARATE_MAPS, SurfaceCache, TILE_GENERATOR_OPCODE, TileImageAtlas, UvGBuffer, Vec3, WORKGROUP, Weak, WholeSetPass, Zeroable, channel_slot,
+    check_texel_work, chunk_paint, composite_band_size, coverage_word, encode_baked_normal, field_bounds, input_texture, packages, paint_windows, pipelines,
+    pre_pass_budget, pre_pass_paint_words, scratch_limit, udim, validate_triangle_grid, write_input, write_separate_bakes,
 };
 
 pub(crate) struct GpuCompositor {
@@ -26,6 +26,8 @@ pub(crate) struct GpuCompositor {
     pub(super) coverage: Vec<(Weak<UvGBuffer>, wgpu::Buffer)>,
     pub(super) surfaces: Vec<SurfaceCache>,
     pub(super) baked: BTreeMap<usize, BakeCache>,
+    /// Most bytes one set's baked-map atlas may take (`MAX_BAKED_INPUT_BYTES`; tests lower it)
+    pub(super) baked_budget: u64,
     pub(super) id_bakes: BTreeMap<usize, IdBakeCache>,
     pub(super) curvature: Option<CurvatureResources>,
     pub(super) default_surface: wgpu::TextureView,
@@ -138,6 +140,7 @@ impl GpuCompositor {
             coverage: Vec::new(),
             surfaces: Vec::new(),
             baked: BTreeMap::new(),
+            baked_budget: MAX_BAKED_INPUT_BYTES,
             id_bakes: BTreeMap::new(),
             curvature: supports_curvature.then(|| CurvatureResources { gpu: None, empty: CurvatureLevels::empty(device), cache: BTreeMap::new() }),
             default_surface,
@@ -402,6 +405,9 @@ impl GpuCompositor {
         .ok_or("Baked maps exceed the GPU texture dimensions")?;
         if size.0.max(rows) > device.limits().max_texture_dimension_2d {
             return Err("Baked maps exceed the GPU texture dimensions".into());
+        }
+        if u64::from(size.0) * u64::from(rows) * size_of::<[u32; 4]>() as u64 > self.baked_budget {
+            return Err("The baked maps exceed the GPU texture budget.".into());
         }
 
         self.baked.remove(&ts);
@@ -1276,5 +1282,40 @@ impl GpuCompositor {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn update_bytes(&self) -> [u64; 2] {
         self.update_bytes
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests {
+    use crate::gpu_composite::*;
+    use crate::headless::Headless;
+    use texturecraft_core::TextureSet;
+    use texturecraft_geom::primitives;
+
+    /// The baked-map atlas is refused above its byte budget (the caller then falls back to the CPU)
+    /// and accepted exactly at it, without caching anything for the refused set.
+    #[test]
+    fn baked_input_is_refused_above_its_byte_budget() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        const SIDE: u32 = 64;
+        let baked = BakedMaps { resolution: SIDE, maps: BTreeMap::from([(BakedMap::AmbientOcclusion, Arc::new(vec![0.5; (SIDE * SIDE) as usize]))]) };
+        let mut project = Project::new("Baked budget", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, SIDE));
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, SIDE, SIDE));
+        let mut program = CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
+        program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+        let mut compositor = GpuCompositor::new(&gpu.device);
+        // One Rgba32Uint texel (16 bytes) per baked texel, one block of rows
+        let bytes = u64::from(SIDE) * u64::from(SIDE) * 16;
+
+        compositor.baked_budget = bytes - 1;
+        let refused = compositor.baked_input(&gpu.device, &gpu.queue, 0, program.baked.as_ref());
+        assert!(refused.as_ref().is_err_and(|error| error.contains("budget")), "one byte over the budget must be refused: {refused:?}");
+        assert!(compositor.baked.is_empty(), "a refused input must not be cached");
+
+        compositor.baked_budget = bytes;
+        assert!(compositor.baked_input(&gpu.device, &gpu.queue, 0, program.baked.as_ref()).is_ok(), "exactly the budget fits");
     }
 }
