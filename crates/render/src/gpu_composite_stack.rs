@@ -57,6 +57,7 @@ fn stack_content_effect(effect: Operation, content: vec4<f32>, channel: u32, tex
     let filtered = stack_effect_color(effect, content.rgb, channel, texel.surface, texel.baked.x);
     return vec4(content.rgb + (filtered - content.rgb) * effect.low.w, content.a);
 }
+
 fn stack_mask_effect(effect: Operation, mask: f32, texel: LayerTexel) -> f32 { return stack_scalar_filter(effect, mask); }
 fn stage_input_value(op: Operation, texel: LayerTexel) -> f32 { return base_content(op, texel).x; }
 fn stack_soft_compare(op: Operation, mask: f32) -> f32 { return mask; }
@@ -192,6 +193,7 @@ pub(super) fn attach_distance_map(effect: &Effect, op: &mut Operation, inputs: &
 /// tile settings, from the input of the effect's filter that reads a Tile Generator.
 pub(super) fn bind_input_tiles(effect: &Effect, sources: &mut [Operation], patterns: &mut TilePatterns) {
     let EffectKind::Filter(filter) = &effect.kind else { return };
+
     // Color Match registers its Input and its Image Input in this order: each with its own tiles
     if let Filter::ColorMatch(_) = filter {
         let (_, texel_inputs) = crate::gpu_neighbourhood::gather::bind_inputs(effect, filter);
@@ -203,6 +205,7 @@ pub(super) fn bind_input_tiles(effect: &Effect, sources: &mut [Operation], patte
         }
         return;
     }
+
     let Some(source) = ImageInput::of(filter).iter().map(|input| effect.input(input)).find(|source| matches!(source, Source::Procedural { .. })) else {
         return;
     };
@@ -233,6 +236,7 @@ pub(super) fn attach_gather_input(effect: &Effect, op: &mut Operation, inputs: &
     else {
         return Some(());
     };
+
     if op.ids[1] != NEIGHBOURHOOD_OPCODE {
         return Some(());
     }
@@ -291,6 +295,7 @@ mod tests {
         let image = Source::Image { name: "Pattern".into(), normal_format: NormalFormat::default() };
         image_input.inputs.insert(texturecraft_core::ImageInput::CUSTOM_INPUT.id.into(), image);
         assert!(compile_effects(Some(image_input.clone()), Some(image_input.clone()), ContentsOffset::NONE).0.is_ok());
+
         // No layer below: the image read is the path under test
         let (project, pixels, owner) = compare_stack_in(vec![image_input.clone()], (false, 0, false, vec![image_input], false));
         let mut case = OracleCase::new(&project, &pixels, &baked, &images, &mesh);
@@ -638,6 +643,7 @@ mod tests {
         cases.push(vec![compare(CompareOp::LesserThan, 0.7, BlendMode::Multiply, 0.8)]);
         cases.push(vec![compare(CompareOp::WithinTolerance, 0.7, BlendMode::Disable, 0.8)]);
         cases.push(vec![invert.clone(), compare(CompareOp::GreaterThan, 0.5, BlendMode::Screen, 0.9), invert.clone()]);
+
         // The constant on the left: its authored order
         let mut constant_first = compare(CompareOp::LesserThan, 0.5, BlendMode::Normal, 1.0);
         if let EffectKind::Compare { left, right, .. } = &mut constant_first.kind {
@@ -662,8 +668,7 @@ mod tests {
         let mesh = Arc::new(primitives::plane(1.0, 1));
         let images = ImageStore::default();
 
-        // ID colours on, at and just past the tolerance of the picked ones, and far from them; the
-        // hard selections read IDs clear of the tolerance, where one ulp cannot flip a whole cell
+        // Keep hard ID selections clear of the rounding boundary
         let picked = vec![[0.40101, 0.69217, 0.05289], [0.375; 3], [0.21875, 0.78125, 0.09375]];
         let ids = |boundary: bool| {
             let [at, past, below] =
@@ -783,7 +788,18 @@ mod tests {
     /// what lies below it.
     #[test]
     fn layer_comparisons_in_transformed_nested_folders_match_the_cpu_for_owner_and_instance() {
+        let require_fxc = std::env::var_os("TC_CI_DX12_FXC").filter(|value| !value.is_empty());
+        if let Some(value) = &require_fxc {
+            assert_eq!(value, "1", "TC_CI_DX12_FXC must be unset, empty or 1");
+            assert!(matches!(wgpu::Dx12Compiler::from_env(), Some(wgpu::Dx12Compiler::Fxc)), "TC_CI_DX12_FXC requires WGPU_DX12_COMPILER=Fxc");
+        }
         let Some(mut gpu) = crate::headless::Headless::for_required_tests() else { return };
+        let adapter = gpu.device.adapter_info();
+        if require_fxc.is_some() {
+            assert_eq!(adapter.backend, wgpu::Backend::Dx12, "TC_CI_DX12_FXC requires a DX12 adapter: {adapter:?}");
+        }
+        eprintln!("Folder parity renderer adapter: {adapter:?}");
+        let software_witness = require_fxc.is_some() && adapter.device_type == wgpu::DeviceType::Cpu;
         let mesh = Arc::new(primitives::plane(1.0, 1));
         let (baked, images, pixels) = (BakedMaps::default(), pattern_images(), PixelStore::default());
         let channels = [Channel::BaseColor, Channel::Roughness];
@@ -800,7 +816,11 @@ mod tests {
 
         // Roughness below, then the compared layer in two nested folders, then its instance in a third
         let mut project = Project::new("Folder comparisons", "builtin:plane");
-        project.texture_sets.push(TextureSet::new("Plane", 0, TILE * 2));
+        let mut set = TextureSet::new("Plane", 0, if software_witness { TILE } else { TILE * 2 });
+        if software_witness {
+            set.channels.retain(|&(channel, _)| channel == Channel::Roughness);
+        }
+        project.texture_sets.push(set);
         let below_projection = Projection::Uv { scale: [1.0, 2.0], rotation: -20.0, offset: [0.0, 0.2] };
         let below_fill = Fill { sources: BTreeMap::from([(Channel::Roughness, image())]), projection: below_projection, ..Default::default() };
         let below = Layer::new(project.alloc_id(), "Below", LayerKind::Fill(below_fill), &channels);
@@ -809,11 +829,20 @@ mod tests {
         let inner = folder(&mut project, ContentsOffset::new(1.5, -10.0), Some(outer));
         let owner = project.alloc_id();
         let own = Projection::Uv { scale: [2.0, 1.0], rotation: 15.0, offset: [0.1, 0.0] };
+        // Threshold a projected mask for the DX12 software witness. This gives it a
+        // single-pass comparison with folder placement in both GPU outputs.
+        let (mask_fill, sides) = if software_witness {
+            (EffectKind::Fill { source: image(), projection: own.clone(), sampling: Sampling::default() }, (CompareSource::ThisMask, CompareSource::Constant))
+        } else {
+            (
+                EffectKind::Fill { source: Source::Uniform([0.6; 3]), projection: Projection::default(), sampling: Sampling::default() },
+                (CompareSource::LayersBelow, CompareSource::ThisLayer),
+            )
+        };
         let fill = Fill { sources: BTreeMap::from([(Channel::Roughness, image())]), projection: own, ..Default::default() };
         let mut layer = Layer::new(owner, "Compared", LayerKind::Fill(fill), &channels);
         let mut mask = Mask::new(MaskBackground::Black);
-        mask.effects.push(effect(EffectKind::Fill { source: Source::Uniform([0.6; 3]), projection: Projection::default(), sampling: Sampling::default() }));
-        let sides = (CompareSource::LayersBelow, CompareSource::ThisLayer);
+        mask.effects.push(effect(mask_fill));
         mask.effects.push(compare_effect(CompareOp::GreaterThan, sides, Channel::Roughness, 0.6, BlendMode::Multiply, 0.8));
         layer.mask = Some(mask);
         assert!(project.insert_layer(0, layer, Some(inner), true).is_ok());
@@ -822,11 +851,17 @@ mod tests {
         let instance_layer = Layer::new(instance, "Instance", LayerKind::Instance { source: owner }, &channels);
         assert!(project.insert_layer(0, instance_layer, Some(around), true).is_ok());
 
-        for mask_owner in [owner, instance] {
+        for (placement, mask_owner) in [("owner", owner), ("instance", instance)] {
             let mut case = OracleCase::new(&project, &pixels, &baked, &images, &mesh);
             case.mask_owner = Some(mask_owner);
 
-            assert_matches_cpu(&mut gpu, &case, Tolerance::BILINEAR, &format!("layer comparison in transformed folders, mask of {mask_owner:?}"));
+            assert_matches_cpu(&mut gpu, &case, Tolerance::BILINEAR, &format!("layer comparison in transformed folders for {placement}"));
+            if require_fxc.is_some() {
+                eprintln!("DX12/FXC {placement} material and mask match the CPU");
+            }
+        }
+        if require_fxc.is_some() {
+            eprintln!("DX12/FXC folder parity passed on {adapter:?}");
         }
     }
 
@@ -959,6 +994,7 @@ mod tests {
     #[test]
     fn mask_comparisons_reading_layers_match_the_cpu() {
         let invert = effect(EffectKind::Filter(Filter::Invert));
+
         // Each side pair, channel kind and comparison once: they are parameters of one compare path
         let channels = [Channel::BaseColor, Channel::Roughness, Channel::Height, Channel::Normal];
         let mut cases: Vec<Vec<Effect>> = SIDES

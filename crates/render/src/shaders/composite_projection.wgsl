@@ -62,31 +62,41 @@ const P1_KIND_WARP: u32 = 7u;
 
 const P1_MISSING: u32 = 0xffffffffu;
 const P1_ANCHOR_SOURCE: u32 = 15u;
+
 // Operation.ids.w of an image read that returns the samples as stored (no decoding)
-const P1_RAW_KIND: u32 = 3u;
+
 // An image descriptor's flag: its texels are sRGB encoded (gpu_tile_pattern.rs append_rgba)
 const P1_SRGB_IMAGE: u32 = 256u;
 const P1_LARGEST_FLOAT: f32 = 3.402823466e38;
+
 // Floors at or beyond this reduce by the image's period before the integer conversion
 const P1_LARGEST_TEXEL_INDEX: f32 = 2147483520.0;
+
 // Pattern tiles round and down a spherical projection, and round a cylindrical one (compose pattern.rs)
 const P1_SPHERE_PATTERN_TILES: vec2<f32> = vec2(4.0, 2.0);
 const P1_CYLINDER_PATTERN_TILES: f32 = 4.0;
+
 // Lighter triplanar planes than this cannot change a 0..1 pattern (compose pattern.rs TRIPLANAR_SKIP)
 const P1_TRIPLANAR_SKIP: f32 = 1.0 / 131072.0;
 const P1_FULL_TURN_DEGREES: f32 = 360.0;
 const P1_MIN_CYLINDER_ANGLE: f32 = 1.0;
+
 // Where a frame's depth fade starts, as a share of its depth (compose pattern.rs DEPTH_FADE_START)
 const P1_DEPTH_FADE_START: f32 = 0.75;
+
 // Nearer a cylinder's axis than this a texel counts as facing out (compose projector_cover.rs)
 const P1_MIN_AXIS_DISTANCE: f32 = 1e-6;
 const P1_FLOAT_EPSILON: f32 = 1.1920929e-7;
+
 // A warp quad's twist this small against its area counts as parallel sides (compose warp.rs RELATIVE_PARALLEL)
 const P1_RELATIVE_PARALLEL: f32 = 1e-6;
+
 // A neighbour farther than this share of the image away lies across a UV seam (compose eval.rs SEAM_JUMP_SHARE)
 const P1_SEAM_JUMP_SHARE: f32 = 0.25;
+
 // Symmetry copies stop once they cover this much (compose eval.rs COVERED)
 const P1_COVERED: f32 = 0.9999;
+
 // The word of a frame record's alpha image (gpu_image_source.rs decal_words)
 const P1_DECAL_ALPHA_WORD: u32 = 11u;
 
@@ -256,38 +266,42 @@ fn p1_level_sample(image: u32, index: u32, uv: vec2<f32>, clamps: vec2<bool>, fu
     return p1_bilinear(p1_halved_level(image, index), uv, clamps);
 }
 
-// An image at a projected point read as its sampling says (compose ImageRes::sample_filtered); the read carries footprint and linear flag in projection.xy
-fn p1_image_at(image: u32, uv: vec2<f32>, layer: Operation) -> vec4<f32> {
+// An image at a projected point read as its sampling says (compose ImageRes::sample_filtered).
+fn p1_image_at(image: u32, uv: vec2<f32>, flags: u32, footprint: f32, linear: bool) -> vec4<f32> {
     if !all(abs(uv) <= vec2(P1_LARGEST_FLOAT)) {
         return vec4(0.0);
     }
 
     let level = p1_base_level(image);
-    let clamps = (vec2(layer.ext.y) & vec2(P1_CLAMP_U, P1_CLAMP_V)) != vec2(0u);
-    if (layer.ext.y & P1_NEAREST) != 0u {
+    let clamps = (vec2(flags) & vec2(P1_CLAMP_U, P1_CLAMP_V)) != vec2(0u);
+    if (flags & P1_NEAREST) != 0u {
         return p1_nearest(level, uv, clamps);
     }
 
     let stored = p1_bilinear(level, uv, clamps);
-    let full = select(stored, vec4(p1_linearized(stored.rgb), stored.a), layer.projection.y != 0.0);
-    let footprint = layer.projection.x;
-    if (layer.ext.y & P1_HQ) == 0u || !(footprint > 1.0 && p1_finite(footprint)) {
+    let full = select(stored, vec4(p1_linearized(stored.rgb), stored.a), linear);
+    if (flags & P1_HQ) == 0u || !(footprint > 1.0 && p1_finite(footprint)) {
         return full;
     }
 
-    // Blend the two levels round the footprint's level of detail, both through one
-    // p1_level_sample call (the driver inlines each call site)
+    // Use one inlined sampling site to blend adjacent mip levels
     let detail = min(log2(footprint), f32(p1_level_count(image)));
     let finer = u32(floor(detail));
     let toward_coarser = detail - f32(finer);
     let levels = select(2u, 1u, toward_coarser <= 0.0);
     var samples = array<vec4<f32>, 2>(full, full);
     for (var k = 0u; k < levels; k++) {
-        samples[k] = p1_level_sample(image, finer + k, uv, clamps, full);
+        let sampled = p1_level_sample(image, finer + k, uv, clamps, full);
+        if k == 0u {
+            samples[0] = sampled;
+        } else {
+            samples[1] = sampled;
+        }
     }
     if levels == 1u {
         return samples[0];
     }
+
     return samples[0] + (samples[1] - samples[0]) * toward_coarser;
 }
 
@@ -381,6 +395,7 @@ fn p1_image_points(op: Operation, coords: P1Coords) -> P1Samples {
             );
             return P1Samples(points, weights);
         }
+
         case P1_KIND_PLANAR: {
             let point = p1_local(op, coords).pos * scale.x + offset;
             var plane = vec2(point.x, -point.y);
@@ -391,11 +406,13 @@ fn p1_image_points(op: Operation, coords: P1Coords) -> P1Samples {
             }
             return p1_one(p1_place_uv(op, plane * 0.5 + vec2(0.5)));
         }
+
         case P1_KIND_SPHERICAL: { return p1_one(p1_place_uv(op, p1_sphere(op, p1_local(op, coords).pos) * scale.x)); }
         case P1_KIND_CYLINDRICAL: {
             let around = p1_cylinder(op, p1_local(op, coords).pos);
             return p1_one(p1_place_uv(op, vec2(around.x, 0.5 - around.y * 0.5) * scale.x));
         }
+
         default: { return p1_one(p1_place_frame_uv(op, coords.uv)); }
     }
 }
@@ -422,6 +439,7 @@ fn p1_pattern_points(op: Operation, coords: P1Coords) -> P1Samples {
             );
             return P1Samples(points, select(weights, vec3(0.0), weights < vec3(skip)));
         }
+
         case P1_KIND_PLANAR: {
             let point = p1_local(op, coords).pos * scale.x * pattern_scale + offset;
             var plane = vec2(point.x, point.y);
@@ -432,14 +450,17 @@ fn p1_pattern_points(op: Operation, coords: P1Coords) -> P1Samples {
             }
             return p1_one(p1_place_uv(op, plane));
         }
+
         case P1_KIND_SPHERICAL: {
             let sphere = p1_sphere(op, p1_local(op, coords).pos);
             return p1_one(p1_place_uv(op, sphere * P1_SPHERE_PATTERN_TILES * scale.x * pattern_scale));
         }
+
         case P1_KIND_CYLINDRICAL: {
             let around = p1_cylinder(op, p1_local(op, coords).pos);
             return p1_one(p1_place_uv(op, vec2(around.x * P1_CYLINDER_PATTERN_TILES, around.y) * scale.x * pattern_scale));
         }
+
         default: { return p1_one(p1_place_frame_uv(op, coords.uv) * pattern_scale); }
     }
 }
@@ -448,34 +469,14 @@ fn p1_pattern_points(op: Operation, coords: P1Coords) -> P1Samples {
 fn p1_flipped(samples: P1Samples, copy: P1Copy) -> P1Samples {
     var flipped = samples;
     let flip = (vec2(copy.flip) & vec2(1u, 2u)) != vec2(0u);
-    for (var plane = 0u; plane < 3u; plane++) {
-        flipped.points[plane] = select(flipped.points[plane], vec2(1.0) - flipped.points[plane], flip);
-    }
+    flipped.points[0] = select(samples.points[0], vec2(1.0) - samples.points[0], flip);
+    flipped.points[1] = select(samples.points[1], vec2(1.0) - samples.points[1], flip);
+    flipped.points[2] = select(samples.points[2], vec2(1.0) - samples.points[2], flip);
     return flipped;
 }
 
-// One image read at an already projected point: as stored (P1_RAW_KIND), or its alpha
-fn p1_read_image(op: Operation, image: u32, point: vec2<f32>, surface: Surface, footprint: f32, linear: bool, kind: u32) -> vec3<f32> {
-    var read = op;
-    read.ids.y = IMAGE_SOURCE_OPCODE;
-    read.ids.z = image;
-    read.ids.w = kind;
-    read.procedural.w = P1_POINT_PROJECTION;
-    read.projection = vec4(footprint, select(0.0, 1.0, linear), 0.0, 0.0);
-    // `authored_image_value` at a projected point alone: the other projections and the patterns
-    // would be inlined at every read
-    if image == MISSING_IMAGE {
-        return vec3(0.5);
-    }
-    let sampled = p1_image_at(image, point, read);
-    if kind == P1_ALPHA_KIND {
-        return vec3(sampled.a);
-    }
-    return decode_image_sample(read, sampled.rgb);
-}
-
 // An image source's value from its samples (compose Texel::source): read as stored, weighed, then decoded for the channel
-fn p1_image_value(op: Operation, samples: P1Samples, surface: Surface, footprints: vec3<f32>) -> vec3<f32> {
+fn p1_image_value(op: Operation, samples: P1Samples, footprints: vec3<f32>) -> vec3<f32> {
     let image = op.ids.z;
     if image == P1_MISSING {
         return vec3(0.5);
@@ -496,12 +497,16 @@ fn p1_image_value(op: Operation, samples: P1Samples, surface: Surface, footprint
     for (var plane = 0u; plane < 3u; plane++) {
         let weight = samples.weights[plane];
         if weight > 0.0 {
-            rgb += p1_read_image(op, image, points[plane], surface, footprints[plane], linear, P1_RAW_KIND) * weight;
+            rgb += p1_image_at(image, points[plane], op.ext.y, footprints[plane], linear).rgb * weight;
         }
     }
 
-    switch op.ids.w {
-        case 0u: { return select(rgb, p1_linearized(rgb), srgb_color && !linear); }
+    return p1_decode_value(rgb, op.ids.w, srgb_color && !linear);
+}
+
+fn p1_decode_value(rgb: vec3<f32>, kind: u32, encoded_srgb: bool) -> vec3<f32> {
+    switch kind {
+        case 0u: { return select(rgb, p1_linearized(rgb), encoded_srgb); }
         case 1u: { return vec3(dot(rgb, vec3(0.3, 0.59, 0.11))); }
         case 2u: { return vec3(dot(rgb, vec3(0.3, 0.59, 0.11)) * 2.0 - 1.0); }
         case 4u: { return vec3(rgb.r, 1.0 - rgb.g, rgb.b); }
@@ -509,8 +514,7 @@ fn p1_image_value(op: Operation, samples: P1Samples, surface: Surface, footprint
     }
 }
 
-// A procedural source read at its pattern points: the pattern code weighs and shapes them
-// (`value` of the returned operation)
+// Let the pattern combine and weight its projected samples
 fn p1_procedural_planes(op: Operation, samples: P1Samples) -> Operation {
     var planes = op;
     planes.procedural.w = P1_PLANES_PROJECTION;
@@ -587,6 +591,11 @@ fn p1_placed_cover(op: Operation, world: vec3<f32>, nrm: vec3<f32>) -> vec4<f32>
     return vec4(select(uv, vec2(1.0) - uv, flip), cover, 1.0);
 }
 
+// Select a component without an indexed write, which FXC rejects inside the compositor loops.
+fn p1_axis_mask(axis: u32) -> vec3<bool> {
+    return vec3(axis == 0u, axis == 1u, axis >= 2u);
+}
+
 // A placed frame and its mirrored copy: whichever covers the point more (compose placed_cover_symmetric)
 fn p1_placed(op: Operation, world: vec3<f32>, nrm: vec3<f32>) -> vec4<f32> {
     let direct = p1_placed_cover(op, world, nrm);
@@ -597,10 +606,10 @@ fn p1_placed(op: Operation, world: vec3<f32>, nrm: vec3<f32>) -> vec4<f32> {
 
     let axis = mirror - 1u;
     let center = bitcast<vec4<f32>>(params.packages[0]).xyz;
-    var position = world;
-    var normal = nrm;
-    position[axis] = 2.0 * (center[axis] + param(op, P1_FRAME_MIRROR_OFFSET)) - world[axis];
-    normal[axis] = -nrm[axis];
+    let reflected = p1_axis_mask(axis);
+    let offset = param(op, P1_FRAME_MIRROR_OFFSET);
+    let position = select(world, 2.0 * (center + vec3(offset)) - world, reflected);
+    let normal = select(nrm, -nrm, reflected);
     var mirrored = p1_placed_cover(op, position, normal);
     switch param_word(op, P1_FRAME_MIRROR_FLIP) {
         case 1u: { mirrored.x = 1.0 - mirrored.x; }
@@ -818,24 +827,28 @@ fn p1_neighbours(op: Operation, uv: vec2<f32>) -> P1Neighbours {
     return P1Neighbours(surface_at(pixel + vec2(1u, 0u)), surface_at(pixel + vec2(0u, 1u)));
 }
 
+// Use the current tile's UV step across uncovered or wrapped neighbours.
+fn p1_uv_footprint(op: Operation, uv: vec2<f32>, size: vec2<f32>, tile: bool) -> f32 {
+    let source = vec2<f32>(params.source.xy);
+    let uv_step = udim_mesh_uv_step(vec2<u32>(uv * source));
+    var span = max(uv_step.x * size.x, uv_step.y * size.y);
+    if !tile {
+        let scale = p1_vec2(op, P1_SCALE);
+        let turn = p1_vec2(op, P1_ROTATION);
+        let across = length(p1_place(vec2(uv_step.x, 0.0), scale, turn, vec2(0.0)) * size);
+        let down = length(p1_place(vec2(0.0, uv_step.y), scale, turn, vec2(0.0)) * size);
+        span = max(across, down);
+    }
+    return select(1.0, max(span, 1.0), p1_finite(span));
+}
+
 // Image texels per surface texel in each plane of an image `size` texels large: the UV step, or the next texels' points (compose Texel::footprints)
 fn p1_footprints(op: Operation, samples: P1Samples, uv: vec2<f32>, neighbours: P1Neighbours, copy: P1Copy, size: vec2<f32>) -> vec3<f32> {
-    let source = vec2<f32>(params.source.xy);
     let kind = param_word(op, P1_KIND);
     if kind == P1_KIND_UV || kind == P1_KIND_UV_TILE {
-        // The current tile's affine mapping, even where a neighbour wraps or is uncovered
-        // P8: in a UV tile atlas, the mesh UV step of the texel's own tile
-        let uv_step = udim_mesh_uv_step(vec2<u32>(uv * source));
-        var span = max(uv_step.x * size.x, uv_step.y * size.y);
-        if kind == P1_KIND_UV {
-            let scale = p1_vec2(op, P1_SCALE);
-            let turn = p1_vec2(op, P1_ROTATION);
-            let across = length(p1_place(vec2(uv_step.x, 0.0), scale, turn, vec2(0.0)) * size);
-            let down = length(p1_place(vec2(0.0, uv_step.y), scale, turn, vec2(0.0)) * size);
-            span = max(across, down);
-        }
-        return vec3(select(1.0, max(span, 1.0), p1_finite(span)), 1.0, 1.0);
+        return vec3(p1_uv_footprint(op, uv, size, kind == P1_KIND_UV_TILE), 1.0, 1.0);
     }
+    let source = vec2<f32>(params.source.xy);
 
     var points = samples.points;
     var footprints = vec3(1.0);
@@ -867,7 +880,7 @@ fn p1_footprints(op: Operation, samples: P1Samples, uv: vec2<f32>, neighbours: P
             // Neighbours can land on disconnected surfaces at a UV seam
             let span = length((next[plane] - points[plane]) * size);
             if p1_finite(span) && span < seam_limit {
-                footprints[plane] = max(footprints[plane], span);
+                footprints = select(footprints, max(footprints, vec3(span)), p1_axis_mask(plane));
             }
         }
     }
@@ -886,7 +899,7 @@ fn p1_tile_cover(op: Operation, uv: vec2<f32>) -> f32 {
 }
 
 // The alpha of a cropped frame's image (its frame record) at the first image point, with the fill's sampling (compose Texel::shape_cover)
-fn p1_frame_alpha(op: Operation, samples: P1Samples, uv: vec2<f32>, surface: Surface, neighbours: P1Neighbours, copy: P1Copy) -> f32 {
+fn p1_frame_alpha(op: Operation, samples: P1Samples, uv: vec2<f32>, neighbours: P1Neighbours, copy: P1Copy) -> f32 {
     let alpha_image = srgb[u32(op.uv.x) + P1_DECAL_ALPHA_WORD];
     if alpha_image == P1_MISSING {
         return 1.0;
@@ -897,7 +910,7 @@ fn p1_frame_alpha(op: Operation, samples: P1Samples, uv: vec2<f32>, surface: Sur
     if (op.ext.y & P1_HQ) != 0u {
         footprint = p1_footprints(op, samples, uv, neighbours, copy, vec2<f32>(vec2(srgb[alpha_image], srgb[alpha_image + 1u]))).x;
     }
-    return clamp(p1_read_image(op, alpha_image, samples.points[0], surface, footprint, false, P1_ALPHA_KIND).x, 0.0, 1.0);
+    return clamp(p1_image_at(alpha_image, samples.points[0], op.ext.y, footprint, false).a, 0.0, 1.0);
 }
 
 // How much depth culling leaves at `position` (mesh radii, as copy `copy_index` sees it) through that copy's grid (compose ProjectorDepth::cover)
@@ -977,7 +990,7 @@ fn p1_shape_cover(op: Operation, coords: P1Coords, projected: P1Projected, uv: v
         let samples = p1_flipped(p1_image_points(op, projected.coords), copy);
         var cover = projected.cover;
         if (flags & P1_IMAGE_ALPHA) != 0u && cover > 0.0 {
-            cover *= p1_frame_alpha(op, samples, uv, surface, neighbours, copy);
+            cover *= p1_frame_alpha(op, samples, uv, neighbours, copy);
         }
         return cover * p1_tile_cover(op, samples.points[0]);
     }
@@ -1012,6 +1025,7 @@ fn p1_copied(surface: Surface, copy: P1Copy) -> Surface {
 // The fill sampled once through `copy`: its value and its coverage (compose Texel::fill_texel)
 fn p1_fill_once(op: Operation, uv: vec2<f32>, surface: Surface, neighbours: P1Neighbours, copy: P1Copy) -> vec4<f32> {
     let copied = p1_copied(surface, copy);
+
     // P8: projections see the mesh's own UV on a UV tile atlas, so they repeat per tile
     let coords = P1Coords(udim_mesh_uv(uv), copied.position, copied.normal);
     let projected = p1_projected(op, coords, copied);
@@ -1023,7 +1037,7 @@ fn p1_fill_once(op: Operation, uv: vec2<f32>, surface: Surface, neighbours: P1Ne
         if (op.ext.y & P1_HQ) != 0u && op.ids.z != P1_MISSING {
             footprints = p1_footprints(op, samples, uv, neighbours, copy, vec2<f32>(vec2(srgb[op.ids.z], srgb[op.ids.z + 1u])));
         }
-        rgb = p1_image_value(op, samples, surface, footprints);
+        rgb = p1_image_value(op, samples, footprints);
     } else {
         // Patterns and plain sources through one `value` call (the driver inlines each call site)
         var source = op;
@@ -1069,8 +1083,7 @@ fn p1_copy(op: Operation, index: u32, pivot: vec3<f32>) -> P1Copy {
     copy.flip = param_word(op, P1_SYMMETRY_FLIP);
     let axis = param_word(op, P1_SYMMETRY_AXIS);
     if param_word(op, P1_SYMMETRY_KIND) == 0u {
-        var scale = vec3(1.0);
-        scale[axis] = -1.0;
+        let scale = select(vec3(1.0), vec3(-1.0), p1_axis_mask(axis));
         copy.turn = mat3x3(vec3(scale.x, 0.0, 0.0), vec3(0.0, scale.y, 0.0), vec3(0.0, 0.0, scale.z));
         return copy;
     }
@@ -1087,9 +1100,7 @@ fn p1_copy(op: Operation, index: u32, pivot: vec3<f32>) -> P1Copy {
     return copy;
 }
 
-// Every copy of a symmetric fill laid over the others, the texel's own copy on top (compose Texel::symmetric_copies, in mesh radii)
-// `symmetric` false: the fill once, as it is (one p1_fill_once call site for both: the driver
-// inlines each call site)
+// Overlay symmetry copies with the texel's own copy last
 fn p1_symmetric(op: Operation, uv: vec2<f32>, surface: Surface, neighbours: P1Neighbours, symmetric: bool) -> vec4<f32> {
     var pivot = vec3(0.0);
     var axis = 0u;
@@ -1119,6 +1130,7 @@ fn p1_symmetric(op: Operation, uv: vec2<f32>, surface: Surface, neighbours: P1Ne
         if !symmetric {
             return one;
         }
+
         let weight = clamp(one.a, 0.0, 1.0) * (1.0 - cover);
         color += one.rgb * weight;
         cover += weight;
@@ -1133,8 +1145,30 @@ fn p1_symmetric(op: Operation, uv: vec2<f32>, surface: Surface, neighbours: P1Ne
     return vec4(color / cover, cover);
 }
 
-// A fill with projection or sampling flags (Operation.ext.y != 0): value, and coverage in alpha; fill_value calls it first
-fn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> {
+// Keep symmetry and projector coverage out of the compiled shader for plain UV image stacks.
+fn p1_uv_image_fill(layer: Operation, uv: vec2<f32>) -> vec4<f32> {
+    let image = layer.ids.z;
+    if image == P1_MISSING {
+        return vec4(vec3(0.5), 1.0);
+    }
+
+    let coords = udim_mesh_uv(uv);
+    let tile = param_word(layer, P1_KIND) == P1_KIND_UV_TILE;
+    let point = select(p1_place(coords, p1_vec2(layer, P1_SCALE), p1_vec2(layer, P1_ROTATION), p1_vec2(layer, P1_OFFSET)), fract(coords), tile);
+    var footprint = 1.0;
+    if (layer.ext.y & P1_HQ) != 0u {
+        let size = vec2<f32>(vec2(srgb[image], srgb[image + 1u]));
+        footprint = p1_uv_footprint(layer, uv, size, tile);
+    }
+    let kind = layer.ids.w;
+    let srgb_color = kind == 0u && (srgb[image + 2u] & P1_SRGB_IMAGE) != 0u;
+    let linear = srgb_color && footprint > 1.0 && p1_finite(footprint);
+    let rgb = p1_image_at(image, point, layer.ext.y, footprint, linear).rgb;
+    return vec4(p1_decode_value(rgb, kind, srgb_color && !linear), 1.0);
+}
+
+// An image or pattern that uses the full projector or symmetry path, with coverage in alpha.
+fn p1_projected_fill(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> {
     let neighbours = p1_neighbours(layer, uv);
 
     // An uncovered texel has no place to copy, so it samples the fill once

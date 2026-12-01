@@ -28,7 +28,7 @@
 //!   fields hold periodic copies past the set's edges, and noise, tiles and mirrors follow the
 //!   home position as the CPU's wrapped lower stages do.
 //!
-//! Tables: [`LIBRARY_STILL_ON_CPU`] and `still_on_cpu` in the tests below. Every port gets a CPU
+//! Tables: [`LIBRARY_STILL_ON_CPU`]. Every port gets a CPU
 //! oracle test (`crate::gpu_composite::oracle`, `Tolerance::TRANSCENDENTAL`, normals by dot
 //! product) on paint and in a mask, chained, and with a partial region.
 
@@ -151,25 +151,10 @@ const KUWAHARA_TENSOR_READS: u64 = 9 * 4;
 /// Work per Kuwahara ellipse read: the read and its sectors' weights.
 const KUWAHARA_SAMPLE_WORK: u64 = 3 * SAMPLE_WORK;
 
-/// P5's own compute pipelines, created from the neighbourhood module.
-#[derive(Clone)]
-pub(super) struct Pipelines {
-    /// Anisotropic Kuwahara's structure tensor: each texel's ellipse frame.
-    kuwahara_frame: wgpu::ComputePipeline,
-    /// Color Match's mean: each row's sums, then the rows' total.
-    color_match_rows: wgpu::ComputePipeline,
-    color_match_total: wgpu::ComputePipeline,
-}
+#[path = "gpu_neighbourhood_gather/pipelines.rs"]
+mod pipelines;
 
-impl Pipelines {
-    pub(super) fn new(pipeline: &dyn Fn(&'static str) -> wgpu::ComputePipeline) -> Self {
-        Self {
-            kuwahara_frame: pipeline("gather_kuwahara_frame"),
-            color_match_rows: pipeline("gather_color_match_rows"),
-            color_match_total: pipeline("gather_color_match_total"),
-        }
-    }
-}
+pub(super) use pipelines::Pipelines;
 
 fn flag(on: bool, bit: u32) -> u32 {
     if on { bit } else { 0 }
@@ -205,6 +190,7 @@ pub(super) fn new(filter: &Filter, stage: StageInputs) -> Option<NeighbourhoodFi
             fxaa.words[0] = flag(*alpha, FXAA_ALPHA);
             Some(fxaa)
         }
+
         // Both the direction search and the ellipse can reach twice the radius
         Filter::AnisotropicKuwahara(kuwahara) if kuwahara.radius > 0.0 => Some(kuwahara_stage(stage, kuwahara)),
         Filter::SourceWarp(warp) if warp.move_texels(stage.resolution) > 0.0 => Some(source_warp(stage, warp)),
@@ -241,8 +227,7 @@ fn kuwahara_stage(stage: StageInputs, kuwahara: &AnisotropicKuwahara) -> Neighbo
 fn color_match_stage(stage: StageInputs, matcher: &ColorMatch) -> NeighbourhoodFilter {
     let average = matcher.source_mode == SourceColorMode::Average && stage.channel == Some(ChannelKind::Color);
 
-    // An image input not linked reads its default (filter_region in eval.rs); a linked one is
-    // read at the texel ([`bind_inputs`] laid the others in)
+    // Unlinked image inputs use the CPU filter default
     let source = match matcher.source_mode {
         SourceColorMode::Input => [ImageInput::SOURCE_INPUT.default; 3],
         SourceColorMode::Average | SourceColorMode::Parameter => matcher.source_color,
@@ -580,6 +565,7 @@ pub(super) fn encode(
             dispatch_in_rows((device, &mut *encoder, scratch), &pipelines.kuwahara_frame, &frames, texel_groups, (APPLY_WORKGROUP, row_work));
             NeighbourhoodGpu::run(&gpu.apply, device, encoder, scratch, &params([original, frame, output, 0]), texel_groups);
         }
+
         // Each row's sums in the first blur field, their total's mean in the second
         COLOR_MATCH if filter.words[0] & COLOR_MATCH_AVERAGE != 0 => {
             let [rows, mean] = region.blur;
@@ -595,6 +581,7 @@ pub(super) fn encode(
             NeighbourhoodGpu::run(&pipelines.color_match_total, device, encoder, scratch, &params([original, rows, mean, 0]), [1, 1]);
             NeighbourhoodGpu::run(&gpu.apply, device, encoder, scratch, &params([original, mean, output, 0]), texel_groups);
         }
+
         // The other kinds gather in the apply pass
         _ => return false,
     }
@@ -686,23 +673,6 @@ mod tests {
 
     /// Paint across the set's edges.
     const EDGE_PAINT: Fixture = (true, SIZE);
-
-    /// P5's filters that still composite on the CPU, in content and in masks. Port one: delete
-    /// its row (this test fails while a ported row stays) and add its oracle test.
-    fn still_on_cpu() -> Vec<Filter> {
-        Vec::new()
-    }
-
-    #[test]
-    fn gather_filters_still_on_the_cpu_fall_back() {
-        let none = ContentsOffset::NONE;
-        for filter in still_on_cpu() {
-            let (material, _) = compile_effects(Some(effect(EffectKind::Filter(filter.clone()))), None, none);
-            assert!(material.is_err(), "content {filter:?}");
-            let (material, mask) = compile_effects(None, Some(effect(EffectKind::Filter(filter.clone()))), none);
-            assert!(material.is_err() && mask.is_err(), "mask {filter:?}");
-        }
-    }
 
     /// Every filter and setting P5 ported, as content and in the mask.
     fn ported() -> Vec<Filter> {
@@ -901,6 +871,7 @@ mod tests {
                 } else {
                     (if at_x >= 63 { 1.0 } else { 0.65 }, if at_y <= 64 { 0.8 } else { 0.4 })
                 };
+
                 // A diagonal stripe gives the edge searches slanted edges to follow
                 let tone = if (at_x + 2 * at_y) % 37 < 5 { tone * 0.5 + 0.1 } else { tone };
                 let premultiplied = |value: f32| to_u16(value * alpha);

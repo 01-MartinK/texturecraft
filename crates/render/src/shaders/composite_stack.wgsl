@@ -1,47 +1,46 @@
-// P3, stack plumbing and mask effects (gpu_composite_stack.rs). Owned by the P3 agent.
-// Compiled into the composite shader when the program needs it, else replaced by the stub
-// string in the Rust module (keep both signatures identical).
+// Keep stack hook signatures compatible with the compositor stub
 
-// A P3 opcode (144..152) on a scalar channel or a mask value.
+// A P3 opcode (144..152) on a scalar channel or a mask value
 fn stack_scalar_filter(op: Operation, x: f32) -> f32 {
     return x;
 }
 
-// A P3 opcode on a content channel; channel is the destination slot.
+// A P3 opcode on a content channel; channel is the destination slot
 fn stack_effect_color(op: Operation, c: vec3<f32>, channel: u32, surface: Surface, baked_ao: f32) -> vec3<f32> {
     return c;
 }
 
-// The sixth word of a stage field (FilterStage::input): the input operation's value at the
-// texel, written by prepare_filter in composite_spatial.wgsl.
+// The prepare pass writes the optional input value in the sixth field word
 fn stage_input_value(op: Operation, texel: LayerTexel) -> f32 {
     return base_content(op, texel).x;
 }
 
-// A stack opcode in the layer_content loop: the content after the effect, opacity applied. The
-// default mixes stack_effect_color by the opacity; take over for coverage or texel reads.
+// Handle coverage changes before applying the content effect's opacity
 fn stack_content_effect(effect: Operation, content: vec4<f32>, channel: u32, texel: LayerTexel) -> vec4<f32> {
     let filtered = stack_effect_color(effect, content.rgb, channel, texel.surface, texel.baked.x);
     return vec4(content.rgb + (filtered - content.rgb) * effect.low.w, content.a);
 }
 
-// A stack opcode in the layer_mask loop: the result the loop mixes in by the opacity.
+// A stack opcode in the layer_mask loop: the result the loop mixes in by the opacity
 fn stack_mask_effect(effect: Operation, mask: f32, texel: LayerTexel) -> f32 {
     if effect.ids.y == STACK_LAYER_COMPARE {
         // A comparison blends its pass or fail into the mask like a fill
         return blend_scalar(u32(effect.balance.z), mask, stack_layer_compare(effect, mask, texel));
     }
+
     return stack_scalar_filter(effect, mask);
 }
 
 // A mask comparison reading layers (LAYER_COMPARE in gpu_composite_stack.rs)
 const STACK_LAYER_COMPARE: u32 = 144u;
+
 // Side codes in ids.w, four bits each, left side first (the *_SIDE constants in Rust)
 const STACK_SIDE_BITS: u32 = 4u;
 const STACK_SIDE_MASK: u32 = 15u;
 const STACK_MASK_SIDE: u32 = 0u;
 const STACK_CONSTANT_SIDE: u32 = 1u;
 const STACK_THIS_LAYER_SIDE: u32 = 3u;
+
 // The compared channel's kind in ids.w from bit 8 (the *_KIND constants in Rust)
 const STACK_KIND_SHIFT: u32 = 8u;
 const STACK_KIND_MASK: u32 = 255u;
@@ -53,6 +52,7 @@ fn stack_compare_side(op: Operation, side: u32, mask: f32, texel: LayerTexel) ->
     if side == STACK_MASK_SIDE {
         return mask;
     }
+
     if side == STACK_CONSTANT_SIDE {
         return op.low.x;
     }
@@ -69,9 +69,11 @@ fn stack_compare_side(op: Operation, side: u32, mask: f32, texel: LayerTexel) ->
     if kind == STACK_SCALAR_KIND {
         return read.x;
     }
+
     if kind == STACK_SIGNED_KIND {
         return read.x * 0.5 + 0.5;
     }
+
     return luminance(read);
 }
 
@@ -105,9 +107,11 @@ fn stack_soft_compare(op: Operation, mask: f32) -> f32 {
     if op.ids.z == 0u {
         return clamp((op.low.x - mask) / width, 0.0, 1.0);
     }
+
     if op.ids.z == 2u {
         return clamp((mask - op.low.x) / width, 0.0, 1.0);
     }
+
     return clamp(1.0 + (op.low.y - abs(mask - op.low.x)) / width, 0.0, 1.0);
 }
 
@@ -153,5 +157,6 @@ fn stack_color_selection(effect: Operation, texel: LayerTexel) -> vec2<f32> {
     if background < 0.0 {
         return vec2(output, amount);
     }
+
     return vec2(background + (output - background) * amount, 1.0);
 }

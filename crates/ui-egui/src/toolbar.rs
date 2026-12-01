@@ -8,7 +8,7 @@ use texturecraft_engine::Tool;
 use crate::TextureCraftApp;
 use crate::drawn_icon::DrawnIcon;
 use crate::frame_gizmo::warp_toolbar::{self, WarpTarget};
-use crate::i18n::{tr, trf};
+use crate::i18n::{n_, tr, trf};
 use crate::keymap::{shortcut_of, tip};
 use crate::state::{Mode, ViewLayout};
 use crate::theme::{GUTTER, Tokens, card};
@@ -283,7 +283,7 @@ fn tool_controls(app: &mut TextureCraftApp, ui: &mut egui::Ui, tokens: &Tokens) 
     const SIZE_PERCENT_RANGE: std::ops::RangeInclusive<f32> = 0.05..=100.0;
 
     /// Spacing's track, in percent of the brush's diameter
-    const SPACING_PERCENT_RANGE: std::ops::RangeInclusive<f32> = 1.0..=200.0;
+    const SPACING_PERCENT_RANGE: std::ops::RangeInclusive<f32> = 1.0..=1000.0;
 
     /// Lazy mouse Distance's track, in pixels
     const LAZY_DISTANCE_RANGE_PX: std::ops::RangeInclusive<f32> = 1.0..=200.0;
@@ -333,11 +333,8 @@ fn tool_controls(app: &mut TextureCraftApp, ui: &mut egui::Ui, tokens: &Tokens) 
                 }
             }
 
-            ui.separator();
-            if icon_button(ui, ic::CLOUD_RAIN, tr("Particle brush: particles slide down the surface"), brush.particles.enabled, button_size).clicked() {
-                brush.particles.enabled = !brush.particles.enabled;
-            }
             if crate::symmetry::applies_to(tool) {
+                ui.separator();
                 crate::symmetry::toolbar_controls(app, ui);
             }
 
@@ -586,11 +583,13 @@ pub fn status_bar(app: &mut TextureCraftApp, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 if app.session.project_open {
-                    let (label, reason) = app.gpu.as_ref().map_or((tr("Layers: CPU"), tr("The GPU renderer is unavailable.")), |gpu| {
-                        let (label, reason) = gpu.compositor_status();
-                        (tr(label), tr(reason))
+                    let (label, reason) = app.gpu.as_ref().map_or((n_("Layers: CPU"), n_("The GPU renderer is unavailable.")), |gpu| gpu.compositor_status());
+                    let reason = tr(reason);
+                    let status = ui.label(RichText::new(tr(label)).size(11.0)).on_hover_text(reason);
+                    ui.ctx().accesskit_node_builder(status.id, |node| {
+                        node.set_live(egui::accesskit::Live::Polite);
+                        node.set_description(reason);
                     });
-                    ui.label(RichText::new(label).size(11.0)).on_hover_text(reason);
                     ui.separator();
                 }
                 #[cfg(not(target_arch = "wasm32"))]

@@ -32,7 +32,7 @@
 //!   opacity, and word 4 stays 0. P2's `lower` queues it with
 //!   `ProceduralInputs::precede_with_stage` before the gradient; [`supports`] stays false for it.
 //!
-//! Tables: [`LIBRARY_STILL_ON_CPU`] and `still_on_cpu` in the tests below. Every port gets a CPU
+//! Tables: [`LIBRARY_STILL_ON_CPU`]. Every port gets a CPU
 //! oracle test (`crate::gpu_composite::oracle`, `Tolerance::NEIGHBOURHOOD`) on paint and in a
 //! mask, chained, and with a partial region (the halo); distance filters also compare the raw
 //! distance field exactly.
@@ -112,29 +112,10 @@ const ROW_PASS_WORK: u64 = 4;
 /// Work per texel of the distance column pass (two envelopes, built and read back).
 const COLUMN_PASS_WORK: u64 = 8;
 
-/// P4's own compute pipelines, created from the neighbourhood module.
-#[derive(Clone)]
-pub(super) struct Pipelines {
-    prepare: wgpu::ComputePipeline,
-    apply: wgpu::ComputePipeline,
-    distance_rows: wgpu::ComputePipeline,
-    distance_columns: wgpu::ComputePipeline,
-    distance_edges: wgpu::ComputePipeline,
-    directional_trail: wgpu::ComputePipeline,
-}
+#[path = "gpu_neighbourhood_box/pipelines.rs"]
+mod pipelines;
 
-impl Pipelines {
-    pub(super) fn new(pipeline: &dyn Fn(&'static str) -> wgpu::ComputePipeline) -> Self {
-        Self {
-            prepare: pipeline("box_family_prepare"),
-            apply: pipeline("box_family_apply"),
-            distance_rows: pipeline("distance_rows"),
-            distance_columns: pipeline("distance_columns"),
-            distance_edges: pipeline("distance_edges"),
-            directional_trail: pipeline("directional_trail"),
-        }
-    }
-}
+pub(super) use pipelines::Pipelines;
 
 /// Whether a P4 stage evaluates `filter` as the CPU does.
 /// The Gradient's input blur is no effect of its own: P2 queues [`new`]'s stage for it before the gradient.
@@ -401,6 +382,7 @@ fn box_passes(
         let vertical = step >= BOX_PASSES;
         let line_count = if vertical { width } else { height };
         let target = region.blur[step % 2];
+
         // The built-in box kernel reads no first line, so it runs whole
         run(box_blur, [first, source, target, u32::from(vertical)], radius, step == 0, [line_count.div_ceil(LINE_WORKGROUP), 1], (LINE_WORKGROUP, 0));
         source = target;
@@ -490,6 +472,7 @@ pub(super) fn encode(
             let blurred = box_passes(&mut run, &gpu.box_blur, region, original, filter.radius);
             run(&pipelines.apply, [original, blurred, output, 0], filter.radius, false, texel_groups, own);
         }
+
         // Row distances in the first blur field, the envelopes' stacks in the second, the ramp in the output, then its smoothing
         DISTANCE_BEVEL | BEVEL_SMOOTH => {
             let [rows, stacks] = region.blur;
@@ -507,6 +490,7 @@ pub(super) fn encode(
             run(&pipelines.directional_trail, [original, inside, output, 0], filter.radius, false, texel_groups, trail);
             run(&pipelines.apply, [original, output, output, 0], filter.radius, false, texel_groups, own);
         }
+
         // Pixelate gathers and the wrapping filters run the built-in passes
         _ => return false,
     }
@@ -565,23 +549,6 @@ mod tests {
     const CORNER: CompositeRegion = CompositeRegion { min: [120, 2], max: [128, 18] };
     /// [`MIDDLE`] in a [`SMOOTHING_SIZE`] set.
     const SMOOTHING_MIDDLE: CompositeRegion = CompositeRegion { min: [122, 114], max: [150, 146] };
-
-    /// P4's filters and settings that still composite on the CPU, in content and in masks. Port
-    /// one: delete its row (this test fails while a ported row stays) and add its oracle test.
-    fn still_on_cpu() -> Vec<Filter> {
-        Vec::new()
-    }
-
-    #[test]
-    fn box_and_distance_filters_still_on_the_cpu_fall_back() {
-        let none = ContentsOffset::NONE;
-        for filter in still_on_cpu() {
-            let (material, _) = compile_effects(Some(effect(EffectKind::Filter(filter.clone()))), None, none);
-            assert!(material.is_err(), "content {filter:?}");
-            let (material, mask) = compile_effects(None, Some(effect(EffectKind::Filter(filter.clone()))), none);
-            assert!(material.is_err() && mask.is_err(), "mask {filter:?}");
-        }
-    }
 
     /// Every filter and setting P4 ported compiles for the GPU, in content and in the mask.
     #[test]
@@ -653,6 +620,7 @@ mod tests {
                 if !painted {
                     continue;
                 }
+
                 let (alpha, tone) = if across_edges {
                     (if at_y < 64 { 1.0 } else { 0.65 }, if at_x < 64 { 0.8 } else { 0.4 })
                 } else {
@@ -851,14 +819,17 @@ mod tests {
         });
         encoder.copy_buffer_to_buffer(scratch, 0, &staging, 0, Some(scratch.size()));
         gpu.queue.submit([encoder.finish()]);
+
         // The callback may run on another test's poll of the shared device: wait for it
         let (sender, receiver) = std::sync::mpsc::channel();
         staging.slice(..).map_async(wgpu::MapMode::Read, move |result| drop(sender.send(result)));
         let _ = gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+
         // A failed mapping reads no texels, which the tests' comparisons then report
         if !matches!(receiver.recv(), Ok(Ok(()))) {
             return Vec::new();
         }
+
         let Ok(bytes) = staging.slice(..).get_mapped_range() else { return Vec::new() };
         bytemuck::cast_slice::<u8, u32>(&bytes).as_chunks::<5>().0.to_vec()
     }
@@ -923,6 +894,7 @@ mod tests {
                 if original.1 <= 0.0 {
                     continue;
                 }
+
                 let value: Vec<f32> = output[..4].iter().map(|word| f32::from_bits(*word)).collect();
                 let average: Vec<f32> = blurred[..4].iter().map(|word| f32::from_bits(*word)).collect();
                 let gray = f32::from_bits(output[4]);
@@ -935,6 +907,7 @@ mod tests {
                     }
                     continue;
                 }
+
                 assert_eq!(value, original.0.to_vec(), "{label}: the original texel");
                 let expected = match channel {
                     Some(ChannelKind::Color) => mode.gray(straight(&average)),
@@ -1180,6 +1153,7 @@ mod tests {
         let smooth = Filter::BevelSmooth(BevelSmooth { distance: 0.2, ..BevelSmooth::LIBRARY });
         let trail = Filter::DirectionalDistance(DirectionalDistance { angle: 30.0, ..DirectionalDistance::LIBRARY });
         let normal = BlendMode::Normal;
+
         // The checker's cell edges are a hard decision on both sides
         let tolerance = Tolerance::NEIGHBOURHOOD.with_flips((SIZE * SIZE / 1000) as usize);
         let cases = [
@@ -1305,11 +1279,13 @@ mod tests {
                 }
                 let mut program = CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
                 program.set_surface_inputs(&mesh, &gbuf, None).unwrap();
+
                 // A halo too large for the adapter's working memory is reported, not timed
                 if let Err(error) = gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program) {
                     println!("{label} at {side}: GPU [{}] {error}", gpu.adapter_name);
                     continue;
                 }
+
                 let mut gpu_times: Vec<Duration> = (0..5)
                     .map(|_| {
                         let start = Instant::now();

@@ -22,6 +22,7 @@ pub mod decal_cmds;
 pub mod distance_params;
 pub mod effect_blending_cmds;
 pub mod effect_clipboard;
+mod effect_step;
 pub mod file_cmds;
 pub mod fill_alpha;
 pub mod fill_hit_test;
@@ -39,6 +40,7 @@ pub mod inspect;
 pub mod instance_cmds;
 pub mod layer_cmds;
 pub mod layer_ops;
+mod layer_pick;
 pub mod layer_selection;
 pub mod link_cmds;
 pub mod log;
@@ -73,6 +75,7 @@ mod stencil_look;
 mod stroke_replay;
 // Mesh reimport reads files on native targets only
 mod display_padding;
+mod display_seam_geometry;
 #[cfg(not(target_arch = "wasm32"))]
 mod preserve;
 pub mod preset_cmds;

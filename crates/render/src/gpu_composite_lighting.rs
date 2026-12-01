@@ -28,7 +28,7 @@
 //!   Height operation again for the height mask (`height_op`) and writes the constraints.
 //! - Lighting and PBR Validate are skipped in masks on both sides (`compile_mask`), keep it so.
 //!
-//! Tables: [`LIBRARY_STILL_ON_CPU`] and `still_on_cpu` in the tests below. Every port gets a CPU
+//! Tables: [`LIBRARY_STILL_ON_CPU`]. Every port gets a CPU
 //! oracle test (`crate::gpu_composite::oracle`) on Base Color with the other channels present,
 //! with and without bakes, chained after and before other filters, at opacity below 1.
 
@@ -48,6 +48,7 @@ fn lighting_content_effect(effect: Operation, content: vec4<f32>, channel: u32, 
     let filtered = lighting_effect_color(effect, content.rgb, channel, texel.surface, texel.baked.x);
     return vec4(content.rgb + (filtered - content.rgb) * effect.low.w, content.a);
 }
+
 fn lighting_mask_effect(effect: Operation, mask: f32, texel: LayerTexel) -> f32 { return lighting_scalar_filter(effect, mask); }";
 
 /// Baked Lighting Stylized: sun, two lights and sky shading the base color with the layer's material
@@ -200,24 +201,14 @@ pub(super) fn band_uniform(_program: &CompositeProgram) -> [u32; 4] {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "gpu_composite_lighting/pipeline_log.rs"]
+mod pipeline_log;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use texturecraft_core::{ContentsOffset, EffectKind, Filter};
 
     use crate::gpu_composite::oracle::{compile_effects, effect};
-
-    /// P6's filters that still composite on the CPU in content (a mask skips lighting on both
-    /// sides). Port one: delete its row (this test fails while a ported row stays) and add its
-    /// oracle test.
-    fn still_on_cpu() -> Vec<Filter> {
-        Vec::new()
-    }
-
-    #[test]
-    fn lighting_still_on_the_cpu_falls_back() {
-        for filter in still_on_cpu() {
-            assert!(compile_effects(Some(effect(EffectKind::Filter(filter.clone()))), None, ContentsOffset::NONE).0.is_err(), "content {filter:?}");
-        }
-    }
 
     /// PBR Validate checks the base color against the metal of the layer's material: the metal
     /// below with the layer's own Metallic laid on, which needs its Base Color operation last.
@@ -240,6 +231,7 @@ mod tests {
         use crate::gpu_composite::oracle::{OracleCase, Tolerance, assert_matches_cpu, headless};
 
         const SIZE: u32 = TILE * 2;
+
         // sRGB grays away from 30, 50 and 240 of 255 and from 60 and 70 percent, inverted too
         const GRAYS_SRGB: [f32; 5] = [0.05, 0.15, 0.3, 0.65, 0.99];
         let validate = Filter::PbrValidate(PbrValidate::LIBRARY);
@@ -250,6 +242,7 @@ mod tests {
         let Some(mut gpu) = headless() else { return };
         let mesh = Arc::new(primitives::plane(1.0, 1));
         let (baked, images) = (BakedMaps::default(), ImageStore::default());
+
         // Each effect: filter, opacity, blend, and whether it starts on Base Color only as the library adds it
         let build = |content: &[(Filter, f32, BlendMode, bool)]| {
             let mut project = Project::new("PBR Validate", "builtin:plane");
@@ -287,6 +280,7 @@ mod tests {
                 let gray = to_u16(linear(GRAYS_SRGB[(y * GRAYS_SRGB.len() as u32 / SIZE) as usize]));
                 pixels.layer_mut(owner, Channel::BaseColor, (SIZE, SIZE)).set(x, y, &[gray, gray, gray, u16::MAX]);
                 pixels.layer_mut(below, Channel::Metallic, (SIZE, SIZE)).set(x, y, &[to_u16(if left { 1.0 } else { 0.0 }), u16::MAX]);
+
                 // The layer's own metal flips the metal below, 0.6 over it under the mask
                 if y >= SIZE * 3 / 4 {
                     pixels.layer_mut(owner, Channel::Metallic, (SIZE, SIZE)).set(x, y, &[to_u16(if left { 0.0 } else { 1.0 }), u16::MAX]);
@@ -411,8 +405,8 @@ mod tests {
         };
         let bakes = lit_bakes(true, true);
         assert_lit_matches(&mut gpu, &project(0.1), &bakes, (true, Tolerance::TRANSCENDENTAL), "a mask comparing its lit Base Color");
-        // A steeper ramp turns float noise into a few steps (at most 0.1 % of the texels; at
-        // hardness 0.6 the sphere's pole holds 22 to 70 such texels, over 0.1 %)
+
+        // A steeper ramp magnifies small float differences at the sphere poles
         let flips = (LIT_SIZE * LIT_SIZE / 1000) as usize;
         assert_lit_matches(&mut gpu, &project(0.4), &bakes, (true, Tolerance::TRANSCENDENTAL.with_flips(flips)), "a steep mask comparing its lit Base Color");
     }
@@ -666,6 +660,7 @@ mod tests {
         assert!(compile_effects(Some(effect(EffectKind::Filter(stylized_lighting(library.clone())))), None, ContentsOffset::NONE).0.is_ok());
 
         let Some(mut gpu) = headless() else { return };
+
         // Every value of the shading is a product, a sum, a square root or a division
         let tolerance = Tolerance::POINT;
         let detailed = StylizedLighting {
@@ -839,21 +834,8 @@ mod tests {
         use crate::gpu_composite::CompositeProgram;
         use crate::gpu_composite::oracle::headless;
 
-        // The pipelines' compile times (debug log lines of this crate)
-        struct PipelineLog;
-        impl log::Log for PipelineLog {
-            fn enabled(&self, metadata: &log::Metadata) -> bool {
-                metadata.level() <= log::Level::Debug && metadata.target().starts_with("texturecraft_render")
-            }
+        use super::pipeline_log::PipelineLog;
 
-            fn log(&self, record: &log::Record) {
-                if self.enabled(record.metadata()) {
-                    println!("BENCH {}", record.args());
-                }
-            }
-
-            fn flush(&self) {}
-        }
         static PIPELINE_LOG: PipelineLog = PipelineLog;
         if log::set_logger(&PIPELINE_LOG).is_ok() {
             log::set_max_level(log::LevelFilter::Debug);
@@ -870,9 +852,8 @@ mod tests {
             ambient_occlusion: 0.4,
             specular_occlusion: 0.8,
         };
-        // Each variant's pipelines compile on its first frame: unlit, a content Blur (the prepare
-        // pass), an anchor read (a capture without lighting) with and without a content filter,
-        // each lighting kind, and all three
+
+        // Exercise each distinct combination of prepare, capture and lighting pipelines
         let validate = Filter::PbrValidate(texturecraft_core::PbrValidate::LIBRARY);
         let stylized = stylized_lighting(StylizedLighting::library());
         let filters: [(&str, Vec<Filter>); 8] = [
@@ -885,6 +866,7 @@ mod tests {
             ("stylized", vec![stylized.clone()]),
             ("all three", vec![validate, environment, stylized]),
         ];
+
         // The material layer publishes an anchor whose Roughness the lit layer's fill reads
         let anchor_read = |project: &mut texturecraft_core::Project| {
             use texturecraft_core::{Channel, Effect, EffectKind, LayerKind, Source};

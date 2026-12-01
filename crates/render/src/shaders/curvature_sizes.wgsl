@@ -10,6 +10,7 @@ struct Params {
 @group(0) @binding(2) var destination_image: texture_storage_2d<r32uint, write>;
 @group(0) @binding(3) var<storage, read> coverage: array<u32>;
 @group(0) @binding(4) var bake: texture_2d<u32>;
+
 // The coarsening's edge weights; in the coverage scan each block's tile scale
 @group(0) @binding(5) var<storage, read> edge_weights: array<f32>;
 
@@ -21,8 +22,7 @@ fn working_covered(point: vec2<u32>) -> bool {
     return (bits & (1u << (point.x % 32u))) != 0u;
 }
 
-// A bake texel of a UV tile atlas whose tiles have scales: covered when a covered working texel
-// of its block reaches it through BlockScales::bake_uv, by its footprint (compose's covered_texels)
+// Invert working-texel coverage separately within each scaled bake block
 fn scaled_bake_covered(point: vec2<u32>) -> bool {
     let bake_size = params.dimensions.xy;
     let working_size = params.dimensions.zw;
@@ -60,8 +60,7 @@ fn bake_covered(point: vec2<u32>) -> bool {
     if params.block.w != 0u { return scaled_bake_covered(point); }
     if all(bake_size == working_size) { return working_covered(point); }
 
-    // Invert the working-texel footprints, then verify their original float
-    // bounds. The extra candidate on each end allows for roundoff at a bake edge.
+    // Verify candidates against their float footprints to tolerate boundary roundoff
     let scale = vec2<f32>(working_size) / vec2<f32>(bake_size);
     let first = vec2<u32>(max(floor(vec2<f32>(point) * scale) - 1.0, vec2(0.0)));
     let end = min(working_size, vec2<u32>(ceil(vec2<f32>(point + 1u) * scale)) + 1u);
@@ -78,7 +77,7 @@ fn bake_covered(point: vec2<u32>) -> bool {
     return false;
 }
 
-// Build the summed-area table of the projected coverage, one scan per line.
+// Build the summed-area table of the projected coverage, one scan per line
 @compute @workgroup_size(64)
 fn scan_rows(@builtin(global_invocation_id) id: vec3<u32>) {
     let y = id.x;
@@ -134,12 +133,14 @@ fn nearest(point: vec2<u32>) -> vec2<u32> {
     var low = 1u;
     var high = 1u;
     let limit = max(size.x - origin.x, size.y - origin.y);
-    // Most uncovered texels are near an island. Find a tight upper bound first.
+
+    // Most uncovered texels are near an island. Find a tight upper bound first
     while high < limit && !inside_radius(point, high) {
         low = high + 1u;
         high = min(high * 2u, limit);
     }
-    // The first square that contains a texel gives the exact Chebyshev distance.
+
+    // The first square that contains a texel gives the exact Chebyshev distance
     while low < high {
         let mid = (low + high) / 2u;
         if inside_radius(point, mid) {
@@ -150,7 +151,8 @@ fn nearest(point: vec2<u32>) -> vec2<u32> {
     }
     let first = max(point - min(point, vec2(low)), origin);
     let last = min(point + low, size - 1u);
-    // Among those at the same distance, the CPU resolves ties in source row-major order.
+
+    // Among those at the same distance, the CPU resolves ties in source row-major order
     low = first.y;
     high = last.y;
     while low < high {
@@ -174,6 +176,7 @@ fn pad_curvature(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = params.dimensions.xy;
     if any(id.xy >= size) { return; }
     var deviation = 0.0;
+
     // A block without a covered texel has no source: it stays flat
     if covered_between(block_first(id.xy), block_last(id.xy)) {
         deviation = bitcast<f32>(textureLoad(bake, vec2<i32>(nearest(id.xy)), 0).y) - 0.5;
@@ -184,8 +187,8 @@ fn pad_curvature(@builtin(global_invocation_id) id: vec3<u32>) {
 fn quantize_box(value: f32) -> f32 {
     let scaled = value * FIX;
     let lower = floor(scaled);
-    // Keep the half-unit comparison separate to avoid rounding twice at
-    // values whose fixed-point representation is already a whole float.
+
+    // Compare the half unit separately to avoid rounding fixed-point values twice
     return (lower + select(0.0, 1.0, scaled - lower >= 0.5)) / FIX;
 }
 
@@ -200,6 +203,7 @@ fn blur_sample(point: vec2<u32>) -> f32 {
         let finite = select(0.0, clamp(value, -1e6, 1e6), abs(value) <= 3.402823466e38);
         return sign(finite) * quantize_box(abs(finite));
     }
+
     return value;
 }
 
@@ -209,8 +213,7 @@ fn add_compensated(total: vec2<f32>, value: f32) -> vec2<f32> {
     return vec2(sum, (sum - total.x) - delta);
 }
 
-// Three row passes and then three column passes, using one running sum per
-// line rather than reading a whole window per output texel.
+// Reuse a running sum for each of the three row and three column passes
 @compute @workgroup_size(64)
 fn blur_curvature(@builtin(global_invocation_id) id: vec3<u32>) {
     let vertical = params.mode.z != 0u;
@@ -219,6 +222,7 @@ fn blur_curvature(@builtin(global_invocation_id) id: vec3<u32>) {
     if line >= size.y { return; }
     let radius = params.mode.x;
     let divisor = f32(radius * 2u + 1u);
+
     // Each UV tile block of the line on its own, reading nothing past its ends
     let segment = max(select(params.block.x, params.block.y, vertical), 1u);
     for (var start = 0u; start < size.x; start += segment) {

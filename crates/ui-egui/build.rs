@@ -31,19 +31,7 @@ const LATIN: Faces = &[("Inter", "Regular"), ("Inter", "SemiBold")];
 /// (family, style) pairs of a manifest.
 type Faces = &'static [(&'static str, &'static str)];
 
-/// Bytes each thread of this crate's test executables reserves for its stack when it asks for
-/// none, on Windows (MSVC): Mesa's lavapipe, which the Windows CI gate renders with, runs the
-/// composite shaders on its own threads, which get the executable's default of 1 MiB there and
-/// overflow it on the larger programs (Linux gives them 8 MiB). As in texturecraft-render's
-/// build script; this library crate links no other executable.
-const THREAD_STACK_RESERVE: u32 = 8 * 1024 * 1024;
-
 fn main() {
-    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    if target_os == "windows" && target_env == "msvc" {
-        println!("cargo::rustc-link-arg=/STACK:{THREAD_STACK_RESERVE}");
-    }
     let catalogs = i18n_build::embed();
     deflate_assets();
     println!("cargo::rerun-if-env-changed=CRAFT_FONTS_DIR");
@@ -82,8 +70,8 @@ fn craft_fonts(dir: &std::path::Path, rel: &str, desktop: &[(&str, &str)], web: 
     let wanted = if wasm { web } else { desktop };
     let mut out = String::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-        let f: Vec<&str> = line.split(" | ").map(str::trim).collect();
-        let [family, style, file, scripts, ..] = f.as_slice() else {
+        let fields: Vec<&str> = line.split(" | ").map(str::trim).collect();
+        let [family, style, file, scripts, ..] = fields.as_slice() else {
             return Err(format!("malformed manifest line: {line}"));
         };
 
@@ -94,9 +82,9 @@ fn craft_fonts(dir: &std::path::Path, rel: &str, desktop: &[(&str, &str)], web: 
         let mut path = dir.join(file).canonicalize().map_err(|e| format!("{file}: {e}"))?;
         println!("cargo::rerun-if-changed={}", path.display());
         let tags: Vec<&str> = scripts.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-        // The Latin faces lose their Private Use Area everywhere; a web build also cuts its CJK
-        // faces to the characters the shipped catalogs use. The desktop keeps its CJK faces whole:
-        // the same face draws text the app never ships, a user's Japanese file name.
+
+        // Leave the Private Use Area to the icon font
+        // Desktop CJK fonts also cover user file names outside the catalogs
         let cut = rel == LATIN_MANIFEST || (wasm && !catalogs.is_empty() && tags.iter().any(|tag| CJK_SCRIPTS.contains(tag)));
         if cut {
             let bytes = std::fs::read(&path).map_err(|e| format!("{file}: {e}"))?;

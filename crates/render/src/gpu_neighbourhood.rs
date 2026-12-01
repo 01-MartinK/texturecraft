@@ -34,52 +34,23 @@ pub(crate) const GATHER_KINDS: Range<u32> = 32..48;
 /// P5: the whole-set filters (Color Match).
 pub(crate) const WHOLE_SET_KINDS: Range<u32> = 48..56;
 
-/// The stage a filter runs as; the value is `mode.y` in neighbourhood.wgsl. 0-10 are built in,
-/// the packages own the ranges above and define their kinds as constants in their own module.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Kind(pub(crate) u32);
+mod budget;
+mod budget_guard;
+mod kind;
+mod neighbourhood_filter;
+mod neighbourhood_gpu;
+mod neighbourhood_region;
+mod params;
+mod stage_inputs;
 
-impl Kind {
-    const BLUR: Self = Self(0);
-    const SHARPEN: Self = Self(1);
-    const HIGH_PASS: Self = Self(2);
-    const BEVEL: Self = Self(3);
-    const GLOW: Self = Self(4);
-    const DIRECTIONAL_BLUR: Self = Self(5);
-    const WARP: Self = Self(6);
-    const DIRECTIONAL_WARP: Self = Self(7);
-    const EDGE: Self = Self(8);
-    const SLOPE_BLUR: Self = Self(9);
-    const MOSAIC: Self = Self(10);
-    /// Test probe of the stage inputs: the input's colour (`input_color_at`) at the texel.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) const INPUT_PROBE: Self = Self(15);
-
-    fn box_family(self) -> bool {
-        BOX_KINDS.contains(&self.0) || DISTANCE_KINDS.contains(&self.0)
-    }
-
-    fn gather(self) -> bool {
-        GATHER_KINDS.contains(&self.0) || WHOLE_SET_KINDS.contains(&self.0)
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct NeighbourhoodFilter {
-    pub(crate) kind: Kind,
-    pub(crate) radius: u32,
-    pub(crate) opacity: f32,
-    pub(crate) amount: f32,
-    pub(crate) frequency: f32,
-    pub(crate) middle: f32,
-    pub(crate) direction: [f32; 2],
-    pub(crate) seed: u32,
-    /// The packages' words: `params.field_layout.zw` and `params.extra` in WGSL.
-    pub(crate) words: [u32; 2],
-    pub(crate) extra: [f32; 8],
-    /// What the stage filters ([`stage_context`]): `params.stage.x` in WGSL (`stage_context()`).
-    pub(crate) context: u32,
-}
+use budget::Budget;
+pub(crate) use budget_guard::BudgetGuard;
+pub(crate) use kind::Kind;
+pub(crate) use neighbourhood_filter::NeighbourhoodFilter;
+pub(crate) use neighbourhood_gpu::NeighbourhoodGpu;
+pub(crate) use neighbourhood_region::NeighbourhoodRegion;
+use params::Params;
+pub(crate) use stage_inputs::StageInputs;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 thread_local! {
@@ -106,70 +77,8 @@ pub(crate) fn stage_context(channel: Option<ChannelKind>) -> u32 {
     }
 }
 
-/// What a package's stage constructor gets: the CPU evaluator's working resolution, the longest
-/// side, the effect's opacity and what the stage filters: `channel` is the content channel's
-/// kind, None for a mask (and for the callers that only ask whether a stage exists).
-#[allow(dead_code)] // Read by the GPU port packages
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct StageInputs {
-    pub(crate) resolution: u32,
-    pub(crate) longest_side: u32,
-    pub(crate) opacity: f32,
-    pub(crate) channel: Option<ChannelKind>,
-}
-
-#[allow(dead_code)] // Used by the GPU port packages
-impl StageInputs {
-    /// Whether the stage filters a signed channel (Height): its high-pass middle is 0.
-    pub(crate) fn signed(self) -> bool {
-        self.channel == Some(ChannelKind::Signed)
-    }
-
-    /// Source texels for a size given at 2048 texels, at least half a texel, as the CPU scales it.
-    pub(crate) fn texels_at_2k(self, at_2k: f32) -> f32 {
-        (at_2k * (self.resolution.max(1) as f32 / 2048.0)).max(0.5)
-    }
-
-    /// A stage of `kind` reaching `texels` (rounded, 1 to the longest side) with neutral settings.
-    pub(crate) fn filter(self, kind: Kind, texels: f32) -> NeighbourhoodFilter {
-        NeighbourhoodFilter {
-            kind,
-            radius: texels.round().clamp(1.0, self.longest_side.max(1) as f32) as u32,
-            opacity: self.opacity.clamp(0.0, 1.0),
-            amount: 0.0,
-            frequency: 0.0,
-            middle: if self.signed() { 0.0 } else { 0.5 },
-            direction: [0.0; 2],
-            seed: 0,
-            words: [0; 2],
-            extra: [0.0; 8],
-            context: stage_context(self.channel),
-        }
-    }
-}
-
-/// A work budget the kernels run under (`NeighbourhoodGpu::budget`)
-struct Budget {
-    queue: wgpu::Queue,
-    /// The apply and box pipelines' addresses: only their dispatches read their first row or
-    /// line from `stage.z`
-    apply: usize,
-    box_blur: usize,
-    work_per_texel: u64,
-    limit: u64,
-}
-
 thread_local! {
     static BUDGET: std::cell::RefCell<Option<Budget>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Ends the work budget of `NeighbourhoodGpu::budget` when dropped (also on an early return).
-pub(crate) struct BudgetGuard;
-
-impl Drop for BudgetGuard {
-    fn drop(&mut self) {
-        BUDGET.set(None);
-    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -202,449 +111,6 @@ fn supports_built_in(filter: &Filter) -> bool {
             | Filter::SlopeBlur { .. }
             | Filter::Mosaic { alpha: true, .. }
     )
-}
-
-impl NeighbourhoodFilter {
-    /// The source-pixel parameters used by the CPU evaluator at the same working resolution.
-    /// A nonpositive radius for an optional effect leaves the incoming field unchanged.
-    /// `channel` is what the stage filters (None: a mask, or a caller that only asks whether a
-    /// stage exists). None for a filter no stage evaluates. The packages' `new` may also build a
-    /// stage for a filter their `supports` rejects: one a lowering queues with
-    /// `ProceduralInputs::precede_with_stage` (the Gradient's pre-blur), which never becomes an
-    /// effect's own stage.
-    pub(crate) fn new(filter: &Filter, resolution: u32, longest_side: u32, opacity: f32, channel: Option<ChannelKind>) -> Option<Self> {
-        let signed = channel == Some(ChannelKind::Signed);
-        #[cfg(all(test, not(target_arch = "wasm32")))]
-        if INPUT_PROBE.get() && matches!(filter, Filter::HeightToNormal(_) | Filter::ColorMatch(_)) {
-            let stage = StageInputs { resolution, longest_side, opacity, channel };
-            return Some(stage.filter(Kind::INPUT_PROBE, 1.0));
-        }
-        if !supports_built_in(filter) {
-            let stage = StageInputs { resolution, longest_side, opacity, channel };
-            return box_family::new(filter, stage).or_else(|| gather::new(filter, stage));
-        }
-        let scale = resolution.max(1) as f32 / 2048.0;
-        let radius = |at_2k: f32| (at_2k * scale).max(0.5);
-        let mut out = Self {
-            kind: Kind::BLUR,
-            radius: 1,
-            opacity: opacity.clamp(0.0, 1.0),
-            amount: 0.0,
-            frequency: 0.0,
-            middle: if signed { 0.0 } else { 0.5 },
-            direction: [0.0; 2],
-            seed: 0,
-            words: [0; 2],
-            extra: [0.0; 8],
-            context: stage_context(channel),
-        };
-        let direction = |degrees: f32| {
-            let (sin, cos) = degrees.to_radians().sin_cos();
-            [cos, -sin]
-        };
-        let noise_frequency = |scale: f32| (if scale.is_finite() { scale.clamp(0.01, 1000.0) } else { 1.0 }) / resolution.max(1) as f32;
-        // A size over its intensity divider (a divider of 0 counts as 1), as the CPU reads it
-        let divided = |size: f32, divider: u16| size / f32::from(divider.max(1));
-
-        let (kind, texels) = match *filter {
-            Filter::Blur { radius: r, .. } if r > 0.0 => (Kind::BLUR, radius(r)),
-            Filter::Sharpen { amount } => {
-                out.amount = amount;
-                (Kind::SHARPEN, (1.5 * scale).max(0.75))
-            }
-            Filter::HighPass { radius: r, .. } => (Kind::HIGH_PASS, radius(r)),
-            Filter::Bevel { width, .. } => (Kind::BEVEL, radius(width * 0.5)),
-            Filter::Glow { radius: r, amount } => {
-                out.amount = amount;
-                (Kind::GLOW, radius(r))
-            }
-            Filter::DirectionalBlur { radius: r, angle } if r > 0.0 => {
-                out.direction = direction(angle);
-                (Kind::DIRECTIONAL_BLUR, radius(r))
-            }
-            Filter::Warp { intensity, scale, seed, divider } if intensity > 0.0 => {
-                out.frequency = noise_frequency(scale);
-                out.seed = seed;
-                (Kind::WARP, radius(divided(intensity, divider)))
-            }
-            Filter::DirectionalWarp { intensity, angle, scale, seed, divider } if intensity > 0.0 => {
-                out.frequency = noise_frequency(scale);
-                out.direction = direction(angle);
-                out.seed = seed;
-                (Kind::DIRECTIONAL_WARP, radius(divided(intensity, divider)))
-            }
-            Filter::EdgeDetect { width } => (Kind::EDGE, radius(width)),
-            Filter::SlopeBlur { radius: r, scale, seed, divider } if r > 0.0 => {
-                out.frequency = noise_frequency(scale);
-                out.seed = seed;
-                (Kind::SLOPE_BLUR, radius(divided(r, divider)))
-            }
-            Filter::Mosaic { size, .. } => (Kind::MOSAIC, radius(size)),
-            _ => return None,
-        };
-        out.kind = kind;
-        out.radius = texels.round().clamp(1.0, longest_side.max(1) as f32) as u32;
-        Some(out)
-    }
-
-    /// Whether the stage runs in the whole-set pre-pass (once per update over the region the
-    /// bands read, in stripes) instead of in every band: a package's stage with a large reach
-    /// (P4: Bevel, Drop Shadow) or one that needs the whole set (P5: Color Match, Mirror,
-    /// Transform). `resolution` is the set's working resolution.
-    pub(crate) fn whole_set(self, resolution: u32) -> bool {
-        #[cfg(all(test, not(target_arch = "wasm32")))]
-        if WHOLE_SET_TEST_REACH.get().is_some_and(|reach| self.reach() >= reach) {
-            return true;
-        }
-        if self.kind.box_family() {
-            return box_family::whole_set(self, resolution);
-        }
-        if self.kind.gather() {
-            return gather::whole_set(self, resolution);
-        }
-        false
-    }
-
-    /// Source texels the stage reads around an output texel.
-    pub(crate) fn reach(self) -> u32 {
-        if self.kind.box_family() {
-            return box_family::reach(self);
-        }
-        if self.kind.gather() {
-            return gather::reach(self);
-        }
-        if self.uses_box() { self.radius.saturating_mul(BOX_PASSES as u32) } else { self.radius.saturating_add(1) }
-    }
-
-    /// The working fields its passes use besides the original and the output
-    /// (`NeighbourhoodRegion::blur`): two for the box passes and P4's kinds, P5's own count
-    /// (`gather::blur_fields`), none for a built-in gather. The whole-set pre-pass gives a stage
-    /// only these.
-    pub(crate) fn blur_fields(self) -> u32 {
-        if self.kind.gather() {
-            return gather::blur_fields(self);
-        }
-        if self.kind.box_family() {
-            return box_family::blur_fields(self);
-        }
-        if self.uses_box() { 2 } else { 0 }
-    }
-
-    /// Whether the stage runs the three box passes before its apply pass (`uses_box_kind` in
-    /// neighbourhood.wgsl must agree).
-    pub(crate) fn uses_box(self) -> bool {
-        if self.kind.box_family() {
-            return box_family::uses_box(self);
-        }
-        if self.kind.gather() {
-            return gather::uses_box(self);
-        }
-        matches!(self.kind, Kind::BLUR | Kind::SHARPEN | Kind::HIGH_PASS | Kind::BEVEL | Kind::GLOW)
-    }
-
-    pub(crate) fn work_per_texel(self) -> u64 {
-        if self.kind.box_family() {
-            return box_family::work_per_texel(self);
-        }
-        if self.kind.gather() {
-            return gather::work_per_texel(self);
-        }
-        let samples = u64::from(self.radius.min(24));
-        match self.kind {
-            Kind::DIRECTIONAL_BLUR => 1 + 4 * (2 * samples + 1),
-            Kind::SLOPE_BLUR => 5 + 4 * (samples + 1),
-            Kind::EDGE => 17,
-            Kind::WARP | Kind::DIRECTIONAL_WARP => 9,
-            Kind::MOSAIC => 5,
-            _ => 8,
-        }
-    }
-}
-
-/// Source-pixel region [left, top, width, height], with disjoint field offsets in u32 words.
-#[derive(Clone, Copy)]
-pub(crate) struct NeighbourhoodRegion {
-    pub(crate) rect: [u32; 4],
-    pub(crate) original: u32,
-    pub(crate) blur: [u32; 2],
-    pub(crate) output: u32,
-    /// Words per field texel ([`FIELD_WORDS`], or one more with the input word).
-    pub(crate) field_words: u32,
-    /// Bit 0: the original field carries input words; bit 1: this stage has an input of its own
-    /// (`stage_linked` in WGSL); bit 2: the fields carry the input's colour in words 5..8
-    /// (`input_color_at`).
-    pub(crate) input: u32,
-    /// The stage wraps: it reads the field's periodic copies past the set's edges.
-    pub(crate) wrap: bool,
-    /// The set in field-local texels [x0, y0, x1, y1]: in a wrapping program the field holds
-    /// periodic copies of the set past its edges, and a stage that does not wrap never reads
-    /// across these bounds (`bounds` and the segment checks in neighbourhood.wgsl). Without a
-    /// wrapping stage the field lies inside the set and the bounds reach past it.
-    pub(crate) bounds: [i32; 4],
-}
-
-impl NeighbourhoodRegion {
-    fn field_layout(self, words: [u32; 2]) -> [u32; 4] {
-        [self.field_words, self.input, words[0], words[1]]
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct Params {
-    rect: [u32; 4],
-    buffers: [u32; 4],
-    mode: [u32; 4],
-    weights: [f32; 4],
-    direction: [f32; 4],
-    field_layout: [u32; 4],
-    extra: [f32; 8],
-    stage: [u32; 4],
-    bounds: [i32; 4],
-}
-
-#[derive(Clone)]
-pub(crate) struct NeighbourhoodGpu {
-    box_blur: wgpu::ComputePipeline,
-    apply: wgpu::ComputePipeline,
-    cell_average: wgpu::ComputePipeline,
-    cell_interpolate: wgpu::ComputePipeline,
-    copy: wgpu::ComputePipeline,
-    // The packages' own passes (distance transforms, structure tensors, reductions)
-    box_family: box_family::Pipelines,
-    gather: gather::Pipelines,
-}
-
-impl NeighbourhoodGpu {
-    /// [`NeighbourhoodGpu::new`], or when `shared` (on the device tests share,
-    /// [`crate::headless::Headless::for_tests`]) one set of kernels for all of them, compiled once.
-    pub(crate) fn for_device(device: &wgpu::Device, shared: bool) -> Self {
-        #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
-        if shared {
-            static SHARED: std::sync::OnceLock<NeighbourhoodGpu> = std::sync::OnceLock::new();
-            return SHARED.get_or_init(|| Self::new(device)).clone();
-        }
-        #[cfg(not(all(any(test, feature = "test-support"), not(target_arch = "wasm32"))))]
-        let _ = shared;
-        Self::new(device)
-    }
-
-    /// The neighbourhood shader with the packages' files.
-    pub(crate) fn source() -> String {
-        [include_str!("shaders/noise.wgsl"), include_str!("shaders/neighbourhood.wgsl"), box_family::WGSL, gather::WGSL].join("\n")
-    }
-
-    /// The entry points of the built-in passes (the packages add theirs in their `Pipelines`).
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) const ENTRY_POINTS: [&str; 5] = ["box_blur", "apply_neighbourhood", "average_cells", "interpolate_cells", "copy_field"];
-
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
-        let module = device
-            .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tc_neighbourhood"), source: wgpu::ShaderSource::Wgsl(Self::source().into()) });
-        let pipeline = |entry: &'static str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: None,
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        Self {
-            box_blur: pipeline("box_blur"),
-            apply: pipeline("apply_neighbourhood"),
-            cell_average: pipeline("average_cells"),
-            cell_interpolate: pipeline("interpolate_cells"),
-            copy: pipeline("copy_field"),
-            box_family: box_family::Pipelines::new(&pipeline),
-            gather: gather::Pipelines::new(&pipeline),
-        }
-    }
-
-    pub(crate) fn encode_cells(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        scratch: &wgpu::Buffer,
-        region: NeighbourhoodRegion,
-        cell: u32,
-    ) {
-        let [left, top, width, height] = region.rect;
-
-        // The field's origin is i32 bits and lies below zero in a program with a wrapping stage
-        let cells_across = |origin: u32, size: u32| {
-            let (origin, cell) = (i64::from(origin as i32), i64::from(cell.max(1)));
-            ((origin + i64::from(size) + cell - 1).div_euclid(cell) - origin.div_euclid(cell)) as u32
-        };
-        let cells = [cells_across(left, width), cells_across(top, height)];
-        let params = Params {
-            rect: region.rect,
-            buffers: [region.original, region.blur[0], region.output, 0],
-            mode: [cell, 0, 0, 0],
-            field_layout: region.field_layout([0; 2]),
-            bounds: region.bounds,
-            ..Params::zeroed()
-        };
-        Self::run(&self.cell_average, device, encoder, scratch, &params, cells.map(|side| side.div_ceil(APPLY_WORKGROUP)));
-        Self::run(&self.cell_interpolate, device, encoder, scratch, &params, [width.div_ceil(APPLY_WORKGROUP), height.div_ceil(APPLY_WORKGROUP)]);
-    }
-
-    /// Copy `size` texels of the field at word `field` (`field_width` texels wide), from field
-    /// texel `from`, into rows `row..` of the whole-set result at word `result` (`result_width`
-    /// texels wide).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn encode_copy(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        scratch: &wgpu::Buffer,
-        (field, field_width, from): (u32, u32, [u32; 2]),
-        (result, result_width, row): (u32, u32, u32),
-        size: [u32; 2],
-        field_words: u32,
-    ) {
-        let params = Params {
-            rect: [from[0], from[1], field_width, 0],
-            buffers: [field, 0, result, 0],
-            mode: [result_width, size[0], size[1], row],
-            field_layout: [field_words, 0, 0, 0],
-            ..Params::zeroed()
-        };
-        Self::run(&self.copy, device, encoder, scratch, &params, [size[0].div_ceil(APPLY_WORKGROUP), size[1].div_ceil(APPLY_WORKGROUP)]);
-    }
-
-    /// Run the kernels encoded until the guard drops under a work budget: an apply pass (the
-    /// gathers' heavy part) whose texels times `work_per_texel` exceed `limit` is dispatched in
-    /// row chunks, each submitted on its own (the whole-set pre-pass, whose fields span the set).
-    /// The packages' own passes run whole.
-    pub(crate) fn budget(&self, queue: &wgpu::Queue, work_per_texel: u64, limit: u64) -> BudgetGuard {
-        BUDGET.set(Some(Budget {
-            queue: queue.clone(),
-            apply: std::ptr::from_ref(&self.apply) as usize,
-            box_blur: std::ptr::from_ref(&self.box_blur) as usize,
-            work_per_texel,
-            limit,
-        }));
-        BudgetGuard
-    }
-
-    fn run(
-        pipeline: &wgpu::ComputePipeline,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        scratch: &wgpu::Buffer,
-        params: &Params,
-        groups: [u32; 2],
-    ) {
-        // The apply pass splits by rows of workgroups, the box passes by lines (`stage.z` holds
-        // the first row or line of a chunk)
-        let address = std::ptr::from_ref(pipeline) as usize;
-        let budget = BUDGET.with_borrow(|budget| {
-            budget
-                .as_ref()
-                .filter(|budget| budget.apply == address || budget.box_blur == address)
-                .map(|budget| (budget.queue.clone(), budget.work_per_texel, budget.limit, budget.box_blur == address))
-        });
-        if let Some((queue, work_per_texel, limit, lines)) = budget {
-            let (axis, step, group_work) = if lines {
-                let length = if params.buffers[3] != 0 { params.rect[3] } else { params.rect[2] };
-                (0, LINE_WORKGROUP, u64::from(LINE_WORKGROUP) * u64::from(length))
-            } else {
-                (1, APPLY_WORKGROUP, u64::from(groups[0]) * u64::from(APPLY_WORKGROUP * APPLY_WORKGROUP))
-            };
-            let per_chunk = (limit / (group_work * work_per_texel.max(1)).max(1)).clamp(1, u64::from(groups[axis].max(1))) as u32;
-            if per_chunk < groups[axis] {
-                let mut first = 0;
-                while first < groups[axis] {
-                    let count = per_chunk.min(groups[axis] - first);
-                    let mut chunk = *params;
-                    chunk.stage[2] = first * step;
-                    let mut split = groups;
-                    split[axis] = count;
-                    Self::dispatch(pipeline, device, encoder, scratch, &chunk, split);
-                    first += count;
-                    let finished =
-                        std::mem::replace(encoder, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_neighbourhood") }));
-                    queue.submit([finished.finish()]);
-                }
-                return;
-            }
-        }
-        Self::dispatch(pipeline, device, encoder, scratch, params, groups);
-    }
-
-    fn dispatch(
-        pipeline: &wgpu::ComputePipeline,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        scratch: &wgpu::Buffer,
-        params: &Params,
-        groups: [u32; 2],
-    ) {
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tc_neighbourhood_params"),
-            contents: bytemuck::bytes_of(params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tc_neighbourhood_inputs"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: scratch.as_entire_binding() },
-            ],
-        });
-        let mut pass = encoder.begin_compute_pass(&Default::default());
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bindings, &[]);
-        pass.dispatch_workgroups(groups[0], groups[1], 1);
-    }
-
-    pub(crate) fn encode(
-        &self,
-        device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
-        scratch: &wgpu::Buffer,
-        region: NeighbourhoodRegion,
-        filter: NeighbourhoodFilter,
-    ) {
-        let [_, _, width, height] = region.rect;
-        if width == 0 || height == 0 {
-            return;
-        }
-        // A package encodes its kinds itself when they need passes of their own
-        if (filter.kind.box_family() && box_family::encode((self, &self.box_family), device, encoder, scratch, region, filter))
-            || (filter.kind.gather() && gather::encode((self, &self.gather), device, encoder, scratch, region, filter))
-        {
-            return;
-        }
-        let mut run = |pipeline: &wgpu::ComputePipeline, buffers: [u32; 4], first_box: bool, groups: [u32; 2]| {
-            let params = Params {
-                rect: region.rect,
-                buffers,
-                mode: [filter.radius, filter.kind.0, filter.seed, u32::from(first_box)],
-                weights: [filter.opacity, filter.amount, filter.frequency, filter.middle],
-                direction: [filter.direction[0], filter.direction[1], 0.0, 0.0],
-                field_layout: region.field_layout(filter.words),
-                extra: filter.extra,
-                stage: [filter.context, u32::from(region.wrap), 0, 0],
-                bounds: region.bounds,
-            };
-            Self::run(pipeline, device, encoder, scratch, &params, groups);
-        };
-        let mut source = region.original;
-        if filter.uses_box() {
-            for step in 0..2 * BOX_PASSES {
-                let vertical = step >= BOX_PASSES;
-                let line_count = if vertical { width } else { height };
-                let target = region.blur[step % 2];
-                run(&self.box_blur, [region.original, source, target, u32::from(vertical)], step == 0, [line_count.div_ceil(LINE_WORKGROUP), 1]);
-                source = target;
-            }
-        }
-        run(&self.apply, [region.original, source, region.output, 0], false, [width.div_ceil(APPLY_WORKGROUP), height.div_ceil(APPLY_WORKGROUP)]);
-    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -733,6 +199,7 @@ mod tests {
             let (project, pixels, owner) = striped(&stack);
             WHOLE_SET_TEST_REACH.set(Some(whole_reach));
             PRE_PASS_TEST_BUDGET.set(budget);
+
             // The whole set's paint (2 × 2 tiles of three images) does not fit, a tile row does
             let windows = label.starts_with("paint");
             PRE_PASS_TEST_PAINT_WORDS.set(windows.then_some(40_000));
@@ -773,6 +240,7 @@ mod tests {
             project.texture_sets.push(TextureSet::new("Plane", 0, side));
             let set = &mut project.texture_sets[0];
             set.channels = channels.iter().map(|&channel| (channel, texturecraft_core::ChannelFormat::default_for(channel))).collect();
+
             // A full material below, the painted layer with Base Color, Roughness and Height
             let base = project.alloc_id();
             project.insert_layer(0, Layer::new(base, "Material", LayerKind::Fill(texturecraft_core::Fill::default()), &channels), None, false).unwrap();
@@ -931,8 +399,8 @@ mod tests {
             ("Slope Blur", Filter::SlopeBlur { radius: 2.0, scale: 2.0, seed: 4, divider: 1 }),
             ("Pixelate", Filter::Mosaic { size: 24.0, alpha: true }),
         ];
-        // Slope Blur's direction is nearly along an axis at a few texels, so its reads land just
-        // below a stripe's edge: the case of a sample's floor and weights that must agree
+
+        // Near an axis, sample weights and floor must agree on the stripe edge
         for (label, filter) in cases {
             let (project, pixels, owner) = striped(&[filter, wrap.clone()]);
             let mut case = OracleCase::new(&project, &pixels, &baked, &images, &mesh);

@@ -63,7 +63,7 @@ pub(super) fn band_uniform(_program: &CompositeProgram) -> [u32; 4] {
     [0; 4]
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::super::oracle::headless;
     use super::super::*;
@@ -195,7 +195,7 @@ mod tests {
             gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
 
             for (kind, actual) in [DisplayKind::BaseColor, DisplayKind::Height].into_iter().zip(&full) {
-                let expected = tile_bytes(&cpu, &baked, kind, 0, 0);
+                let expected = tile_bytes(&cpu, &baked, texturecraft_core::AoMixing::Multiply, kind, 0, 0);
                 assert_eq!(actual.len(), expected.len());
                 if kind == DisplayKind::Height {
                     for (actual, expected) in actual.as_chunks::<2>().0.iter().zip(expected.as_chunks::<2>().0) {
@@ -305,7 +305,7 @@ mod tests {
         program.region = Some(CompositeRegion { min: [16, 20], max: [40, 48] });
         gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
 
-        let expected = tile_bytes(&cpu, &baked, DisplayKind::BaseColor, 0, 0);
+        let expected = tile_bytes(&cpu, &baked, texturecraft_core::AoMixing::Multiply, DisplayKind::BaseColor, 0, 0);
         assert_eq!(full.len(), expected.len());
         assert!(full.iter().zip(&expected).all(|(a, b)| a.abs_diff(*b) <= 1), "the GPU paints another gray than the CPU");
         assert_eq!(read(&gpu), full, "the partial update keeps the full result");

@@ -1,6 +1,4 @@
-// P2, point filters and gradients (gpu_composite_point.rs). Owned by the P2 agent.
-// Compiled into the composite shader when the program needs it, else replaced by the stub
-// string in the Rust module (keep both signatures identical).
+// Keep point filter signatures in sync with the unused-package stub
 
 // Opcodes of P2's block that the loop-level hooks test (the constants in gpu_composite_point.rs)
 const POINT_POSTERIZE_ALPHA: u32 = 129u;
@@ -37,12 +35,15 @@ fn point_per_unit(op: Operation, c: vec3<f32>, channel: u32) -> vec3<f32> {
     if channel == POINT_NORMAL_SLOT || channel == POINT_COAT_NORMAL_SLOT {
         return c;
     }
+
     if point_is_color(channel) {
         return vec3(point_scalar_filter(op, c.r), point_scalar_filter(op, c.g), point_scalar_filter(op, c.b));
     }
+
     if channel == POINT_HEIGHT_SLOT {
         return vec3(point_scalar_filter(op, c.x * 0.5 + 0.5) * 2.0 - 1.0);
     }
+
     return vec3(point_scalar_filter(op, c.x));
 }
 
@@ -137,6 +138,7 @@ fn point_curve(shape: u32, x: f32) -> f32 {
         case 7u: { y = peak; }
         case 8u: { y = peak * peak; }
         case 9u: { y = sin(POINT_PI * t); }
+
         // Folded into -π..π, where GPU sines are accurate; |sin(2πt - π)| = |sin(2πt)|
         case 10u: { y = abs(sin(2.0 * POINT_PI * t - POINT_PI)); }
         default: { y = 1.0 - abs((2.0 * POINT_TRIANGULAR_TEETH * t) % 2.0 - 1.0); }
@@ -166,12 +168,15 @@ fn point_conversion_channel(op: Operation, c: vec3<f32>, channel: u32, alpha: f3
     if channel == POINT_NORMAL_SLOT || channel == POINT_COAT_NORMAL_SLOT {
         return c;
     }
+
     if point_is_color(channel) {
         return vec3(point_conversion_gray(op, c, alpha));
     }
+
     if channel == POINT_HEIGHT_SLOT {
         return vec3(point_conversion_gray(op, vec3(c.x * 0.5 + 0.5), alpha) * 2.0 - 1.0);
     }
+
     return vec3(point_conversion_gray(op, vec3(c.x), alpha));
 }
 
@@ -190,6 +195,7 @@ fn point_conversion_input(op: Operation, input: vec3<f32>, c: vec3<f32>, channel
     if channel == POINT_HEIGHT_SLOT {
         return vec3(gray * 2.0 - 1.0);
     }
+
     return vec3(gray);
 }
 
@@ -199,6 +205,7 @@ fn point_srgb_to_linear(v: f32) -> f32 {
     if x <= 0.04045 {
         return x / 12.92;
     }
+
     return pow((x + 0.055) / 1.055, 2.4);
 }
 
@@ -234,6 +241,7 @@ fn point_ramp(op: Operation, t: f32) -> vec3<f32> {
     if (op.ext.z & POINT_GRADIENT_SRGB) == 0u {
         return color;
     }
+
     return vec3(point_srgb_to_linear(color.x), point_srgb_to_linear(color.y), point_srgb_to_linear(color.z));
 }
 
@@ -242,6 +250,7 @@ fn point_gradient_position(op: Operation, x: f32) -> f32 {
     if (op.ext.z & POINT_GRADIENT_NEUTRAL_INPUT) != 0u {
         return x;
     }
+
     return point_shape_gray(x, op.low.x, op.low.y, op.low.z > 0.5);
 }
 
@@ -250,6 +259,7 @@ fn point_gradient_gray(op: Operation, gray: f32) -> f32 {
     if op.procedural.z == 0u {
         return gray;
     }
+
     return point_luma(point_ramp(op, point_gradient_position(op, gray)));
 }
 
@@ -259,15 +269,19 @@ fn point_blurred_gradient(op: Operation, c: vec3<f32>, channel: u32, gray: f32) 
     if channel == POINT_NORMAL_SLOT || channel == POINT_COAT_NORMAL_SLOT {
         return c;
     }
+
     if point_is_color(channel) {
         if op.procedural.z == 0u {
             return c;
         }
+
         return point_ramp(op, point_gradient_position(op, gray));
     }
+
     if channel == POINT_HEIGHT_SLOT {
         return vec3(point_gradient_gray(op, gray * 0.5 + 0.5) * 2.0 - 1.0);
     }
+
     return vec3(point_gradient_gray(op, gray));
 }
 
@@ -286,20 +300,24 @@ fn point_posterize(steps: f32, x: f32) -> f32 {
     return floor(filter_unit(x) * steps + 0.5) / steps;
 }
 
-// A P2 opcode (128..144) on a scalar channel or a mask value.
+// A P2 opcode (128..144) on a scalar channel or a mask value
 fn point_scalar_filter(op: Operation, x: f32) -> f32 {
     switch op.ids.y {
         // HSL Perceptive: grays and masks shift their lightness only, as opcode 31
         case 128u: { return shift_unit(filter_unit(x), op.low.z); }
+
         // Posterize with Apply to Alpha: the values as plain Posterize, low.x the steps
         case 129u: { return point_posterize(op.low.x, x); }
+
         // Histogram Scan from the other end: low.x is 1 - position, low.y the contrast
         case 130u: {
             if op.low.y >= 1.0 { return select(0.0, 1.0, x >= op.low.x); }
             let width = max(1.0 - clamp(op.low.y, 0.0, 1.0), POINT_SCAN_MIN_WIDTH);
             return filter_unit((x - op.low.x) / width + 0.5);
         }
+
         case 131u: { return filter_unit(point_correct(x, point_tone(op, x))); }
+
         // Smoothstep: low.xy the bounds in order
         case 132u: {
             let span = op.low.y - op.low.x;
@@ -307,46 +325,52 @@ fn point_scalar_filter(op: Operation, x: f32) -> f32 {
             let t = clamp((x - op.low.x) / span, 0.0, 1.0);
             return t * t * (3.0 - 2.0 * t);
         }
+
         // Height Adjust: low.x 1 to invert, low.y the offset, low.z the multiplier
         case 133u: {
             let flipped = select(x, 1.0 - x, op.low.x > 0.5);
             return filter_unit((flipped - 0.5) * op.low.z + 0.5 + op.low.y);
         }
+
         // Gradient Curve: low.xyz balance, contrast and 1 to invert, ids.z the shape
         case 134u: { return point_curve(op.ids.z, point_shape_gray(x, op.low.x, op.low.y, op.low.z > 0.5)); }
+
         // Gradient Dynamic: high.x the colour's luminance
         case 135u: { return op.high.x; }
+
         // Grayscale Conversion: a mask weighs alpha as 1
         case 136u: { return point_conversion_gray(op, vec3(x), 1.0); }
+
         // A gradient on a gray reads its ramp's luminance; a ramp without colours leaves the gray
         case 137u: { return point_gradient_gray(op, x); }
         default: { return x; }
     }
 }
 
-// A P2 opcode on a content channel; channel is the destination slot (0 Base Color, 6 Height,
-// 7 Normal, 8..10 colour lobes; channel_slot in Rust).
+// Interpret the destination slot using the compositor's channel layout
 fn point_effect_color(op: Operation, c: vec3<f32>, channel: u32, surface: Surface, baked_ao: f32) -> vec3<f32> {
     if point_is_color(channel) {
         switch op.ids.y {
             case 128u: { return point_perceptive_adjust(op, c); }
             case 131u: { return point_color_correct(op, c); }
+
             // Gradient Dynamic: low.xyz the colour
             case 135u: { return op.low.xyz; }
             case 136u: { return vec3(point_conversion_gray(op, c, 1.0)); }
+
             // A gradient on a colour: ids.z the gray it reads
             case 137u: {
                 if op.procedural.z == 0u { return c; }
                 return point_ramp(op, point_gradient_position(op, point_gray(op.ids.z, c, 1.0, vec4(0.0))));
             }
+
             default: {}
         }
     }
     return point_per_unit(op, c, channel);
 }
 
-// A point opcode in the layer_content loop: the content after the effect, opacity applied. The
-// default mixes point_effect_color by the opacity; take over for coverage or texel reads.
+// Coverage-changing point effects need the full content record
 fn point_content_effect(effect: Operation, content: vec4<f32>, channel: u32, texel: LayerTexel) -> vec4<f32> {
     var filtered: vec3<f32>;
     if effect.ids.y == POINT_GRAYSCALE_CONVERSION && effect.effects.w != 0u {
@@ -360,6 +384,7 @@ fn point_content_effect(effect: Operation, content: vec4<f32>, channel: u32, tex
         if effect.procedural.z == 0u {
             return content;
         }
+
         // Across each UV tile of a UV tile atlas too (P8: the mesh's own UV)
         let ramp = point_ramp(effect, fract(udim_mesh_uv(texel.uv).x));
         filtered = select(vec3(point_luma(ramp)), ramp, point_is_color(channel));
@@ -376,19 +401,23 @@ fn point_content_effect(effect: Operation, content: vec4<f32>, channel: u32, tex
     return vec4(content.rgb + (filtered - content.rgb) * effect.low.w, coverage);
 }
 
-// A point opcode in the layer_mask loop: the result the loop mixes in by the opacity.
+// A point opcode in the layer_mask loop: the result the loop mixes in by the opacity
 fn point_mask_effect(effect: Operation, mask: f32, texel: LayerTexel) -> f32 {
     if effect.ids.y == POINT_GRAYSCALE_CONVERSION && effect.effects.w != 0u {
         return point_conversion_gray(effect, point_custom_input(effect, texel), 1.0);
     }
+
     if point_is_gradient_debug(effect) {
         if effect.procedural.z == 0u {
             return mask;
         }
+
         return point_luma(point_ramp(effect, fract(udim_mesh_uv(texel.uv).x)));
     }
+
     if point_is_gradient_blurred(effect) {
         return point_gradient_gray(effect, preceding_stage_word(texel.pixel));
     }
+
     return point_scalar_filter(effect, mask);
 }

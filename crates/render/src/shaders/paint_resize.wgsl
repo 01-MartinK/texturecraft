@@ -1,9 +1,9 @@
 struct Params {
-    // Source and destination dimensions, followed by source and output tile windows.
+    // Source and destination dimensions, followed by source and output tile windows
     sizes: vec4<u32>,
     source: vec4<u32>,
     dest: vec4<u32>,
-    // Packed words per texel and the empty texel as two packed words.
+    // Packed words per texel and the empty texel as two packed words
     format: vec4<u32>,
 }
 
@@ -17,10 +17,12 @@ fn source_word(at: vec2<u32>, word: u32) -> u32 {
     if any(tile >= params.source.zw) {
         return params.format[word + 1u];
     }
+
     let addr = tiles[tiles[0] + tile.y * params.source.z + tile.x];
     if addr == 0u {
         return params.format[word + 1u];
     }
+
     let local = pixel % 64u;
     return tiles[addr + (local.y * 64u + local.x) * params.format.x + word];
 }
@@ -32,8 +34,7 @@ fn channels(word: u32) -> vec2<u32> {
     return vec2(word & LOW, word >> 16u);
 }
 
-// Horizontal intermediates have 16 fractional bits. Split them into high/low words
-// before the vertical blend and round once, as in TileImage::resampled_tile.
+// Split the 16-bit horizontal fraction before rounding the vertical blend
 fn bilinear(a: vec2<u32>, b: vec2<u32>, c: vec2<u32>, d: vec2<u32>, w: vec2<u32>) -> vec2<u32> {
     let top = a * (ONE - w.x) + b * w.x;
     let bottom = c * (ONE - w.x) + d * w.x;
@@ -53,6 +54,7 @@ fn resize(@builtin(global_invocation_id) id: vec3<u32>) {
         for (var i = 0u; i < params.format.x; i++) { output[offset + i] = 0u; }
         return;
     }
+
     let dest_size = params.sizes.zw;
     let denominator = 2u * dest_size;
     let center = max((2u * pixel + 1u) * params.sizes.xy, dest_size) - dest_size;

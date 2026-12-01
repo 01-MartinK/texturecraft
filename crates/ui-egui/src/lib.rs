@@ -7,12 +7,16 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod alpha_choice;
+mod alpha_sheet;
 mod anchor_properties;
 mod angle_dial;
 mod ask;
 mod auto_rebake;
 #[cfg(not(target_arch = "wasm32"))]
 mod autosave_name;
+#[cfg(not(target_arch = "wasm32"))]
+mod autosave_notice;
 mod bake_job;
 pub mod bake_mode;
 mod bake_preset;
@@ -20,6 +24,10 @@ pub mod bake_presets;
 mod bake_report;
 mod bake_scene;
 pub mod baking_log;
+mod brush_pictures;
+mod brush_sheet;
+mod brush_stroke_preview;
+mod channel_manager;
 mod color_management;
 mod color_picker;
 mod color_selection_editor;
@@ -75,12 +83,14 @@ mod inactive_set_hint;
 mod instance_properties;
 pub mod keymap;
 pub mod layer_panel;
+pub mod layer_pick_list;
 mod layer_toolbar;
 mod layout_dialog;
 mod levels_display;
 mod levels_editor;
 mod levels_handle;
 mod levels_properties;
+mod library_theme;
 mod line_snap;
 mod list_action;
 pub mod log_panel;
@@ -92,6 +102,7 @@ mod mask_preview_image;
 mod mask_source_choice;
 mod material_orb;
 mod material_preview_image;
+mod material_sheet;
 pub mod menus;
 mod mesh_export_options;
 #[cfg(not(target_arch = "wasm32"))]
@@ -111,6 +122,7 @@ pub mod orb_previews;
 mod orb_shape;
 /// The channel's OS identity (app id, window and app names) — see its module docs.
 pub mod os_window;
+mod paint_section;
 mod pane_split;
 pub mod parity;
 mod past_end;
@@ -187,8 +199,13 @@ mod soft_box;
 mod source_choice;
 mod source_slot;
 pub mod state;
+mod stencil_choice;
+mod stencil_sheet;
 mod surface_paint_point;
 pub mod symmetry;
+mod tabbed_page;
+mod texture_set_list;
+mod texture_set_settings;
 pub mod theme;
 pub mod thumbs;
 mod tile_edits;
@@ -358,6 +375,8 @@ pub struct TextureCraftApp {
     pub moving_on_model: Option<move_on_model::MoveOnModel>,
     /// The Properties popup a right click in a view opens.
     pub properties_popup: Option<properties_popup::PropertiesPopup>,
+    /// The layers under an R + click in the 3D view to pick one from
+    pub layer_pick_list: Option<layer_pick_list::LayerPickList>,
     properties_scroll: property_sheet::PropertiesScroll,
     /// The color selection the next click in the 3D or 2D view picks an ID color for
     pub picking_id_color: Option<id_color_pick::IdColorPick>,
@@ -398,6 +417,8 @@ pub struct TextureCraftApp {
     /// The dialog opening that owns the Project name widget's undo state.
     #[cfg(not(target_arch = "wasm32"))]
     project_name_editor_opening: Option<u64>,
+    #[cfg(not(target_arch = "wasm32"))]
+    autosave_notice: autosave_notice::AutosaveNotice,
     /// The brightness and accent the style was last built for.
     styled: Option<(theme::Brightness, theme::Accent)>,
     /// Whether the window had focus last frame.
@@ -527,6 +548,7 @@ impl TextureCraftApp {
             last_paint_uv: None,
             moving_on_model: None,
             properties_popup: None,
+            layer_pick_list: None,
             properties_scroll: property_sheet::PropertiesScroll::default(),
             picking_id_color: None,
             picking_symmetry_plane: false,
@@ -552,6 +574,8 @@ impl TextureCraftApp {
             unsaved_autosave_file: None,
             #[cfg(not(target_arch = "wasm32"))]
             project_name_editor_opening: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            autosave_notice: Default::default(),
             styled: None,
             focused: true,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1075,14 +1099,22 @@ impl TextureCraftApp {
         }
     }
 
-    /// Resize texture set `ts` to `resolution` on a worker thread (the document changes when
-    /// it is done, as one undo step).
-    pub fn start_resize(&mut self, ts: usize, resolution: u32) {
+    /// Resize texture set `ts` to `width` texels across on a worker thread, keeping its shape: one undo step once done
+    pub fn start_resize(&mut self, ts: usize, width: u32) {
+        let height = self.session.doc.project.texture_set(ts).map_or(width, |set| {
+            let scaled = u64::from(set.height()) * u64::from(width) / u64::from(set.resolution.max(1));
+            u32::try_from(scaled).unwrap_or(u32::MAX)
+        });
+        self.start_resize_to(ts, width, height);
+    }
+
+    /// [`Self::start_resize`] to `width` by `height`
+    pub fn start_resize_to(&mut self, ts: usize, width: u32, height: u32) {
         if self.resize.is_some() {
             return;
         }
 
-        match self.session.resize_task(ts, resolution) {
+        match self.session.resize_task_to(ts, width, height) {
             Ok(task) => {
                 let progress = Arc::new(Progress::new());
                 let p = progress.clone();
@@ -1097,6 +1129,7 @@ impl TextureCraftApp {
                     if let Some((device, queue)) = gpu {
                         return resize_on_gpu(task, &p, &device, &queue);
                     }
+
                     task.run(&p)
                 });
                 self.resize = Some(ResizeJob { progress, rx, project: self.session.project_id });
@@ -1129,10 +1162,12 @@ impl TextureCraftApp {
         if let Ok(output) = &result
             && !output.matches_session(&self.session)
         {
-            let (ts, resolution) = output.target();
-            self.start_resize(ts, resolution);
+            let (ts, width, height) = output.target();
+            drop(result);
+            self.start_resize_to(ts, width, height);
             return;
         }
+
         if let Err(e) = result.and_then(|out| self.session.apply_resize(out)) {
             self.toast(e.to_string(), true);
         }
@@ -1224,7 +1259,7 @@ impl TextureCraftApp {
     /// Every `prefs.autosave_minutes`, write a modified project to the autosave folder (encoded
     /// and written on a worker thread; the project data is shared copy-on-write).
     #[cfg(not(target_arch = "wasm32"))]
-    fn autosave(&mut self, now: f64) {
+    fn autosave(&mut self, ctx: &egui::Context, now: f64) {
         if self.save_job.is_some() {
             return;
         }
@@ -1249,19 +1284,20 @@ impl TextureCraftApp {
         let dir = user_dir("autosave");
         let path = self.autosave_path(&dir);
         let snapshot = self.session.project_snapshot();
+        let reporter = self.autosave_notice.reporter(ctx);
+        let spawn_reporter = self.autosave_notice.reporter(ctx);
+        let target = path.clone();
         let spawned = std::thread::Builder::new().name("texturecraft-autosave".into()).spawn(move || {
             let result =
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| reservation.save(&path, &snapshot).map_err(|error| error.to_string()));
             drop(snapshot);
-            drop(reservation);
 
-            match result {
-                Ok(()) => log::info!("autosaved {}", path.display()),
-                Err(e) => log::warn!("autosave to {} failed: {e}", path.display()),
-            }
+            // Report while the reservation still holds off the next autosave, so results arrive in the order of the attempts
+            reporter.report(path, result);
+            drop(reservation);
         });
         if let Err(e) = spawned {
-            log::warn!("could not start autosave: {e}");
+            spawn_reporter.report(target, Err(e.to_string()));
         }
     }
 }
@@ -1423,19 +1459,20 @@ impl eframe::App for TextureCraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.poll_save(ctx);
-            self.autosave(now);
+            self.autosave(ctx, now);
+            autosave_notice::poll(self);
         }
         i18n::set_language(&self.ui.prefs.language);
+        self.bindings.sync(&self.ui.keymap, craft_keymap::egui::platform(ctx));
         #[cfg(target_arch = "wasm32")]
         {
-            keymap::sync_captured(&self.ui.keymap);
+            self.bindings.sync_captured();
             web_files::sync_unsaved(self);
         }
         self.fonts.update(ctx, i18n::current().code, self.ui.windows.settings);
         #[cfg(not(target_arch = "wasm32"))]
         updates_ui::tick(self, ctx);
 
-        self.bindings.sync(&self.ui.keymap, craft_keymap::egui::platform(ctx));
         menus::shortcuts(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         {

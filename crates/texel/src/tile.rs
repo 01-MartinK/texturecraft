@@ -66,6 +66,17 @@ impl TileImage {
         self.tile_index(tx, ty).and_then(|i| self.tiles.get(i)).and_then(Option::as_ref)
     }
 
+    /// Identity of the shared tile table: clones share it until one of them writes, so two images
+    /// with the same id hold one allocation (for memory accounting).
+    pub fn table_id(&self) -> usize {
+        Arc::as_ptr(&self.tiles) as usize
+    }
+
+    /// Bytes of the tile table itself (one slot per tile position), not counting the tiles.
+    pub fn table_bytes(&self) -> usize {
+        self.tiles.len().saturating_mul(std::mem::size_of::<Option<TileData>>())
+    }
+
     /// Replace a tile wholesale (None frees it).
     pub fn set_tile(&mut self, tx: u32, ty: u32, data: Option<TileData>) {
         let len = TILE_AREA * self.comps;
@@ -367,10 +378,12 @@ impl TileImage {
         if (self.width, self.height) == (width.max(1), height.max(1)) {
             return self.clone();
         }
+
         let mut out = TileImage::new(width, height, self.comps);
         if self.allocated_count() == 0 {
             return out;
         }
+
         for ty in 0..out.tiles_y {
             for tx in 0..out.tiles_x {
                 if let Some(data) = self.resampled_tile(width, height, tx, ty, empty) {
@@ -409,10 +422,12 @@ impl TileImage {
         if tx >= dw.div_ceil(TILE) || ty >= dh.div_ceil(TILE) {
             return None;
         }
+
         let (start, end) = self.resize_footprint([dw, dh], [tx..tx + 1, ty..ty + 1]);
         if !self.has_allocated_texels(start, end) {
             return None;
         }
+
         let mut absent = [0u16; 4];
         for (value, default) in absent.iter_mut().zip(empty) {
             *value = *default;

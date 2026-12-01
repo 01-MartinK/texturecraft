@@ -1,5 +1,4 @@
-// Folder-local state uses spare space after the display and spatial filter
-// outputs in the band buffer. The flat material pipeline specializes this off.
+// Group snapshots follow display and filter outputs in the band buffer
 override composite_groups: bool = false;
 const BEGIN_GROUP: u32 = 200u;
 const END_GROUP: u32 = 201u;
@@ -13,7 +12,7 @@ struct MaterialValues {
 }
 
 fn group_word(depth: u32, channel_word: u32, index: u32) -> u32 {
-    // Interleave adjacent pixels so a workgroup writes contiguous words.
+    // Interleave adjacent pixels so a workgroup writes contiguous words
     return params.filter_stage.y + (depth * params.filter_stage.z + channel_word) * params.band.w + index;
 }
 
@@ -65,16 +64,39 @@ fn mix_group_parent(depth: u32, index: u32, weights: u32, inner: MaterialValues)
             word += 2u;
         }
         let color = outer + (material_value(inner, slot) - outer) * weight;
+        // Fixed destination indices keep FXC from trying to unroll the channel loop.
         if slot == 0u {
             result.base = color;
         } else if slot == 7u {
             result.normal = color;
         } else if slot >= 12u {
-            result.lobe_values[slot - 12u] = color.x;
+            switch slot - 12u {
+                case 0u: { result.lobe_values[0] = color.x; }
+                case 1u: { result.lobe_values[1] = color.x; }
+                case 2u: { result.lobe_values[2] = color.x; }
+                case 3u: { result.lobe_values[3] = color.x; }
+                case 4u: { result.lobe_values[4] = color.x; }
+                case 5u: { result.lobe_values[5] = color.x; }
+                case 6u: { result.lobe_values[6] = color.x; }
+                case 7u: { result.lobe_values[7] = color.x; }
+                default: { result.lobe_values[8] = color.x; }
+            }
         } else if slot >= 8u {
-            result.lobe_colors[slot - 8u] = color;
+            switch slot - 8u {
+                case 0u: { result.lobe_colors[0] = color; }
+                case 1u: { result.lobe_colors[1] = color; }
+                case 2u: { result.lobe_colors[2] = color; }
+                default: { result.lobe_colors[3] = color; }
+            }
         } else {
-            result.scalars[slot - 1u] = color.x;
+            switch slot - 1u {
+                case 0u: { result.scalars[0] = color.x; }
+                case 1u: { result.scalars[1] = color.x; }
+                case 2u: { result.scalars[2] = color.x; }
+                case 3u: { result.scalars[3] = color.x; }
+                case 4u: { result.scalars[4] = color.x; }
+                default: { result.scalars[5] = color.x; }
+            }
         }
     }
     return result;

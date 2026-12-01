@@ -8,6 +8,12 @@ use texturecraft_geom::glam::Vec2;
 use crate::store::{ImageRes, ImageStore};
 use crate::tile_random_stream::TileRandomStream;
 
+mod tile_layout;
+mod tile_placement;
+
+pub use tile_layout::TileLayout;
+pub use tile_placement::TilePlacement;
+
 /// The settings a Tile Generator pattern saved without its own reads
 pub(crate) static DEFAULT: LazyLock<TileGenerator> = LazyLock::new(TileGenerator::default);
 
@@ -177,30 +183,6 @@ fn wrap(delta: f32, span: f32) -> f32 {
     delta - (delta / span).round() * span
 }
 
-/// The part of a tile's evaluation that is constant across every image texel.
-#[derive(Clone, Copy, Debug)]
-pub struct TilePlacement {
-    pub center: Vec2,
-    pub size: Vec2,
-    pub radius: Vec2,
-    /// Sine and cosine of the clockwise screen-space rotation.
-    pub rotation: [f32; 2],
-    pub quarter_turns: u32,
-    pub mirrors: [bool; 2],
-    pub input: Option<usize>,
-    pub luminance: f32,
-}
-
-/// Positions and search bounds shared by the CPU and GPU Tile Generator.
-#[derive(Debug)]
-pub struct TileLayout {
-    pub amount: [u32; 2],
-    pub reach: Vec2,
-    pub line_shifts: Vec<f32>,
-    /// Columns first, then rows, matching the generator's pattern order.
-    pub placements: Vec<Option<TilePlacement>>,
-}
-
 pub fn prepare_tile_layout(tile: &TileGenerator, seed: u32) -> TileLayout {
     let amount = tile.amount.map(|count| count.clamp(1, *TileGenerator::AMOUNT.end()));
     let [columns, rows] = amount.map(|count| count as i32);
@@ -283,11 +265,13 @@ fn tile_value(tile: &TileGenerator, seed: u32, cell: (i32, i32), counts: (i32, i
         if y.abs() > radius.y {
             continue;
         }
+
         for copy_x in first.x as i32..=last.x as i32 {
             let x = delta.x + copy_x as f32;
             if x.abs() > radius.x {
                 continue;
             }
+
             let mut local = Vec2::new(cos * x + sin * y, -sin * x + cos * y) * 2.0 / size;
             for _ in 0..quarter_turns {
                 local = Vec2::new(local.y, -local.x);

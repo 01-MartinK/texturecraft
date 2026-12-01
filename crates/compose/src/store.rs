@@ -362,6 +362,7 @@ mod tests {
     fn the_public_mip_chains_are_the_levels_bilinear_hq_reads() {
         let image = ImageRes::new(8, 8, (0..64).map(|i| [i as f32 / 63.0, 0.25, 0.75, 1.0]).collect(), false);
         let sampling = Sampling { filtering: Filtering::BilinearHq, ..Sampling::SAVED_BEFORE };
+
         // Footprint 2: exactly the first halved level
         let level = &image.mip_chain()[0];
         assert_eq!(image.sample_filtered(0.3, 0.6, sampling, 2.0), bilinear(&level.rgba, level.width, level.height, 0.3, 0.6, (true, true)));

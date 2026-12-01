@@ -41,9 +41,9 @@
 //! - Band-wide values go in [`band_uniform`] (`params.packages[0]` in WGSL).
 //! - Keep [`uses_shader`] true for every program that needs the full WGSL file.
 //!
-//! Tables: [`LIBRARY_STILL_ON_CPU`] (no library filter is P1's) and `still_on_cpu` in the tests
-//! below. Every port gets a CPU oracle test (`crate::gpu_composite::oracle`) per context (colour,
-//! other channel, mask), per setting value, with opacity below 1 and a non-Normal blend.
+//! Tables: [`LIBRARY_STILL_ON_CPU`] (no library filter is P1's). Every port gets a CPU oracle test
+//! (`crate::gpu_composite::oracle`) per context (colour, other channel, mask), per setting value,
+//! with opacity below 1 and a non-Normal blend.
 
 use texturecraft_compose::frame_placement::warp_reach;
 use texturecraft_compose::pattern::{MIN_CYLINDER_ANGLE, cylinder_axis_index, decal_axes, projector_stretch};
@@ -65,8 +65,7 @@ pub(super) const WGSL: &str = concat!(include_str!("shaders/composite_projection
 /// projected point.
 pub(super) const WGSL_STUB: &str = concat!(
     include_str!("shaders/composite_projection_shared.wgsl"),
-    "fn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return vec4(value(layer, uv, surface), 1.0); }\n",
-    "fn p1_image_at(image: u32, uv: vec2<f32>, layer: Operation) -> vec4<f32> { return vec4(0.0); }"
+    "fn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return vec4(value(layer, uv, surface), 1.0); }\n"
 );
 
 /// `procedural[3]` of a tri-planar projection
@@ -178,6 +177,7 @@ pub(super) fn place_image(projection: &Projection, _sampling: Sampling, op: &mut
             op.procedural[3] = 1;
             op.balance[3] = sharpness.max(1.0);
         }
+
         // Framed projections read everything from P1's side table
         Projection::Planar { placed: Some(_), .. } | Projection::Warp { .. } => {}
         Projection::Planar { scale, axis, offset, .. } => {
@@ -576,6 +576,16 @@ pub(super) fn uses_shader(program: &CompositeProgram) -> bool {
     program.operations.iter().any(|op| op.ext[1] != 0 || PROJECTION_SELECTORS.contains(&op.procedural[3]))
 }
 
+/// Whether every fill that reaches P1 is a UV image with no projector coverage or symmetry.
+pub(super) fn uses_only_uv_images(program: &CompositeProgram) -> bool {
+    let sampling = FLAG_ROUTED | FLAG_NEAREST | FLAG_HQ | FLAG_CLAMP_U | FLAG_CLAMP_V;
+    program.operations.iter().all(|op| {
+        let flags = op.ext[1];
+        flags == 0
+            || flags & FLAG_ROUTED != 0 && flags & !sampling == 0 && op.ids[1] == IMAGE_SOURCE_OPCODE && matches!(op.procedural[3], 0 | UV_TILE_PROJECTION)
+    })
+}
+
 /// P1's vec4 of the band uniform (`params.packages[0]`): the mesh's centre and radius, which turn
 /// the shader's positions in mesh radii back into the world positions frames read.
 pub(super) fn band_uniform(program: &CompositeProgram) -> [u32; 4] {
@@ -792,13 +802,6 @@ mod tests {
         Projection::Planar { scale: 0.8, axis: 2, offset: [0.1, -0.05, 0.0], uv: UvTransform::default(), projector, placed: None }
     }
 
-    /// P1's cases that still composite on the CPU, as mask effects (the content and the mask
-    /// preview both compile them). Port one: delete its row (this test fails while a ported row
-    /// stays) and add its oracle test. Every row is ported.
-    fn still_on_cpu() -> Vec<EffectKind> {
-        Vec::new()
-    }
-
     /// The placement hooks (P0b) leave every source kind's operation as before: no package
     /// word, no side-table words, the same projection selector, images registered as material.
     #[test]
@@ -838,6 +841,7 @@ mod tests {
         let nearest = Sampling { filtering: Filtering::Nearest, ..Sampling::SAVED_BEFORE };
         let triplanar =
             Projection::Triplanar { scale: 0.7, sharpness: 3.0, offset: [0.1, -0.2, 0.05], uv: UvTransform::default(), projector: Projector::default() };
+
         // Off the mesh's poles, where a whole texel row would sit on the projection's pole
         let spherical = Projection::Spherical { scale: 1.2, uv: UvTransform::default(), offset: [0.3, 0.1, -0.2], projector: Projector::default() };
         let cylindrical =
@@ -1022,6 +1026,7 @@ mod tests {
         let default = Backface { on: true, ..Backface::default() };
         let culled = |backface| Projector { backface, ..Projector::default() };
         let turned = |backface| Projector { rotation: [10.0, -25.0, 15.0], crop: ShapeCrop::Cropped, backface, ..Projector::default() };
+
         // Each culling mode once, on planar and cylindrical projections, plain and turned inside a crop
         let cases = [
             ("hard planar X", Projection::Planar { scale: 0.9, axis: 0, offset: [0.0; 3], uv, projector: culled(hard), placed: None }),
@@ -1438,7 +1443,7 @@ mod tests {
 
     /// Compositing cost of P1's heaviest settings, and of a plain Bilinear HQ fill against the
     /// CPU evaluator that composited it before:
-    /// `cargo test -p texturecraft-render --release --lib -- --ignored --nocapture --test-threads=1 bench_fill_sampling`
+    /// `cargo test -p texturecraft-render --release --lib -- --ignored --nocapture bench_fill_sampling`
     #[test]
     #[ignore]
     fn bench_fill_sampling() {
@@ -1449,6 +1454,7 @@ mod tests {
         let radial = FillSymmetry { on: true, kind: SymmetryKind::Radial, axis: 1, count: 64, position: OFF_POLE, ..FillSymmetry::OFF };
         let triplanar = Projection::Triplanar { scale: 2.5, sharpness: 4.0, offset: [0.0; 3], uv: UvTransform::default(), projector: Projector::default() };
         let hq = Sampling { filtering: Filtering::BilinearHq, ..Sampling::SAVED_BEFORE };
+
         // Cropped small, no copy covers a texel alone, so every texel evaluates all 64
         let cropped = Projector { crop: ShapeCrop::Cropped, ..Projector::default() };
         let small = Projection::Planar { scale: 3.0, axis: 2, offset: [0.0; 3], uv: UvTransform::default(), projector: cropped, placed: None };
@@ -1501,14 +1507,6 @@ mod tests {
                 composite_tiles(&inputs, &mut Composite::new(&channels, size), &tiles);
                 println!("{size}²  {label}: CPU {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
             }
-        }
-    }
-
-    #[test]
-    fn fill_sampling_and_projections_still_on_the_cpu_fall_back() {
-        for kind in still_on_cpu() {
-            let (material, mask) = compile_effects(None, Some(effect(kind.clone())), ContentsOffset::NONE);
-            assert!(material.is_err() && mask.is_err(), "{kind:?}");
         }
     }
 }

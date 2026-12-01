@@ -85,14 +85,6 @@ pub enum ViewLayout {
     Only2D,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum PropsTab {
-    #[default]
-    Brush,
-    Alpha,
-    Material,
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct Windows {
     pub export: bool,
@@ -672,7 +664,6 @@ pub struct UiState {
     /// The share of the Assets panel's width the filter panes take
     #[serde(default = "default_shelf_panes_share", deserialize_with = "deserialize_shelf_panes_share")]
     pub shelf_panes_share: f32,
-    pub props_tab: PropsTab,
     #[serde(default)]
     pub text: TextUi,
     /// Layer being renamed and the edit buffer.
@@ -750,6 +741,15 @@ pub struct UiState {
     /// Identity of the log that owns the selected rows.
     #[serde(skip)]
     pub log_id: u64,
+    /// The History panel's last shown container and steps (added so far, done, undone): a change scrolls to the current step
+    #[serde(skip)]
+    pub history_shown: Option<(egui::Id, u64, usize, usize)>,
+    /// The History list's last height in points and whether the current step was on screen in it
+    #[serde(skip)]
+    pub history_view: Option<(f32, bool)>,
+    /// The widest line of each Log tab, measured once per line
+    #[serde(skip)]
+    pub log_widths: crate::log_panel::LogWidthCache,
 }
 
 pub(crate) const MAX_RECENT_PROJECTS: u16 = 100;
@@ -889,7 +889,6 @@ impl Default for UiState {
             shelf_updates: crate::shelf_updates::ShelfUpdates::default(),
             shelf_panes_split: default_shelf_panes_split(),
             shelf_panes_share: default_shelf_panes_share(),
-            props_tab: PropsTab::Brush,
             text: TextUi::default(),
             rename: None,
             new_project: NewProject::default(),
@@ -918,6 +917,9 @@ impl Default for UiState {
             log_selection: Default::default(),
             log_anchor: None,
             log_id: 0,
+            history_shown: None,
+            history_view: None,
+            log_widths: Default::default(),
         }
     }
 }

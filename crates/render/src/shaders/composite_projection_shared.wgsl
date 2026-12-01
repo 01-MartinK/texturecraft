@@ -9,8 +9,7 @@ const P1_CLAMP_V: u32 = 16u;
 // An image descriptor's flag: its halved levels follow its planes (gpu_tile_pattern.rs append_rgba)
 const P1_IMAGE_LEVELS: u32 = 512u;
 
-// Operation.procedural.w of P1's reads: one image point already projected, or up to three weighed pattern points already placed
-const P1_POINT_PROJECTION: u32 = 17u;
+// Operation.procedural.w of P1's reads: up to three weighed pattern points already placed
 const P1_PLANES_PROJECTION: u32 = 18u;
 
 // Operation.ids.w of an image read that returns the image's alpha in every component

@@ -1,4 +1,4 @@
-// The nearest squared distance can be clipped to one when no feature ID is needed.
+// The nearest squared distance can be clipped to one when no feature ID is needed
 fn cellular(p: vec3<f32>, seed: u32, details: bool) -> vec3<f32> {
     let cell = vec3<i32>(floor(p));
     let local = fract(p);
@@ -59,12 +59,14 @@ fn pattern(kind: u32, p: vec3<f32>, seed: u32) -> f32 {
             let n = fbm(p, 6u, seed, true) * 0.7 + fbm(p * 3.7, 3u, seed ^ 0x55u, false) * 0.3;
             return clamp((n - 0.45) * 4.0 + 0.5, 0.0, 1.0);
         }
+
         case 6u: {
             let n = noise(p * vec3(0.15, 6.0, 6.0), seed, true);
             let line = 1.0 - min(abs(n - 0.5) * 40.0, 1.0);
             let gate = noise(p * 0.8, seed ^ 0x99u, false);
             return line * clamp((gate - 0.45) * 4.0, 0.0, 1.0);
         }
+
         case 7u: {
             let warp = fbm(p * vec3(0.18, 0.6, 1.0), 3u, seed, true);
             let t = fract((p.y + (warp - 0.5) * 0.9) * 5.0);
@@ -73,25 +75,30 @@ fn pattern(kind: u32, p: vec3<f32>, seed: u32) -> f32 {
             let tone = fbm(p * vec3(0.6, 3.0, 1.0), 2u, seed ^ 0x71u, false);
             return clamp(ring * 0.6 + fiber * 0.25 + tone * 0.15, 0.0, 1.0);
         }
+
         case 8u: {
             let turb = fbm(p, 5u, seed, true);
             let veins = pow(abs(sin((p.x + p.y * 0.5) * 2.5 + turb * 9.0)), 0.3);
             let cloud = fbm(p * 2.0, 3u, seed ^ 0x19u, false);
             return clamp(veins * 0.85 + cloud * 0.15, 0.0, 1.0);
         }
+
         case 11u: {
             let first = cells(p, seed);
             let second = cells(p * 2.7 + 13.0, seed ^ 0x6bu);
             return min(smoothstep(0.08, 0.16, first), smoothstep(0.06, 0.12, second));
         }
+
         case 12u: {
             let first = cells(p * 2.0, seed ^ 0x45u);
             return smoothstep(0.55, 0.58, fbm(p, 5u, seed, true) + (first - 0.5) * 0.25);
         }
+
         case 13u: {
             let fine = noise(p * vec3(37.0, 1.3, 1.0), seed ^ 0x2bu, false);
             return clamp(max(drip(p, p.x, 0, seed), drip(p, p.x + 0.37, 1, seed) * 0.8) * (0.6 + 0.4 * fine), 0.0, 1.0);
         }
+
         default: { return extended_pattern(kind, p, seed); }
     }
 }
@@ -100,6 +107,7 @@ fn raw_procedural(layer: Operation, p: vec3<f32>) -> f32 {
     if layer.ids.y == 80u {
         return tile_generator(u32(layer.high.w), p.xy);
     }
+
     return pattern(layer.ids.y, p, layer.ids.z);
 }
 
@@ -113,7 +121,8 @@ fn sample_procedural(layer: Operation, p: vec3<f32>) -> f32 {
         let offset = vec2<f32>(vec2(i % 2u, i / 2u));
         let point = select(p.xy, (base + offset) / cells, reduced);
         let value = raw_procedural(layer, vec3(point, p.z));
-        // Keeping the write at constant indices also lets FXC keep this loop rolled.
+
+        // Keeping the write at constant indices also lets FXC keep this loop rolled
         switch i {
             case 0u: { values.x = value; }
             case 1u: { values.y = value; }
@@ -174,5 +183,6 @@ fn procedural_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec3<f
     if layer.procedural.z > 0u {
         return gradient_color(layer, t);
     }
+
     return layer.low.rgb + (layer.high.rgb - layer.low.rgb) * t;
 }

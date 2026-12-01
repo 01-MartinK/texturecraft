@@ -1,15 +1,13 @@
 // Operation.ext.z flag of a soft comparison or colour selection (SOFT_MASK_EFFECT in gpu_composite_stack.rs)
 const SOFT_MASK_EFFECT: u32 = 0x00000100u;
 
-// The fields of a mask stack sit at its first slot (Operation.spatial.z, plus one) and the
-// stack's effects hold slots relative to it, so a layer can have a second copy of its mask
-// stack: the lit Base Color's material reads the one at params.mask_view.y while preparing
-// (FilterPlan::add_lit_mask_views).
+// Relative mask slots allow a separate copy for lit base-color preparation
 fn mask_base(layer: Operation) -> u32 {
     if params.mask_view.x != 0u && layer.spatial.z == params.mask_view.x {
         mask_view_active = true;
         return params.mask_view.y;
     }
+
     mask_view_active = false;
     return layer.spatial.z;
 }
@@ -34,13 +32,16 @@ fn layer_mask(layer: Operation, texel: LayerTexel, count: u32) -> f32 {
         if i >= count {
             break;
         }
+
         let e = layers[start + i];
+
         // A package effect's image input through the same base_content call, before the effect
         let fetch = !fetched && is_extended_effect(e.ids.y) && e.effects.w != 0u;
         var stay = false;
         if e.ids.y == 16u {
             continue;
         }
+
         var weight = e.low.w;
         var result: f32;
         if fetch || is_fill_opcode(e.ids.y) {
@@ -55,6 +56,7 @@ fn layer_mask(layer: Operation, texel: LayerTexel, count: u32) -> f32 {
                 stay = true;
                 continue;
             }
+
             result = blend_scalar(u32(e.balance.z), mask, sampled.x);
             weight *= sampled.a;
         } else if enable_generators && e.ids.y >= 40u && e.ids.y < 48u {
@@ -65,12 +67,13 @@ fn layer_mask(layer: Operation, texel: LayerTexel, count: u32) -> f32 {
                 ramp = filter_value(base - 1u + e.spatial.y - 1u, texel.pixel).x;
             }
             if e.spatial.z != 0u {
-                // A generator's region is stored as mask values before later effects read it.
+                // A generator's region is stored as mask values before later effects read it
                 mask = clamp(mask, 0.0, 1.0);
                 result = blend_scalar(u32(e.balance.z), mask, finish_generator(e, ramp));
                 mask = clamp(lerp(mask, result, weight), 0.0, 1.0);
                 continue;
             }
+
             result = blend_scalar(u32(e.balance.z), mask, finish_generator(e, ramp));
         } else if is_extended_effect(e.ids.y) {
             result = extended_mask_effect(e, mask, texel);

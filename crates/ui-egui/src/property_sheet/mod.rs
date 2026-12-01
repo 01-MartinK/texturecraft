@@ -29,6 +29,7 @@ mod material_rows;
 mod name_field;
 mod number_field;
 mod open_card;
+mod pen_slider;
 mod preview_block;
 mod preview_edit;
 mod preview_lower;
@@ -42,10 +43,12 @@ mod section_tabs;
 #[path = "property_sheet.rs"]
 mod sheet;
 mod sheet_measure;
+mod sheet_measurements;
 mod size_columns;
 mod size_columns_response;
 mod slider;
 mod slot;
+mod slot_ends;
 mod slot_response;
 mod source_card;
 mod stack_slider;
@@ -62,6 +65,7 @@ mod tests;
 pub(crate) use action_row_response::ActionRowResponse;
 pub(crate) use band_response::BandResponse;
 pub(crate) use button_icon::ButtonIcon;
+pub(crate) use choice::option_row;
 pub(crate) use compare_row_response::CompareRowResponse;
 pub(crate) use file_list_add::FileListAdd;
 pub(crate) use file_list_response::FileListResponse;
@@ -119,6 +123,9 @@ const LOOSE_LABEL_AIR: f32 = 2.0;
 
 /// The narrowest value column at a slider's right end
 const VALUE_MIN_WIDTH: f32 = 26.0;
+
+/// The most the value column reserves for values not on show yet, so a huge range leaves the tracks their length
+const TRACK_VALUE_RESERVE_MAX: f32 = 72.0;
 
 /// Air between a slider track's end and the value column, room for the knob and a gap
 const TRACK_TO_VALUE: f32 = 14.0;

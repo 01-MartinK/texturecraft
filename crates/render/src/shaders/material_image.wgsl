@@ -1,5 +1,4 @@
-// Authored image and decal descriptors from gpu_image_source.rs. The R32Uint
-// array also holds the Tile Generator's grayscale images.
+// Authored images and grayscale tile patterns share the integer atlas
 const MISSING_IMAGE: u32 = 0xffffffffu;
 
 fn image_plane_at(plane: u32, pixel: vec2<i32>) -> u32 {
@@ -20,13 +19,14 @@ fn material_image_texel(image: u32, pixel: vec2<i32>, size: vec2<i32>) -> vec4<f
     }
 }
 
-// Match ImageRes::sample: wrap and bilinearly mix the file's encoded samples.
+// Match ImageRes::sample: wrap and bilinearly mix the file's encoded samples
 fn material_image_at(image: u32, uv: vec2<f32>) -> vec4<f32> {
     let size = vec2<i32>(i32(srgb[image]), i32(srgb[image + 1u]));
     let grid = uv * vec2<f32>(size) - 0.5;
     if !all(abs(grid) <= vec2(3.402823466e38)) {
         return vec4(0.0);
     }
+
     let floor_grid = floor(grid);
     var base_grid = floor_grid;
     if any(abs(base_grid) >= vec2(2147483520.0)) {
@@ -62,10 +62,6 @@ fn decode_image_sample(layer: Operation, rgb: vec3<f32>) -> vec3<f32> {
 fn image_projection(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> {
     let image = layer.ids.z;
     let mode = layer.procedural.w;
-    if mode == P1_POINT_PROJECTION {
-        return p1_image_at(image, uv, layer);
-    }
-
     let p = surface.position * layer.projection.w + layer.projection.xyz;
     if mode == 1u {
         // The three planes through one material_image_at call (the driver inlines each call site)
@@ -77,6 +73,7 @@ fn image_projection(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f
         }
         return sampled;
     }
+
     var point = uv;
     switch mode {
         case 2u: { point = vec2(p.z, -p.y) * 0.5 + 0.5; }
@@ -119,6 +116,7 @@ fn decal_at(frame: u32, position: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     if facing <= 0.0 || !all(abs(vec2(x, y)) <= vec2(0.5)) || z > depth {
         return vec4(0.0);
     }
+
     let flags = srgb[frame + 3u];
     let uv = vec2(x + 0.5, 0.5 - y);
     let flipped = select(uv, 1.0 - uv, (vec2(flags) & vec2(2u, 4u)) != vec2(0u));
@@ -131,11 +129,13 @@ fn project_decal(frame: u32, surface: Surface) -> vec4<f32> {
     if !surface.valid || (flags & 1u) == 0u {
         return vec4(0.0);
     }
+
     let direct = decal_at(frame, surface.position, surface.normal);
     let axis = (flags >> 3u) & 3u;
     if axis == 0u {
         return direct;
     }
+
     let mirror = vec3(1u, 2u, 3u) == vec3(axis);
     let plane = bitcast<f32>(srgb[frame + 7u]);
     let position = select(surface.position, 2.0 * plane - surface.position, mirror);
@@ -145,6 +145,7 @@ fn project_decal(frame: u32, surface: Surface) -> vec4<f32> {
         let flipped = select(reflected.xy, 1.0 - reflected.xy, (vec2(flags) & vec2(32u, 64u)) != vec2(0u));
         return vec4(flipped, reflected.zw);
     }
+
     return direct;
 }
 
@@ -152,6 +153,7 @@ fn authored_image_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> ve
     if layer.ids.z == MISSING_IMAGE {
         return vec3(0.5);
     }
+
     let sampled = image_projection(layer, uv, surface);
     if layer.ids.w == P1_ALPHA_KIND {
         return vec3(sampled.a);
@@ -166,6 +168,7 @@ fn decal_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f
     if decal.z <= 0.0 {
         return vec4(0.0);
     }
+
     let alpha_image = srgb[frame + 11u];
     let sample_uv = select(decal.xy, uv, layer.ids.y == 15u);
     if alpha_image != MISSING_IMAGE {
@@ -174,7 +177,9 @@ fn decal_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f
         if layer.ids.y == IMAGE_SOURCE_OPCODE && layer.ids.z == alpha_image {
             return vec4(decode_image_sample(layer, sampled.rgb), coverage);
         }
+
         return vec4(value(layer, sample_uv, surface), coverage);
     }
+
     return vec4(value(layer, sample_uv, surface), decal.z);
 }

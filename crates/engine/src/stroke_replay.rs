@@ -911,7 +911,7 @@ mod tests {
         let small_resampled = session.doc.pixels.layers[&small].resampled(256, 256, &empty);
 
         let replayed = execute(&mut session, "textureSet.resolution", &json!({"resolution": 256})).unwrap();
-        assert_eq!(replayed, json!({"ts": 0, "resolution": 256, "deferredReplayTargets": 0}));
+        assert_eq!(replayed, json!({"ts": 0, "resolution": 256, "height": 256, "deferredReplayTargets": 0}));
         assert_ne!(session.doc.pixels.layers[&small], small_resampled);
 
         execute(&mut session, "layer.add.paint", &json!({})).unwrap();
@@ -926,7 +926,26 @@ mod tests {
         let broad_resampled = session.doc.pixels.layers[&broad].resampled(1024, 1024, &empty);
 
         let deferred = execute(&mut session, "textureSet.resolution", &json!({"resolution": 1024})).unwrap();
-        assert_eq!(deferred, json!({"ts": 0, "resolution": 1024, "deferredReplayTargets": 1}));
+        assert_eq!(deferred, json!({"ts": 0, "resolution": 1024, "height": 1024, "deferredReplayTargets": 1}));
         assert_eq!(session.doc.pixels.layers[&broad], broad_resampled);
+    }
+
+    /// A resize that changes only the height of a set replays its recorded strokes too
+    #[test]
+    fn a_height_only_resize_replays_recorded_strokes() {
+        let mut session = Session::new_project("Resize height", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+        execute(&mut session, "tool.material", &json!({"channel": "baseColor", "solo": true, "color": [1.0, 0.0, 0.0]})).unwrap();
+        session.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
+        session.end_stroke().unwrap();
+        let painted = (session.selected_layer().unwrap(), Channel::BaseColor);
+        let empty = crate::layer_ops::empty_texel(Channel::BaseColor);
+        let resampled = session.doc.pixels.layers[&painted].resampled(128, 256, &empty);
+
+        let replayed = execute(&mut session, "textureSet.resolution", &json!({"resolution": 128, "height": 256})).unwrap();
+        assert_eq!(replayed, json!({"ts": 0, "resolution": 128, "height": 256, "deferredReplayTargets": 0}));
+        let image = &session.doc.pixels.layers[&painted];
+        assert_eq!((image.width(), image.height()), (128, 256));
+        assert!(*image != resampled, "the stroke is painted again at the new height, not resampled");
     }
 }

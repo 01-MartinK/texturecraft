@@ -119,6 +119,7 @@ pub(super) fn pattern_levels(pattern: &Procedural, inputs: &mut ProceduralInputs
     if pixels.iter().all(|&texels| Some(&texels) == pixels.first()) {
         return Some(0);
     }
+
     inputs.pack_words(&pixels)
 }
 
@@ -141,6 +142,7 @@ pub(super) fn runs_over(layout: Option<&UdimLayout>, level: u32, field_rect: [u3
     if wraps && (outside_x || outside_y) {
         return true;
     }
+
     if x0 >= x1 || y0 >= y1 {
         return false;
     }
@@ -535,18 +537,21 @@ mod tests {
         let mirror = Filter::Mirror(Mirror { offset: [0.4, 0.5], ..Mirror::LIBRARY });
         let transform = Filter::Transform(TileTransform { rotation: 30.0, offset: [0.1, -0.2], ..TileTransform::LIBRARY });
         let repeating = WarpSource { mode: WarpSourceMode::PreviousInput, tiling: 2.0, ..WarpSource::LIBRARY };
-        // Directional: Warp mode's slope is a finite difference across the stripes' hard edges,
-        // which llvmpipe turns at a few texels
+
+        // Finite differences at hard stripe edges can change direction on software adapters
         let warp = Filter::SourceWarp(SourceWarp { intensity: 0.5, mode: WarpMode::Directional, angle: 30.0, source: repeating, ..SourceWarp::LIBRARY });
         let cases = [
             ("Mirror", vec![(mirror.clone(), 1.0, normal)]),
             ("Transform", vec![(transform, 1.0, normal)]),
             ("Warp from a repeating source", vec![(warp, 1.0, normal)]),
+        ];
+        let blend_and_blur = [
             ("Mirror under Multiply", vec![(mirror.clone(), 0.7, BlendMode::Multiply)]),
             ("Mirror after a blur", vec![(Filter::Blur { radius: 24.0, wrap: false }, 1.0, normal), (mirror, 0.85, normal)]),
         ];
 
         check_stacks(&mut gpu, &cases, DECISIONS);
+        check_stacks(&mut gpu, &blend_and_blur, DECISIONS);
 
         // Tiles whose sides do not divide their block: each starts at its block, not at a multiple of its side
         let (baked, images) = (BakedMaps::default(), ImageStore::default());
@@ -663,11 +668,13 @@ mod tests {
         let ramp = |side: usize, height: usize, value: fn(f32, f32) -> f32| -> Arc<Vec<f32>> {
             Arc::new((0..side * height).map(|index| value((index % side) as f32 / side as f32, (index / side) as f32 / height as f32)).collect())
         };
+
         // A width and heights whose texels the working texels never meet at an edge
         let mut baked = BakedMaps { resolution: 48, ..Default::default() };
         baked.maps.insert(BakedMap::AmbientOcclusion, ramp(48, 47, |u, v| 0.3 + 0.6 * u * v));
         baked.maps.insert(BakedMap::Curvature, ramp(48, 23, |u, _| 0.2 + 0.6 * u));
         baked.maps.insert(BakedMap::Thickness, ramp(48, 13, |_, v| 0.25 + 0.5 * v));
+
         // Steps of the GPU's 10-bit baked normal (1 / 1022), so both sides read the same normal
         let normals: Vec<f32> = (0..48 * 7).flat_map(|index| [(511 + 2 * (index % 48)) as f32 / 1022.0, 562.0 / 1022.0, 1.0]).collect();
         baked.maps.insert(BakedMap::Normal, Arc::new(normals));
@@ -870,6 +877,7 @@ mod tests {
     #[test]
     fn whole_set_filters_keep_the_pre_pass_on_atlases_of_many_scales() {
         let Some(mut gpu) = headless() else { return };
+
         // Up to sixteen results of 256 K texels fit a 128 MiB storage binding
         const LARGE: u32 = 256;
         let normal = BlendMode::Normal;
@@ -977,7 +985,7 @@ mod tests {
 
         let mut expected = vec![0; actual.len()];
         for &(tx, ty) in &tiles {
-            let tile = tile_bytes(&cpu, &baked, DisplayKind::BaseColor, tx, ty);
+            let tile = tile_bytes(&cpu, &baked, texturecraft_core::AoMixing::Multiply, DisplayKind::BaseColor, tx, ty);
             for (y, row) in tile.as_chunks::<{ TILE as usize * 4 }>().0.iter().enumerate() {
                 let start = ((ty * TILE + y as u32) * SIDE + tx * TILE) as usize * 4;
                 expected[start..start + row.len()].copy_from_slice(row);

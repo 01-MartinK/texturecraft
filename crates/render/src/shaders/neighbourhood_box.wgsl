@@ -1,17 +1,18 @@
-// P4, the box family and distance filters (gpu_neighbourhood_box.rs): kinds 16..24 (box) and
-// 24..32 (distance). Owned by the P4 agent. Always part of the neighbourhood shader; extra
-// passes (row and column distance transforms) get their own entry points here, created in
-// box_family::Pipelines. Box sums use the 2^24 fixed point of box_blur, as the CPU's i64 sums.
+// Box sums match the CPU's 24-bit fixed-point accumulation
 
 // Pixelate laid on each texel's own material alpha (box_family::PIXELATE_KEEPING_ALPHA)
 const PIXELATE_KEEPING_ALPHA: u32 = 16u;
+
 // Blur and Bevel with Wrap over a field the prepare pass fills periodically
 const BOX_WRAPPED_BLUR: u32 = 17u;
 const BOX_WRAPPED_BEVEL: u32 = 18u;
+
 // Highpass in an sRGB space or of the alpha
 const BOX_HIGHPASS: u32 = 19u;
+
 // The Gradient's input blur for P2's gradient
 const BOX_PRE_BLUR: u32 = 20u;
+
 // Glow and Drop Shadow
 const BOX_HALO: u32 = 21u;
 const BOX_OUTLINE: u32 = 22u;
@@ -21,34 +22,43 @@ const BOX_DIRECTIONAL_DISTANCE: u32 = 26u;
 
 // Highpass in sRGB from ACEScg (params.field_layout.z; 0 is the working space, 1 sRGB from linear)
 const BOX_SPACE_SRGB_FROM_ACESCG: u32 = 2u;
+
 // Below this alpha content has no straight colour (MIN_ALPHA in eval.rs)
 const BOX_MIN_ALPHA: f32 = 1e-5;
+
 // Word 4 of a field texel: its coverage, the pre-blur's gray in a stage output, scratch in the distance passes
 const BOX_SECOND_WORD: u32 = 4u;
+
 // Flags in params.field_layout.z
 const HALO_INNER: u32 = 1u;
 const HALO_PRECISE: u32 = 2u;
+
 // The blurred value a precise halo is solid from
 const BOX_PRECISE_EDGE: f32 = 0.5;
+
 // The largest finite f32
 const BOX_LARGEST_FINITE: f32 = 3.402823466e38;
+
 // Flags in params.field_layout.z
 const OUTLINE_FROM_BLACK: u32 = 1u;
 const OUTLINE_COVERS_INSIDE: u32 = 2u;
 const OUTLINE_COVERS_OUTSIDE: u32 = 4u;
 const OUTLINE_BAND_OFF: u32 = 8u;
+
 // The shapes' blurred share at their edge
 const BOX_OUTLINE_EDGE_SHARE: f32 = 0.5;
+
 // Flags in params.field_layout.z
 const DISTANCE_ANGULAR: u32 = 1u;
 const DISTANCE_INWARD: u32 = 2u;
 const DISTANCE_NON_UNIFORM: u32 = 4u;
 const SMOOTH_IN: u32 = 8u;
 const SMOOTH_IN_OUT: u32 = 16u;
+
 // From a texel's centre to the edge between it and the nearest texel across
 const BOX_EDGE_OFFSET: f32 = 0.5;
 
-// Whether a P4 kind runs the three box passes first (box_family::uses_box must agree).
+// Whether a P4 kind runs the three box passes first (box_family::uses_box must agree)
 fn box_family_uses_box(kind: u32) -> bool {
     var uses = kind == BOX_WRAPPED_BLUR || kind == BOX_WRAPPED_BEVEL;
     uses = uses || kind == BOX_HIGHPASS;
@@ -58,8 +68,7 @@ fn box_family_uses_box(kind: u32) -> bool {
     return uses;
 }
 
-// A P4 kind after the box passes: the original and the box-blurred field, unpremultiplied
-// by coverage like filtered_box.
+// Unpremultiply original and blurred fields by their respective coverage
 fn box_family_filtered(original: vec4<f32>, blurred: vec4<f32>) -> vec4<f32> {
     // Away from 0 by at most the value itself, as the built-in Bevel
     if params.mode.y == BOX_WRAPPED_BEVEL {
@@ -67,19 +76,20 @@ fn box_family_filtered(original: vec4<f32>, blurred: vec4<f32>) -> vec4<f32> {
         let distance = abs(original.rgb);
         return vec4(side * min(distance, max(2.0 * blurred.rgb * side - distance, vec3(0.0))), original.a);
     }
+
     return blurred;
 }
 
-// A P4 kind without the box passes, at absolute texel position point.
+// A P4 kind without the box passes, at absolute texel position point
 fn box_family_gathered(point: vec2<f32>, original: vec4<f32>) -> vec4<f32> {
     if params.mode.y == PIXELATE_KEEPING_ALPHA {
         return pixelate_keeping_alpha(point, original);
     }
+
     return original;
 }
 
-// The cell centre's sample with its colour laid on the texel's own alpha (keep_coverage in eval.rs)
-// A mask's alpha is 1 wherever it is covered, so a mask pixelates as with Alpha on
+// Keep the texel's own alpha when sampling a pixelated cell center
 fn pixelate_keeping_alpha(point: vec2<f32>, original: vec4<f32>) -> vec4<f32> {
     let radius = f32(params.mode.x);
     let center = (floor(point / radius) + 0.5) * radius - 0.5;
@@ -104,6 +114,7 @@ fn box_srgb_from_linear(value: f32) -> f32 {
     if v <= 0.0031308 {
         return v * 12.92;
     }
+
     return 1.055 * pow(v, 1.0 / 2.4) - 0.055;
 }
 
@@ -112,6 +123,7 @@ fn box_linear_from_srgb(value: f32) -> f32 {
     if v <= 0.04045 {
         return v / 12.92;
     }
+
     return pow((v + 0.055) / 1.055, 2.4);
 }
 
@@ -141,6 +153,7 @@ fn box_highpass_decode(rgb: vec3<f32>) -> vec3<f32> {
         // REC709_TO_AP1 in highpass_space.rs
         return box_times_rows(vec3(0.61310, 0.33952, 0.04737), vec3(0.07019, 0.91635, 0.01345), vec3(0.02062, 0.10957, 0.86981), linear_rgb);
     }
+
     return linear_rgb;
 }
 
@@ -149,10 +162,12 @@ fn box_highpass_recode(value: vec4<f32>, encode: bool) -> vec4<f32> {
     if box_flags() == 0u || value.w <= MIN_WEIGHT {
         return value;
     }
+
     let straight = value.rgb / value.w;
     if encode {
         return vec4(box_highpass_encode(straight) * value.w, value.w);
     }
+
     return vec4(box_highpass_decode(straight) * value.w, value.w);
 }
 
@@ -198,20 +213,23 @@ fn box_gray_of(rgb: vec3<f32>) -> f32 {
     if mode == 0u {
         return (max(max(rgb.x, rgb.y), rgb.z) + min(min(rgb.x, rgb.y), rgb.z)) / 2.0;
     }
+
     if mode == 1u {
         return box_lum(rgb);
     }
+
     if mode == 2u {
         return (rgb.x + rgb.y + rgb.z) / 3.0;
     }
+
     if mode == 3u {
         return max(max(rgb.x, rgb.y), rgb.z);
     }
+
     return min(min(rgb.x, rgb.y), rgb.z);
 }
 
-// The pre-blur's output (map_blurred in eval.rs): the original texel in words 0-3, the blurred gray in word 4
-// A normal map's gradient is the identity, so there the blur is mixed in here and word 4 stays 0
+// Preserve original color and pre-blur gray separately except for an identity normal gradient
 fn box_pre_blur_texel(point: vec2<u32>, original: Texel, blurred: Texel) {
     var average = original.value;
     if blurred.coverage > MIN_WEIGHT {
@@ -286,9 +304,11 @@ fn box_shape_value(value: vec4<f32>) -> f32 {
     if box_is_mask() {
         return value.x;
     }
+
     if value.w > BOX_MIN_ALPHA {
         return box_lum(value.rgb / value.w);
     }
+
     return 0.0;
 }
 
@@ -303,6 +323,7 @@ fn box_ramp_curve(along: f32, offset: f32, exponent: f32) -> f32 {
     if exponent == 1.0 || moved <= 0.0 {
         return moved;
     }
+
     return pow(moved, exponent);
 }
 
@@ -312,6 +333,7 @@ fn box_laid_on(value: vec4<f32>, after: f32) -> vec4<f32> {
     if box_is_mask() {
         return vec4(value.x + (after - value.x) * opacity, value.yzw);
     }
+
     let before = box_straight_color(value);
     return vec4((before + (vec3(after) - before) * opacity) * value.w, value.w);
 }
@@ -338,10 +360,12 @@ fn box_outline_texel(original: Texel, blurred: Texel) -> vec4<f32> {
     if (box_flags() & OUTLINE_FROM_BLACK) != 0u {
         return box_laid_on(value, band);
     }
+
     let opacity = params.weights.x;
     if box_is_mask() {
         return vec4(value.x + (max(value.x, band) - value.x) * opacity, value.yzw);
     }
+
     let before = box_straight_color(value);
     return vec4((before + (max(before, vec3(band)) - before) * opacity) * value.w, value.w);
 }
@@ -361,6 +385,7 @@ fn box_bevel_texel(original: Texel, slope: f32) -> vec4<f32> {
         }
         return vec4(value.x + (after - value.x) * opacity, value.yzw);
     }
+
     let before = box_straight_color(value);
     var after = before;
     if inward && inside {
@@ -379,6 +404,7 @@ fn box_family_apply(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(point >= params.rect.zw) {
         return;
     }
+
     let original = original_at(point);
     let filtered = read_at(params.buffers.y, point);
     let kind = params.mode.y;
@@ -397,6 +423,7 @@ fn box_family_apply(@builtin(global_invocation_id) id: vec3<u32>) {
         box_pre_blur_texel(point, original, filtered);
         return;
     }
+
     if kind == BOX_HALO {
         result = box_halo_texel(original.value, filtered);
     }
@@ -430,6 +457,7 @@ fn box_family_prepare(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(point >= params.rect.zw) {
         return;
     }
+
     let kind = params.mode.y;
     var prepared = EMPTY;
 
@@ -473,6 +501,7 @@ fn box_floor_div(value: i32, divisor: i32) -> i32 {
     if value % divisor != 0 && (value < 0) != (divisor < 0) {
         return quotient - 1;
     }
+
     return quotient;
 }
 
@@ -482,6 +511,7 @@ fn box_distance_far(angular: bool) -> f32 {
     if angular {
         return side;
     }
+
     return side * side;
 }
 
@@ -497,8 +527,7 @@ fn box_set_field_word(offset: u32, position: vec2<u32>, word: u32, value: u32) {
     fields[word_at(offset, position) + word] = value;
 }
 
-// One invocation per row: the distance along it to the nearest texel inside (word 0) and outside (word 1) into buffers.z, the inside flag in word 4
-// A stage that does not wrap measures each copy of the set apart, as the CPU's region stops at the set's edges
+// Record nearest inside and outside distances separately for each nonwrapping row segment
 @compute @workgroup_size(64)
 fn distance_rows(@builtin(global_invocation_id) id: vec3<u32>) {
     // A dispatch split by lines under a work budget starts at line stage.z
@@ -506,6 +535,7 @@ fn distance_rows(@builtin(global_invocation_id) id: vec3<u32>) {
     if y >= params.rect.w {
         return;
     }
+
     let width = i32(params.rect.z);
     var edges = array<i32, 4>(0, clamp(params.bounds.x, 0, width), clamp(params.bounds.z, 0, width), width);
     for (var segment = 0; segment < 3; segment++) {
@@ -577,6 +607,7 @@ fn box_envelope_value(place: i32, apex: i32, height: u32, angular: bool) -> u32 
     if angular {
         return max(across, height);
     }
+
     return across * across + height;
 }
 
@@ -587,14 +618,15 @@ fn box_envelope_separation(apex: i32, later: i32, height_apex: u32, height_later
         if height_apex <= height_later {
             return max(apex + i32(height_later), middle);
         }
+
         return min(later - i32(height_apex), middle);
     }
+
     let lifted = (later * later + i32(height_later)) - (apex * apex + i32(height_apex));
     return box_floor_div(lifted, 2 * (later - apex));
 }
 
-// A column segment's lower envelope in exact integers (Meijster), where the CPU crosses the parabolas in f64
-// Rows [first, end) of column x: heights in word `side` of buffers.z, apexes and starts in buffers.y, the result in word side + 2 of buffers.z
+// Construct the column's lower parabola envelope using exact integer intersections
 fn box_column_envelope(x: u32, side: u32, angular: bool, first: i32, end: i32) {
     let height = end - first;
     let heights = params.buffers.z;
@@ -611,6 +643,7 @@ fn box_column_envelope(x: u32, side: u32, angular: bool, first: i32, end: i32) {
             if top < 0 {
                 break;
             }
+
             let apex = i32(box_field_word(stack, vec2(x, u32(first + top)), apex_word));
             let start = i32(box_field_word(stack, vec2(x, u32(first + top)), start_word));
             let height_apex = u32(box_field_float(heights, vec2(x, u32(first + apex)), side));
@@ -662,6 +695,7 @@ fn distance_columns(@builtin(global_invocation_id) id: vec3<u32>) {
     if x >= params.rect.z {
         return;
     }
+
     let angular = (box_flags() & DISTANCE_ANGULAR) != 0u;
     let height = i32(params.rect.w);
     var edges = array<i32, 4>(0, clamp(params.bounds.y, 0, height), clamp(params.bounds.w, 0, height), height);
@@ -699,9 +733,11 @@ fn box_wide_shifted(value: u32, shift: u32) -> vec2<u32> {
     if shift >= 32u {
         return vec2(value << (shift - 32u), 0u);
     }
+
     if shift == 0u {
         return vec2(0u, value);
     }
+
     return vec2(value >> (32u - shift), value << shift);
 }
 
@@ -714,13 +750,13 @@ fn box_below_square(value: u32, odd: u32, exponent: i32) -> bool {
     return box_wide_less(box_wide_shifted(value, u32(-2 * exponent)), box_wide_product(odd, odd));
 }
 
-// The correctly rounded square root of an integer-valued f32 below 2^32, as the CPU's sqrt gives it (WGSL's may be off)
-// A root of an integer never lies on a midpoint between two floats unless it is whole, so the midpoints decide
+// Use adjacent midpoints to match the CPU's rounded integer square root
 fn box_exact_sqrt(squared: f32) -> f32 {
     let value = u32(squared);
     if value == 0u {
         return 0.0;
     }
+
     var root = sqrt(squared);
     for (var attempt = 0; attempt < 4; attempt++) {
         let bits = bitcast<u32>(root);
@@ -741,22 +777,22 @@ fn box_exact_sqrt(squared: f32) -> f32 {
         if !below_lower {
             break;
         }
+
         root = bitcast<f32>(bits - 1u);
     }
     return root;
 }
 
-// The Distance Map at the texel (the stage's input word, 0..1), else what the CPU reads without one: 1 on the mesh, 0 off it
-// FilterStage::input is set for every Bevel Smooth and Directional Distance stage, so the word is this stage's whenever the fields carry it
+// A missing distance map supplies full reach on covered texels
 fn box_distance_map(point: vec2<u32>) -> f32 {
     if params.field_layout.y != 0u {
         return clamp(input_at(point), 0.0, 1.0);
     }
+
     return select(0.0, 1.0, original_at(point).coverage > 0.0);
 }
 
-// The edge distance (word 1) and the ramp a distance filter makes of it (word 0) into buffers.z from the envelopes in buffers.y
-// Coverage 1 everywhere, so the smoothing blurs every texel alike as the CPU's blur does; the reach in extra 1
+// Use uniform coverage for the distance ramp's smoothing blur
 @compute @workgroup_size(8, 8)
 fn distance_edges(@builtin(global_invocation_id) id: vec3<u32>) {
     // A dispatch split by rows under a work budget starts at row stage.z
@@ -764,6 +800,7 @@ fn distance_edges(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(point >= params.rect.zw) {
         return;
     }
+
     let distances = params.buffers.y;
     let inside = box_field_word(distances, point, BOX_SECOND_WORD) != 0u;
     let flags = box_flags();
@@ -806,6 +843,7 @@ fn box_exact_product(first: f32, second: f32) -> f32 {
     if first == 0.0 || second == 0.0 {
         return 0.0;
     }
+
     let first_bits = bitcast<u32>(first);
     let second_bits = bitcast<u32>(second);
     let sign = (first_bits ^ second_bits) & 0x80000000u;
@@ -831,8 +869,7 @@ fn box_exact_product(first: f32, second: f32) -> f32 {
     return bitcast<f32>(sign | (u32(exponent) << 23u) | (mantissa & 0x7fffffu));
 }
 
-// Directional Distance: each texel walks back against the direction over the inside flags in buffers.y (trail_distances)
-// The trail into word 0 of buffers.z, the step that found a shape (-1: none) into word 1; reach in extra 1, step length 2, 1 - contrast 3
+// Walk backward against the direction until the trail reaches a filled texel
 @compute @workgroup_size(8, 8)
 fn directional_trail(@builtin(global_invocation_id) id: vec3<u32>) {
     // A dispatch split by rows under a work budget starts at row stage.z
@@ -840,6 +877,7 @@ fn directional_trail(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(point >= params.rect.zw) {
         return;
     }
+
     // The texel's copy of the set is the CPU's region
     let segment = copy_segment(vec2<i32>(point));
     let size = segment.zw - segment.xy;
@@ -861,18 +899,19 @@ fn directional_trail(@builtin(global_invocation_id) id: vec3<u32>) {
         if abs(offset.x) >= size.x || abs(offset.y) >= size.y {
             break;
         }
+
         let source = vec2<i32>(point) + offset;
         if source.y < segment.y || source.y >= segment.w {
             break;
         }
+
         if source.x >= segment.x && source.x < segment.z && box_field_float(params.buffers.y, vec2<u32>(source), 0u) != 0.0 {
             found = i32(sample);
             break;
         }
     }
 
-    // DirectionalDistance::value: no shape in reach leaves black
-    // The Distance Map shortens the texel's reach: a share of the full reach is a larger share of a shorter one, none where it is black
+    // A black distance map suppresses the trail entirely
     var trail = 0.0;
     if found >= 0 {
         var along = 0.0;

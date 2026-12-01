@@ -60,10 +60,7 @@ pub use renderer::{
 pub use set_highlight::SetHighlight;
 pub use wgpu;
 
-/// The limits to request at device creation: everything the adapter reports. The compositor
-/// sizes its bands and working buffers against the device's limits (and a later user-set
-/// memory limit, `gpu_composite::user_memory_limit`), so it gets the adapter's full range;
-/// software adapters keep their own reported values.
+/// Request the adapter's full limits so the compositor can size bands and working buffers for the device.
 pub fn device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     adapter.limits()
 }

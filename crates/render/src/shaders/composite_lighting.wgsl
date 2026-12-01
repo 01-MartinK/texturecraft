@@ -1,6 +1,4 @@
-// P6, lighting and material-reading effects (gpu_composite_lighting.rs). Owned by the P6 agent.
-// Compiled into the composite shader when the program needs it, else replaced by the stub
-// string in the Rust module (keep both signatures identical).
+// Keep lighting entry points compatible with the unlit shader stub
 
 // Opcodes and flags as in gpu_composite_lighting.rs
 const LIGHTING_STYLIZED: u32 = 152u;
@@ -49,6 +47,7 @@ fn lighting_content_effect(effect: Operation, content: vec4<f32>, channel: u32, 
     if channel != 0u {
         return content;
     }
+
     let kind = effect.ids.y;
     let material = stack_at(effect, texel.pixel);
     var lit = content.rgb;
@@ -82,9 +81,7 @@ fn lighting_baked_height(pixel: vec2<u32>) -> f32 {
     return bitcast<f32>(baked_block_at(pixel, 1u).x);
 }
 
-// The baked height's change per UV unit along U and V at `pixel`, as the CPU's height_slope, and
-// 1 in z where there is one: within the texel's UV tile (P8: a UV tile atlas's block, or the
-// part of it a smaller tile fills), where every height it reads is baked
+// Height slopes stay within the baked part of the current UV tile
 fn lighting_height_slope(pixel: vec2<u32>) -> vec3<f32> {
     let frame = udim_tile_frame(pixel);
     let last = min(frame.xy + max(frame.zw, vec2(1u)) - 1u, params.source.xy - 1u);
@@ -108,6 +105,7 @@ fn lighting_height_slope(pixel: vec2<u32>) -> vec3<f32> {
 // The baked world normal (the mesh's without one) tilted along the surface tangent by the baked height's slope times `relief`, as the CPU's detail_normal
 fn lighting_detail_normal(texel: LayerTexel, relief: f32) -> vec3<f32> {
     var normal = texel.surface.normal;
+
     // P8: no world normal where a smaller UV tile leaves its block empty
     if bake_has(BAKED_WORLD_NORMAL) && udim_bake_valid(texel.pixel) {
         let detail = bitcast<vec3<f32>>(baked_block_at(texel.pixel, 1u).yzw) * 2.0 - 1.0;
@@ -124,6 +122,7 @@ fn lighting_detail_normal(texel: LayerTexel, relief: f32) -> vec3<f32> {
     if slope.z == 0.0 || !lighting_finite(slope.x) || !lighting_finite(slope.y) {
         return normal;
     }
+
     let tangent = texel.surface.tangent.xyz;
     let bitangent = cross(normal, tangent) * texel.surface.tangent.w;
     let tilted = normal - (tangent * slope.x + bitangent * slope.y) * LIGHTING_HEIGHT_RELIEF * relief;
@@ -131,6 +130,7 @@ fn lighting_detail_normal(texel: LayerTexel, relief: f32) -> vec3<f32> {
     if lighting_finite(reciprocal) && reciprocal > 0.0 {
         return tilted * reciprocal;
     }
+
     return normal;
 }
 
@@ -139,6 +139,7 @@ fn lighting_normal(effect: Operation, texel: LayerTexel) -> vec3<f32> {
     if (effect.ids.z & LIGHTING_DETAIL_NORMAL) == 0u {
         return texel.surface.normal;
     }
+
     return lighting_detail_normal(texel, effect.low.x);
 }
 
@@ -174,6 +175,7 @@ fn lighting_fade_in(amount: f32, smoothness: f32) -> f32 {
     if smoothness <= LIGHTING_MIN_SMOOTHNESS {
         return select(0.0, 1.0, clamped > 0.0);
     }
+
     return min(clamped / smoothness, 1.0);
 }
 
@@ -184,6 +186,7 @@ fn lighting_ambient(effect: Operation, normal: vec3<f32>) -> vec3<f32> {
     if up >= 0.0 {
         return lighting_mix3(horizon, lighting_param3(effect, LIGHTING_SKY_COLOR), up);
     }
+
     return lighting_mix3(horizon, lighting_param3(effect, LIGHTING_GROUND_COLOR), -up);
 }
 
@@ -208,6 +211,7 @@ fn lighting_normalize(v: vec3<f32>) -> vec3<f32> {
     if magnitude > LIGHTING_MIN_LENGTH {
         return v / magnitude;
     }
+
     return vec3(0.0, 1.0, 0.0);
 }
 
@@ -301,6 +305,7 @@ const LIGHTING_EXPOSURE: u32 = 4u;
 const LIGHTING_DIFFUSE_OCCLUSION: u32 = 5u;
 const LIGHTING_SPECULAR_OCCLUSION: u32 = 6u;
 const LIGHTING_ENVIRONMENT_DIELECTRIC: u32 = 7u;
+
 // The environment block: nine RGB coefficients, then the viewport's rotation (radians)
 const LIGHTING_SH_ROTATION: u32 = 27u;
 
@@ -355,6 +360,7 @@ fn lighting_linear_to_srgb(v: f32) -> f32 {
     if x <= 0.0031308 {
         return x * 12.92;
     }
+
     return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
 }
 

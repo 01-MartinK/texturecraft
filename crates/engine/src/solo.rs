@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
-use texturecraft_compose::{Composite, composite_tiles};
+use texturecraft_compose::{Composite, PaddingMaps, composite_tiles};
 use texturecraft_core::{Channel, LayerId, Project};
 use texturecraft_geom::NO_TRI;
 use texturecraft_texel::TILE;
@@ -82,9 +82,23 @@ impl Session {
     pub(crate) fn document_sample(&self, ts: usize, x: u32, y: u32) -> Option<BTreeMap<Channel, [f32; 3]>> {
         let cache = self.caches.get(ts)?;
         let needs_padding = cache.gbuf.tri.get((y * cache.size.0 + x) as usize) == Some(&NO_TRI);
-        let (x, y) = if needs_padding { cache.dilation.source_for_sample(x, y).unwrap_or((x, y)) } else { (x, y) };
-        let composite = self.read_composite(ts, &[(x / TILE, y / TILE)], false)?;
-        Some(composite.channels.keys().map(|&channel| (channel, composite.value(channel, x, y))).collect())
+        let flat = if needs_padding { cache.dilation.source_for_sample(false, x, y).unwrap_or((x, y)) } else { (x, y) };
+        let across = if needs_padding && cache.dilation.needs_seam_padding() { cache.dilation.source_for_sample(true, x, y).unwrap_or(flat) } else { flat };
+        let to_tile = |(x, y)| (x / TILE, y / TILE);
+        let tiles = [to_tile(flat), to_tile(across)];
+        let count = if tiles[0] == tiles[1] { 1 } else { 2 };
+        let composite = self.read_composite(ts, &tiles[..count], false)?;
+
+        Some(
+            composite
+                .channels
+                .keys()
+                .map(|&channel| {
+                    let (sx, sy) = if PaddingMaps::crosses_seams(channel) { across } else { flat };
+                    (channel, composite.value(channel, sx, sy))
+                })
+                .collect(),
+        )
     }
 
     fn read_composite(&self, ts: usize, tiles: &[(u32, u32)], pad_output: bool) -> Option<Cow<'_, Composite>> {
@@ -93,6 +107,7 @@ impl Session {
         if !document_in_solo && cache.dirty.is_empty() && cache.settle.is_empty() {
             return Some(Cow::Borrowed(&cache.composite));
         }
+
         let pending = if document_in_solo {
             Cow::Borrowed(tiles)
         } else {

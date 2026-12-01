@@ -24,6 +24,7 @@ fn cpu_reason(id: &str, mask: bool) -> Option<String> {
     let mut session = Session::new_project("Library gate", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
     let added = execute(&mut session, "layer.add.fill", &json!({"color": [0.6, 0.3, 0.2]})).unwrap();
     let layer = LayerId(added["layer"].as_u64().unwrap());
+
     // A signed Height source next to the colour, so a filter that falls back only on Height counts
     assert!(session.doc.project.texture_sets[session.ts()].has_channel(Channel::Height));
     if let LayerKind::Fill(fill) = &mut session.doc.project.layer_mut(layer).unwrap().kind {
@@ -35,9 +36,11 @@ fn cpu_reason(id: &str, mask: bool) -> Option<String> {
     if let Err(reason) = CompositeProgram::try_compile_region(project, pixels, ts, None) {
         return Some(format!("material: {reason}"));
     }
+
     if mask && let Err(reason) = CompositeProgram::try_compile_mask_preview(project, pixels, ts, layer, None, None) {
         return Some(format!("mask preview: {reason}"));
     }
+
     None
 }
 

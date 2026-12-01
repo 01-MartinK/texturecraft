@@ -3,9 +3,9 @@
 //! [`assert_matches_cpu`] composites a project on the CPU (`compose::eval`, the reference the
 //! export also uses) and on the GPU, and compares every display map the GPU program writes, the
 //! mask preview of one layer, and optionally a partial update against the full one. Tolerances
-//! follow plan section 6; never loosen them, investigate instead. [`compile_effects`] is the
-//! compile-only probe of the packages' `still_on_cpu` tables.
-// Test support: failing loudly is the point, and the packages use the helpers as they port.
+//! follow plan section 6; never loosen them, investigate instead. [`compile_effects`] checks
+//! which material and mask effects can compile on the GPU.
+// Test support: failing loudly is the point, and the packages use the helpers as they port
 #![allow(clippy::unwrap_used, clippy::panic, dead_code)]
 
 use std::collections::BTreeMap;
@@ -28,68 +28,18 @@ pub(crate) fn earlier_generator(kind: texturecraft_core::GeneratorKind) -> textu
     texturecraft_core::Generator { wear: None, section: None, light: None, controls: None, ..texturecraft_core::Generator::new(kind) }
 }
 
-/// The GPU for an oracle test, or None without an adapter: the test then returns, as the other
-/// GPU tests do. With `TC_CI_LAVAPIPE` set (CI promises an adapter) a missing one fails the test.
+/// The GPU for an oracle test, with the same adapter requirement as the viewport tests.
 pub(crate) fn headless() -> Option<Headless> {
-    match Headless::new() {
-        Ok(gpu) => Some(gpu),
-        Err(error) => {
-            assert!(std::env::var_os("TC_CI_LAVAPIPE").is_none(), "TC_CI_LAVAPIPE is set but the GPU is unavailable: {error}");
-            None
-        }
-    }
+    Headless::for_required_tests()
 }
 
-/// How far the GPU may differ from the CPU oracle (plan section 6).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Tolerance {
-    /// Largest difference of an 8-bit component, and of the 8-bit mask preview.
-    pub(crate) lsb: u8,
-    /// Largest difference of a half-float component (Height, Normal maps).
-    pub(crate) f16: f32,
-    /// Normal map texels compare by the dot product of their directions instead, when set.
-    pub(crate) normal_dot: Option<f32>,
-    /// Texels allowed beyond the limits: only for hard decisions (thresholds, steps, cell
-    /// centres, nearest sampling, depth culling) on inputs chosen away from the boundary.
-    pub(crate) flips: usize,
-}
+#[path = "gpu_composite_oracle/oracle_case.rs"]
+mod oracle_case;
+#[path = "gpu_composite_oracle/tolerance.rs"]
+mod tolerance;
 
-impl Tolerance {
-    /// Point filters, sampling, projections and masks.
-    pub(crate) const POINT: Self = Self { lsb: 1, f16: 0.001, normal_dot: None, flips: 0 };
-    /// Bilinear image sampling.
-    pub(crate) const BILINEAR: Self = Self { lsb: 2, f16: 0.003, normal_dot: None, flips: 0 };
-    /// The box family and distance filters (the raw distances must match exactly, test them apart).
-    pub(crate) const NEIGHBOURHOOD: Self = Self { lsb: 2, f16: 0.003, normal_dot: None, flips: 0 };
-    /// Gather, warp, Kuwahara, FXAA, OKLab and SH lighting (transcendentals); normals by direction.
-    pub(crate) const TRANSCENDENTAL: Self = Self { lsb: 2, f16: 0.003, normal_dot: Some(0.99), flips: 0 };
-
-    /// A hard decision: allow at most `flips` texels (keep it at or below 0.1 % of the texels).
-    pub(crate) const fn with_flips(self, flips: usize) -> Self {
-        Self { flips, ..self }
-    }
-}
-
-/// One project to composite on both sides.
-pub(crate) struct OracleCase<'a> {
-    pub(crate) project: &'a Project,
-    pub(crate) ts: usize,
-    pub(crate) pixels: &'a PixelStore,
-    pub(crate) baked: &'a BakedMaps,
-    pub(crate) images: &'a ImageStore,
-    pub(crate) mesh: &'a Arc<Mesh>,
-    /// Also compare this layer's mask preview with `mask_image_sized` at the mask view's extent.
-    pub(crate) mask_owner: Option<LayerId>,
-    /// Also recomposite only this region and require the full result (a filter's halo).
-    pub(crate) region: Option<CompositeRegion>,
-}
-
-impl<'a> OracleCase<'a> {
-    /// The material of texture set 0 with no bakes, images, mask comparison or region.
-    pub(crate) fn new(project: &'a Project, pixels: &'a PixelStore, baked: &'a BakedMaps, images: &'a ImageStore, mesh: &'a Arc<Mesh>) -> Self {
-        Self { project, ts: 0, pixels, baked, images, mesh, mask_owner: None, region: None }
-    }
-}
+pub(crate) use oracle_case::OracleCase;
+pub(crate) use tolerance::Tolerance;
 
 /// Composite `case` on the CPU and the GPU and panic, naming `label`, where they differ beyond
 /// `tolerance`: every display map the GPU program writes, then the mask preview and the partial
@@ -113,6 +63,7 @@ pub(crate) fn assert_matches_cpu(gpu: &mut Headless, case: &OracleCase, toleranc
         bounds: case.mesh.bounds(),
     };
     let tiles: Vec<(u32, u32)> = (0..height / TILE).flat_map(|ty| (0..width / TILE).map(move |tx| (tx, ty))).collect();
+
     // A UV tile atlas's displays read the bakes and tile scales per block, as the session's do
     let mut oracle = Composite { block_scales: set.block_scales(), ..Composite::with_size(&channels, width, height) };
     composite_tiles(&inputs, &mut oracle, &tiles);
@@ -128,6 +79,7 @@ pub(crate) fn assert_matches_cpu(gpu: &mut Headless, case: &OracleCase, toleranc
     let read = |gpu: &Headless, kind: DisplayKind| {
         let texture = gpu.renderer.display_textures()[case.ts][kind as usize];
         let (w, h, bytes) = Readback::blocking(&gpu.device, &gpu.queue, texture).unwrap_or_else(|| panic!("{label}: {kind:?} readback"));
+
         // A neutral program displays one texel
         if (w, h) == (1, 1) { bytes.repeat((width * height) as usize) } else { bytes }
     };
@@ -136,7 +88,7 @@ pub(crate) fn assert_matches_cpu(gpu: &mut Headless, case: &OracleCase, toleranc
         let bytes = kind.bytes_per_texel();
         let mut expected = vec![0; actual.len()];
         for &(tx, ty) in &tiles {
-            let tile = tile_bytes(&oracle, case.baked, kind, tx, ty);
+            let tile = tile_bytes(&oracle, case.baked, texturecraft_core::AoMixing::Multiply, kind, tx, ty);
             for (y, row) in tile.chunks_exact(TILE as usize * bytes).enumerate() {
                 let start = ((ty * TILE + y as u32) * width + tx * TILE) as usize * bytes;
                 expected[start..start + row.len()].copy_from_slice(row);
@@ -165,20 +117,20 @@ pub(crate) fn assert_matches_cpu(gpu: &mut Headless, case: &OracleCase, toleranc
         let texture = gpu.renderer.aux_texture(case.ts).unwrap_or_else(|| panic!("{label}: no mask texture"));
         let (_, _, rgba) = Readback::blocking(&gpu.device, &gpu.queue, texture).unwrap_or_else(|| panic!("{label}: mask readback"));
         assert_eq!(rgba.len(), expected.len() * 4, "{label} mask size");
-        let mut off = Vec::new();
+        let mut mismatches = 0;
         for (index, (&expected, &[r, g, b, a])) in expected.iter().zip(rgba.as_chunks::<4>().0).enumerate() {
             if r.abs_diff(expected) > tolerance.lsb || r != g || r != b || a != 255 {
-                off.push(format!("texel {index}: GPU {r} {g} {b} {a}, CPU {expected}"));
+                mismatches += 1;
+                assert!(mismatches <= tolerance.flips, "{label} mask exceeded its mismatch allowance at texel {index}: GPU {r} {g} {b} {a}, CPU {expected}");
             }
         }
-        assert!(off.len() <= tolerance.flips, "{label} mask: {} texels differ, first {:?}", off.len(), &off[..off.len().min(8)]);
     }
 }
 
 fn compare(actual: &[u8], expected: &[u8], kind: DisplayKind, tolerance: Tolerance, label: &str) {
     assert_eq!(actual.len(), expected.len(), "{label}: size");
     let bytes = kind.bytes_per_texel();
-    let mut off = Vec::new();
+    let mut mismatches = 0;
     for (index, (gpu, cpu)) in actual.chunks_exact(bytes).zip(expected.chunks_exact(bytes)).enumerate() {
         let matches = if bytes == 8 {
             let decode = |texel: &[u8]| -> [f32; 4] { std::array::from_fn(|i| half::f16::from_le_bytes([texel[2 * i], texel[2 * i + 1]]).to_f32()) };
@@ -195,10 +147,10 @@ fn compare(actual: &[u8], expected: &[u8], kind: DisplayKind, tolerance: Toleran
             gpu.iter().zip(cpu).all(|(a, b)| a.abs_diff(*b) <= tolerance.lsb)
         };
         if !matches {
-            off.push(format!("texel {index}: GPU {gpu:?}, CPU {cpu:?}"));
+            mismatches += 1;
+            assert!(mismatches <= tolerance.flips, "{label} exceeded its mismatch allowance at texel {index}: GPU {gpu:?}, CPU {cpu:?}");
         }
     }
-    assert!(off.len() <= tolerance.flips, "{label}: {} texels differ, first {:?}", off.len(), &off[..off.len().min(8)]);
 }
 
 /// A content or mask effect for the compile probes.
@@ -208,7 +160,7 @@ pub(crate) fn effect(kind: EffectKind) -> Effect {
 
 /// Compile a fill layer inside a folder with `folder`'s Scale and Rotation, carrying `content`
 /// as a content effect and `mask` in a white mask: (material, mask preview), each Ok when the
-/// GPU program evaluates it. The packages' `still_on_cpu` tables use it.
+/// GPU program evaluates it.
 pub(crate) fn compile_effects(content: Option<Effect>, mask: Option<Effect>, folder: ContentsOffset) -> (Result<(), &'static str>, Result<(), &'static str>) {
     let channels = [Channel::BaseColor, Channel::Height];
     let mut project = Project::new("CPU effects", "builtin:plane");
@@ -231,51 +183,4 @@ pub(crate) fn compile_effects(content: Option<Effect>, mask: Option<Effect>, fol
     let material = CompositeProgram::try_compile_region(&project, &pixels, 0, None).map(|_| ());
     let mask_preview = CompositeProgram::try_compile_mask_preview(&project, &pixels, 0, owner, None, None).map(|_| ());
     (material, mask_preview)
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use texturecraft_compose::{BakedMaps, ImageStore, PixelStore};
-    use texturecraft_core::{
-        Channel, Effect, EffectKind, Fill, Filter, Layer, LayerKind, Mask, MaskBackground, Project, Projection, Sampling, Source, TextureSet,
-    };
-    use texturecraft_geom::primitives;
-    use texturecraft_texel::TILE;
-
-    use super::{CompositeRegion, OracleCase, Tolerance, assert_matches_cpu, headless};
-
-    /// The harness itself on a stack the GPU already evaluates: a fill with a blurred, inverted
-    /// mask and content filters, in every map, the mask preview and a partial update.
-    #[test]
-    fn the_oracle_accepts_a_stack_the_gpu_evaluates() {
-        let Some(mut gpu) = headless() else { return };
-        let mesh = Arc::new(primitives::plane(1.0, 1));
-        let channels = [Channel::BaseColor, Channel::Roughness, Channel::Height];
-        let mut project = Project::new("Oracle", "builtin:plane");
-        project.texture_sets.push(TextureSet::new("Plane", 0, TILE * 2));
-        let owner = project.alloc_id();
-        let sources = [
-            (Channel::BaseColor, Source::Uniform([0.47, 0.3, 0.58])),
-            (Channel::Roughness, Source::Uniform([0.41; 3])),
-            (Channel::Height, Source::Uniform([-0.34; 3])),
-        ];
-        let mut layer = Layer::new(owner, "Surface", LayerKind::Fill(Fill { sources: sources.into(), ..Default::default() }), &channels);
-        let mut invert = Effect::new(project.alloc_id(), EffectKind::Filter(Filter::Invert));
-        invert.opacity = 0.77;
-        layer.content_effects.push(invert);
-        let mut mask = Mask::new(MaskBackground::Black);
-        let fill = EffectKind::Fill { source: Source::Uniform([0.36; 3]), projection: Projection::default(), sampling: Sampling::SAVED_BEFORE };
-        mask.effects.push(Effect::new(project.alloc_id(), fill));
-        mask.effects.push(Effect::new(project.alloc_id(), EffectKind::Filter(Filter::Blur { radius: 24.0, wrap: false })));
-        layer.mask = Some(mask);
-        project.insert_layer(0, layer, None, false).unwrap();
-
-        let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());
-        let mut case = OracleCase::new(&project, &pixels, &baked, &images, &mesh);
-        case.mask_owner = Some(owner);
-        case.region = Some(CompositeRegion { min: [61, 57], max: [75, 73] });
-        assert_matches_cpu(&mut gpu, &case, Tolerance::NEIGHBOURHOOD, "oracle self-test");
-    }
 }

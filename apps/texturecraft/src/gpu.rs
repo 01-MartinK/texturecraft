@@ -84,19 +84,17 @@ pub fn pick_adapter_index(candidates: &[Candidate], named_filter: Option<&str>, 
         .iter()
         .enumerate()
         .min_by_key(|(orig_idx, c)| {
-            // Surface support is required; unsupported adapters rank last.
+            // The selected adapter must be able to present to the window
             let surface_penalty = !c.surface_supported;
 
-            // Explicit named filter (e.g. --gpu nvidia, WGPU_ADAPTER_NAME=3080).
             let name_penalty = match named_filter {
                 Some(filter) => !c.matches_filter(filter),
                 None => false,
             };
 
-            // Hardware GPUs before software/CPU rasterizers.
             let software_penalty = c.is_software();
 
-            // Native backends before OpenGL (except when preserving system order).
+            // Preserve system backend order when no power preference is set
             let backend_rank = match (power, c.backend) {
                 (PowerPreference::None, _) => 0,
                 (_, Backend::Dx12) if cfg!(windows) => 1,
@@ -105,7 +103,6 @@ pub fn pick_adapter_index(candidates: &[Candidate], named_filter: Option<&str>, 
                 _ => 3,
             };
 
-            // Power preference ranking.
             let power_rank = match power {
                 PowerPreference::HighPerformance => match c.device_type {
                     DeviceType::DiscreteGpu => 0,
@@ -148,9 +145,8 @@ pub fn configure(options: &mut NativeOptions, cli_gpu: Option<String>, cli_power
         let device_descriptor = create.device_descriptor.clone();
         create.device_descriptor = Arc::new(move |adapter| {
             let mut descriptor = device_descriptor(adapter);
-            // The compositor sizes its bands and working buffers against the device's limits, so
-            // request everything the adapter reports, as `texturecraft_render::device_limits`
-            // does for headless devices. Negotiating a limit allocates nothing.
+
+            // Request adapter limits so compositor bands fit the same budget as headless renders
             descriptor.required_limits = adapter.limits();
             descriptor
         });

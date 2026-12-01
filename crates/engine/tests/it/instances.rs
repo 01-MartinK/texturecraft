@@ -292,3 +292,21 @@ fn a_resampled_instance_refreshes_when_its_source_stroke_commits() {
     s.end_stroke().unwrap();
     assert!(!s.caches[1].dirty.is_empty(), "committed source pixels must be resampled");
 }
+
+#[test]
+fn an_inherited_mask_effect_moves_from_another_texture_set_with_no_layer_selected() {
+    let mut s = session();
+    let source = id(execute(&mut s, "layer.add.fill", &Value::Null).unwrap(), "layer");
+    execute(&mut s, "mask.add.black", &json!({"layer": source.0})).unwrap();
+    let add = |s: &mut Session| id(execute(s, "effect.add.fill", &json!({"layer": source.0, "target": "mask", "value": 0.5})).unwrap(), "effect");
+    let (lower, upper) = (add(&mut s), add(&mut s));
+    execute(&mut s, "layer.instance", &json!({"layer": source.0, "ts": 1})).unwrap();
+    s.active_set = 1;
+    s.selected.clear();
+
+    execute(&mut s, "effect.move", &json!({"effect": lower.0, "index": 1})).unwrap();
+
+    let order: Vec<LayerId> = s.doc.project.layer(source).unwrap().mask.as_ref().unwrap().effects.iter().map(|effect| effect.id).collect();
+    assert_eq!(order, [upper, lower]);
+    assert_eq!(s.selected_layer(), None, "the selection stays as it was");
+}

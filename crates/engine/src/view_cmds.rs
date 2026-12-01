@@ -42,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set view mode",
             [],
             None,
-            "{mode: material|uvChecker|normalHeightMesh (the normal the shading uses: mesh normal, Height channel slope and Normal channel; 2D view: the tangent-space normal)|image (an image resource shown as it is on the mesh and in the 2D view)|mask|<channel id>|map:<mesh map id>, image? (the resource, for image), layer? (for mask)}",
+            "{mode: material|uvChecker|normalHeightMesh (the normal the shading uses: mesh normal, Height channel slope and Normal channel; 2D view: the tangent-space normal)|image (an image resource shown as it is on the mesh and in the 2D view)|mask|<shaded channel id>|map:<mesh map id>, image? (the resource, for image), layer? (for mask)}",
             always,
             view
         ),
@@ -161,7 +161,7 @@ fn set_view(s: &mut Session, v: ViewMode) -> Result<Value> {
 
 /// C and Shift+C: the set's channels, then "Normal+height+mesh", then round again
 fn cycle_channel(s: &mut Session, d: i64) -> Result<Value> {
-    let mut views: Vec<ViewMode> = s.doc.project.texture_set(s.ts()).map(|t| t.channel_list()).unwrap_or_default().into_iter().map(ViewMode::Channel).collect();
+    let mut views: Vec<_> = s.doc.project.texture_sets.get(s.ts()).into_iter().flat_map(|set| set.viewport_channels()).map(ViewMode::Channel).collect();
     if views.is_empty() {
         return set_view(s, ViewMode::Material);
     }
@@ -217,7 +217,14 @@ fn view(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => match m.strip_prefix("map:") {
             Some(id) => ViewMode::MeshMap(BakedMap::parse(id).ok_or_else(|| bad("viewport.view", format!("unknown mesh map `{id}`")))?),
-            None => ViewMode::Channel(Channel::parse(m).ok_or_else(|| bad("viewport.view", format!("unknown view mode `{m}`")))?),
+            None => {
+                let channel = Channel::parse(m).ok_or_else(|| bad("viewport.view", format!("unknown view mode `{m}`")))?;
+                if !channel.is_shaded() {
+                    return Err(bad("viewport.view", format!("{} is stored for export and has no viewport view", channel.label())));
+                }
+
+                ViewMode::Channel(channel)
+            }
         },
     };
     set_view(s, v)
@@ -407,7 +414,9 @@ pub fn relight_environment(s: &mut Session, environment_before: &str, rotation_b
         return;
     }
 
-    let project = &s.doc.project;
+    // The compositor draws the solo view, which shows its soloed layer even when its eye is off
+    let solo_view = s.solo_view();
+    let project = solo_view.as_ref().unwrap_or(&s.doc.project);
     for (texture_set_index, cache) in s.caches.iter_mut().enumerate() {
         if texturecraft_compose::eval::lit_by_environment(project, texture_set_index) {
             cache.invalidate_all();
@@ -453,6 +462,30 @@ mod tests {
         s.doc.project.display.environment = "Night".into();
         relight_environment(&mut s, &environment, rotation);
         assert!(revisions(&s).iter().zip(&turned).all(|(after, before)| after != before), "another environment");
+    }
+
+    /// A hidden layer that a solo shows is drawn lit by the environment, so turning it recomposites
+    #[test]
+    fn a_turned_environment_relights_a_hidden_soloed_layer() {
+        let mut s = sphere_session();
+        let layer = execute(&mut s, "layer.add.fill", &json!({})).unwrap()["layer"].as_u64().unwrap();
+        execute(&mut s, "effect.add.filter", &json!({"target": "content", "filter": "bakedLightingEnvironment"})).unwrap();
+        execute(&mut s, "layer.visible", &json!({"layer": layer, "visible": false})).unwrap();
+        let revisions = |s: &Session| s.caches.iter().map(|cache| cache.material_revision).collect::<Vec<_>>();
+        let turn = |s: &mut Session| {
+            let (environment, rotation) = (s.doc.project.display.environment.clone(), s.doc.project.display.env_rotation);
+            s.doc.project.display.env_rotation += 30.0;
+            relight_environment(s, &environment, rotation);
+        };
+
+        let hidden = revisions(&s);
+        turn(&mut s);
+        assert_eq!(revisions(&s), hidden, "a hidden layer is not drawn, so nothing is lit");
+
+        execute(&mut s, "view.solo", &json!({"layer": layer})).unwrap();
+        let soloed = revisions(&s);
+        turn(&mut s);
+        assert!(revisions(&s).iter().zip(&soloed).all(|(after, before)| after != before), "the soloed layer is drawn and lit");
     }
 
     #[test]
@@ -501,14 +534,22 @@ mod tests {
         assert!(channels.len() > 2);
         assert_eq!(s.view, ViewMode::Material);
 
+        execute(&mut s, "textureSet.channel.add", &json!({"channel": "user31"})).unwrap();
+
+        let result = execute(&mut s, "viewport.view", &json!({"mode": "user31"}));
+        assert!(result.is_err(), "the viewport cannot display an export-only channel");
+        assert_eq!(s.view, ViewMode::Material);
+
         // From the material C starts at the first channel
         let mut seen = Vec::new();
         for _ in 0..channels.len() + 2 {
             seen.push(pressed(&mut s, "viewport.nextChannel"));
         }
+
         let mut expected = channels.clone();
         expected.push(ViewMode::NormalHeightMesh);
         expected.push(channels[0]);
+
         assert_eq!(seen, expected, "channels, then Normal+height+mesh, then round again");
 
         // Shift+C walks it backwards, and from the material starts at the last entry

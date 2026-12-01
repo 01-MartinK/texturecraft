@@ -19,8 +19,8 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let p = vec2<u32>(position.xy);
     let source = textureLoad(material, vec2<i32>(p * textureDimensions(material) / params.size), 0).rgb;
-    // BaseColor was sampled from an sRGB texture. The original overlay tints the
-    // display-encoded color, before the aux view's ordinary decoding.
+
+    // Tint in display-encoded color before the auxiliary view decodes it
     let srgb = select(1.055 * pow(source, vec3(1.0 / 2.4)) - 0.055, source * 12.92, source <= vec3(0.0031308));
     var coverage = f32(textureLoad(mask, vec2<i32>(p * textureDimensions(mask) / params.size), 0).r) / 65535.0;
     if params.opacity > 0.0 {

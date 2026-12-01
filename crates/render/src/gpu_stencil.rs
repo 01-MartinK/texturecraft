@@ -7,15 +7,10 @@ use texturecraft_compose::{ImageRes, Stencil};
 use texturecraft_geom::glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct Placement {
-    view_proj: [[f32; 4]; 4],
-    center_half: [f32; 4],
-    rotation_flags: [f32; 4],
-}
+mod placement;
 
-/// GPU resources for an immutable projection image and its placement at stroke start.
+use placement::Placement;
+
 #[derive(Clone, Debug)]
 pub struct GpuStencil {
     pub(crate) image: wgpu::TextureView,
@@ -41,8 +36,8 @@ impl GpuStencil {
         let (sin, cos) = (-stencil.rotation).sin_cos();
         let [x, y] = stencil.center;
         let [w, h] = stencil.half;
-        // The surface buffer contains (world - center) / radius. Fold the inverse
-        // into the captured camera once, so each GPU sample can use that buffer.
+
+        // Fold mesh normalization into the camera once per projection
         let world = Mat4::from_scale_rotation_translation(Vec3::splat(radius), texturecraft_geom::glam::Quat::IDENTITY, center);
         let placement = Placement {
             view_proj: (stencil.view_proj * world).to_cols_array_2d(),
@@ -73,6 +68,7 @@ pub(crate) fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, image: &I
     if width == 0 || height == 0 || width.max(height) > limit {
         return Err("The projection image exceeds the adapter's texture layout limits.".into());
     }
+
     let texture = image_texture(device, width, height);
     for top in (0..height).step_by(64) {
         let rows = (height - top).min(64);
@@ -82,7 +78,7 @@ pub(crate) fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, image: &I
         let rgba = if let Some(rgba) = image.rgba.get(first..end) {
             rgba
         } else {
-            // Missing texels have the same transparent value as ImageRes::sample.
+            // Missing texels have the same transparent value as ImageRes::sample
             let mut pixels = vec![[0.0; 4]; end - first];
             if let Some(rest) = image.rgba.get(first..) {
                 pixels[..rest.len()].copy_from_slice(rest);

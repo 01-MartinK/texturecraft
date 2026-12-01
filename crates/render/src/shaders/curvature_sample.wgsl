@@ -1,5 +1,4 @@
-// Coarsened curvature deviations sampled within their UV tile block of the bake (the whole bake
-// of a classic set), as compose's CurvatureSizeLevel::sample interpolates.
+// Interpolate curvature only within its bake block
 struct CurvatureLayout {
     levels: array<vec4<u32>, 8>, // Atlas origin, step (zero if absent), unused.
     bake_size: vec4<u32>,        // Bake width and height, a UV tile block's width and height.
