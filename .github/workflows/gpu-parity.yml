@@ -2,8 +2,6 @@ name: GPU parity
 
 on:
   pull_request:
-  push:
-    branches: [ci/pr713-gpu-parity]
   workflow_dispatch:
 
 permissions:
