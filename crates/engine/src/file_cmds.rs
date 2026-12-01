@@ -16,6 +16,7 @@ use texturecraft_formats::mesh_import::{MeshUvSource, import_mesh_geometry};
 use texturecraft_formats::{ExportInput, ExportOptions, ExportedFile, FileFormat, MapOverride, MapPreview, Padding, ProjectFile};
 use texturecraft_geom::glam::Vec2;
 use texturecraft_geom::{Mesh, UvGBuffer, primitives};
+use web_time::Instant;
 
 use crate::commands::{CommandSpec, always, bad, normal_format_param, strp, u64p};
 use crate::session::{Document, Session};
@@ -279,11 +280,17 @@ impl Session {
 
     /// Open a `.tcraft` project from bytes.
     pub fn from_project_bytes(bytes: &[u8]) -> Result<Session> {
+        let start = Instant::now();
         let pf = texturecraft_formats::load_project_bytes(bytes).map_err(fe)?;
-        Session::from_project_file(pf)
+        let mut log = crate::SessionLog::new();
+        log.performance(format!("CPU project archive decoded in {} ms", start.elapsed().as_millis()));
+        let mut session = Session::from_project_file(pf)?;
+        session.log.prepend(log);
+        Ok(session)
     }
 
     pub fn from_project_file(project_file: ProjectFile) -> Result<Session> {
+        let start = Instant::now();
         project_file.validate_mesh_uvs().map_err(fe)?;
 
         let mesh = match (&project_file.mesh, project_file.project.mesh.strip_prefix("builtin:")) {
@@ -296,6 +303,7 @@ impl Session {
         drop(project_file.mesh_uvs);
         check_materials(&project_file.project, &mesh)?;
         let resources = project_file.resources.into_iter().map(|(name, bytes)| (name, Arc::new(bytes))).collect();
+        let mesh_time = Instant::now();
 
         let mut session = Session::new(
             Document {
@@ -311,9 +319,17 @@ impl Session {
             project_file.mesh,
         )?;
 
+        let cache_time = Instant::now();
         session.sync_images();
         session.load_bake_meshes(project_file.high_poly, project_file.cage);
         session.load_bake_paint(project_file.bake_paint);
+        session.log.performance(format!(
+            "CPU project setup: mesh {} ms, UV and mesh indexes {} ms, resources {} ms ({} texture sets)",
+            mesh_time.duration_since(start).as_millis(),
+            cache_time.duration_since(mesh_time).as_millis(),
+            cache_time.elapsed().as_millis(),
+            session.caches.len()
+        ));
         session.log.warnings("Project", project_file.warnings);
 
         Ok(session)
@@ -689,8 +705,12 @@ mod native {
     pub fn open_path(path: &str) -> Result<Session> {
         let p = Path::new(path);
         if ext_of(path) == PROJECT_EXT {
+            let start = Instant::now();
             let pf = texturecraft_formats::load_project(p).map_err(fe)?;
+            let mut log = crate::SessionLog::new();
+            log.performance(format!("CPU project archive read and decoded in {} ms", start.elapsed().as_millis()));
             let mut s = Session::from_project_file(pf)?;
+            s.log.prepend(log);
             s.path = Some(path.to_string());
             s.modified = false;
             Ok(s)

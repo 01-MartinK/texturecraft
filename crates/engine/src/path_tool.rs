@@ -225,32 +225,9 @@ fn evict(snaps: &mut [Option<Snap>], budget: usize, edited: usize) -> usize {
     bytes
 }
 
-/// Runs [`evict`] only when the snapshots may have outgrown the budget. `evict` charges every
-/// kept snapshot, so calling it after each appended path made a repaint of n paths cost n
-/// scans of up to n snapshots. A snapshot differs from the one before it only in the tiles its
-/// path painted, so those tiles bound what it adds: `held` is an upper bound on the bytes
-/// charged, and the scan runs once it passes the budget (then `held` is exact again).
-struct EvictPacer {
-    held: usize,
-}
+mod evict_pacer;
 
-impl EvictPacer {
-    /// Scan the snapshots kept from the previous repaint once, trimming them to the budget.
-    fn start(snaps: &mut [Option<Snap>], edited: usize) -> Self {
-        Self { held: evict(snaps, CACHE_BYTES, edited) }
-    }
-
-    /// A snapshot was appended after a path that painted `tiles` tile positions of `state`'s images.
-    fn appended(&mut self, snaps: &mut [Option<Snap>], edited: usize, state: &Snap, tiles: usize) {
-        let tile_bytes: usize = state.values().map(|image| texturecraft_texel::TILE_AREA * image.comps() * 2).sum();
-        // The new snapshot may also own a table per image (a write after the clone copies it).
-        let table_bytes: usize = state.values().map(TileImage::table_bytes).sum();
-        self.held = self.held.saturating_add(tiles.saturating_mul(tile_bytes)).saturating_add(table_bytes);
-        if self.held > CACHE_BYTES {
-            self.held = evict(snaps, CACHE_BYTES, edited);
-        }
-    }
-}
+use evict_pacer::EvictPacer;
 
 fn same_handle<T>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
     match (a, b) {
@@ -1075,11 +1052,12 @@ impl Session {
 
         // Paths paint into the active set; a sublayer in another set recomposites in full
         let project = &self.doc.project;
-        let set = project.effect(effect_id).and_then(|(owner, _)| project.locate(owner)).map(|(ts, _, _)| ts);
-        if set == Some(self.ts()) {
-            // Content or mask, the sublayer's owner decides which sets redraw
+        let owner = project.effect(effect_id).map(|(owner, _)| owner);
+        if let Some(owner) = owner.filter(|&owner| project.locate(owner).is_some_and(|(ts, _, _)| ts == self.ts())) {
+            let mask = project.layer(owner)?.mask.as_ref().is_some_and(|mask| mask.effects.iter().any(|effect| effect.id == effect_id));
+            let target = if mask { PaintTarget::Mask(effect_id) } else { PaintTarget::Layer(effect_id) };
             let tiles = changed_tiles(&before.pixels, &self.doc.pixels, effect_id);
-            self.mark_painted(self.ts(), Some(PaintTarget::Layer(effect_id)), tiles);
+            self.mark_painted(self.ts(), Some(target), tiles, true);
         } else {
             self.invalidate_changed(&before);
         }

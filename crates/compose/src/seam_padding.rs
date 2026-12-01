@@ -19,7 +19,7 @@ pub(crate) fn cross_seams(flat: &DilationMap, reach: u32, block: (u32, u32), inp
 
     // Each crossed texel's source and how far outside its seam it is; a nearer seam replaces it
     let mut crossed: HashMap<u32, (u32, f32)> = HashMap::new();
-    for seam in &input.seams {
+    for seam in input.seams.iter() {
         for (near, far) in [(seam.sides[0], seam.sides[1]), (seam.sides[1], seam.sides[0])] {
             let (Some(near_edge), Some(far_edge)) = (TexelEdge::new(near, size), TexelEdge::new(far, size)) else {
                 continue;

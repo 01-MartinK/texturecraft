@@ -21,6 +21,7 @@ rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+web-time = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The built-in text fonts; the web build gets them from the app (`text_cmds::provide_built_in_fonts`).
