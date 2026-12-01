@@ -252,6 +252,8 @@ pub struct GpuLink {
     pending_overviews: BTreeSet<usize>,
     active_overviews: BTreeSet<usize>,
     gpu_composite_enabled: bool,
+    /// Why the adapter never composites on the GPU (None: it may), shown as the status reason
+    composite_refusal: Option<&'static str>,
     #[cfg(not(target_arch = "wasm32"))]
     brush_device: Option<Arc<dyn brush_device::BrushDevice>>,
     pub(crate) prefer_gpu_layers: bool,
@@ -279,9 +281,18 @@ const UPLOAD_CHUNK: usize = 64;
 /// display kind, measured at ~5.5 µs on a desktop GPU), counted against the frame budget.
 const UPLOAD_MS_PER_TILE: f64 = 0.006;
 
-/// Environment variable that lets the GPU compositor run on Direct3D 12, for people with the DXC
-/// compiler, or to test the Direct3D 12 path.
+/// Environment variable that lets the GPU compositor run on Direct3D 12 with the default (FXC)
+/// compiler, to test that path.
 const DX12_OVERRIDE_ENV: &str = "TEXTURECRAFT_GPU_COMPOSITE_DX12";
+
+/// wgpu's variable that picks the Direct3D 12 shader compiler.
+const DX12_COMPILER_ENV: &str = "WGPU_DX12_COMPILER";
+
+/// Whether Direct3D 12 may run the GPU compositor: the override variable is `1`, or `WGPU_DX12_COMPILER`
+/// selects DXC (case-insensitive, like wgpu reads it), which compiles the compositor shader far faster than FXC.
+fn dx12_composite_allowed(override_value: Option<&str>, compiler: Option<&str>) -> bool {
+    override_value == Some("1") || compiler.is_some_and(|name| matches!(name.to_lowercase().as_str(), "dxc" | "dynamicdxc" | "staticdxc"))
+}
 
 /// Why the GPU compositor stays off on an adapter (None: it may run). Software and GL adapters
 /// always use the CPU path. Direct3D 12 does too unless `dx12_override`: its FXC compile of the
@@ -289,9 +300,11 @@ const DX12_OVERRIDE_ENV: &str = "TEXTURECRAFT_GPU_COMPOSITE_DX12";
 /// CPU compositor needs about 10 s), so the GPU path stays off there unless asked for.
 fn gpu_composite_refusal(backend: wgpu::Backend, device_type: wgpu::DeviceType, dx12_override: bool) -> Option<&'static str> {
     if device_type == wgpu::DeviceType::Cpu || backend == wgpu::Backend::Gl {
-        Some("software and GL adapters composite on the CPU")
+        Some(n_("Software and GL adapters composite layers on the CPU."))
     } else if backend == wgpu::Backend::Dx12 && !dx12_override {
-        Some("Direct3D 12 compiles the compositor shader too slowly (set TEXTURECRAFT_GPU_COMPOSITE_DX12=1 to use it anyway)")
+        Some(n_(
+            "Direct3D 12 with the default shader compiler compiles the compositor shader too slowly, so layers composite on the CPU. Set WGPU_DX12_COMPILER=Dxc or TEXTURECRAFT_GPU_COMPOSITE_DX12=1 to use the GPU anyway.",
+        ))
     } else {
         None
     }
@@ -321,7 +334,7 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
     renderer.set_asynchronous_compile(!cfg!(test));
     rs.renderer.write().callback_resources.insert(GpuState { renderer, recreated: recreated.clone(), reports: reports.clone(), ctx: ctx.clone() });
     let info = rs.adapter.get_info();
-    let dx12_override = std::env::var(DX12_OVERRIDE_ENV).as_deref() == Ok("1");
+    let dx12_override = dx12_composite_allowed(std::env::var(DX12_OVERRIDE_ENV).ok().as_deref(), std::env::var(DX12_COMPILER_ENV).ok().as_deref());
     let composite_refusal = gpu_composite_refusal(info.backend, info.device_type, dx12_override);
     if let Some(reason) = composite_refusal {
         log::info!("GPU compositing is off on {} ({:?}): {reason}", info.name, info.backend);
@@ -347,6 +360,7 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         gpu_composite_enabled: !cfg!(target_arch = "wasm32")
             && composite_refusal.is_none()
             && std::env::var("TEXTURECRAFT_GPU_COMPOSITE").as_deref() != Ok("0"),
+        composite_refusal,
         #[cfg(not(target_arch = "wasm32"))]
         brush_device: Some(Arc::new(ViewportBrushDevice(rs.clone()))),
         prefer_gpu_layers: true,
@@ -469,7 +483,7 @@ impl GpuLink {
         if !self.prefer_gpu_layers {
             n_("CPU is selected for layer compositing in Settings.")
         } else if !self.gpu_composite_enabled {
-            n_("GPU compositing is unavailable on this device.")
+            self.composite_refusal.unwrap_or(n_("GPU compositing is unavailable on this device."))
         } else if interactive {
             n_("The active view composites no layers.")
         } else {
@@ -1194,6 +1208,29 @@ pub(crate) mod tests {
         assert!(refusal(Backend::Gl, DeviceType::DiscreteGpu, true).is_some(), "GL stays on the CPU path");
     }
 
+    /// `WGPU_DX12_COMPILER=Dxc` (any case, any DXC spelling wgpu accepts) lifts the Direct3D 12 refusal like the
+    /// override does; FXC, unknown values and an override other than `1` do not.
+    #[test]
+    fn dx12_composite_is_allowed_by_dxc_or_the_override() {
+        assert!(dx12_composite_allowed(Some("1"), None));
+        assert!(dx12_composite_allowed(None, Some("Dxc")));
+        assert!(dx12_composite_allowed(None, Some("DynamicDxc")));
+        assert!(dx12_composite_allowed(None, Some("staticdxc")));
+        assert!(!dx12_composite_allowed(None, Some("fxc")));
+        assert!(!dx12_composite_allowed(None, Some("auto")));
+        assert!(!dx12_composite_allowed(Some("0"), None));
+        assert!(!dx12_composite_allowed(None, None));
+    }
+
+    /// The status text names the refusal (here Direct3D 12) instead of the generic "unavailable" sentence.
+    #[test]
+    fn the_status_names_why_the_gpu_compositor_is_off() {
+        let mut gpu = link();
+        assert_eq!(gpu.gpu_composite_reason(false), "GPU compositing is unavailable on this device.");
+        gpu.composite_refusal = gpu_composite_refusal(wgpu::Backend::Dx12, wgpu::DeviceType::DiscreteGpu, false);
+        assert!(gpu.gpu_composite_reason(false).contains("WGPU_DX12_COMPILER=Dxc"));
+    }
+
     pub(crate) fn link() -> GpuLink {
         GpuLink {
             reset: Arc::default(),
@@ -1214,6 +1251,7 @@ pub(crate) mod tests {
             pending_overviews: BTreeSet::new(),
             active_overviews: BTreeSet::new(),
             gpu_composite_enabled: false,
+            composite_refusal: None,
             #[cfg(not(target_arch = "wasm32"))]
             brush_device: None,
             prefer_gpu_layers: true,
