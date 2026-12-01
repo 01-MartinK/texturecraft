@@ -31,6 +31,22 @@ pub(in crate::gpu_composite) fn shared(shared: bool, supports_curvature: bool, s
     Arc::new(Mutex::new(CompositePipelines::new(supports_curvature, supports_id)))
 }
 
+/// Run a pipeline compile on a worker thread and report how it went. wgpu keeps error scopes per
+/// thread and the app's uncaptured-error handler only logs, so without a scope here an invalid
+/// pipeline (a driver compile failure, a layout mismatch) would come back as a usable `Ok` and the
+/// slot would be Ready instead of Failed. Panics from a default handler are failures as well.
+#[cfg(not(target_arch = "wasm32"))]
+fn compile_checked(device: &wgpu::Device, label: &str, compile: impl FnOnce() -> wgpu::ComputePipeline) -> Result<wgpu::ComputePipeline, String> {
+    let scoped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::gpu_trace::scoped(device, label, compile)));
+    match scoped {
+        Ok(result) => result.map_err(|error| format!("GPU pipeline {label} failed to compile: {error}")),
+        Err(panic) => {
+            let message = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()));
+            Err(format!("GPU pipeline {label} failed to compile: {}", message.unwrap_or_default()))
+        }
+    }
+}
+
 impl CompositePipelines {
     pub(in crate::gpu_composite) fn new(supports_curvature: bool, supports_id: bool) -> Self {
         Self { supports_curvature, supports_id, variants: BTreeMap::new() }
@@ -85,13 +101,9 @@ impl CompositePipelines {
             #[cfg(not(target_arch = "wasm32"))]
             if asynchronous {
                 let (sender, compiled) = mpsc::sync_channel(1);
+                let device = device.clone();
                 rayon::spawn(move || {
-                    // Report panics from the device error handler as a failed compilation
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(compile)).map_err(|panic| {
-                        let message = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()));
-                        format!("GPU pipeline {label} failed to compile: {}", message.unwrap_or_default())
-                    });
-                    let _ = sender.send(result);
+                    let _ = sender.send(compile_checked(&device, label, compile));
                 });
                 return PipelineSlot::Compiling(compiled);
             }
@@ -115,5 +127,43 @@ impl CompositePipelines {
             false => None,
         };
         Ok(render.map(|render| (render, prepare)))
+    }
+}
+
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests {
+    use super::compile_checked;
+    use crate::headless::Headless;
+
+    /// A pipeline the device rejects (an entry point the module lacks) must come back from the
+    /// worker-side compile as an error, even though the app's uncaptured-error handler only logs:
+    /// without an error scope on the worker the slot would be Ready with an invalid pipeline.
+    #[test]
+    fn a_pipeline_the_device_rejects_fails_the_compile() {
+        let Ok(gpu) = Headless::new() else { return };
+        gpu.device.on_uncaptured_error(std::sync::Arc::new(|_| {}));
+        let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tc_test_module"),
+            source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}".into()),
+        });
+        let create = |entry: &'static str| {
+            let device = gpu.device.clone();
+            let module = module.clone();
+            move || {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("tc_test_pipeline"),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            }
+        };
+
+        let rejected = compile_checked(&gpu.device, "tc_test_pipeline", create("missing"));
+        assert!(rejected.as_ref().is_err_and(|error| error.contains("tc_test_pipeline")), "a missing entry point must fail: {:?}", rejected.map(|_| ()));
+        assert!(compile_checked(&gpu.device, "tc_test_pipeline", create("main")).is_ok(), "a valid pipeline must compile");
     }
 }
