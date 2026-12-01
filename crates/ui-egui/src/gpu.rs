@@ -1846,6 +1846,25 @@ pub(crate) mod tests {
         assert!(state.plan(&session, 1, 0, "", None, 0).unwrap().is_some());
     }
 
+    /// A set that falls back to the CPU for its seam padding no longer keeps preparing a material underlay for a paint layer.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_set_rejected_for_seam_padding_drops_its_underlay() {
+        let mut session = Session::new_project("seams", primitives::material_ball(), "builtin:material_ball", None, 256).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"ts":1,"color":[1.0,0.0,0.0]})).unwrap();
+        let layer = session.selected_layer().unwrap();
+        let cache = &session.caches[1];
+        let key = CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift: 0 };
+        let mut state = SetCompositor::default();
+        underlay::Underlay::material(&mut state.underlay, &session, 1, (layer, 0), key, 1 << 20);
+        assert!(state.underlay.is_some(), "the test needs a prepared underlay");
+
+        let rejected = state.plan(&session, 1, 0, "", None, 1 << 20);
+
+        assert!(matches!(rejected, Err(reason) if reason.contains("UV seams")));
+        assert!(state.underlay.is_none());
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn changing_ao_mixing_updates_the_gpu_display() {

@@ -37,6 +37,14 @@ impl SetCompositor {
         self.current.is_some() && !self.failed.load(Ordering::Acquire)
     }
 
+    /// Stop preparing the CPU material under a paint layer: this set does not composite on the GPU, so nothing reads it
+    fn drop_underlay(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.underlay = None;
+        }
+    }
+
     pub(super) fn uses_underlay(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -66,20 +74,19 @@ impl SetCompositor {
             self.stroke = None;
         }
         if !global_reason.is_empty() {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.underlay = None;
-            }
+            self.drop_underlay();
             return Err(global_reason);
         }
 
         if self.failed_key == Some(key) {
+            self.drop_underlay();
             return Err(GPU_COMPOSITE_ERROR);
         }
 
         if mask.is_none() && cache.dilation.needs_seam_padding() {
             let reason = n_("Padding across UV seams uses CPU compositing.");
             self.rejected = Some((key, reason));
+            self.drop_underlay();
             return Err(reason);
         }
 
@@ -96,6 +103,7 @@ impl SetCompositor {
         }
 
         if uncovered {
+            self.drop_underlay();
             return Err(NO_COVERED_TEXELS);
         }
 
