@@ -933,6 +933,11 @@ impl Session {
         {
             layer.mask = previous_layer.mask.clone();
 
+            // The rolled-back effect ID can be handed out again, on another owner, with another blur reach
+            for cache in &mut self.caches {
+                cache.invalidate_paint_margin();
+            }
+
             // Removing a new mask background can change texels outside the dabs
             if previous_layer.mask.is_none() {
                 for texture_set in self.doc.project.sets_drawing(owner) {
@@ -1145,4 +1150,65 @@ fn with_commit_source<R>(
     let carried = stroke.canvas.pickup.as_ref().map(|pickup| &pickup.values);
     let carried_mask = stroke.canvas.pickup.as_ref().and_then(|pickup| pickup.mask_values());
     f(CommitSource { alpha: &stroke.canvas.alpha, tiles, opacity: stroke.stroke.settings.opacity, erase: stroke.erase, per_texel, carried, carried_mask })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use texturecraft_core::{Channel, LayerId};
+    use texturecraft_geom::glam::Vec2;
+
+    use crate::{Session, StackTarget, execute};
+
+    /// A mask stroke the stencil rejects rolls its new paint effect back; the paint margin cached
+    /// for that effect must go too, since the ID is handed out again on another layer
+    #[test]
+    fn a_stencil_rejected_mask_stroke_does_not_reuse_its_paint_margin() {
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::plane(1.0, 1), "builtin:plane", None, 256).unwrap();
+        execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+        let plain = s.selected_layer().unwrap();
+        execute(&mut s, "mask.add.black", &Value::Null).unwrap();
+        execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+        let blurred = s.selected_layer().unwrap();
+        execute(&mut s, "mask.add.black", &Value::Null).unwrap();
+        let filter = execute(&mut s, "effect.add.filter", &json!({"filter": "blur", "radius": 32.0})).unwrap();
+        let filter = LayerId(filter["effect"].as_u64().unwrap());
+        s.tool.brush.size = 0.01;
+        s.tool.mask_value = 1.0;
+        s.update();
+
+        // A fully transparent stencil rejects every dab of the Projection tool
+        let blocked = image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 0, 0]));
+        let mut png = Vec::new();
+        blocked.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let name = s.import_resource_bytes("blocked.png", png).unwrap();
+
+        let uv = Vec2::new(58.0 / 256.0, 96.0 / 256.0);
+        execute(&mut s, "layer.select", &json!({"layer": plain.0})).unwrap();
+        s.target = StackTarget::Mask;
+        execute(&mut s, "tool.select", &json!({"tool": "projection"})).unwrap();
+        execute(&mut s, "tool.stencil", &json!({"image": name, "scale": 1.0, "tile": true})).unwrap();
+        let history = s.history_labels();
+        s.begin_stroke_uv(uv, 1.0).unwrap();
+        s.update();
+        s.end_stroke().unwrap();
+        s.update();
+        assert_eq!(s.history_labels(), history, "the rejected stroke left no history");
+        execute(&mut s, "tool.select", &json!({"tool": "paint"})).unwrap();
+
+        execute(&mut s, "layer.select", &json!({"layer": blurred.0})).unwrap();
+        s.target = StackTarget::Effect(filter);
+        s.begin_stroke_uv(uv, 1.0).unwrap();
+        assert_eq!(s.stroke_tiles(), 1, "the brush stays on one side of the tile boundary");
+        s.end_stroke().unwrap();
+        s.update();
+        let incremental = s.caches[0].composite.clone();
+
+        s.caches[0].invalidate_all();
+        s.update();
+        let recomposited = s.caches[0].composite.clone();
+        assert!(recomposited.value(Channel::BaseColor, 64, 96)[0] > 0.5, "the blur reaches the neighbouring tile");
+        assert_eq!(incremental.value(Channel::BaseColor, 64, 96), recomposited.value(Channel::BaseColor, 64, 96));
+        assert!(incremental == recomposited, "the complete cache matches a full recomposite");
+    }
 }
