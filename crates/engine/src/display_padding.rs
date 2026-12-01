@@ -138,7 +138,8 @@ impl DisplayPadding {
             }));
             if let Err(payload) = outcome {
                 let reason = payload.downcast_ref::<&str>().map(|reason| reason.to_string()).or_else(|| payload.downcast_ref::<String>().cloned());
-                let message = format!("the viewport padding map failed to build, so the display goes unpadded: {}", reason.unwrap_or_else(|| "unknown panic".into()));
+                let message =
+                    format!("the viewport padding map failed to build, so the display goes unpadded: {}", reason.unwrap_or_else(|| "unknown panic".into()));
                 eprintln!("{message}");
                 let _ = failed.set(message);
             }
