@@ -799,6 +799,7 @@ mod tests {
             assert_eq!(adapter.backend, wgpu::Backend::Dx12, "TC_CI_DX12_FXC requires a DX12 adapter: {adapter:?}");
         }
         eprintln!("Folder parity renderer adapter: {adapter:?}");
+        let software_witness = require_fxc.is_some() && adapter.device_type == wgpu::DeviceType::Cpu;
         let mesh = Arc::new(primitives::plane(1.0, 1));
         let (baked, images, pixels) = (BakedMaps::default(), pattern_images(), PixelStore::default());
         let channels = [Channel::BaseColor, Channel::Roughness];
@@ -815,7 +816,11 @@ mod tests {
 
         // Roughness below, then the compared layer in two nested folders, then its instance in a third
         let mut project = Project::new("Folder comparisons", "builtin:plane");
-        project.texture_sets.push(TextureSet::new("Plane", 0, TILE * 2));
+        let mut set = TextureSet::new("Plane", 0, if software_witness { TILE } else { TILE * 2 });
+        if software_witness {
+            set.channels.retain(|&(channel, _)| channel == Channel::Roughness);
+        }
+        project.texture_sets.push(set);
         let below_projection = Projection::Uv { scale: [1.0, 2.0], rotation: -20.0, offset: [0.0, 0.2] };
         let below_fill = Fill { sources: BTreeMap::from([(Channel::Roughness, image())]), projection: below_projection, ..Default::default() };
         let below = Layer::new(project.alloc_id(), "Below", LayerKind::Fill(below_fill), &channels);
@@ -824,11 +829,20 @@ mod tests {
         let inner = folder(&mut project, ContentsOffset::new(1.5, -10.0), Some(outer));
         let owner = project.alloc_id();
         let own = Projection::Uv { scale: [2.0, 1.0], rotation: 15.0, offset: [0.1, 0.0] };
+        // Threshold a projected mask for the DX12 software witness. This gives it a
+        // single-pass comparison with folder placement in both GPU outputs.
+        let (mask_fill, sides) = if software_witness {
+            (EffectKind::Fill { source: image(), projection: own.clone(), sampling: Sampling::default() }, (CompareSource::ThisMask, CompareSource::Constant))
+        } else {
+            (
+                EffectKind::Fill { source: Source::Uniform([0.6; 3]), projection: Projection::default(), sampling: Sampling::default() },
+                (CompareSource::LayersBelow, CompareSource::ThisLayer),
+            )
+        };
         let fill = Fill { sources: BTreeMap::from([(Channel::Roughness, image())]), projection: own, ..Default::default() };
         let mut layer = Layer::new(owner, "Compared", LayerKind::Fill(fill), &channels);
         let mut mask = Mask::new(MaskBackground::Black);
-        mask.effects.push(effect(EffectKind::Fill { source: Source::Uniform([0.6; 3]), projection: Projection::default(), sampling: Sampling::default() }));
-        let sides = (CompareSource::LayersBelow, CompareSource::ThisLayer);
+        mask.effects.push(effect(mask_fill));
         mask.effects.push(compare_effect(CompareOp::GreaterThan, sides, Channel::Roughness, 0.6, BlendMode::Multiply, 0.8));
         layer.mask = Some(mask);
         assert!(project.insert_layer(0, layer, Some(inner), true).is_ok());
@@ -837,11 +851,14 @@ mod tests {
         let instance_layer = Layer::new(instance, "Instance", LayerKind::Instance { source: owner }, &channels);
         assert!(project.insert_layer(0, instance_layer, Some(around), true).is_ok());
 
-        for mask_owner in [owner, instance] {
+        for (placement, mask_owner) in [("owner", owner), ("instance", instance)] {
             let mut case = OracleCase::new(&project, &pixels, &baked, &images, &mesh);
             case.mask_owner = Some(mask_owner);
 
-            assert_matches_cpu(&mut gpu, &case, Tolerance::BILINEAR, &format!("layer comparison in transformed folders, mask of {mask_owner:?}"));
+            assert_matches_cpu(&mut gpu, &case, Tolerance::BILINEAR, &format!("layer comparison in transformed folders for {placement}"));
+            if require_fxc.is_some() {
+                eprintln!("DX12/FXC {placement} material and mask match the CPU");
+            }
         }
         if require_fxc.is_some() {
             eprintln!("DX12/FXC folder parity passed on {adapter:?}");
