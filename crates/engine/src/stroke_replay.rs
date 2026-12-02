@@ -15,6 +15,7 @@ mod recorded_paint;
 mod recorded_target;
 mod recorded_uv_dab;
 mod replay_archive;
+mod replay_pack;
 mod replay_scene;
 mod replay_visibility;
 mod resize_replays;
@@ -31,6 +32,7 @@ pub(crate) use recorded_paint::RecordedPaint;
 use recorded_target::RecordedTarget;
 use recorded_uv_dab::RecordedUvDab;
 use replay_archive::ReplayArchive;
+use replay_pack::Packer;
 pub(crate) use replay_scene::ReplayScene;
 use replay_visibility::ReplayVisibility;
 pub(crate) use resize_replays::ResizeReplays;
@@ -38,7 +40,7 @@ pub(crate) use stroke_replays::StrokeReplays;
 use target_id::TargetId;
 pub(crate) use world_paint::WorldPaint;
 
-const ARCHIVE_VERSION: u32 = 2;
+const ARCHIVE_VERSION: u32 = 3;
 
 type UvSample = [f32; 3];
 
@@ -145,6 +147,50 @@ mod tests {
 
         assert!(saved.stroke_replay.is_some(), "the save carries the recorded stroke");
         assert!(reopened.project_file().stroke_replay.is_some(), "the reopened project still records it");
+    }
+
+    /// UV and world strokes come back unchanged from the packed archive and from the older JSON one, and a cut-short archive is ignored
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_packed_archive_restores_the_recorded_strokes() {
+        use crate::formats::StrokeReplayData;
+
+        let mut session = Session::new_project("Packed replay", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+        session.begin_stroke_uv(Vec2::new(0.25, 0.5), 1.0).unwrap();
+        session.continue_stroke_uv(Vec2::new(0.75, 0.5), 0.5);
+        session.end_stroke().unwrap();
+        execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+        let viewport = Vec2::splat(500.0);
+        session.stroke_points(&[viewport * 0.4, viewport * 0.6], viewport).unwrap();
+        let replays = &session.doc.stroke_replays;
+        let recorded = |replays: &super::StrokeReplays| {
+            let targets: Vec<Vec<&super::RecordedPaint>> =
+                replays.0.targets.values().map(|target| target.operations.iter().map(|operation| &**operation).collect()).collect();
+            serde_json::to_string(&targets).unwrap()
+        };
+        assert_eq!(replays.0.targets.len(), 2);
+
+        let data = replays.archive(&session.doc.project, &session.doc.pixels, &session.mesh).unwrap();
+        let bytes = data.bytes().unwrap().into_owned();
+        assert!(bytes.starts_with(b"TCSR"));
+        let (packed, ignored) = super::StrokeReplays::load(&data, &session.doc.project, &session.doc.pixels, &session.mesh);
+        assert!(!ignored);
+        assert_eq!(recorded(&packed), recorded(replays));
+
+        let mut older = super::replay_pack::unpack(&bytes).unwrap();
+        older.version = 2;
+        let json = serde_json::to_vec(&older).unwrap();
+        let (from_json, ignored) =
+            super::StrokeReplays::load(&StrokeReplayData::snapshot(move || Ok(json.clone())), &session.doc.project, &session.doc.pixels, &session.mesh);
+        assert!(!ignored);
+        assert_eq!(recorded(&from_json), recorded(replays));
+
+        let cut = bytes[..bytes.len() - 5].to_vec();
+        let (cut, ignored) =
+            super::StrokeReplays::load(&StrokeReplayData::snapshot(move || Ok(cut.clone())), &session.doc.project, &session.doc.pixels, &session.mesh);
+        assert!(ignored);
+        assert!(cut.0.targets.is_empty());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

@@ -58,7 +58,6 @@ const BIN_VERSION: u32 = 1;
 #[cfg(test)]
 const BIN_HEADER_BYTES: usize = 24;
 const MAX_JSON: u64 = 256 << 20;
-const MAX_STROKE_REPLAY: u64 = 32 << 20;
 const STROKE_REPLAY_ENTRY: &str = "paint_strokes.json";
 const MAX_THUMBNAIL: u64 = 64 << 20;
 const MAX_RESOURCE: u64 = 512 << 20;
@@ -145,14 +144,14 @@ fn write_project_atomic(
     path: &std::path::Path,
     project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>,
     progress: Option<&SaveProgress>,
-) -> Result<bool> {
+) -> Result<()> {
     let (temporary_path, file) = crate::create_temp(path)?;
-    let result = (|| -> Result<bool> {
+    let result = (|| -> Result<()> {
         let mut file = std::io::BufWriter::new(file);
-        let replay_omitted = write_project(&mut file, project_file, progress)?;
+        write_project(&mut file, project_file, progress)?;
         file.into_inner().map_err(|error| error.into_error())?.sync_all()?;
         std::fs::rename(&temporary_path, path)?;
-        Ok(replay_omitted)
+        Ok(())
     })();
 
     if result.is_err() {
@@ -223,7 +222,7 @@ fn write_baked(w: &mut dyn Write, res: u32, h: u32, comps: usize, data: &[f32]) 
 }
 
 /// The zip entries of a project file, in file order. Bodies run later, possibly on other threads.
-fn entries(project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>) -> Result<(Vec<Entry<'_>>, bool)> {
+fn entries(project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>) -> Result<Vec<Entry<'_>>> {
     project_file.validate_mesh_uvs()?;
 
     let deflate = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated).large_file(true);
@@ -239,15 +238,10 @@ fn entries(project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>
     let json = serde_json::to_vec_pretty(project.as_ref()).map_err(|e| FormatError::Invalid(e.to_string()))?;
     let mut out = vec![Entry { name: "project.json".into(), options: deflate, weight: json.len() as u64, body: Box::new(move |w| w.write_all(&json)) }];
 
-    let mut replay_omitted = false;
     if let Some(replay) = &project_file.stroke_replay {
         let bytes = replay.bytes()?;
         let weight = bytes.len() as u64;
-        if weight > MAX_STROKE_REPLAY {
-            replay_omitted = true;
-        } else {
-            out.push(Entry { name: STROKE_REPLAY_ENTRY.into(), options: deflate, weight, body: Box::new(move |w| w.write_all(&bytes)) });
-        }
+        out.push(Entry { name: STROKE_REPLAY_ENTRY.into(), options: deflate, weight, body: Box::new(move |w| w.write_all(&bytes)) });
     }
     if let Some((ext, bytes)) = &project_file.mesh {
         let bytes = bytes.borrow();
@@ -349,18 +343,18 @@ fn entries(project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>
         });
     }
 
-    Ok((out, replay_omitted))
+    Ok(out)
 }
 
-fn write_project<W: Write + Seek>(out: W, pf: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>, progress: Option<&SaveProgress>) -> Result<bool> {
+fn write_project<W: Write + Seek>(out: W, pf: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>, progress: Option<&SaveProgress>) -> Result<()> {
     let mut zip = ZipWriter::new(out);
-    let (mut entries, replay_omitted) = entries(pf)?;
+    let mut entries = entries(pf)?;
     if let Some(progress) = progress {
         progress.track(&mut entries);
     }
     entries::write_entries(&mut zip, entries)?;
     zip.finish().map_err(zip_err)?;
-    Ok(replay_omitted)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -514,16 +508,12 @@ fn load_archive<R: Read + Seek>(mut zip: ZipArchive<R>, mut budget: LoadBudget) 
         if name == "thumbnail.png" {
             project_file.thumbnail = Some(read_all(&mut entry, MAX_THUMBNAIL, &mut budget, &name)?);
         } else if name == STROKE_REPLAY_ENTRY {
-            if declared_bytes > MAX_STROKE_REPLAY {
-                project_file.warnings.push("Paint stroke data exceeds the supported size. The project's raster paint is available.".into());
-            } else {
-                match read_all(&mut entry, MAX_STROKE_REPLAY, &mut budget, &name) {
-                    Ok(bytes) => project_file.stroke_replay = Some(StrokeReplayData::loaded(bytes)),
-                    Err(FormatError::Malformed { .. }) => {
-                        project_file.warnings.push("Could not read recorded paint strokes. The project's raster paint is available.".into());
-                    }
-                    Err(error) => return Err(error),
+            match read_all(&mut entry, u64::MAX, &mut budget, &name) {
+                Ok(bytes) => project_file.stroke_replay = Some(StrokeReplayData::loaded(bytes)),
+                Err(FormatError::Malformed { .. }) => {
+                    project_file.warnings.push("Could not read recorded paint strokes. The project's raster paint is available.".into());
                 }
+                Err(error) => return Err(error),
             }
         } else if let Some(res_name) = name.strip_prefix("resources/") {
             if res_name.is_empty() || sanitize_resource_name(res_name) != res_name {

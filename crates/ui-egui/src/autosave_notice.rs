@@ -4,12 +4,12 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::TextureCraftApp;
-use crate::i18n::{tr, trf};
+use crate::i18n::trf;
 
 /// How one autosave ended.
 struct Outcome {
     path: PathBuf,
-    result: Result<bool, String>,
+    result: Result<(), String>,
 }
 
 pub(crate) struct AutosaveNotice {
@@ -33,10 +33,9 @@ pub(crate) struct Reporter {
 }
 
 impl Reporter {
-    pub(crate) fn report(self, path: PathBuf, result: Result<bool, String>) {
+    pub(crate) fn report(self, path: PathBuf, result: Result<(), String>) {
         match &result {
-            Ok(false) => log::info!("autosaved {}", path.display()),
-            Ok(true) => log::warn!("autosaved {} with raster paint after omitting oversized stroke replay data", path.display()),
+            Ok(()) => log::info!("autosaved {}", path.display()),
             Err(error) => log::warn!("autosave to {} failed: {error}", path.display()),
         }
 
@@ -57,8 +56,7 @@ impl AutosaveNotice {
 pub(crate) fn poll(app: &mut TextureCraftApp) {
     while let Ok(Outcome { path, result }) = app.autosave_notice.receiver.try_recv() {
         let (message, failed) = match result {
-            Ok(false) => (None, false),
-            Ok(true) => (Some(tr(texturecraft_engine::file_cmds::REPLAY_OMITTED_WARNING).to_string()), false),
+            Ok(()) => (None, false),
             Err(error) => (Some(trf("Autosave to {path} failed: {error}", &[("path", &path.display()), ("error", &error)])), true),
         };
         if message == app.autosave_notice.shown {

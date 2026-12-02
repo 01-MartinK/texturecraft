@@ -105,11 +105,7 @@ impl TextureCraftApp {
                     self.prompt_saved = !self.session.modified && !self.session.stroke_active() && !quit_requested;
                 }
 
-                if output.replay_omitted() {
-                    self.toast(tr(texturecraft_engine::file_cmds::REPLAY_OMITTED_WARNING), false);
-                } else {
-                    self.toast(trf("Saved {path}", &[("path", &output.path)]), false);
-                }
+                self.toast(trf("Saved {path}", &[("path", &output.path)]), false);
             }
             Err(error) => {
                 let message = trf("Could not save project: {error}", &[("error", &error)]);
@@ -238,20 +234,6 @@ mod tests {
         let message = &h.state().toasts.iter().find(|toast| toast.error).expect("the failed write shows an error").text;
         let announced = h.get_all_by_label(message).any(|node| node.accesskit_node().live() == egui::accesskit::Live::Polite);
         assert!(announced, "the save error is announced away from focus");
-    }
-
-    #[test]
-    fn autosave_replay_omission_is_announced_without_reporting_a_failed_save() {
-        let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut h = harness();
-        let path = std::path::PathBuf::from("backup.tcraft");
-
-        h.state().autosave_notice.reporter(&egui::Context::default()).report(path, Ok(true));
-        h.run_steps(2);
-
-        let warning = texturecraft_engine::file_cmds::REPLAY_OMITTED_WARNING;
-        assert!(h.get_all_by_label(warning).any(|node| node.accesskit_node().live() == egui::accesskit::Live::Polite));
-        assert!(h.state().toasts.iter().any(|toast| toast.text == warning && !toast.error));
     }
 
     #[test]

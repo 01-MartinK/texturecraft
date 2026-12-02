@@ -1,6 +1,6 @@
 use super::{
-    ARCHIVE_VERSION, ArchivedTarget, Journal, RecordedMesh, RecordedPaint, RecordedTarget, ReplayArchive, ReplayScene, ResizeReplays, fingerprint, images,
-    ordinary_set, output_of, set_of,
+    ARCHIVE_VERSION, ArchivedTarget, Journal, Packer, RecordedMesh, RecordedPaint, RecordedTarget, ReplayArchive, ReplayScene, ResizeReplays, fingerprint,
+    images, ordinary_set, output_of, set_of,
 };
 use std::sync::{Arc, atomic::Ordering::Relaxed};
 use texturecraft_bake::Progress;
@@ -160,21 +160,28 @@ impl StrokeReplays {
                 targets.iter().any(|(_, _, _, has_world)| *has_world).then(|| self.0.world_mesh.as_ref().map(|state| (state.clone(), mesh.clone()))).flatten();
             StrokeReplayData::snapshot(move || {
                 let world_mesh = world_mesh.as_ref().map(|(state, mesh)| state.fingerprint(mesh));
+                let mut packer = Packer::default();
                 let targets = targets
                     .iter()
                     .map(|(target, operations, checkpoint, _)| ArchivedTarget {
                         target: (*target).into(),
                         raster: checkpoint.iter().map(|(channel, image)| (*channel, fingerprint(image))).collect(),
-                        operations: operations.iter().map(Arc::as_ref).collect(),
+                        operations: operations.iter().map(|operation| packer.pack(operation)).collect(),
                     })
                     .collect();
-                serde_json::to_vec(&ReplayArchive { version: ARCHIVE_VERSION, world_mesh, targets }).map_err(|error| FormatError::Invalid(error.to_string()))
+                packer.finish(&ReplayArchive { version: ARCHIVE_VERSION, world_mesh, targets }).map_err(|error| FormatError::Invalid(error.to_string()))
             })
         })
     }
 
     pub(crate) fn load(data: &StrokeReplayData, project: &Project, pixels: &PixelStore, mesh: &Arc<Mesh>) -> (Self, bool) {
-        let archive = data.bytes().ok().and_then(|bytes| serde_json::from_slice::<ReplayArchive<RecordedPaint>>(&bytes).ok());
+        let archive = data.bytes().ok().and_then(|bytes| {
+            if super::replay_pack::is_packed(&bytes) {
+                super::replay_pack::unpack(&bytes)
+            } else {
+                serde_json::from_slice::<ReplayArchive<RecordedPaint>>(&bytes).ok()
+            }
+        });
         let Some(archive) = archive.filter(|archive| (1..=ARCHIVE_VERSION).contains(&archive.version)) else {
             return (Self::default(), true);
         };
