@@ -99,6 +99,7 @@ impl Underlay {
                         images: &images,
                         bounds: mesh.bounds(),
                     };
+
                     // Compute all tiles in one pass so spatial effects retain their field plans
                     composite_linear_tiles(
                         &inputs,

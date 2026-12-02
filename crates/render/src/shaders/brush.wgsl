@@ -30,7 +30,8 @@ struct Dab {
 
 // Corresponds to the BrushAlpha mapping in BrushPipeline::pipeline
 override alpha_kind: u32 = 0u;
-// Match texturecraft_paint::StampBlending.
+
+// Match texturecraft_paint::StampBlending
 const BLEND_LIGHTEN: u32 = 1u;
 const BLEND_ADD: u32 = 2u;
 const LIBRARY_ALPHA_KIND: u32 = 7u;
@@ -154,7 +155,8 @@ fn procedural_alpha(p: vec2<f32>, hardness: f32, seed: u32) -> f32 {
 
 fn tip_texel(p: vec2<i32>, side: i32, mip: u32) -> f32 {
     if any(p < vec2(0)) || any(p >= vec2(side)) { return 0.0; }
-    // The GLSL backend needs an i32 level here.
+
+    // The GLSL backend needs an i32 level here
     return textureLoad(tip, p, i32(mip)).x;
 }
 
@@ -167,12 +169,13 @@ fn library_alpha(local: vec2<f32>, radius: f32) -> f32 {
         let requested = floor(log2(base / max(diameter, 1.0)));
         mip = u32(clamp(requested, 0.0, f32(textureNumLevels(tip) - 1u)));
     }
+
     // Each level halves the square tip; lavapipe (Mesa 25.2) can report level 0's size for a level in some lanes
     let side = i32(max(base_size >> mip, 1u));
     let p = (local * vec2(0.5, -0.5) + 0.5) * f32(side) - 0.5;
     if any(p <= vec2(-1.0)) || any(p >= vec2(f32(side))) { return 0.0; }
-    // The weights from the same floor as the texels: llvmpipe may fuse the multiply-add for one of
-    // floor and fract and round it for the other, which reads the next texel at full weight
+
+    // Use the same rounded texel coordinate for the floor and interpolation weights
     let cell = floor(p);
     let corner = vec2<i32>(cell);
     let t = clamp(p - cell, vec2(0.0), vec2(1.0));
@@ -191,6 +194,7 @@ fn image_alpha(local: vec2<f32>) -> f32 {
     let p = local * vec2(max(1.0 / aspect, 1.0), max(aspect, 1.0));
     if !all(abs(p) <= vec2(1.0)) { return 0.0; }
     let grid = (p * vec2(0.5, -0.5) + 0.5) * vec2<f32>(size) - 0.5;
+
     // The weights from the same floor as the texels (library_alpha)
     let cell = floor(grid);
     let at = vec2<i32>(cell);

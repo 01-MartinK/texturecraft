@@ -72,6 +72,7 @@ impl MaterialUnderlay {
             if self.words.len() + offsets.len() > self.limit {
                 return false;
             }
+
             let index = 1 + (y * self.words[0] + x) as usize;
             self.words[index] = self.words.len() as u32;
             self.words.extend(offsets);

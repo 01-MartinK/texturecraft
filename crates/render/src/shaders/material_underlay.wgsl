@@ -23,5 +23,6 @@ fn underlay_value(page: u32, pixel: vec2<u32>, slot: u32, default_value: vec3<f3
     if rgb {
         return vec3(first, bitcast<f32>(material_underlay[index + 1u]), bitcast<f32>(material_underlay[index + 2u]));
     }
+
     return vec3(first);
 }

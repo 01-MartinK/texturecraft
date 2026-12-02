@@ -98,6 +98,7 @@ impl Bvh {
             if include.is_some_and(|include| !include(triangle)) {
                 continue;
             }
+
             let Some([a, b, c]) = mesh.tri(triangle) else { continue };
             let position = |i: usize| mesh.positions.get(i).copied().unwrap_or(Vec3::ZERO);
             tris.push([position(a), position(b), position(c)]);
@@ -408,15 +409,42 @@ impl Bvh {
     }
 
     /// Search triangles overlapping the box. Returns false if the callback stops the search.
-    pub fn query_box_until(&self, lo: Vec3, hi: Vec3, mut f: impl FnMut(u32) -> bool) -> bool {
+    pub fn query_box_until(&self, lo: Vec3, hi: Vec3, f: impl FnMut(u32) -> bool) -> bool {
+        self.search_box(lo, hi, || true, f)
+    }
+
+    /// Search a box, charging one visit per node and triangle examined.
+    pub fn query_box_with_budget(&self, lo: Vec3, hi: Vec3, remaining_visits: &mut u64, f: impl FnMut(u32) -> bool) -> bool {
+        self.search_box(
+            lo,
+            hi,
+            || {
+                let Some(remaining) = remaining_visits.checked_sub(1) else { return false };
+                *remaining_visits = remaining;
+                true
+            },
+            f,
+        )
+    }
+
+    fn search_box(&self, lo: Vec3, hi: Vec3, mut visit: impl FnMut() -> bool, mut f: impl FnMut(u32) -> bool) -> bool {
         let mut stack = vec![0u32];
         while let Some(i) = stack.pop() {
+            if !visit() {
+                return false;
+            }
+
             let Some(n) = self.nodes.get(i as usize) else { continue };
             if self.tris.is_empty() || n.hi.cmplt(lo.into()).any() || n.lo.cmpgt(hi.into()).any() {
                 continue;
             }
+
             if n.count > 0 {
                 for k in n.first as usize..(n.first + n.count) as usize {
+                    if !visit() {
+                        return false;
+                    }
+
                     let (Some(t), Some(o)) = (self.tris.get(k), self.order.get(k)) else { continue };
                     let tlo = t[0].min(t[1]).min(t[2]);
                     let thi = t[0].max(t[1]).max(t[2]);

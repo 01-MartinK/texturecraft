@@ -71,6 +71,7 @@ const MAX_TEXELS: u64 = 1 << 28;
 mod bake_paint_data;
 mod recovery;
 mod stroke_replay_data;
+mod stroke_replay_source;
 pub use bake_paint_data::BakePaintData;
 pub use stroke_replay_data::StrokeReplayData;
 
@@ -244,6 +245,7 @@ fn entries(project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>
         if weight > MAX_STROKE_REPLAY {
             return Err(FormatError::Invalid("paint stroke archive data exceeds the supported size".into()));
         }
+
         out.push(Entry { name: STROKE_REPLAY_ENTRY.into(), options: deflate, weight, body: Box::new(move |w| w.write_all(&bytes)) });
     }
     if let Some((ext, bytes)) = &project_file.mesh {
@@ -395,12 +397,15 @@ fn read_all(reader: &mut impl Read, cap: u64, budget: &mut LoadBudget, what: &st
 
     // Read at most one byte beyond either limit to detect overflow without a full entry allocation
     let read_limit = cap.min(budget.remaining()).saturating_add(1);
-    reader.take(read_limit).read_to_end(&mut out).map_err(|e| malformed(KIND, format!("{what}: {e}")))?;
+    let read_result = reader.take(read_limit).read_to_end(&mut out);
     if out.len() as u64 > cap {
         return Err(FormatError::TooLarge(format!("{what} is larger than {cap} bytes")));
     }
 
+    // Charge partial reads before a caller can recover from a damaged optional entry
     budget.take(out.len() as u64).map_err(FormatError::TooLarge)?;
+    read_result.map_err(|e| malformed(KIND, format!("{what}: {e}")))?;
+
     Ok(out)
 }
 
@@ -511,7 +516,13 @@ fn load_archive<R: Read + Seek>(mut zip: ZipArchive<R>, mut budget: LoadBudget) 
             if declared_bytes > MAX_STROKE_REPLAY {
                 project_file.warnings.push("Paint stroke data exceeds the supported size. The project's raster paint is available.".into());
             } else {
-                project_file.stroke_replay = Some(StrokeReplayData::loaded(read_all(&mut entry, MAX_STROKE_REPLAY, &mut budget, &name)?));
+                match read_all(&mut entry, MAX_STROKE_REPLAY, &mut budget, &name) {
+                    Ok(bytes) => project_file.stroke_replay = Some(StrokeReplayData::loaded(bytes)),
+                    Err(FormatError::Malformed { .. }) => {
+                        project_file.warnings.push("Could not read recorded paint strokes. The project's raster paint is available.".into());
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         } else if let Some(res_name) = name.strip_prefix("resources/") {
             if res_name.is_empty() || sanitize_resource_name(res_name) != res_name {

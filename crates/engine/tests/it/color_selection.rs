@@ -186,7 +186,8 @@ fn a_hidden_texture_set_does_not_block_a_pick_behind_it() {
     execute(&mut session, "textureSet.select", &json!({"ts": base})).unwrap();
     let (_, effect) = masked_layer(&mut session, true);
     let pick_at = |session: &mut Session, y: f32| execute(session, "effect.colorSelection.pick", &json!({"effect": effect.0, "x": 200, "y": y}));
-    // Find the foreground ball's pixels while it is visible, then check whether the pick reaches the base behind it.
+
+    // Find the foreground ball's pixels while it is visible, then check whether the pick reaches the base behind it
     let ball_pixels: Vec<_> = (200..400)
         .map(|y| y as f32)
         .filter(|&y| session.pick(Vec2::new(200.0, y), session.viewport).is_some_and(|hit| session.texture_set_of_material(hit.material) == Some(ball)))

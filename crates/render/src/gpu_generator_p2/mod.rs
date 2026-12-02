@@ -53,6 +53,9 @@ use micro_request::MicroRequest;
 use micro_slot::MicroSlot;
 use slot_placement::SlotPlacement;
 
+/// Each capture composites the whole set and holds a height texture until its parent runs
+pub(super) const MAX_CAPTURE_PROGRAMS: usize = 8;
+
 /// Words of a generator's P2 record
 const RECORD_WORDS: usize = 5;
 
@@ -164,6 +167,7 @@ fn micro_record(generator: &Generator, inputs: &mut ProceduralInputs) -> Option<
             if (plan.requests.len() as u32 + 1) * 2 > MAX_MICRO_LAYERS {
                 return None;
             }
+
             plan.requests.push(request.clone());
             plan.requests.len() - 1
         }
@@ -180,8 +184,7 @@ fn slot_words(source: Option<&Source>, placement: &SlotPlacement, inputs: &mut P
         Some(Source::Uniform(value)) => (0, *value, 0),
         Some(Source::Image { name, .. }) => (inputs.pack_image(name, ImageUse::Material)?, [0.0; 3], 0),
 
-        // A procedural or an anchor reads the same wherever the slot places it: its own source
-        // operation, unprojected (Texel::slot_color)
+        // Procedurals and anchors sample their unprojected source operation
         Some(other) => {
             let operation = source_operation(Some(other), &Projection::default(), Sampling::default(), [0.0; 3], ChannelKind::NormalMap, inputs)?;
             inputs.generator_sources.push(operation);
@@ -419,10 +422,13 @@ fn dispatch(encoder: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline
 }
 
 /// Compile the capture program of each anchor point whose height a micro details slot reads
-pub(super) fn compile_captures(plan: &mut MicroPlan, project: &Project, pixels: &PixelStore, ts: usize) -> Result<(), &'static str> {
-    for anchor in plan.anchors() {
+pub(super) fn compile_captures(plan: &mut MicroPlan, project: &Project, pixels: &PixelStore, ts: usize, remaining: &mut usize) -> Result<(), &'static str> {
+    let anchors = plan.anchors();
+    *remaining = remaining.checked_sub(anchors.len()).ok_or("The micro height captures exceed the whole-set pass budget.")?;
+
+    for anchor in anchors {
         let captured = capture_project(project, ts, anchor)?;
-        let mut program = CompositeProgram::try_compile_region(&captured, pixels, ts, None)?;
+        let mut program = CompositeProgram::compile_with_capture_budget(&captured, pixels, ts, 0, None, None, remaining)?;
         program.micro.capture = true;
         program.display_outputs |= display_bit(DisplayKind::Height);
         plan.captures.push(MicroCapture { anchor, program: Box::new(program) });

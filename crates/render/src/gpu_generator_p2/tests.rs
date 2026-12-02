@@ -184,6 +184,37 @@ fn micro_details_match_the_cpu() {
     }
 }
 
+#[test]
+fn releasing_sets_drops_their_micro_maps() {
+    let Some(gpu) = headless() else { return };
+    let mut compositor = super::GpuCompositor::new(&gpu.device);
+    let mut project = Project::new("Micro map lifetime", "builtin:plane");
+    project.texture_sets.push(TextureSet::new("Plane", 0, TILE));
+    let mut program = super::CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
+    program.micro.requests.push(super::MicroRequest {
+        micro: MicroDetails::defaults(GeneratorKind::Curvature).unwrap(),
+        height: None,
+        normal: None,
+        curvature: true,
+        occlusion: false,
+    });
+    let mut handles = Vec::new();
+    for set in 0..6 {
+        let maps =
+            super::MicroGpu::maps(&mut compositor.micro, (&gpu.device, &gpu.queue), (set, true), &program, (&compositor.default_baked, &[])).unwrap().unwrap();
+        handles.push(Arc::downgrade(&maps));
+    }
+
+    compositor.release_inputs(1);
+    compositor.retain_texture_sets(3);
+
+    let retained: Vec<_> = handles.iter().enumerate().filter_map(|(set, handle)| (handle.strong_count() > 0).then_some(set)).collect();
+    assert_eq!(retained, [0, 2]);
+
+    compositor.clear_baked_inputs();
+    assert!(handles.iter().all(|handle| handle.strong_count() == 0));
+}
+
 /// A micro height read from an anchor point matches the CPU: the anchor's height under the
 /// reader, gathered over the whole set, feeds the micro curvature and its detail sizes
 #[test]
@@ -253,6 +284,24 @@ fn anchored_height(project: &mut Project) -> (Layer, LayerId) {
     let anchor = project.alloc_id();
     layer.content_effects.push(Effect::new(anchor, EffectKind::Anchor));
     (layer, anchor)
+}
+
+#[test]
+fn successive_micro_anchor_readers_limit_whole_set_captures() {
+    let mut project = Project::new("Micro anchors", "builtin:plane");
+    project.texture_sets.push(TextureSet::new("Plane", 0, TILE));
+    let pixels = PixelStore::default();
+
+    for _ in 0..5 {
+        let (height, anchor) = anchored_height(&mut project);
+        project.insert_layer(0, height, None, false).unwrap();
+        let reader = anchor_reader(&mut project, anchor);
+        project.insert_layer(0, reader, None, false).unwrap();
+    }
+
+    let result = super::CompositeProgram::try_compile_region(&project, &pixels, 0, None);
+
+    assert_eq!(result.err(), Some("The micro height captures exceed the whole-set pass budget."));
 }
 
 /// Micro height readers inside folders match the CPU (a sibling's anchor, the folder's own mask

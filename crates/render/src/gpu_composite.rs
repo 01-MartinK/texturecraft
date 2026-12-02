@@ -802,8 +802,7 @@ fn source_operation(
 }
 
 fn generator_operation(generator: &Generator, inputs: &mut ProceduralInputs, patterns: &mut TilePatterns) -> Option<Operation> {
-    // P1: the wear, section and light controls, which the CPU computes ahead of a kind's own (with P2's
-    // texture on the section controls and grunge on the wear controls)
+    // Wear, section and light controls take precedence over the generator kind
     if generator_p1::takes(generator) {
         return generator_p1::operation(generator, inputs, patterns);
     }
@@ -874,6 +873,7 @@ fn generator_operation(generator: &Generator, inputs: &mut ProceduralInputs, pat
         let levels: Vec<_> = inputs.levels.iter().map(|&resolution| generator_stage(generator, resolution, inputs)).collect();
         inputs.generator_levels.push(levels);
     }
+
     // P2: the micro details' maps, and the micro curvature detail sizes read with them blur
     let reads_levels = op.effects[3] == 0
         && matches!(generator.kind, GeneratorKind::Curvature | GeneratorKind::EdgeWear)
@@ -1178,6 +1178,34 @@ mod procedural_tests {
     use texturecraft_texel::{srgb_lut, to_u16};
 
     #[test]
+    fn channel_overrides_preserve_both_color_match_tile_inputs() {
+        use texturecraft_core::{ChannelBlend, ChannelFormat, ColorMatch, Filter, ImageInput, SourceColorMode, TargetColorMode};
+
+        let channels = [Channel::BaseColor, Channel::Emissive];
+        let mut project = Project::new("Color Match tiles", "builtin:plane");
+        let mut set = TextureSet::new("Plane", 0, TILE);
+        set.channels = channels.iter().map(|&channel| (channel, ChannelFormat::default_for(channel))).collect();
+        project.texture_sets.push(set);
+        let mut layer = Layer::new(project.alloc_id(), "Fill", LayerKind::Fill(Fill::default()), &channels);
+        let filter = ColorMatch { source_mode: SourceColorMode::Input, target_mode: TargetColorMode::ImageInput, ..ColorMatch::LIBRARY };
+        let mut effect = Effect::new(project.alloc_id(), EffectKind::Filter(Filter::ColorMatch(filter)));
+        effect.channel_blends.insert(Channel::Emissive, ChannelBlend { mode: BlendMode::Normal, opacity: 0.5 });
+        for (seed, input) in [(12, ImageInput::SOURCE_INPUT), (34, ImageInput::TARGET_INPUT)] {
+            let pattern = Procedural { seed, ..Procedural::new(ProceduralKind::TileGenerator) };
+            effect.inputs.insert(input.id.into(), Source::Procedural { pattern, low: [0.0; 3], high: [1.0; 3], ramp: Vec::new() });
+        }
+        layer.content_effects.push(effect);
+        project.insert_layer(0, layer, None, false).unwrap();
+
+        let program = CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
+        let tiles: Vec<_> = program.operations.iter().filter(|op| op.ids[1] == TILE_GENERATOR_OPCODE).map(|op| op.high[3]).collect();
+
+        assert_eq!(tiles.len(), 4);
+        assert_ne!(tiles[0], tiles[1]);
+        assert_eq!(&tiles[..2], &tiles[2..]);
+    }
+
+    #[test]
     fn material_underlay_checks_drawn_anchor_readers() {
         let channels = [Channel::BaseColor];
         let mut project = Project::new("Underlay anchors", "builtin:plane");
@@ -1295,6 +1323,7 @@ mod procedural_tests {
         let mut section = Generator::new(GeneratorKind::AmbientOcclusion);
         section.inputs.insert(BakedMap::AmbientOcclusion, anchored.clone());
         section.section = section.section.map(|section| texturecraft_core::SectionParameters { balance: 0.3, ..section });
+
         // P2: a texture slot holding an anchor reads it unprojected
         let texture = texturecraft_core::TextureLayer { enabled: true, source: Some(anchored.clone()), opacity: 0.6, ..Default::default() };
         section.texture = Some(Box::new(texture));

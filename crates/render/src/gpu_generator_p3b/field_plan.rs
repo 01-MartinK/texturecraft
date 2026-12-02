@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use texturecraft_compose::BakedMaps;
-use texturecraft_core::BakedMap;
+use texturecraft_core::{BakedMap, KindControls};
 use texturecraft_geom::{Mesh, UvGBuffer};
 
 use super::field_request::FieldRequest;
@@ -16,8 +16,8 @@ pub(crate) struct FieldPlan {
     pub(crate) requests: Vec<FieldRequest>,
     pub(crate) material: usize,
     pub(crate) surface: Option<(Arc<Mesh>, Arc<UvGBuffer>)>,
-    /// The occlusion bake's values, its width and height, and its components per texel
-    pub(crate) occlusion: Option<(Arc<Vec<f32>>, u32, u32, usize)>,
+    /// The scalar occlusion bake and its dimensions for Dripping Rust
+    pub(crate) occlusion: Option<(Arc<Vec<f32>>, u32, u32)>,
 }
 
 impl FieldPlan {
@@ -32,10 +32,10 @@ impl FieldPlan {
         }
 
         self.surface = Some((mesh.clone(), gbuf.clone()));
-        self.occlusion = baked.and_then(|baked| {
+        self.occlusion = baked.filter(|_| self.requests.iter().any(|field| matches!(field.controls, KindControls::DrippingRust(_)))).and_then(|baked| {
             let map = baked.maps.get(&BakedMap::AmbientOcclusion)?;
             let height = baked.height(BakedMap::AmbientOcclusion);
-            (baked.resolution > 0 && height > 0).then(|| (map.clone(), baked.resolution, height, BakedMap::AmbientOcclusion.components()))
+            (baked.resolution > 0 && height > 0).then(|| (map.clone(), baked.resolution, height))
         });
     }
 }

@@ -431,15 +431,18 @@ impl Thumbs {
             self.selected_alpha = None;
             return self.alpha(ctx, alpha);
         }
+
         if let Some((previous, values, texture)) = &self.selected_alpha
             && previous.id == alpha.id
             && values == params
         {
             return Some(texture.clone());
         }
+
         if !self.spend_budget(ctx, 1) {
             return self.selected_alpha.as_ref().filter(|(previous, ..)| previous.id == alpha.id).map(|(_, _, texture)| texture.clone());
         }
+
         let image = library_alpha_image(alpha, params, SWATCH_PX);
         let texture = ctx.load_texture("active_brush_alpha", image, TextureOptions::LINEAR);
         self.selected_alpha = Some((alpha, params.clone(), texture.clone()));

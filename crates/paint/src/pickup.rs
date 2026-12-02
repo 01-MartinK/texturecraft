@@ -297,18 +297,23 @@ fn covered(gbuf: &UvGBuffer, x: u32, y: u32) -> bool {
     usize::try_from(i).ok().and_then(|i| gbuf.tri.get(i)).is_some_and(|t| *t != NO_TRI)
 }
 
+/// Lower bound when normalizing a nearly transparent pickup
+const MIN_BLEND_WEIGHT: f32 = 1e-6;
+
 /// Blend the texels `reads` `(x, y, alpha)` with their `read_values` (one entry per channel of
 /// `values`, in order) into `alpha` and `values`.
 fn deposit(alpha: &mut TileImage, values: &mut BTreeMap<Channel, TileImage>, reads: &[(u32, u32, f32)], read_values: &[[f32; 3]], blending: StampBlending) {
-    let n = values.len();
-    for (i, &(x, y, a)) in reads.iter().enumerate() {
-        let m = from_u16(alpha.get(x, y)[0]);
-        let (previous, stamp) = blending.weights(m, a);
+    let channel_count = values.len();
+    for (texel_index, &(x, y, coverage)) in reads.iter().enumerate() {
+        let old_coverage = from_u16(alpha.get(x, y)[0]);
+        let (previous, stamp) = blending.weights(old_coverage, coverage);
         let weight = previous + stamp;
-        for (k, (c, img)) in values.iter_mut().enumerate() {
-            let Some(src) = read_values.get(i * n + k) else { continue };
-            let old = get(img, *c, x, y);
-            put(img, *c, x, y, std::array::from_fn(|j| (src[j] * stamp + old[j] * previous) / weight.max(1e-6)));
+        let denominator = weight.max(MIN_BLEND_WEIGHT);
+
+        for (channel_index, (channel, image)) in values.iter_mut().enumerate() {
+            let Some(source) = read_values.get(texel_index * channel_count + channel_index) else { continue };
+            let destination = get(image, *channel, x, y);
+            put(image, *channel, x, y, std::array::from_fn(|component| (source[component] * stamp + destination[component] * previous) / denominator));
         }
         alpha.set(x, y, &[to_u16(weight)]);
     }

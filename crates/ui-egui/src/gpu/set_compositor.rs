@@ -149,7 +149,8 @@ impl SetCompositor {
         // A program lit by the environment is current only while the environment stays as it was
         let waited = self.pending.swap(false, Ordering::AcqRel);
         let underlay_drawn = self.underlay_drawn.as_ref().is_none_or(|drawn| drawn.load(Ordering::Acquire));
-        // If the frame was dropped before drawing, its acknowledgement has only this owner.
+
+        // If the frame was dropped before drawing, its acknowledgement has only this owner
         let dropped = self.underlay_drawn.as_ref().is_some_and(|drawn| Arc::strong_count(drawn) == 1 && !drawn.load(Ordering::Acquire));
         let current = self.current == Some(key) && !waited && !dropped && same_underlay && self.environment.as_ref().is_none_or(|lit| lit.matches(session));
         let unchanged_stroke = self.stroke == stroke_id;
@@ -252,7 +253,11 @@ impl SetCompositor {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some((layer, first)) = underlay_layer {
-                    let mut suffix = CompositeProgram::try_compile_above(&project, pixels, ts, first, region, brush).map_err(|_| reason)?;
+                    let Ok(mut suffix) = CompositeProgram::try_compile_above(&project, pixels, ts, first, region, brush) else {
+                        self.drop_underlay();
+                        return Err(reason);
+                    };
+
                     let material = super::underlay::Underlay::material(&mut self.underlay, session, ts, (layer, first), key, underlay_budget).ok_or(reason)?;
                     suffix.set_material_underlay(material)?;
                     suffix

@@ -80,8 +80,10 @@ fn the_invert_checkbox_sets_the_brush_parameter() {
     show_group(&mut harness);
     assert!(restore_defaults(&harness).accesskit_node().is_disabled(), "at the defaults there is nothing to restore");
 
+    let revision = harness.state().session.revision;
     click_invert(&mut harness);
 
+    assert!(harness.state().session.revision > revision, "editing the alpha advances the session revision");
     assert!(harness.state().session.tool.brush.alpha_params.invert);
     assert!(!restore_defaults(&harness).accesskit_node().is_disabled());
 

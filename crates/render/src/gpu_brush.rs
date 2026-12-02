@@ -614,7 +614,7 @@ mod tests {
             source: None,
         };
         let pixel_coverage = [StampBlending::Lighten, StampBlending::Normal, StampBlending::Add].map(|stamp_blending| {
-            // Every mode sees the same stamp on each island across separate GPU dispatches.
+            // Every mode sees the same stamp on each island across separate GPU dispatches
             let input = BrushInput {
                 bvh: bvh.clone(),
                 uv: uv.clone(),

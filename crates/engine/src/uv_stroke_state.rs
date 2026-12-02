@@ -19,7 +19,7 @@ fn stamp_step(settings: &BrushSettings, radius: f32) -> f32 {
 /// An upper bound for this sample, allowing the first dab to start anywhere within one step.
 pub(crate) fn dab_upper_bound(settings: &BrushSettings, previous: Option<Vec2>, uv: Vec2, radius: f32) -> u64 {
     previous.map_or(1, |previous| {
-        // Sampling adds up to 150,000 f32 steps. Allow for rounding during those additions.
+        // Sampling adds up to 150,000 f32 steps. Allow for rounding during those additions
         let steps = (((uv - previous).length() / stamp_step(settings, radius)) * 1.02).ceil() as u64;
         steps.saturating_add(1).min(MAX_UV_STAMPS_PER_SAMPLE as u64)
     })
@@ -48,7 +48,7 @@ impl UvStrokeState {
         };
         let (start, segment, mut distance) = match self.last.replace(uv) {
             None => (uv, Vec2::ZERO, 0.0),
-            // Pressure can shrink the step below the carry from the preceding sample.
+            // Pressure can shrink the step below the carry from the preceding sample
             Some(previous) => (previous, uv - previous, (step - self.carry).max(0.0)),
         };
         let length = segment.length();
@@ -66,7 +66,8 @@ impl UvStrokeState {
             stamped += batch.len();
             consume(&mut batch);
         }
-        // A segment cut off at the stamp limit cannot send later dabs behind the next sample.
+
+        // A segment cut off at the stamp limit cannot send later dabs behind the next sample
         self.carry = (length - (distance - step)).min(step);
         self.stamps = self.stamps.wrapping_add(stamped as u32);
     }

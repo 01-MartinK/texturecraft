@@ -90,8 +90,7 @@ fn preceding_stage_word(pixel: vec2<u32>) -> f32 {
     return bitcast<f32>(output[start + 4u]);
 }
 
-// A generator's second stage (SECOND_GENERATOR_STAGE in Rust): P1's section adjusts the first
-// stage's field there before the global blur
+// Apply section adjustments between the first field stage and the global blur
 const SECOND_GENERATOR_STAGE: u32 = 0x08000000u;
 var<private> generator_second_stage: bool = false;
 

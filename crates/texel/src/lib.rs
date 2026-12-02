@@ -10,6 +10,7 @@ pub mod colorspace;
 pub mod dilate;
 pub mod noise;
 pub mod tile;
+mod tile_identity;
 
 pub use colorspace::ColorSpace;
 pub use dilate::DilationMap;

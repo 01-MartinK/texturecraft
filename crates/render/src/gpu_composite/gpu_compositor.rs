@@ -84,8 +84,8 @@ impl GpuCompositor {
         let array = texture(wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D2Array);
         let float = texture(wgpu::TextureSampleType::Float { filterable: false }, wgpu::TextureViewDimension::D2);
         let limits = device.limits();
-        // P2: the micro detail maps (binding 16) and micro curvature detail sizes (18) come with
-        // the curvature levels
+
+        // Micro maps and detail sizes share the curvature pipeline
         let supports_curvature = limits.max_sampled_textures_per_shader_stage >= 8
             && limits.max_uniform_buffers_per_shader_stage >= 3
             && limits.max_bindings_per_bind_group >= 19
@@ -109,6 +109,7 @@ impl GpuCompositor {
         ];
         if supports_curvature {
             entries.extend([binding(13, uint), binding(14, uniform)]);
+
             // P2: the micro detail maps and the micro curvature detail sizes
             entries.push(binding(16, texture(wgpu::TextureSampleType::Float { filterable: false }, wgpu::TextureViewDimension::D2Array)));
             entries.push(binding(18, uint));
@@ -116,8 +117,8 @@ impl GpuCompositor {
         if supports_id {
             entries.push(binding(15, uint));
         }
-        // P3b: the whole-map generator fields, built with storage textures like the curvature levels
-        // One more sampled texture than the curvature levels, P2's micro bindings and the ID bake take
+
+        // Whole-map fields require another sampled texture alongside the curvature and ID inputs
         let supports_fields = supports_curvature
             && supports_id
             && limits.max_sampled_textures_per_shader_stage >= 10
@@ -311,11 +312,19 @@ impl GpuCompositor {
         if let Some(fields) = &mut self.generator_fields {
             fields.retain_texture_sets(count);
         }
+        if let Some(micro) = &mut self.micro {
+            micro.retain_texture_sets(count);
+        }
+
         self.tile_images.retain(|&ts, _| ts < count);
         self.underlays.retain(|&ts, _| ts < count);
     }
 
     pub(crate) fn release_unused_surfaces(&mut self) {
+        if let Some(micro) = &mut self.micro {
+            micro.release_unused();
+        }
+
         self.tile_images.retain(|_, atlas| atlas.is_live());
         self.underlays.retain(|_, (material, _)| material.strong_count() != 0);
         self.surfaces.retain(|cache| cache.gbuf.strong_count() != 0);
@@ -330,6 +339,10 @@ impl GpuCompositor {
     }
 
     pub(crate) fn clear_baked_inputs(&mut self) {
+        if let Some(micro) = &mut self.micro {
+            micro.retain_texture_sets(0);
+        }
+
         self.baked.clear();
         self.id_bakes.clear();
         if let Some(curvature) = &mut self.curvature {
@@ -346,6 +359,11 @@ impl GpuCompositor {
         if let Some(fields) = &mut self.generator_fields {
             fields.release(ts);
         }
+        if let Some(micro) = &mut self.micro {
+            micro.release(ts);
+            micro.release(usize::MAX - ts);
+        }
+
         self.tile_images.remove(&ts);
         self.underlays.remove(&ts);
     }
@@ -642,6 +660,7 @@ impl GpuCompositor {
     ) -> Result<(), String> {
         let (device, queue) = gpu;
         let (ts, source_size, shift, region) = target;
+
         // P2: the anchor heights micro details read, composited by their capture programs first
         let captures = if program.micro.captures_anchors() { generator_p2::compose_captures(self, gpu, (ts, source_size), program)? } else { Vec::new() };
         let base = textures.first().ok_or("The GPU output textures are missing.")?;
@@ -707,11 +726,13 @@ impl GpuCompositor {
         let (surface, vertices) = self.surface_inputs(device, queue, program)?;
         let baked = self.baked_input(device, queue, ts, program.baked.as_ref())?;
         let curvature = self.curvature_inputs(device, queue, ts, program, &baked)?;
+
         // P2: a generator's micro details, texture or grunge need P2's bindings, which come with the curvature levels
         let reads_p2 = program.operations.iter().any(|op| (FIRST_GENERATOR..generator_p3a::GENERATOR_KIND_OPCODE).contains(&op.ids[1]) && op.uv[3] != 0.0);
         if reads_p2 && self.default_micro_maps.is_none() {
             return Err("A generator's texture, grunge or Micro Details exceed the GPU adapter's binding limits.".into());
         }
+
         // P2: the micro detail maps, and the detail sizes of each micro curvature
         let micro = generator_p2::MicroGpu::maps(&mut self.micro, (device, queue), (ts, self.default_micro_maps.is_some()), program, (&baked, &captures))?;
         if let Some(bakes) = micro.as_ref().and_then(|maps| maps.level_bakes()) {
@@ -724,6 +745,7 @@ impl GpuCompositor {
         let micro_levels =
             micro.as_ref().and_then(|maps| maps.levels().cloned()).or_else(|| self.curvature.as_ref().map(|curvature| curvature.empty.image.clone()));
         let id_bake = self.id_bake_input(device, queue, ts, program.id_bake.as_ref())?;
+
         // P3b: the whole-map generator fields, one array layer each
         let generator_fields = match &mut self.generator_fields {
             Some(fields) => Some(fields.fields((device, queue), (ts, program.mask_preview), &program.p3b_fields, program.udim_layout.as_ref(), &surface)?),
@@ -1007,11 +1029,13 @@ impl GpuCompositor {
                 count += 1;
             }
             let mut entries = entries[..count].to_vec();
+
             // P2: the micro detail maps, bound with the curvature levels
             if let (Some(maps), Some(levels)) = (micro_maps.as_ref().filter(|_| curvature.is_some()), &micro_levels) {
                 entries.push(wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(maps) });
                 entries.push(wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(levels) });
             }
+
             // P3b: the whole-map generator fields
             if let Some(fields) = &generator_fields {
                 entries.push(wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(fields) });

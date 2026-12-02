@@ -1,6 +1,4 @@
-// P3a: the generators that read per-texel inputs alone (gpu_generator_p3a.rs): 3D Distance, 3D
-// Linear Gradient and Grayscale Conversion. The kind is in procedural.x of the
-// GENERATOR_KIND_OPCODE operation.
+// Per-texel generator operations use procedural.x to select the ramp
 const GENERATOR_KIND_OPCODE: u32 = 47u;
 const P3A_DISTANCE: u32 = 1u;
 const P3A_LINEAR_GRADIENT: u32 = 2u;
@@ -23,6 +21,7 @@ fn generator_p3a_ramp(effect: Operation, texel: LayerTexel, input: vec3<f32>) ->
             let gradient = select(0.0, clamp(1.0 - from_point / radius, 0.0, 1.0), radius > 0.0);
             return p3a_histogram_scan(gradient, effect.high.y, effect.high.z);
         }
+
         case P3A_LINEAR_GRADIENT: {
             let span = effect.high.xyz - effect.low.xyz;
             let length_squared = dot(span, span);
@@ -32,21 +31,23 @@ fn generator_p3a_ramp(effect: Operation, texel: LayerTexel, input: vec3<f32>) ->
             }
             return p3a_balanced(clamp(along, 0.0, 1.0), effect.uv.z, effect.uv.w);
         }
+
         case P3A_GRAYSCALE: {
             return p3a_grayscale(effect, texel, input);
         }
+
         default: {
             return 0.0;
         }
     }
 }
 
-// The Position input, else the surface position across the mesh's bounds scaled evenly: the
-// longest side spans 0..1 around 0.5 (uniform_position_input in eval.rs; 0.5 where uncovered)
+// Normalize all axes by the longest mesh side and centre uncovered texels at 0.5
 fn p3a_uniform_position(effect: Operation, texel: LayerTexel, input: vec3<f32>) -> vec3<f32> {
     if effect.effects.w != 0u {
         return input;
     }
+
     return texel.surface.position * effect.uv.x + 0.5;
 }
 
@@ -55,14 +56,17 @@ fn p3a_histogram_scan(value: f32, position: f32, contrast: f32) -> f32 {
     if position <= 0.0 {
         return 0.0;
     }
+
     if position >= 1.0 {
         return 1.0;
     }
+
     let width = 1.0 - clamp(contrast, 0.0, 1.0);
     let low = (1.0 - position) * (1.0 + width) - width;
     if width <= P3A_MIN_SCAN_WIDTH {
         return select(0.0, 1.0, value >= low);
     }
+
     return clamp((value - low) / width, 0.0, 1.0);
 }
 
@@ -71,6 +75,7 @@ fn p3a_balanced(value: f32, balance: f32, contrast: f32) -> f32 {
     if balance == 0.5 && contrast == 0.0 {
         return value;
     }
+
     let clamped = clamp(balance, 0.0, 1.0);
     let low = max(1.0 - 2.0 * clamped, 0.0);
     let high = min(2.0 - 2.0 * clamped, 1.0);
@@ -81,11 +86,11 @@ fn p3a_balanced(value: f32, balance: f32, contrast: f32) -> f32 {
     if last - first < P3A_MIN_BALANCED_RANGE {
         return select(0.0, 1.0, value >= middle);
     }
+
     return clamp((value - first) / (last - first), 0.0, 1.0);
 }
 
-// The image tiled and turned about the UV square's centre, made gray, balanced and contrasted
-// (Texel::grayscale_conversion)
+// Tile and rotate around the UV centre before the grayscale adjustment
 fn p3a_grayscale(effect: Operation, texel: LayerTexel, input: vec3<f32>) -> f32 {
     let centred = udim_mesh_uv(texel.uv) - 0.5;
     let turned = vec2(centred.x * effect.high.x - centred.y * effect.high.y, centred.x * effect.high.y + centred.y * effect.high.x);

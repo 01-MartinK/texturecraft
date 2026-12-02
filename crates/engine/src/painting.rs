@@ -2,16 +2,13 @@
 //! and the material picker. The UI, CLI and agents all go through these.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
 use texturecraft_compose::{MaskGray, PaintTarget};
 use texturecraft_core::{Channel, Effect, EffectKind, LayerId, LayerKind, Mask, MaskBackground, Source};
 use texturecraft_geom::glam::Vec2;
-use texturecraft_geom::{Bvh, Mesh, OrbitCamera};
 use texturecraft_paint::{
-    CommitSource, EyeDepth, PickCtx, Pickup, PickupMode, RasterCtx, Shape, Staging, Stroke, StrokeCanvas, SurfaceHit, commit_layer, commit_mask, pick,
-    pick_filtered, rasterize,
+    CommitSource, PickCtx, Pickup, PickupMode, RasterCtx, Shape, Staging, Stroke, StrokeCanvas, SurfaceHit, commit_layer, commit_mask, pick, pick_filtered,
+    rasterize,
 };
 use texturecraft_texel::{TILE, TILE_AREA};
 
@@ -33,81 +30,7 @@ const MIN_PATTERN_BRUSH_SIZE: f32 = 0.0005;
 /// Limit CPU-side storage for projected color to one readback batch.
 const PROJECTION_READBACK_BATCH: usize = 128;
 
-/// The view inputs used to classify occlusion when a world-space brush stroke began.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct StrokeView {
-    pub(crate) camera: OrbitCamera,
-    pub(crate) size: (u32, u32),
-    hidden_materials: BTreeSet<usize>,
-}
-
-pub(crate) struct StrokeVisibility {
-    mesh_id: u64,
-    view: StrokeView,
-    bvh: Arc<Bvh>,
-    depth: Arc<EyeDepth>,
-}
-
-/// Material lookup in mesh order, with the same first range taking priority as `Mesh::material_of`.
-fn visible_triangle_mask(mesh: &Mesh, hidden_materials: &BTreeSet<usize>) -> Vec<bool> {
-    let mut shown = vec![!hidden_materials.contains(&0); mesh.triangle_count()];
-    for submesh in mesh.submeshes.iter().rev() {
-        let start = submesh.start.div_ceil(3) as usize;
-        let end = (submesh.start.saturating_add(submesh.count).div_ceil(3) as usize).min(shown.len());
-        if let Some(range) = shown.get_mut(start..end) {
-            range.fill(!hidden_materials.contains(&submesh.material));
-        }
-    }
-    shown
-}
-
-impl StrokeView {
-    fn capture(camera: OrbitCamera, viewport: Vec2, sets: &[texturecraft_core::TextureSet]) -> Self {
-        let size = ((viewport.x / 2.0).max(64.0) as u32, (viewport.y / 2.0).max(64.0) as u32);
-        let mut hidden_materials = BTreeSet::new();
-        // The viewport uses the last texture set mapped to each mesh material.
-        for set in sets {
-            if set.visible {
-                hidden_materials.remove(&set.material);
-            } else {
-                hidden_materials.insert(set.material);
-            }
-        }
-        Self { camera, size, hidden_materials }
-    }
-
-    /// Identical triangle selection for cursor rays, exact occlusion and camera depth.
-    pub(crate) fn visibility(&self, mesh: &Mesh, full_bvh: &Arc<Bvh>, previous: Option<(&Self, &Arc<Bvh>)>) -> (Arc<Bvh>, EyeDepth) {
-        let (width, height) = self.size;
-        if self.hidden_materials.is_empty() {
-            (full_bvh.clone(), EyeDepth::render(mesh, &self.camera, width, height))
-        } else {
-            let shown = visible_triangle_mask(mesh, &self.hidden_materials);
-            let include = |triangle| shown.get(triangle).copied().unwrap_or(false);
-            let existing = previous.filter(|(view, _)| self.hidden_materials == view.hidden_materials);
-            let bvh = existing.map_or_else(|| Arc::new(Bvh::new_filtered(mesh, include)), |(_, bvh)| bvh.clone());
-            (bvh, EyeDepth::render_filtered(mesh, &self.camera, width, height, include))
-        }
-    }
-
-    pub(crate) fn hidden_count(&self) -> usize {
-        self.hidden_materials.len()
-    }
-}
-
 impl Session {
-    fn stroke_visibility(&mut self, viewport: Vec2) -> (Arc<Bvh>, Arc<EyeDepth>) {
-        let view = StrokeView::capture(self.camera, viewport, &self.doc.project.texture_sets);
-        let cached = self.stroke_visibility.as_ref().filter(|scene| scene.mesh_id == self.mesh_id);
-        if let Some(scene) = cached.filter(|scene| scene.view == view) {
-            return (scene.bvh.clone(), scene.depth.clone());
-        }
-        let (bvh, depth) = view.visibility(&self.mesh, &self.bvh, cached.map(|scene| (&scene.view, &scene.bvh)));
-        let depth = Arc::new(depth);
-        self.stroke_visibility = Some(StrokeVisibility { mesh_id: self.mesh_id, view, bvh: bvh.clone(), depth: depth.clone() });
-        (bvh, depth)
-    }
-
     pub fn pick(&self, screen: Vec2, viewport: Vec2) -> Option<SurfaceHit> {
         let ctx = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &self.camera, viewport };
         let sets = &self.doc.project.texture_sets;
@@ -968,6 +891,7 @@ impl Session {
         self.mark_modified();
 
         let previous_revision = self.caches.get(stroke.ts).map_or(0, |cache| cache.material_revision);
+
         // Recompute committed tiles at low priority because the live preview already shows them
         self.mark_settle(stroke.ts, stroke.target, stroke.canvas.dirty.iter().copied());
         let revision_of = |set: usize| self.caches.get(set).map_or(0, |cache| cache.material_revision);

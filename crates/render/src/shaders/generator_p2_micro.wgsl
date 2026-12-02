@@ -1,12 +1,8 @@
-// P2 of the generator GPU port: a generator's Micro Details over the bake's layout, as compose's
-// micro_detail/mod.rs builds them. Each UV tile block samples the micro height and normal on its
-// own; Standard and Sobel add the divergence of the height's tilted normal, Smooth the height
-// above its blurred copies, and the occlusion is the horizon the height raises. Blocks of one size
-// read alike, so one block of each size is computed and placed into every block of that size.
+// Build curvature and occlusion in each UV tile's bake layout
+// Equal-sized blocks share computation when their inputs match
 
 struct Params {
-    // Block width and height, the normal slot's first word in `slots`, the curvature type (0
-    // Standard or Sobel, 1 Smooth)
+    // Block dimensions, normal slot offset and curvature mode
     block: vec4<u32>,
     // The height image's width and height, the normal image's (0: a uniform slot)
     slots: vec4<u32>,
@@ -16,13 +12,11 @@ struct Params {
     origins: vec4<u32>,
     // Origins across and down, the output layer
     place: vec4<u32>,
-    // The line axis (0 rows, 1 columns), the box radius (0: the kernel), the kernel reach, and
-    // the fields read and written (`read_line`)
+    // Line axis, box radius, kernel reach and field selectors for read_line
     lines: vec4<u32>,
     // The type's constant, its gain on the height, its gain on the normal, the height's tilt
     gains: vec4<f32>,
-    // Texels per texel at 2K, the occlusion depth, the occlusion steps per direction, and which
-    // slots are read (bit 0 the height, bit 1 the normal)
+    // Resolution scale, occlusion depth, steps per direction and active slot bits
     scales: vec4<f32>,
     // The height intensity Smooth's detail is scaled by
     intensity: vec4<f32>,
@@ -60,8 +54,7 @@ fn block_size() -> vec2<i32> {
     return vec2<i32>(params.block.xy);
 }
 
-// `coordinate` wrapped into 0..period with an unsigned remainder: a signed one is undefined for a
-// negative operand on some backends (GLSL), as composite.wgsl's wrap_coordinate notes
+// Use unsigned arithmetic for negative coordinates across shader backends
 fn micro_wrap(coordinate: i32, period: i32) -> i32 {
     let bits = bitcast<u32>(coordinate);
     let negative = coordinate < 0;
@@ -77,8 +70,7 @@ fn wrapped(at: vec2<i32>) -> u32 {
     return u32(y * size.x + x);
 }
 
-// One channel of an image in `slots` from `start`, `channels` floats per texel, read as
-// ImageRes::sample reads it: wrapped, bilinear between the four texel centres around `uv`
+// Sample the four wrapped texel centres using ImageRes bilinear weights
 fn slot_sample(start: u32, size: vec2<u32>, channels: u32, channel: u32, uv: vec2<f32>) -> f32 {
     let texel = uv * vec2<f32>(size) - 0.5;
     let corner = floor(texel);
@@ -97,13 +89,13 @@ fn slot_sample(start: u32, size: vec2<u32>, channels: u32, channel: u32, uv: vec
     return upper + (lower - upper) * weight.y;
 }
 
-// An anchor point's height under bake texel `texel` (AnchorHeights::at): the capture program's
-// texel at the working UV of the texel's bake UV, 0 outside the atlas
+// Convert bake UV to the working capture coordinates and read zero outside its atlas
 fn anchor_height(texel: vec2<u32>) -> f32 {
     let uv = (vec2<f32>(texel) + 0.5) / vec2<f32>(params.anchor.xy);
     if any(uv < vec2(0.0)) || any(uv >= vec2(1.0)) {
         return 0.0;
     }
+
     let working = vec2<f32>(params.anchor.zw);
     var at = uv;
     let scale = params.anchor_block.y;
@@ -123,12 +115,14 @@ fn sample_slots(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.block.xy) {
         return;
     }
+
     let index = id.y * params.block.x + id.x;
     let uv = (vec2<f32>(id.xy) + 0.5) / vec2<f32>(params.block.xy);
     var height = params.uniforms.x;
     if params.slots.x != 0u {
         height = slot_sample(0u, params.slots.xy, 1u, 0u, uv);
     }
+
     // An anchor's height, its block computed alone
     if params.anchor.x != 0u {
         height = anchor_height(params.origins.xy + id.xy);
@@ -185,6 +179,7 @@ fn tilt(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.block.xy) {
         return;
     }
+
     let slope = sobel_heights(vec2<i32>(id.xy));
     let strength = params.gains.w;
     let x = -strength * slope.x;
@@ -210,8 +205,7 @@ fn write_line(which: u32, index: u32, value: f32) {
     }
 }
 
-// One blur pass along each line (rows or columns), wrapping around the block: the sampled kernel
-// below a sigma of two, else one of three box passes as a running sum (blur_lines)
+// Use the sampled kernel below sigma two and a wrapping box sum for wider blurs
 @compute @workgroup_size(64)
 fn blur(@builtin(global_invocation_id) id: vec3<u32>) {
     let columns = params.lines.x == 1u;
@@ -220,6 +214,7 @@ fn blur(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= count {
         return;
     }
+
     let source = params.lines.w & 3u;
     let destination = params.lines.w >> 2u;
     let line = i32(id.x);
@@ -239,6 +234,7 @@ fn blur(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         return;
     }
+
     let window = f32(2 * radius + 1);
     var sum = 0.0;
     for (var offset = -radius; offset <= radius; offset++) {
@@ -261,6 +257,7 @@ fn accumulate(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.block.xy) {
         return;
     }
+
     let index = id.y * params.block.x + id.x;
     detail[index] += heights[index] - second[index];
 }
@@ -281,6 +278,7 @@ fn term(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.block.xy) {
         return;
     }
+
     let at = vec2<i32>(id.xy);
     let reads = u32(params.scales.w);
     var value = params.gains.x;
@@ -303,18 +301,19 @@ fn sine(slope: f32) -> f32 {
     return slope / sqrt(1.0 + slope * slope);
 }
 
-// What the occlusion is multiplied by: the horizon the height raises above its slope in each
-// direction (occlusion_factor); 1 where the radius reaches nothing (no steps)
+// An empty horizon leaves the baked occlusion unchanged
 @compute @workgroup_size(8, 8)
 fn occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.block.xy) {
         return;
     }
+
     let steps = u32(params.scales.z);
     if steps == 0u {
         place(id.xy, 1.0);
         return;
     }
+
     let at = vec2<i32>(id.xy);
     let here = heights[wrapped(at)];
     let gradient = vec2(
@@ -336,13 +335,13 @@ fn occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     place(id.xy, 1.0 - OCCLUSION_STRENGTH * occluded / f32(OCCLUSION_DIRECTIONS));
 }
 
-// The bake's curvature rows (the size of `bake_out`) with the micro curvature term (layer
-// place.z) added, which the detail sizes then blur (MicroCurvature::curvature)
+// Add the micro curvature term before generating the bake's detail sizes
 @compute @workgroup_size(8, 8)
 fn adjust_bake(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= textureDimensions(bake_out)) {
         return;
     }
+
     var texel = textureLoad(bake, vec2<i32>(id.xy), 0);
     let term = textureLoad(maps_in, vec2<i32>(id.xy), i32(params.place.z), 0).x;
     texel.y = bitcast<u32>(bitcast<f32>(texel.y) + term);

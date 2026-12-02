@@ -1,6 +1,4 @@
-// The wear, section and light controls (compose's wear.rs, wear_scan.rs and sections.rs), of any
-// kind. An operation on opcodes 40..46 with a side-table offset in ext.x computes with them;
-// gpu_generator_p1.rs packs its words (the P1_* offsets below).
+// Read the wear, section and light parameters packed at ext.x by gpu_generator_p1.rs
 
 const P1_WEAR: u32 = 1u;
 const P1_SECTION: u32 = 2u;
@@ -10,20 +8,22 @@ const P1_LIGHT: u32 = 3u;
 const P1_MODEL: u32 = 0u;
 const P1_FLAGS: u32 = 1u;
 const P1_SOURCE_COUNT: u32 = 3u;
-// The source of each role (relative index plus one, 0: none): wear curvature and occlusion,
-// the section's signal input, the light's normal and position
+
+// Role indices start at one so zero denotes an absent input
 const P1_ROLES: u32 = 4u;
 const P1_PARAMETERS: u32 = 7u;
 
 // P1_FLAGS bits: the section adjusts after the generator's stage, the blurred curvature levels apply
 const P1_LATE_ADJUST: u32 = 1u;
 const P1_LEVELS: u32 = 2u;
-// The section adjusts between two stages; the bits from P1_STAGE_DISTANCE_SHIFT count the stages
-// from the first to the second (gpu_generator_p1.rs)
+
+// P1_STAGE_DISTANCE_SHIFT encodes the distance between the section's two stages
 const P1_TWO_STAGES: u32 = 4u;
 const P1_STAGE_DISTANCE_SHIFT: u32 = 8u;
+
 // The most sources an operation reads
 const P1_MAX_SOURCES: u32 = 2u;
+
 // The narrower curvature level when it is the map itself
 const P1_NO_LEVEL: u32 = 0xffffffffu;
 
@@ -40,12 +40,12 @@ fn p1_param(op: Operation, index: u32) -> f32 {
     return bitcast<f32>(srgb[op.ext.x + index]);
 }
 
-// The operation's sources (replaced inputs) for generator_read_sources, which reads every source
-// of a generator at one fill_value call site
+// Return all replaced inputs for the shared fill_value call site
 fn p1_source_ops(op: Operation, count: u32) -> u32 {
     if op.ids.y > 46u || op.ext.x == 0u {
         return count;
     }
+
     var added = count;
     let sources = min(p1_word(op, P1_SOURCE_COUNT), P1_MAX_SOURCES);
     for (var i = 0u; i < sources; i++) {
@@ -71,25 +71,26 @@ fn p1_role(op: Operation, sources: array<vec4<f32>, 2>, role: u32, fallback: vec
     return select(fallback, read[min(max(slot, 1u), P1_MAX_SOURCES) - 1u], slot != 0u);
 }
 
-// This texel's world position across the mesh's bounds, 0..1 on each axis (0 where uncovered), as
-// compose's bounds_position: low.xyz + position × high.xyz (generator_p3a::bind_bounds)
+// Normalize position per mesh axis using the host's bounds transform
 fn generator_bounds_position(op: Operation, texel: LayerTexel) -> vec3<f32> {
     if !texel.surface.valid {
         return vec3(0.0);
     }
+
     return clamp(op.low.xyz + texel.surface.position * op.high.xyz, vec3(0.0), vec3(1.0));
 }
 
-// The generator's world normal (Texel::generator_input_color of World Normal): World Space
-// Normals' input, else the stored world normal when baked, else the surface's
+// Prefer the generator's world normal input, then the bake, then the surface normal
 fn p1_normal(op: Operation, texel: LayerTexel, sources: array<vec4<f32>, 2>) -> vec3<f32> {
     let own_input = p1_word(op, P1_MODEL) == P1_SECTION && p1_word(op, P1_PARAMETERS + 17u) == 3u && p1_word(op, P1_ROLES) != 0u;
     if own_input {
         return p1_role(op, sources, 0u, vec4(0.0)).xyz * 2.0 - 1.0;
     }
+
     if bake_has(BAKED_WORLD_NORMAL) && udim_bake_valid(texel.pixel) {
         return bitcast<vec3<f32>>(baked_block_at(texel.pixel, 1u).yzw) * 2.0 - 1.0;
     }
+
     return texel.surface.normal;
 }
 
@@ -98,6 +99,7 @@ fn p1_position(op: Operation, texel: LayerTexel, sources: array<vec4<f32>, 2>, r
     if p1_word(op, P1_ROLES + role) != 0u {
         return p1_role(op, sources, role, vec4(0.0)).xyz;
     }
+
     return generator_bounds_position(op, texel);
 }
 
@@ -109,8 +111,7 @@ fn p1_generator_ramp(op: Operation, texel: LayerTexel) -> f32 {
         case 1u: { value = p1_wear(op, texel, sources); }
         case 3u: { value = p1_light(op, texel, sources); }
         default: {
-            // The section adjusts in the second of two stages (from the first's field), after its one
-            // stage (in p1_finish_signal), or here; P2's texture blends over the adjusted signal
+            // Apply the section adjustment once before blending the P2 texture
             let flags = p1_word(op, P1_FLAGS);
             var adjust = (flags & P1_LATE_ADJUST) == 0u;
             if (flags & P1_TWO_STAGES) != 0u && generator_second_stage {
@@ -133,6 +134,7 @@ fn p1_finish_signal(op: Operation, ramp: f32) -> f32 {
     if op.ids.y > 46u || op.ext.x == 0u || (p1_word(op, P1_FLAGS) & P1_LATE_ADJUST) == 0u {
         return ramp;
     }
+
     // A texture runs a second stage instead (gpu_generator_p1.rs), so none blends here
     return p1_adjusted(op, ramp);
 }
@@ -141,6 +143,7 @@ fn p1_finish_signal(op: Operation, ramp: f32) -> f32 {
 fn p1_wear(op: Operation, texel: LayerTexel, sources: array<vec4<f32>, 2>) -> f32 {
     let base = P1_PARAMETERS;
     let variant = p1_word(op, base);
+
     // The inputs with what P2's micro details add
     let read = vec3(p1_role(op, sources, 1u, vec4(texel.baked.x)).x, p1_role(op, sources, 0u, vec4(texel.baked.y)).x, texel.baked.z);
     let inputs = generator_micro(op, texel.pixel, read);
@@ -204,6 +207,7 @@ fn p1_blurred_curvature(op: Operation, pixel: vec2<u32>, curvature: f32) -> f32 
     if (p1_word(op, P1_FLAGS) & P1_LEVELS) == 0u || !udim_bake_valid(pixel) {
         return curvature;
     }
+
     let base = P1_PARAMETERS;
     let narrower_level = p1_word(op, base + 1u);
     let wider_level = p1_word(op, base + 2u);
@@ -214,17 +218,18 @@ fn p1_blurred_curvature(op: Operation, pixel: vec2<u32>, curvature: f32) -> f32 
         if !curvature_level_present(narrower_level) {
             return curvature;
         }
+
         narrower = generator_level_at(op, bake_pixel, narrower_level);
     }
     if !curvature_level_present(wider_level) {
         return curvature;
     }
+
     let wider = generator_level_at(op, bake_pixel, wider_level);
     return narrower + (wider - narrower) * weight;
 }
 
-// The section's signal: curvature at its detail sizes, occlusion, the axes of the position or
-// the world normal, or 0 for the kinds without one (P1_PARAMETERS + 17)
+// Select the section signal encoded at P1_PARAMETERS + 17
 fn p1_section_signal(op: Operation, texel: LayerTexel, sources: array<vec4<f32>, 2>) -> f32 {
     let base = P1_PARAMETERS;
     switch p1_word(op, base + 17u) {
@@ -236,12 +241,15 @@ fn p1_section_signal(op: Operation, texel: LayerTexel, sources: array<vec4<f32>,
             detail.effects.w = select(0u, 1u, replaced);
             return generator_curvature(detail, texel.pixel, finest, p1_word(op, base + 7u), 0.0);
         }
+
         case 1u: {
             return generator_micro(op, texel.pixel, vec3(p1_role(op, sources, 0u, vec4(texel.baked.x)).x, 0.5, 1.0)).x;
         }
+
         case 2u: {
             return p1_axes_signal(op, p1_position(op, texel, sources, 0u));
         }
+
         case 3u: {
             // The stored world normal when baked, else the surface's, as 0..1 channels
             var channels = texel.surface.normal * 0.5 + 0.5;
@@ -252,6 +260,7 @@ fn p1_section_signal(op: Operation, texel: LayerTexel, sources: array<vec4<f32>,
             }
             return p1_axes_signal(op, channels);
         }
+
         default: {
             return 0.0;
         }
@@ -262,6 +271,7 @@ fn p1_section_signal(op: Operation, texel: LayerTexel, sources: array<vec4<f32>,
 fn p1_axes_signal(op: Operation, channels: vec3<f32>) -> f32 {
     let base = P1_PARAMETERS + 8u;
     var value = 0.0;
+
     // Top to bottom is the base, front to back goes last
     let order = vec3(1u, 0u, 2u);
     for (var step = 0u; step < 3u; step++) {
@@ -272,6 +282,7 @@ fn p1_axes_signal(op: Operation, channels: vec3<f32>) -> f32 {
         if weight <= 0.0 {
             continue;
         }
+
         let layer = select(channels[axis], 1.0 - channels[axis], invert);
         var blended = layer;
         switch blend {
@@ -323,11 +334,13 @@ fn p1_balanced(value: f32, balance: f32) -> f32 {
     if balance == 0.5 {
         return value;
     }
+
     let low = max(1.0 - 2.0 * balance, 0.0);
     let high = min(2.0 - 2.0 * balance, 1.0);
     if high - low < 1e-6 {
         return select(0.0, 1.0, value >= (low + high) * 0.5);
     }
+
     return clamp((value - low) / (high - low), 0.0, 1.0);
 }
 

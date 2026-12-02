@@ -4701,7 +4701,12 @@ fn composite_evaluation_tiles(inp: &mut EvaluationInputs, out: &mut Composite, t
         tiles,
         below,
         || false,
-        |value, signed| if signed { to_u16_signed(value) } else { to_u16(value) },
+        |value, lane, output| {
+            let stored = crate::channel_store::stored(lane.format, lane.signed, value, lane.n);
+            for (component, slot) in stored.into_iter().zip(output) {
+                *slot = if lane.signed { to_u16_signed(component) } else { to_u16(component) };
+            }
+        },
         |(tx, ty), channels, data| {
             for (channel, tile) in channels.iter().zip(data) {
                 if let Some(image) = out.channels.get_mut(channel) {
@@ -4722,7 +4727,18 @@ pub fn composite_linear_tiles(
     consume: impl FnMut((u32, u32), &[Channel], Vec<Option<Arc<Vec<f32>>>>),
 ) {
     let mut inputs = EvaluationInputs::new(inputs, projectors).of_the_session_stack();
-    evaluate_tiles(&mut inputs, tiles, None, cancelled, |value, _| value, consume);
+    evaluate_tiles(
+        &mut inputs,
+        tiles,
+        None,
+        cancelled,
+        |value, _, output| {
+            for (component, slot) in value.into_iter().zip(output) {
+                *slot = component;
+            }
+        },
+        consume,
+    );
 }
 
 fn evaluate_tiles<T: Copy + Default + Send + Sync>(
@@ -4730,7 +4746,7 @@ fn evaluate_tiles<T: Copy + Default + Send + Sync>(
     tiles: &[(u32, u32)],
     mut below: Option<&mut BelowCache>,
     cancelled: impl Fn() -> bool,
-    encode: impl Fn(f32, bool) -> T + Sync,
+    encode: impl Fn([f32; 3], &Lane, &mut [T]) + Sync,
     mut consume: impl FnMut((u32, u32), &[Channel], Vec<Option<Arc<Vec<T>>>>),
 ) {
     let Ok(set) = inp.project.texture_set(inp.ts) else { return };
@@ -4907,7 +4923,7 @@ fn composite_block<T: Copy + Default + Send + Sync>(
     below: Option<(&BelowCache, &[Level])>,
     quota: usize,
     fields: &Fields,
-    (encode, consume): (&(impl Fn(f32, bool) -> T + Sync), &mut impl FnMut((u32, u32), &[Channel], Vec<Option<Arc<Vec<T>>>>)),
+    (encode, consume): (&(impl Fn([f32; 3], &Lane, &mut [T]) + Sync), &mut impl FnMut((u32, u32), &[Channel], Vec<Option<Arc<Vec<T>>>>)),
 ) -> Vec<((u32, u32), Vec<Band>)> {
     let formats: Vec<(Channel, ChannelFormat)> = inp.project.texture_set(inp.ts).map(TextureSet::formats).unwrap_or_default();
     let channels: Vec<Channel> = formats.iter().map(|(c, _)| *c).collect();
@@ -5005,12 +5021,10 @@ fn composite_block<T: Copy + Default + Send + Sync>(
                         anchors = texel.anchors;
                         anchors.clear();
                     }
-                    for (l, buf) in lanes.iter().zip(&mut channel_buffers) {
-                        let v = crate::channel_store::stored(l.format, l.signed, acc.get(l.ch).copied().unwrap_or([0.0; 3]), l.n);
-                        for (k, x) in v.iter().take(l.n).enumerate() {
-                            if let Some(slot) = buf.get_mut(band_offset * l.n + k) {
-                                *slot = encode(*x, l.signed);
-                            }
+                    for (lane, buffer) in lanes.iter().zip(&mut channel_buffers) {
+                        let start = band_offset * lane.n;
+                        if let Some(output) = buffer.get_mut(start..start + lane.n) {
+                            encode(acc.get(lane.ch).copied().unwrap_or([0.0; 3]), lane, output);
                         }
                     }
                 }
@@ -5926,6 +5940,32 @@ mod tests {
 
     fn run(f: &Fixture, preview: Option<&StrokePreview>) -> Composite {
         run_with_images(f, preview, &ImageStore::default())
+    }
+
+    #[test]
+    fn linear_tiles_preserve_values_between_storage_steps() {
+        let mut fixture = fixture();
+        assert!(fixture.project.texture_sets[0].set_channel_format(Channel::BaseColor, ChannelFormat::Rgb8));
+        let color = [0.101, 0.202, 0.303];
+        fill_layer(&mut fixture.project, color, 0.5);
+        let images = ImageStore::default();
+        let inputs = inputs(&fixture, &images, None);
+        let mut linear = None;
+
+        composite_linear_tiles(
+            &inputs,
+            &ProjectorDepthCache::default(),
+            &[(0, 0)],
+            || false,
+            |_, channels, tiles| {
+                let base_color = channels.iter().position(|&channel| channel == Channel::BaseColor).unwrap();
+                linear = tiles[base_color].as_ref().map(|tile| <[f32; 3]>::try_from(&tile[..3]).unwrap());
+            },
+        );
+        let stored = run(&fixture, None).value(Channel::BaseColor, 0, 0);
+
+        assert!(linear.unwrap().iter().zip(color).all(|(value, expected)| (value - expected).abs() < f32::EPSILON));
+        assert!((stored[0] - color[0]).abs() > f32::EPSILON, "the ordinary composite still uses the channel format");
     }
 
     #[test]

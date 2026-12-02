@@ -655,7 +655,7 @@ pub struct Session {
     /// Changes when the session and its log are replaced, including mesh reimport.
     pub log_id: u64,
     /// Reuses the visible geometry and camera depth across 3D strokes.
-    pub(crate) stroke_visibility: Option<crate::painting::StrokeVisibility>,
+    pub(crate) stroke_visibility: Option<crate::stroke_visibility::StrokeVisibility>,
     /// Projection fill depth maps shared by this session's tile batches.
     pub(crate) projector_depth_cache: texturecraft_compose::ProjectorDepthCache,
     /// The polygon fill box being dragged

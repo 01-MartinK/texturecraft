@@ -90,6 +90,7 @@ impl BrushPipeline {
         {
             return view.clone();
         }
+
         let base = texturecraft_paint::alphas::BASE as u32;
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("tc_brush_library_tip"),
@@ -119,13 +120,16 @@ impl BrushPipeline {
             {
                 return Ok((view.clone(), IMAGE_ALPHA_KIND));
             }
+
             let view = gpu_stencil::upload_image(device, queue, image).map_err(|_| "The brush alpha exceeds the adapter's texture layout limits.")?;
             self.image_tip = Some((key, view.clone()));
             return Ok((view, IMAGE_ALPHA_KIND));
         }
+
         if let Some(alpha) = input.settings.library_alpha_image() {
             return Ok((self.library_tip(device, queue, &alpha), LIBRARY_ALPHA_KIND));
         }
+
         let kind = match input.settings.alpha {
             BrushAlpha::Round => 0,
             BrushAlpha::Square => 1,

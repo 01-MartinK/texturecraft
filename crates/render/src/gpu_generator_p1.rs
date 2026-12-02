@@ -99,14 +99,14 @@ pub(super) fn operation(generator: &Generator, inputs: &mut ProceduralInputs, pa
         late_adjust = section_words(generator, &section, &mut words, &mut sources, inputs)?;
     }
 
-    // P2: a triplanar texture or custom grunge reads the generator's world normal: its baked one,
-    // or its World Normal input where that is the signal's own input (World Space Normals)
+    // Triplanar slots use the baked world normal unless the generator supplies its own
     let texture = generator.texture_in_use().is_some();
     if texture || wear.is_some_and(|wear| wear.custom_grunge) {
         let own_normal = wear.is_none() && generator.light.is_none() && generator.kind == GeneratorKind::WorldSpaceNormals;
         if generator.inputs.contains_key(&BakedMap::WorldNormal) && !own_normal {
             return None;
         }
+
         inputs.read_bake_rows();
     }
 
@@ -139,6 +139,7 @@ pub(super) fn operation(generator: &Generator, inputs: &mut ProceduralInputs, pa
     // Each UV tile scale's stage; the section adjusts between two stages where a global blur follows cells or the section blur
     let stages: Vec<_> =
         std::iter::once(inputs.resolution).chain(inputs.levels.iter().copied()).map(|resolution| stage(generator, resolution, inputs)).collect();
+
     // A texture blends over the adjusted signal at the texel, so a late adjustment runs in a second stage too
     let late = stages.iter().any(|(late, ..)| *late);
     let two_stages = stages.iter().any(|(late, _, global_blur, _)| *late && global_blur.is_some()) || (late && texture);
@@ -258,6 +259,7 @@ fn wear_words<'a>(
     if !weight.is_finite() || values.iter().any(|value| !value.is_finite()) {
         return None;
     }
+
     words.extend([variant, narrower.map_or(NO_LEVEL, |level| level as u32), wider as u32, weight.to_bits()]);
     words.extend(values.map(f32::to_bits));
     Some(())
@@ -349,6 +351,7 @@ fn light_words<'a>(
     if values.iter().any(|value| !value.is_finite()) {
         return None;
     }
+
     words.extend(values.map(f32::to_bits));
     words.push(u32::from(generator.invert));
     Some(())
@@ -536,6 +539,7 @@ mod tests {
         cells_blurred.global.blur = 0.3;
         let mut replaced_position = section(GeneratorKind::Position, |section| section.axes = [axis(false, AxisBlend::Normal, 1.0); 3]);
         replaced_position.inputs.insert(BakedMap::Position, Source::image("Input"));
+
         // P2's texture over the adjusted signal: an image in UV, a pattern from the three axes after cells (a second stage)
         let texture = |source: Source, triplanar: bool| TextureLayer {
             enabled: true,

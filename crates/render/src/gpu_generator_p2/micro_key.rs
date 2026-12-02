@@ -20,6 +20,12 @@ pub(super) struct MicroKey {
 }
 
 impl MicroKey {
+    pub(super) fn is_live(&self) -> bool {
+        self.gbuf.as_ref().is_none_or(|surface| surface.strong_count() > 0)
+            && self.maps.iter().flatten().all(|map| map.strong_count() > 0)
+            && self.images.iter().flatten().flatten().all(|image| image.strong_count() > 0)
+    }
+
     pub(super) fn matches(&self, other: &MicroKey) -> bool {
         fn same<T>(a: &Option<Weak<T>>, b: &Option<Weak<T>>) -> bool {
             match (a, b) {

@@ -479,6 +479,7 @@ impl FilterPlan {
                         level: level as u32,
                     });
                 }
+
                 // P1: a section adjusted between two blurs runs a second stage, which the generator reads
                 if let Some(second) = inputs.generator_second_stages.get(&generator) {
                     effect.spatial[1] = (self.stages.len() - first) as u32 + 1;

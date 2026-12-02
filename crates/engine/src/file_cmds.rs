@@ -906,7 +906,9 @@ impl Session {
         next.painted_strokes = self.painted_strokes;
 
         let preserved = preserve_strokes.then(|| crate::preserve::preserve_strokes(self, &mut next));
-        if next.doc.stroke_replays.discard_stale(&next.doc.project, &next.doc.pixels, &next.mesh) {
+        if next.doc.stroke_replays.discard_for_mesh_change(&self.mesh, &next.mesh)
+            || next.doc.stroke_replays.discard_stale(&next.doc.project, &next.doc.pixels, &next.mesh)
+        {
             next.note_raster_paint();
         }
 

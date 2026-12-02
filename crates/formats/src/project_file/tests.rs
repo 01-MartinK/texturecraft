@@ -232,6 +232,24 @@ fn tile_bin(res: u32, comps: usize, tiles: &[(u32, u32)]) -> Vec<u8> {
 }
 
 #[test]
+fn an_unreadable_stroke_replay_member_preserves_raster_paint() {
+    let paint = sample().paint;
+    let raster_name = format!("pixels/layer_{}_baseColor.bin", paint.0);
+    let mut bytes = zip_with(&[(STROKE_REPLAY_ENTRY, b"optional replay data".to_vec()), (&raster_name, tile_bin(128, 4, &[(1, 1)]))]);
+    let replay_offset = {
+        let mut zip = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        usize::try_from(zip.by_name(STROKE_REPLAY_ENTRY).unwrap().data_start().unwrap()).unwrap()
+    };
+    bytes[replay_offset] ^= 0xff;
+
+    let loaded = load_project_bytes(&bytes).unwrap();
+
+    assert!(loaded.stroke_replay.is_none());
+    assert!(loaded.warnings.iter().any(|warning| warning.contains("raster paint")));
+    assert_eq!(loaded.pixels.layer(paint, Channel::BaseColor).unwrap().get(64, 64), [0x0707; 4]);
+}
+
+#[test]
 fn tiles_are_validated_against_the_texture_set() {
     let paint = sample().paint;
     let name = format!("pixels/layer_{}_baseColor.bin", paint.0);

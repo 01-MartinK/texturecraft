@@ -604,6 +604,11 @@ impl GpuLink {
 
                 // Reopening a view mid-stroke needs the full coverage of each dependent set
                 for (ts, material) in self.compositors.iter_mut().enumerate() {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if material.underlay.as_ref().is_some_and(underlay::Underlay::pending) {
+                        material.underlay = None;
+                    }
+
                     if material.stroke.is_some() || session.stroke_texture_set() == Some(ts) || session.pending_display_stroke(ts).is_some() {
                         if material.current.take().is_some() {
                             session.caches[ts].queue_ready_uploads();
@@ -692,6 +697,7 @@ impl GpuLink {
                     }
                 }
             }
+
             // Retained GPU sets need their prior kinds to overwrite stale textures
             self.sent.retain(|&texture_set, _| texture_set < sets.len());
 
@@ -1302,7 +1308,7 @@ pub(crate) mod tests {
                 session.end_stroke().unwrap();
                 assert_eq!(alpha(&session, -0.65, z) > 0, !shelf_visible, "the stroke starts on the floor when the shelf is hidden");
 
-                // The stamp starts on the open floor, but its footprint also reaches under the shelf.
+                // The stamp starts on the open floor, but its footprint also reaches under the shelf
                 let center = screen(&session, 0.03, z);
                 assert!(session.begin_stroke(center, session.viewport, 1.0).unwrap());
                 assert_eq!(session.device_stroke().is_some(), device.is_some());
@@ -1863,6 +1869,61 @@ pub(crate) mod tests {
 
         assert!(matches!(rejected, Err(reason) if reason.contains("UV seams")));
         assert!(state.underlay.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pending_underlay_does_not_keep_the_gpu_mask_view_busy() {
+        let mut session = Session::new_project("Mask view", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+        execute(&mut session, "mask.add.black", &json!({})).unwrap();
+        let layer = session.selected_layer().unwrap();
+        let mut link = link();
+        link.gpu_composite_enabled = true;
+        link.sync(&mut session, None, None, 0, 0.0);
+        let cache = &session.caches[0];
+        let key = CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift: 0 };
+        let worker = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+
+        worker.install(|| {
+            underlay::Underlay::material(&mut link.compositors[0].underlay, &session, 0, (layer, 0), key, 1 << 20);
+            assert!(link.display_pending(&session), "the material underlay is pending");
+
+            let mask = link.sync(&mut session, Some(AuxView::Mask(layer)), None, 0, 0.0);
+
+            assert!(mask.composites.iter().any(|submission| submission.program.is_mask_preview()));
+            assert!(!link.display_pending(&session), "material work cannot keep the mask display pending");
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pending_underlay_is_released_when_suffix_compilation_fails() {
+        use texturecraft_engine::core::{LayerKind, Procedural, ProceduralKind, Projection, Source};
+
+        let mut session = Session::new_project("Rejected suffix", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({})).unwrap();
+        execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+        let paint = session.selected_layer().unwrap();
+        execute(&mut session, "layer.add.fill", &json!({})).unwrap();
+        let upper = session.selected_layer().unwrap();
+        let LayerKind::Fill(fill) = &mut session.doc.project.layer_mut(upper).unwrap().kind else { panic!("expected a fill layer") };
+        fill.projection = Projection::Uv { scale: [32_768.0; 2], rotation: 0.0, offset: [0.0; 2] };
+        fill.sources.insert(
+            Channel::BaseColor,
+            Source::Procedural { pattern: Procedural::new(ProceduralKind::Checker), low: [0.0; 3], high: [1.0; 3], ramp: Vec::new() },
+        );
+        execute(&mut session, "layer.select", &json!({"layer": paint.0})).unwrap();
+        let cache = &session.caches[0];
+        let key = CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift: 0 };
+        let mut state = SetCompositor::default();
+        underlay::Underlay::material(&mut state.underlay, &session, 0, (paint, 1), key, 1 << 20);
+        assert!(state.underlay.is_some());
+
+        let planned = state.plan(&session, 0, 0, "", None, 1 << 20);
+
+        assert!(planned.is_err(), "the compositor rejects the upper Checker");
+        assert!(state.underlay.is_none(), "an unrenderable suffix cannot use the underlay");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2654,8 +2715,10 @@ pub(crate) mod tests {
         let LayerKind::Fill(fill) = &mut s.doc.project.layers.get_mut(&lower).unwrap().kind else {
             panic!("expected a fill layer");
         };
+
         let blue = [0.0, 0.0, 1.0];
-        // The shader's coordinate guard leaves this high-frequency fill on the CPU.
+
+        // The shader's coordinate guard leaves this high-frequency fill on the CPU
         fill.projection = Projection::Uv { scale: [32_768.0; 2], rotation: 0.0, offset: [0.0; 2] };
         fill.sources
             .insert(Channel::BaseColor, Source::Procedural { pattern: Procedural::new(ProceduralKind::Checker), low: blue, high: blue, ramp: Vec::new() });
@@ -2685,6 +2748,7 @@ pub(crate) mod tests {
                 assert!(!retry.composites.is_empty(), "a dropped hybrid frame needs to be submitted again");
                 break display_at_center(retry);
             }
+
             apply(frame);
             assert!(std::time::Instant::now() < deadline && link.display_pending(&s), "selection must warm the underlay");
             std::thread::yield_now();

@@ -115,6 +115,18 @@ impl MicroGpu {
         }
     }
 
+    pub(crate) fn retain_texture_sets(&mut self, count: usize) {
+        self.cache.retain(|&set, _| set < count);
+    }
+
+    pub(crate) fn release(&mut self, set: usize) {
+        self.cache.remove(&set);
+    }
+
+    pub(crate) fn release_unused(&mut self) {
+        self.cache.retain(|_, entry| entry.key.is_live());
+    }
+
     /// The micro maps `program` reads on texture set `ts`, built on first use and kept while its
     /// requests, images and bake stay the same (None without micro details). `baked` is the
     /// program's bake texture, `supported` whether the composite binds micro maps, `captures`
@@ -133,6 +145,7 @@ impl MicroGpu {
             }
             return Ok(None);
         }
+
         if !supported {
             return Err("Micro Details exceed the GPU adapter's binding limits.".into());
         }
@@ -179,6 +192,7 @@ impl MicroGpu {
     ) -> Result<MicroMaps, String> {
         let plan = &program.micro;
         let limits = device.limits();
+
         // The row counts sit after the tallest map's rows, after one row where no map is baked
         let tallest = occlusion_rows.max(curvature_rows).max(1);
         let layers = (plan.requests.len() * 2) as u32;
@@ -235,6 +249,7 @@ impl MicroGpu {
                     }
                     continue;
                 }
+
                 // An anchor's heights differ in every block: each is computed alone
                 let capture = match request.height {
                     Some(MicroSlot::Anchor(anchor)) => captures.iter().find(|(captured, _)| *captured == anchor).map(|(_, heights)| heights),

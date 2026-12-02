@@ -5,17 +5,21 @@ fn generator_ramp(effect: Operation, texel: LayerTexel) -> f32 {
     if effect.effects.w != 0u {
         input = generator_read(effect.effects.w);
     }
+
     // P1: the wear, section and light controls (generator_p1.wgsl)
     if effect.ids.y <= 46u && effect.ext.x != 0u {
         return p1_generator_ramp(effect, texel);
     }
+
     // The generators with their own controls: P3b's whole-map kinds read their field (5 and up), P3a's the texel's inputs
     if effect.ids.y == GENERATOR_KIND_OPCODE {
         if effect.procedural.x >= 5u {
             return p3b_field_ramp(effect, texel.pixel);
         }
+
         return generator_p3a_ramp(effect, texel, input);
     }
+
     let surface = texel.surface;
     var baked = texel.baked;
     if effect.effects.w != 0u {
@@ -26,6 +30,7 @@ fn generator_ramp(effect: Operation, texel: LayerTexel) -> f32 {
             default: {}
         }
     }
+
     // P2: what the generator's micro details add to its curvature and occlusion
     baked = generator_micro(effect, texel.pixel, baked);
     let detail =select(0u, u32(effect.uv.y), enable_curvature_detail);
@@ -86,15 +91,13 @@ fn finish_generator(effect: Operation, ramp: f32) -> f32 {
     return clamp(select(value, 1.0 - value, effect.ids.w != 0u) + effect.projection.y, 0.0, 1.0);
 }
 
-// The most sources one generator reads: P1's replaced inputs, or an earlier or P3a input, and
-// P2's texture slot and grunge (its pattern and breakup, or its custom slot)
+// Reserve slots for generator inputs, the texture and both grunge sources
 const GENERATOR_MAX_READS: u32 = 6u;
 var<private> generator_read_ops: array<u32, 6>;
 var<private> generator_read_values: array<vec3<f32>, 6>;
 var<private> generator_read_count: u32 = 0u;
 
-// Read every source operation `effect` reads in one loop: the driver inlines fill_value at each
-// call site, and with anchor reads more copies overflow lavapipe's shader stack
+// Share one fill_value call site to limit the driver's inlined shader stack
 fn generator_read_sources(effect: Operation, texel: LayerTexel) {
     var count = 0u;
     if effect.effects.w != 0u {
@@ -114,6 +117,7 @@ fn generator_add_read(op: u32, count: u32) -> u32 {
     if op == 0u || count >= GENERATOR_MAX_READS {
         return count;
     }
+
     generator_read_ops[count] = op;
     return count + 1u;
 }

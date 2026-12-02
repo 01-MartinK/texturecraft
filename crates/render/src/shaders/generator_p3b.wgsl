@@ -1,5 +1,4 @@
-// P3b: the whole-map generator fields (gpu_generator_p3b.rs), built as compose's uv_islands.rs,
-// uv_border_distance.rs and dripping_rust.rs build them. Concatenated after noise.wgsl.
+// Whole-map generator kernels share noise.wgsl with the compositor
 
 struct Params {
     // Working atlas width and height, UV tile block width and height
@@ -8,8 +7,7 @@ struct Params {
     words: vec4<u32>,
     // The tile grid of a UV tile atlas (columns, rows, column, row; columns 0 without one)
     grid: vec4<f32>,
-    // The occlusion bake's width and height, 1 when there is one, and the block side the tile
-    // scales are kept by (BlockScales::block; 0 when every tile fills its block)
+    // Occlusion dimensions, presence flag and tile scale block side
     bake: vec4<u32>,
     // The kernel's values (each kernel's comment names them)
     values: array<vec4<f32>, 5>,
@@ -32,8 +30,8 @@ struct Corner {
 @group(0) @binding(6) var third: texture_2d<f32>;
 @group(0) @binding(7) var output: texture_storage_2d<r32float, write>;
 @group(0) @binding(8) var occlusion_bake: texture_2d<f32>;
-// Each block's tile scale row by row (TextureSet::block_scales), and the box radius of each
-// block, row by row over the working atlas's blocks, for the box passes
+
+// Index tile scales and box radii by block in row-major order
 @group(0) @binding(9) var<storage, read> block_scales: array<f32>;
 @group(0) @binding(10) var<storage, read> block_radii: array<u32>;
 
@@ -66,14 +64,14 @@ fn covered(pixel: vec2<u32>) -> bool {
     return textureLoad(surface_uv, vec2<i32>(pixel), 0).x != NO_TRIANGLE;
 }
 
-// The texel's surface as UvGBuffer::new and surface_at work it out: the barycentrics at the
-// texel centre from the triangle's UVs, then the interpolated mesh UV and position
+// Interpolate mesh UV and position at the texel centre using its covering triangle
 fn hit_at(pixel: vec2<u32>) -> Hit {
     let triangle = textureLoad(surface_uv, vec2<i32>(pixel), 0).x;
     let centre = vec2<f32>(pixel) + 0.5;
     if triangle == NO_TRIANGLE {
         return Hit(false, NO_ISLAND, centre / vec2<f32>(size()), vec3(0.0));
     }
+
     let a = corners[triangle * 3u];
     let b = corners[triangle * 3u + 1u];
     let c = corners[triangle * 3u + 2u];
@@ -102,12 +100,14 @@ fn scale_at(x: u32, y: u32) -> f32 {
     if params.bake.w == 0u {
         return 1.0;
     }
+
     let column = x / params.bake.w;
     let columns = u32(params.grid.x);
     let index = (y / params.bake.w) * columns + column;
     if column >= columns || index >= arrayLength(&block_scales) {
         return 1.0;
     }
+
     return block_scales[index];
 }
 
@@ -116,17 +116,19 @@ fn tile_texels(pixel: vec2<u32>) -> f32 {
     return f32(block().x) * scale_at(pixel.x, pixel.y);
 }
 
-// texel_coords' UV: a UV tile atlas's projections see the mesh's own UVs (TextureSet::from_atlas,
-// which undoes a tile's own scale)
+// Undo the tile scale before sampling in mesh UV coordinates
 fn mesh_uv(hit: Hit) -> vec2<f32> {
     if params.grid.x == 0.0 {
         return hit.uv;
     }
+
     let atlas = vec2(hit.uv.x * params.grid.x + params.grid.z, hit.uv.y * params.grid.y - params.grid.w);
     if params.bake.w == 0u {
         return atlas;
     }
+
     let corner = floor(atlas);
+
     // The UDIM tile at the corner (udim_at), and its block in the grid (TileGrid::udim)
     let udim_row = -corner.y;
     let column = corner.x - params.grid.z;
@@ -139,12 +141,12 @@ fn mesh_uv(hit: Hit) -> vec2<f32> {
     return vec2(corner.x + (atlas.x - corner.x) / scale, corner.y + (atlas.y - corner.y) / scale);
 }
 
-// BlockScales::bake_uv: the uniform bake's UV of a working atlas UV, invalid (w 0) where a tile
-// smaller than its block leaves the block empty
+// Return invalid bake coordinates for uncovered space in reduced tiles
 fn bake_uv(uv: vec2<f32>) -> vec3<f32> {
     if params.bake.w == 0u {
         return vec3(uv, 1.0);
     }
+
     let block_side = f32(params.bake.w);
     let position = uv * vec2<f32>(size()) / block_side;
     let origin = floor(position);
@@ -153,6 +155,7 @@ fn bake_uv(uv: vec2<f32>) -> vec3<f32> {
     if any(local < vec2(0.0)) || any(local >= vec2(1.0)) {
         return vec3(0.0);
     }
+
     return vec3((origin + local) * block_side / vec2<f32>(size()), 1.0);
 }
 
@@ -193,14 +196,14 @@ fn random_color(@builtin(global_invocation_id) id: vec3<u32>) {
     store_value(pixel, value);
 }
 
-// The texel's line through its block, along its row or its column: the texel's place on it, the
-// line's start and its length
+// Return the coordinate within the line, its origin and its length
 fn block_line(pixel: vec2<u32>, along_columns: bool) -> vec3<u32> {
     let origin = (pixel / block()) * block();
     let extent = min(block(), size() - origin);
     if along_columns {
         return vec3(pixel.y - origin.y, origin.y, extent.y);
     }
+
     return vec3(pixel.x - origin.x, origin.x, extent.x);
 }
 
@@ -208,8 +211,7 @@ fn along(pixel: vec2<u32>, along_columns: bool, position: u32) -> vec2<u32> {
     return select(vec2(position, pixel.y), vec2(pixel.x, position), along_columns);
 }
 
-// The squared distance along its block's row to the nearest uncovered texel, the block's edges
-// counting as uncovered (one invocation per row and block, a run at a time)
+// Measure squared horizontal distances to uncovered texels or the block boundary
 @compute @workgroup_size(64)
 fn distance_rows(@builtin(global_invocation_id) id: vec3<u32>) {
     let blocks = (size().x + block().x - 1u) / block().x;
@@ -220,6 +222,7 @@ fn distance_rows(@builtin(global_invocation_id) id: vec3<u32>) {
     var start = 0u;
     for (var column = 0u; column <= columns; column++) {
         if column < columns && covered(vec2(left + column, row)) { continue; }
+
         // The run [start, column) is covered: the ring texels sit at start - 1 and column
         for (var inside = start; inside < column; inside++) {
             let span = f32(min(inside + 1u - start, column - inside));
@@ -230,10 +233,8 @@ fn distance_rows(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-// The distance to the nearest uncovered texel of the block: the least squared row distance plus
-// the squared rows between, the block's top and bottom edges counting as uncovered. values[0].x is
-// the squared reach the generators read: a texel farther away gets that reach instead, which every
-// reader takes like any farther distance, and the search ends there
+// The block boundary counts as uncovered
+// Stop at the farthest distance consumed by any field
 @compute @workgroup_size(WORKGROUP, WORKGROUP)
 fn distance_columns(@builtin(global_invocation_id) id: vec3<u32>) {
     let pixel = id.xy;
@@ -255,8 +256,51 @@ fn distance_columns(@builtin(global_invocation_id) id: vec3<u32>) {
     store_value(pixel, sqrt(best));
 }
 
-// UV Border Distance's gradient from the distances in `first`: values[0].x is the reach per
-// texel of the UV tile
+// Each column shares a conservative lower bound across consecutive rows
+const DISTANCE_BAND_ROWS: u32 = 32u;
+
+@compute @workgroup_size(WORKGROUP, WORKGROUP)
+fn distance_band_minima(@builtin(global_invocation_id) id: vec3<u32>) {
+    let first_row = id.y * DISTANCE_BAND_ROWS;
+    if id.x >= size().x || first_row >= size().y { return; }
+
+    let end = min(size().y, first_row + DISTANCE_BAND_ROWS);
+    var least = read_first(vec2(id.x, first_row));
+    for (var y = first_row + 1u; y < end; y++) {
+        least = min(least, read_first(vec2(id.x, y)));
+    }
+    store_value(id.xy, least);
+}
+
+@compute @workgroup_size(WORKGROUP, WORKGROUP)
+fn distance_banded(@builtin(global_invocation_id) id: vec3<u32>) {
+    let pixel = id.xy;
+    if !in_size(pixel) { return; }
+
+    let line = block_line(pixel, true);
+    let edge_rows = min(line.x + 1u, line.z - line.x);
+    var best = min(min(read_first(pixel), params.values[0].x), f32(edge_rows * edge_rows));
+    let radius = u32(ceil(sqrt(best)));
+    let first_row = max(line.y, pixel.y - min(radius, pixel.y));
+    let last_row = min(line.y + line.z - 1u, pixel.y + radius);
+
+    for (var band = first_row / DISTANCE_BAND_ROWS; band <= last_row / DISTANCE_BAND_ROWS; band++) {
+        let start = max(first_row, band * DISTANCE_BAND_ROWS);
+        let end = min(last_row, (band + 1u) * DISTANCE_BAND_ROWS - 1u);
+        let nearest = clamp(pixel.y, start, end);
+        let delta = f32(i32(pixel.y) - i32(nearest));
+        let lower = textureLoad(second, vec2<i32>(i32(pixel.x), i32(band)), 0).x;
+        if lower + delta * delta >= best { continue; }
+
+        for (var y = start; y <= end; y++) {
+            let dy = f32(i32(y) - i32(pixel.y));
+            best = min(best, read_first(vec2(pixel.x, y)) + dy * dy);
+        }
+    }
+    store_value(pixel, sqrt(best));
+}
+
+// The gradient reach is expressed per texel of the UV tile
 @compute @workgroup_size(WORKGROUP, WORKGROUP)
 fn border_gradient(@builtin(global_invocation_id) id: vec3<u32>) {
     let pixel = id.xy;
@@ -286,8 +330,7 @@ fn wide_from(value: i32) -> vec2<u32> {
     return vec2(bitcast<u32>(value), select(0u, 0xffffffffu, value < 0));
 }
 
-// `value` / `divisor` for a non-negative `value` whose quotient fits 32 bits and a divisor below
-// 2^16, sixteen bits at a time
+// Divide sixteen bits at a time when the nonnegative quotient fits one word
 fn wide_divide(value: vec2<u32>, divisor: u32) -> u32 {
     var remainder = value.y % divisor;
     let upper = (remainder << 16u) | (value.x >> 16u);
@@ -304,6 +347,7 @@ fn box_mean(sum: vec2<u32>, taps: u32) -> i32 {
     if (numerator.y & 0x80000000u) == 0u {
         return bitcast<i32>(wide_divide(numerator, divisor));
     }
+
     let magnitude = wide_add(wide_negate(numerator), vec2(divisor - 1u, 0u));
     return -bitcast<i32>(wide_divide(magnitude, divisor));
 }
@@ -321,23 +365,19 @@ fn box_texel(along_columns: bool, line: u32, position: u32) -> vec2<u32> {
     return select(vec2(position, line), vec2(line, position), along_columns);
 }
 
-// A box pass's input texel as the CPU's fixed-point integer: the first pass converts, later passes
-// read the integers the pass before stored (exact in f32 for magnitudes up to 2^24)
+// Only the first blur pass converts to fixed point
+// Later passes preserve integer sums exactly up to the f32 precision limit
 fn box_read(along_columns: bool, line: u32, position: u32) -> vec2<u32> {
     let value = read_first(box_texel(along_columns, line, position));
     return wide_from(select(i32(value), box_fixed(value), params.words.z != 0u));
 }
 
-// Texels one box-pass invocation writes along its line: enough work to keep the running sum, small
-// enough to keep the GPU busy (BOX_CHUNK in gpu_generator_p3b_fields_gpu.rs)
+// Match the host's BOX_CHUNK so each invocation writes a disjoint part of its line
 const BOX_CHUNK: u32 = 64u;
 
-// One box pass of its block's radius along the block's rows (words.y 0) or columns (1), reading
-// black past the block's edges, exactly as the CPU's fixed-point blur_blocks. One invocation per
-// chunk of a line within a block: it sums its first window, then keeps a running i64 sum, so a
-// texel costs two reads whatever the radius, and integer sums make the chunks exact.
-// words.z marks the first of the six passes (it converts to fixed point), words.w the last (it
-// converts back); a block of radius 0 the CPU leaves as it is
+// Read black beyond the block and advance each window with a signed 64-bit running sum
+// Convert to fixed point on the first pass and back on the last
+// Preserve the input in blocks with zero radius
 @compute @workgroup_size(64)
 fn box_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let along_columns = params.words.y != 0u;
@@ -346,6 +386,7 @@ fn box_pass(@builtin(global_invocation_id) id: vec3<u32>) {
     let lines = select(size().y, size().x, along_columns);
     let block_length = select(block().x, block().y, along_columns);
     let chunks = (block_length + BOX_CHUNK - 1u) / BOX_CHUNK;
+
     // Neighbouring invocations take neighbouring lines, so their reads lie side by side
     if id.x >= lines * segments * chunks { return; }
     let line = id.x % lines;
@@ -404,8 +445,7 @@ fn cover(@builtin(global_invocation_id) id: vec3<u32>) {
     store_value(pixel, select(0.0, 1.0, covered(pixel)));
 }
 
-// blur_over_cover's result: the blurred sums in `second` over the blurred weights in `third`
-// where the texel is covered and has weight, else the unblurred value in `first`
+// Normalize blurred sums by their covered weight and keep the original where weight is absent
 @compute @workgroup_size(WORKGROUP, WORKGROUP)
 fn over_cover(@builtin(global_invocation_id) id: vec3<u32>) {
     let pixel = id.xy;
@@ -418,9 +458,7 @@ fn over_cover(@builtin(global_invocation_id) id: vec3<u32>) {
     store_value(pixel, value);
 }
 
-// The rust before any blur: from the occlusion, broken up by the grunge. values[0] holds the
-// floor, gain, occlusion and power, values[1] the grunge's repeats, mean, spread and weight;
-// words.z is the seed
+// Seed rust from baked occlusion and the seeded grunge before applying any blur
 @compute @workgroup_size(WORKGROUP, WORKGROUP)
 fn rust_seed(@builtin(global_invocation_id) id: vec3<u32>) {
     let pixel = id.xy;
@@ -430,6 +468,7 @@ fn rust_seed(@builtin(global_invocation_id) id: vec3<u32>) {
         store_value(pixel, 0.0);
         return;
     }
+
     var occlusion = 1.0;
     if params.bake.z != 0u {
         let uv = bake_uv((vec2<f32>(pixel) + 0.5) / vec2<f32>(size()));
@@ -444,6 +483,7 @@ fn rust_seed(@builtin(global_invocation_id) id: vec3<u32>) {
     let point = vec3(mesh_uv(hit) * grunge.x, 0.0);
     let n = fbm(point, 6u, params.words.z, true) * 0.7 + fbm(point * 3.7, 3u, params.words.z ^ 0x55u, false) * 0.3;
     let pattern = clamp((n - 0.45) * 4.0 + 0.5, 0.0, 1.0);
+
     // The pattern's own shape at contrast 1 and balance 0 (pattern.rs shape)
     let shaped = clamp((pattern - 0.5) + 0.5, 0.0, 1.0);
     store_value(pixel, base + grunge.w * ((shaped - grunge.y) / grunge.z));
@@ -454,16 +494,17 @@ struct DripSurface {
     axis: f32,
 }
 
-// The texel's island and its place along the drip axis (words.x) across the mesh's bounds
-// (values[0].x the low end, .y the extent); island NO_ISLAND outside the islands
+// Return the island and position along the selected mesh axis
 fn drip_surface(x: i32, y: i32) -> DripSurface {
     if x < 0 || y < 0 || x >= i32(size().x) || y >= i32(size().y) {
         return DripSurface(NO_ISLAND, 0.0);
     }
+
     let hit = hit_at(vec2(u32(x), u32(y)));
     if !hit.covered || hit.island == NO_ISLAND {
         return DripSurface(NO_ISLAND, 0.0);
     }
+
     return DripSurface(hit.island, (hit.position[params.words.x] - params.values[0].x) / params.values[0].y);
 }
 
@@ -485,9 +526,7 @@ fn tap(index: u32) -> vec2<f32> {
     return select(pair.xy, pair.zw, index % 2u == 1u);
 }
 
-// Each texel takes the most rust found uphill along the drip axis, fading with how far up it
-// lies (dripping_rust.rs drips): values[0].z is the reach per texel of the UV tile times the 2K
-// UV tile's texels (values[0].w), words.y the samples
+// Accumulate the strongest uphill rust sample after distance fading
 @compute @workgroup_size(WORKGROUP, WORKGROUP)
 fn drips(@builtin(global_invocation_id) id: vec3<u32>) {
     let pixel = id.xy;
@@ -501,15 +540,18 @@ fn drips(@builtin(global_invocation_id) id: vec3<u32>) {
         store_value(pixel, here);
         return;
     }
+
     let axis_here = surface.axis;
     let dx = slope(axis_at(x - 1, y, island), axis_here, axis_at(x + 1, y, island));
     let dy = slope(axis_at(x, y - 1, island), axis_here, axis_at(x, y + 1, island));
     let line_length = sqrt(dx * dx + dy * dy);
+
     // The CPU returns here for a non-finite length or one at most f32::EPSILON
     if !(line_length > F32_EPSILON) || line_length > 3.4e38 {
         store_value(pixel, here);
         return;
     }
+
     let reach = params.values[0].z * tile_texels(pixel) / params.values[0].w;
     var most = here;
     var current = vec2(x, y);
@@ -517,6 +559,7 @@ fn drips(@builtin(global_invocation_id) id: vec3<u32>) {
         let taken = tap(index);
         let span = reach * taken.x;
         let tap_at = vec2(i32(round_away(f32(x) + span * dx / line_length)), i32(round_away(f32(y) + span * dy / line_length)));
+
         // A sparse tap must still have continuous coverage along the ray
         var broken = false;
         loop {
@@ -528,6 +571,7 @@ fn drips(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
         if broken { break; }
+
         // A tap beyond a ridge contributes only if it is higher than the receiving texel
         let other = axis_at(tap_at.x, tap_at.y, island);
         if other.x != 0.0 && other.y >= axis_here {
@@ -542,19 +586,19 @@ fn next_ray_texel(origin: vec2<i32>, at: vec2<i32>, goal: vec2<i32>, direction: 
     if stride.x == 0 || stride.y == 0 {
         return at + stride;
     }
+
     // Compare crossing distances without dividing by either component
     let crossing_x = (f32(abs(at.x - origin.x)) + 0.5) * abs(direction.y);
     let crossing_y = (f32(abs(at.y - origin.y)) + 0.5) * abs(direction.x);
     return at + stride * vec2(select(0, 1, crossing_x <= crossing_y), select(0, 1, crossing_y <= crossing_x));
 }
 
-// The light or dark checker square's colour at `at` in texels of a 2K UV tile with the grid laid
-// over it (uv_islands.rs checker_color): values[1] holds the square, the minor line period, the
-// line's half width and the grid's opacity; values[3] the dark shade and the two line shades
+// Evaluate the checker square and reference-scale grid before applying the border
 fn checker_color(light: vec3<f32>, at: vec2<f32>, footprint: f32) -> vec3<f32> {
     let grid = params.values[1];
     let square = grid.x;
     let minor = grid.y;
+
     // Include the texel footprint so thin grid lines survive coarse sampling
     let reach = grid.z + footprint / 2.0;
     let opacity = grid.w;
@@ -581,10 +625,7 @@ fn on_line(position: f32, period: f32, reach: f32) -> bool {
     return abs(position - round_away(position / period) * period) < reach;
 }
 
-// UV Checker: the gray of its colour (uv_islands.rs checker_field). values[0] holds the light
-// colour and 1 for Random Colors, values[2] the border colour and the border width in 2K
-// texels, values[4].x the 2K UV tile's texels; `first` holds the distances and words.x is 1
-// with a border
+// Read border distances only when the checker requests a border
 @compute @workgroup_size(WORKGROUP, WORKGROUP)
 fn checker(@builtin(global_invocation_id) id: vec3<u32>) {
     let pixel = id.xy;
@@ -594,8 +635,10 @@ fn checker(@builtin(global_invocation_id) id: vec3<u32>) {
         store_value(pixel, 0.0);
         return;
     }
+
     let texels_2k = params.values[4].x / tile_texels(pixel);
     let footprint = max(texels_2k - 1.0, 0.0);
+
     // Measure from the texel footprint so coarse texels still show the border they cover
     let on_border = params.words.x != 0u && read_first(pixel) * texels_2k - footprint <= params.values[2].w;
     var color = params.values[2].xyz;

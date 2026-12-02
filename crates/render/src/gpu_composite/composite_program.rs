@@ -171,10 +171,13 @@ impl CompositeProgram {
             self.surface = Some((mesh.clone(), gbuf.clone()));
         }
         self.geometry.resolve(mesh);
+
         // P3a and P1: the mesh's bounds the 3D generators and the generator controls scale their position by
         generator_p3a::bind_bounds(&mut self.operations, mesh);
+
         // P3b: what the whole-map generator fields read
         self.p3b_fields.set_inputs(mesh, gbuf, baked);
+
         // P2: what the micro details read
         self.micro.set_surface_inputs(mesh, gbuf, baked)?;
 
@@ -224,6 +227,19 @@ impl CompositeProgram {
         first_layer: usize,
         region: Option<CompositeRegion>,
         brush: Option<LiveBrush>,
+    ) -> Result<Self, &'static str> {
+        let mut remaining = generator_p2::MAX_CAPTURE_PROGRAMS;
+        Self::compile_with_capture_budget(project, pixels, ts, first_layer, region, brush, &mut remaining)
+    }
+
+    pub(super) fn compile_with_capture_budget(
+        project: &Project,
+        pixels: &PixelStore,
+        ts: usize,
+        first_layer: usize,
+        region: Option<CompositeRegion>,
+        brush: Option<LiveBrush>,
+        remaining: &mut usize,
     ) -> Result<Self, &'static str> {
         let set = project.texture_sets.get(ts).ok_or("The texture set is missing.")?;
         let stack = set.stack.get(first_layer..).ok_or("The CPU material boundary is outside the layer stack.")?;
@@ -310,6 +326,7 @@ impl CompositeProgram {
                 if mask_reads_below_cut() {
                     return Err("The GPU layer stack reads across the CPU material boundary.");
                 }
+
                 let begin = effects.len() as u32;
                 let background = compile_mask(mask, around, pixels, brush.as_ref(), (&mut paint, &mut procedural, &mut tile_patterns), &mut effects)?;
                 let count = effects.len() as u32 - begin;
@@ -352,10 +369,11 @@ impl CompositeProgram {
                 continue;
             }
 
-            // A visible instance draws its resolved content and its effective mask.
+            // A visible instance draws its resolved content and its effective mask
             if mask_reads_below_cut() || (first_layer != 0 && layer.content_effects.iter().any(reads_below_cut)) {
                 return Err("The GPU layer stack reads across the CPU material boundary.");
             }
+
             let mask_start = effects.len() as u32;
             let mask_background = compile_mask(mask, around, pixels, brush.as_ref(), (&mut paint, &mut procedural, &mut tile_patterns), &mut effects)?;
             let shared_content = effects.len() as u32;
@@ -376,13 +394,14 @@ impl CompositeProgram {
                 }
 
                 visible_cut += 1;
-                let first_input = procedural.input_sources.len();
 
                 // A filter laid on each channel apart is lowered once per channel of the set
                 let channel_ops = if blends_per_channel(effect) && !content_depends_on_channel(effect) {
                     let mut ops = BTreeMap::new();
                     for &(channel, _) in &set.channels {
+                        let first_input = procedural.input_sources.len();
                         let op = channel_filter(effect, channel, &mut procedural).ok_or("A layer effect uses CPU compositing.")?;
+                        stack::bind_input_tiles(effect, &mut procedural.input_sources[first_input..], &mut tile_patterns);
                         ops.insert(channel, (procedural.preceding_stage.take(), op));
                     }
                     Some(ops)
@@ -392,9 +411,11 @@ impl CompositeProgram {
                 let op = if content_depends_on_channel(effect) || channel_ops.is_some() {
                     None
                 } else {
-                    Some(content_filter(effect, &mut procedural).ok_or("A layer effect uses CPU compositing.")?)
+                    let first_input = procedural.input_sources.len();
+                    let op = content_filter(effect, &mut procedural).ok_or("A layer effect uses CPU compositing.")?;
+                    stack::bind_input_tiles(effect, &mut procedural.input_sources[first_input..], &mut tile_patterns);
+                    Some(op)
                 };
-                stack::bind_input_tiles(effect, &mut procedural.input_sources[first_input..], &mut tile_patterns);
 
                 // A lowering with a stage before its operation takes two operations, on every channel alike
                 let mut stage = procedural.preceding_stage.take();
@@ -481,6 +502,7 @@ impl CompositeProgram {
                 if first_layer != 0 && source.is_some_and(|source| source.reads_anchor(None)) {
                     return Err("The GPU layer stack reads across the CPU material boundary.");
                 }
+
                 let slot = channel_slot(channel);
 
                 // Neutral fills can reset a channel only after its first contribution
@@ -589,8 +611,9 @@ impl CompositeProgram {
         let region = filters.expand(region, project.texture_sets.get(ts).map_or((0, 0), texturecraft_core::TextureSet::size));
         let (brush_alpha, brush_stencil) = brush.map_or((None, None), |brush| (Some(brush.alpha), brush.stencil));
         let needs_surface = brush_stencil.is_some() || needs_surface(&operations);
-        // P2: the programs that composite the anchor heights micro details read
-        generator_p2::compile_captures(&mut procedural.micro, project, pixels, ts)?;
+
+        generator_p2::compile_captures(&mut procedural.micro, project, pixels, ts, remaining)?;
+
         Ok(Self {
             underlay: None,
             operations,
@@ -683,8 +706,10 @@ impl CompositeProgram {
         let region = filters.expand(region, project.texture_sets.get(ts).map_or((0, 0), texturecraft_core::TextureSet::size));
         let (brush_alpha, brush_stencil) = brush.map_or((None, None), |brush| (Some(brush.alpha), brush.stencil));
         let needs_surface = brush_stencil.is_some() || needs_surface(&operations);
-        // P2: the programs that composite the anchor heights micro details read
-        generator_p2::compile_captures(&mut procedural.micro, project, pixels, ts)?;
+
+        let mut remaining = generator_p2::MAX_CAPTURE_PROGRAMS;
+        generator_p2::compile_captures(&mut procedural.micro, project, pixels, ts, &mut remaining)?;
+
         Ok(Self {
             underlay: None,
             operations,

@@ -1,7 +1,5 @@
-// P2 of the generator GPU port: the curvature detail sizes a generator reads. Its P2 record's
-// fifth word names the micro curvature set (its request plus one; 0: the bake's own, the curvature
-// levels binding), which the atlas at binding 18 holds: row 0 names each request's header row
-// and, in its last texel, the layout's level count; a header row holds the set's layout words.
+// Row zero maps micro requests to their header rows
+// A zero request selects the bake's own curvature levels
 
 @group(0) @binding(18) var micro_levels: texture_2d<u32>;
 
@@ -15,6 +13,7 @@ fn generator_level_at(effect: Operation, pixel: vec2<u32>, level: u32) -> f32 {
     if curvature_set == 0u {
         return curvature_level_at(pixel, level);
     }
+
     let width = textureDimensions(micro_levels).x;
     let header = p2_levels_word(curvature_set - 1u, 0u);
     let count = p2_levels_word(width - 1u, 0u);

@@ -1,4 +1,4 @@
-//! The Brush section of a paint tool's Properties: the Size, Opacity, Orientation, Jitter and Projection bands, grouped and named as the reference groups them
+//! Brush settings for size, opacity, orientation, jitter, projection and stamp overlap.
 
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -139,27 +139,27 @@ pub(crate) fn brush_section(app: &mut TextureCraftApp, sheet: &mut PropertySheet
         projection_rows(sheet, brush, &tokens);
     }
 
-    // How overlapping stamps of one stroke combine
-    let band = sheet.band(tr("Advanced Blending"), false, Some(brush.stamp_blending != defaults.stamp_blending), None);
-    if band.reset {
-        brush.stamp_blending = defaults.stamp_blending;
-    }
+    let band = sheet.band(tr("Stamp Overlap"), false, Some(brush.stamp_blending != defaults.stamp_blending), None);
+    let mut stamp_blending = band.reset.then_some(defaults.stamp_blending);
     if band.open {
         let name = |mode| {
             match mode {
-                StampBlending::Normal => tr("Normal"),
-                StampBlending::Lighten => tr("Lighten (Maximum)"),
-                StampBlending::Add => tr("Linear dodge (Add)"),
+                StampBlending::Normal => tr("Build coverage"),
+                StampBlending::Lighten => tr("Keep strongest"),
+                StampBlending::Add => tr("Sum coverage"),
             }
             .to_owned()
         };
         let modes = [StampBlending::Normal, StampBlending::Lighten, StampBlending::Add];
-        if let (Some(picked), _) = sheet.dropdown(tr("Stamps Blending"), brush.stamp_blending, &modes, name, None) {
-            brush.stamp_blending = picked;
+        if let (Some(picked), _) = sheet.dropdown(tr("Coverage Rule"), brush.stamp_blending, &modes, name, None) {
+            stamp_blending = Some(picked);
         }
     }
 
     *brush = brush.sanitized();
+    if let Some(stamp_blending) = stamp_blending {
+        app.run("tool.brush", json!({"stampBlending": stamp_blending}));
+    }
 }
 
 /// Alignment, Backface culling with its Angle fade under it, Size Space and Stamp depth

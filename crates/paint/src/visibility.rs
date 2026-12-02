@@ -97,6 +97,7 @@ impl EyeDepth {
             if !include(triangle) {
                 continue;
             }
+
             let Some([first, second, third]) = mesh.tri(triangle) else { continue };
             let (Some(Some(first)), Some(Some(second)), Some(Some(third))) = (screen.get(first), screen.get(second), screen.get(third)) else { continue };
 

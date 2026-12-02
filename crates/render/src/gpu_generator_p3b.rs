@@ -11,13 +11,13 @@
 //! Declined (composed on the CPU): wear, light or section controls on these kinds, which compose
 //! as other kinds do. A UV tile with a resolution of its own builds at its block's scale.
 
-#[path = "gpu_generator_p3b_field_plan.rs"]
+#[path = "gpu_generator_p3b/field_plan.rs"]
 pub(crate) mod field_plan;
-#[path = "gpu_generator_p3b_field_request.rs"]
+#[path = "gpu_generator_p3b/field_request.rs"]
 pub(crate) mod field_request;
-#[path = "gpu_generator_p3b_fields_gpu.rs"]
+#[path = "gpu_generator_p3b/generator_fields_gpu.rs"]
 mod fields_gpu;
-#[path = "gpu_generator_p3b_params.rs"]
+#[path = "gpu_generator_p3b/field_params.rs"]
 mod params;
 
 use texturecraft_compose::field_recipe;
@@ -57,17 +57,28 @@ pub(super) fn operation(generator: &Generator, inputs: &mut ProceduralInputs) ->
         return None;
     }
 
-    let controls = generator.kind_controls()?;
-    let (kind, finish, seed) = match &controls {
-        KindControls::BorderDistance(border) => (BORDER_DISTANCE, [border.balance, border.contrast], 0),
+    let mut controls = generator.kind_controls()?;
+
+    // The composite applies the finish after sampling the shared field
+    let (kind, finish, seed) = match &mut controls {
+        KindControls::BorderDistance(border) => {
+            let finish = [border.balance, border.contrast];
+            border.balance = 0.0;
+            border.contrast = 0.0;
+            (BORDER_DISTANCE, finish, 0)
+        }
         KindControls::DrippingRust(rust) => {
             field_recipe::rust_grunge().filter(|grunge| grunge.0 == ProceduralKind::Grunge)?;
-            (DRIPPING_RUST, [rust.spreading, rust.contrast], generator.seed)
+            let finish = [rust.spreading, rust.contrast];
+            rust.spreading = 0.0;
+            rust.contrast = 0.0;
+            (DRIPPING_RUST, finish, generator.seed)
         }
         KindControls::UvRandomColor(_) => (RANDOM_COLOR, [0.0; 2], generator.seed),
         KindControls::UvChecker(_) => (CHECKER, [0.0; 2], generator.seed),
         _ => return None,
     };
+
     let request = FieldRequest { controls, seed };
     let layer = match inputs.p3b_fields.iter().position(|existing| *existing == request) {
         Some(layer) => layer,
@@ -92,6 +103,7 @@ pub(super) fn operation(generator: &Generator, inputs: &mut ProceduralInputs) ->
     if cell >= 2 {
         inputs.generator_stages.push((None, cell));
         op.spatial[1] = inputs.generator_stages.len() as u32;
+
         // P8: the cells at each further UV tile scale
         let levels = inputs.levels.iter().map(|&resolution| (None, generator.resolution.cell(resolution, inputs.texture_set))).collect();
         inputs.generator_levels.push(levels);
@@ -168,6 +180,29 @@ mod tests {
         assert_eq!(inputs.p3b_fields.len(), 2, "and build no field");
     }
 
+    #[test]
+    fn distinct_finishes_share_their_whole_map_field() {
+        let mut inputs = ProceduralInputs::new(128);
+        let mut patterns = TilePatterns::default();
+        let mut finishes = Vec::new();
+        let mut expected = Vec::new();
+
+        for step in 1..=8 {
+            let value = step as f32 / 10.0;
+            for controls in [
+                KindControls::BorderDistance(BorderDistanceParameters { balance: value, ..Default::default() }),
+                KindControls::DrippingRust(DrippingRustParameters { spreading: value, ..Default::default() }),
+            ] {
+                let operation = generator_operation(&generator(controls), &mut inputs, &mut patterns).unwrap();
+                finishes.push(operation.high[0]);
+                expected.push(value);
+            }
+        }
+
+        assert_eq!(finishes, expected);
+        assert_eq!(inputs.p3b_fields.len(), 2, "only the field-building controls need an array layer");
+    }
+
     /// UV Random Color, UV Checker (Random Colors, borders, grid, coarser resolution) and UV Border
     /// Distance (balance, contrast, invert, offset) over the cube's six UV islands, in the
     /// material, the Checker's mask preview and a partial update; and the kinds on wear, light and
@@ -216,6 +251,21 @@ mod tests {
         assert_matches_cpu(&mut gpu, &case, Tolerance::POINT, "UV island kinds on wear, light and section controls");
     }
 
+    #[test]
+    fn wide_border_distances_match_the_cpu_across_islands() {
+        let Some(mut gpu) = headless() else { return };
+        let mesh = Arc::new(primitives::cube(1.0));
+        let mut project = Project::new("Wide border", "builtin:cube");
+        project.texture_sets.push(TextureSet::new("Cube", 0, 256));
+        let controls = BorderDistanceParameters { distance: 1.0, ..Default::default() };
+        let owners = masked_fills(&mut project, vec![(Channel::Roughness, generator(KindControls::BorderDistance(controls)))]);
+        let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());
+        let mut case = OracleCase::new(&project, &pixels, &baked, &images, &mesh);
+        case.mask_owner = Some(owners[0]);
+
+        assert_matches_cpu(&mut gpu, &case, Tolerance::POINT, "wide border across UV islands");
+    }
+
     /// UV Border Distance blurred by Smoothness, UV Checker's borders and Dripping Rust from a
     /// bake on a UV tile atlas of two tiles: each block's distances and blur stop at its edges,
     /// the checker reads the mesh's own UVs. The tiles share the set's resolution, have
@@ -244,6 +294,7 @@ mod tests {
                     position.y = 0.3 * position.z;
                 }
                 let corner = Vec2::new(column as f32, 0.0);
+
                 // An island inset in each tile, so the blur meets both the empty space and the block's edge
                 part.map_material_uvs_with(0, |centroid, uv| {
                     let inset = uv * 0.8 + 0.05;
@@ -294,6 +345,7 @@ mod tests {
             };
         }
         let mesh = Arc::new(mesh);
+
         // The plane's rows run along z: dark bands on the gentle side below the ridge and just past it on the steep side
         let dark = |row: u32| (BAKE * 2 / 5..BAKE * 12 / 25).contains(&row) || (BAKE / 2 + 1..BAKE * 14 / 25).contains(&row);
         let occlusion: Vec<f32> = (0..BAKE * BAKE).map(|texel| if dark(texel / BAKE) { 0.3 } else { 0.95 }).collect();
@@ -307,6 +359,7 @@ mod tests {
             drips_samples: 12,
             axis: 1,
         };
+
         // One tap 1.5 texels up the rows of a 256 texel tile: reach is intensity × 90.86 / 8 (DRIP_LENGTH_2K)
         let half_tap = DrippingRustParameters { drips_intensity: 12.0 / 90.86, drips_samples: 1, spreading_smoothness: 0.0, drips_smoothness: 0.0, ..rust };
         let (pixels, images) = (PixelStore::default(), ImageStore::default());
@@ -405,6 +458,7 @@ mod bench {
                 let started = std::time::Instant::now();
                 let _ = texturecraft_compose::mask_values(&inputs, owner, &[(0, 0)]);
                 let cpu_elapsed = started.elapsed().as_secs_f64() * 1000.0;
+
                 // The first run compiles the pipelines
                 if run > 0 {
                     gpu_ms += gpu_elapsed;

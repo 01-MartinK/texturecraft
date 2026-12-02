@@ -1419,6 +1419,31 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_saved_path_keeps_other_paths_on_a_hidden_set() {
+        let repaint_after_remove = |hidden: bool| {
+            let mut session = Session::new_project("Stored paths", texturecraft_geom::primitives::sphere(1.0, 24, 12), "builtin:sphere", None, 128).unwrap();
+            execute(&mut session, "tool.brush", &json!({"size": 7})).unwrap();
+            let mut effect = LayerId(0);
+            for row in [235, 265] {
+                let result = execute(&mut session, "tool.path", &json!({"points": [[225, row], [275, row]], "viewport": [500, 500], "commit": true})).unwrap();
+                effect = LayerId(result["committed"]["effect"].as_u64().unwrap());
+            }
+            session.path_cache = None;
+            execute(&mut session, "textureSet.visible", &json!({"ts": 0, "visible": !hidden})).unwrap();
+
+            execute(&mut session, "path.remove", &json!({"effect": effect.0, "index": 1})).unwrap();
+
+            pixels(&session, effect)
+        };
+
+        let visible = repaint_after_remove(false);
+        let hidden = repaint_after_remove(true);
+
+        assert!(!visible.is_empty(), "the first path still paints after removing the second");
+        assert!(visible == hidden, "a cold path replay keeps the same paint on a hidden set");
+    }
+
+    #[test]
     fn a_filled_path_above_an_edit_keeps_its_tiles() {
         // The stroke at row 0.2 is edited; the closed, filled path above it lies in other tiles.
         let (mut s, eid) = with_paths(&[0.2]);

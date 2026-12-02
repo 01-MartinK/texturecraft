@@ -61,8 +61,8 @@ impl PipelineFeatures {
         // Include sources referenced by generator overrides and mask preview fills
         for op in &program.operations {
             let kind = op.ids[1];
-            // Routed images already sample through P1. Keep the driver's inlined legacy image
-            // filters out of those stacks unless a fill or decal actually needs them.
+
+            // Only compile legacy image filtering when a fill or decal needs it
             features.built_in_image_fills |=
                 features.authored_images && op.ext[1] == 0 && (kind == IMAGE_SOURCE_OPCODE || op.procedural[3] == DECAL_PROJECTION);
             features.extended_blend_modes |= op.balance[2] > 8.0;
@@ -75,12 +75,14 @@ impl PipelineFeatures {
             if (FIRST_GENERATOR..FIRST_EXTENDED_PATTERN).contains(&kind) {
                 features.generators = true;
                 features.curvature |= op.uv[1] != 0.0;
+
                 // P1: the controls read the curvature levels and their detail sizes
                 if kind < 47 && op.ext[0] != 0 {
                     features.generator_controls = true;
                     features.curvature = true;
                 }
                 features.generator_p2 |= op.uv[3] != 0.0;
+
                 // P1's replaced inputs and P2's slots and grunge read source operations
                 features.sampled_generator_inputs |= kind < 47 && ((op.effects[2] != 0 && op.ext[0] != 0) || op.uv[3] != 0.0);
                 if let Some(source) = op.effects[3].checked_sub(1).and_then(|index| program.operations.get(index as usize)) {

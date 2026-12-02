@@ -1,6 +1,8 @@
 //! Sparse, copy-on-write tiled images of `u16` components.
 
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+
+pub use crate::tile_identity::TileIdentity;
 
 /// Tile edge in texels.
 pub const TILE: u32 = 64;
@@ -9,10 +11,6 @@ pub const TILE_AREA: usize = (TILE * TILE) as usize;
 
 /// A tile's texel data: `TILE_AREA × comps` interleaved components.
 pub type TileData = Arc<Vec<u16>>;
-
-/// Identity of a sparse image's current tile table, without retaining its pixels.
-#[derive(Clone, Debug)]
-pub struct TileIdentity(Weak<Vec<Option<TileData>>>);
 
 /// An image split into 64×64 tiles; unallocated tiles read as zero. Cloning shares the tile table
 /// and every tile, so a snapshot costs one reference-count bump; the first write after a clone

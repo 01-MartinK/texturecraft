@@ -207,6 +207,7 @@ impl ResizeTask {
         if cancelled() {
             return Err(crate::EngineError::Other("Texture set resize was cancelled".into()));
         }
+
         let replay = if old.size() != size && old.uv_tiles.is_empty() && old.tile_resolutions.is_empty() {
             doc.stroke_replays.prepare_resize(&doc.project, &doc.pixels, ts, size, &scene, progress)
         } else {
@@ -215,6 +216,7 @@ impl ResizeTask {
         if cancelled() {
             return Err(crate::EngineError::Other("Texture set resize was cancelled".into()));
         }
+
         replay.remove_rasters(&mut doc.pixels);
 
         // Tiles of their own resolution keep it, so the others move within their atlas blocks
@@ -269,6 +271,7 @@ impl ResizeTask {
         if cancelled() {
             return Err(crate::EngineError::Other("Texture set resize was cancelled".into()));
         }
+
         progress.done.store(10_000, std::sync::atomic::Ordering::Relaxed);
         if let Some(reason) = fallback {
             log.performance(format!("GPU paint resize used CPU fallback: {reason}"));

@@ -40,6 +40,7 @@ impl Run<'_> {
         if texels * 8 > limit {
             return Err("A Micro Details block exceeds the GPU storage-buffer limit.".into());
         }
+
         Ok(())
     }
 

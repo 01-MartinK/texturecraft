@@ -8,8 +8,10 @@ use std::f32::consts::{PI, TAU};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 use texturecraft_texel::noise;
+
+pub use crate::alpha_control::AlphaControl;
+pub use crate::alpha_option::AlphaOption;
 
 use crate::brush::smoothstep;
 
@@ -26,60 +28,6 @@ type Gen = Box<dyn Fn(f32, f32) -> f32 + Send + Sync>;
 
 /// Generator settings saved with the selected library alpha in a brush.
 pub type LibraryAlphaParams = BTreeMap<AlphaControl, f32>;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum AlphaControl {
-    Seed,
-    Scale,
-    Density,
-    Detail,
-    Breakup,
-    Count,
-    Thickness,
-    Softness,
-}
-
-impl AlphaControl {
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Seed => "seed",
-            Self::Scale => "scale",
-            Self::Density => "density",
-            Self::Detail => "detail",
-            Self::Breakup => "breakup",
-            Self::Count => "count",
-            Self::Thickness => "thickness",
-            Self::Softness => "softness",
-        }
-    }
-
-    pub fn whole_number(self) -> bool {
-        matches!(self, Self::Seed | Self::Detail | Self::Count)
-    }
-}
-
-/// The meaning, range and default of a single library generator control.
-#[derive(Clone, Copy, Debug)]
-pub struct AlphaOption {
-    pub control: AlphaControl,
-    pub label: &'static str,
-    pub minimum: f32,
-    pub maximum: f32,
-    pub default: f32,
-}
-
-impl AlphaOption {
-    const fn new(control: AlphaControl, label: &'static str, minimum: f32, maximum: f32, default: f32) -> Self {
-        Self { control, label, minimum, maximum, default }
-    }
-
-    pub fn value(self, params: &LibraryAlphaParams) -> f32 {
-        let value = params.get(&self.control).copied().filter(|value| value.is_finite()).unwrap_or(self.default);
-        let value = value.clamp(self.minimum, self.maximum);
-        if self.control.whole_number() { value.round() } else { value }
-    }
-}
 
 const SEED_OPTION: AlphaOption = AlphaOption::new(AlphaControl::Seed, "Seed", 0.0, 65535.0, 0.0);
 const SCALE: AlphaOption = AlphaOption::new(AlphaControl::Scale, "Detail scale", 0.25, 4.0, 1.0);
@@ -115,6 +63,10 @@ pub struct LibraryAlpha {
     image: OnceLock<Arc<AlphaImage>>,
 }
 
+/// Bound the pixel buffer and supersampling work for a single alpha render
+const MAX_RENDER_SIDE: usize = 4096;
+const MAX_SAMPLES_PER_AXIS: usize = 4;
+
 impl LibraryAlpha {
     pub fn options(&self) -> &'static [AlphaOption] {
         self.options
@@ -146,6 +98,7 @@ impl LibraryAlpha {
         if params.is_empty() {
             return self.default_image().clone();
         }
+
         let result = {
             let mut recent = CONFIGURED_IMAGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let existing = recent.iter().position(|(id, existing, _)| id == &self.id && existing == &params);
@@ -158,37 +111,39 @@ impl LibraryAlpha {
         result.get_or_init(|| Arc::new(AlphaImage::new(BASE, self.render_configured(BASE, 1, &params)))).clone()
     }
 
-    /// Render the default alpha at `size`² pixels (row-major, top row first) with `ss`² samples per pixel.
-    pub fn render(&self, size: usize, ss: usize) -> Vec<f32> {
-        self.render_configured(size, ss, &LibraryAlphaParams::new())
+    /// Render the default alpha at `size`² pixels (row-major, top row first) with `samples_per_axis`² samples per pixel.
+    pub fn render(&self, size: usize, samples_per_axis: usize) -> Vec<f32> {
+        self.render_configured(size, samples_per_axis, &LibraryAlphaParams::new())
     }
 
     /// As [`Self::render`], with generator parameters applied before mip-mapping or sampling.
-    pub fn render_configured(&self, size: usize, ss: usize, params: &LibraryAlphaParams) -> Vec<f32> {
-        let g = match self.maker {
+    pub fn render_configured(&self, size: usize, samples_per_axis: usize, params: &LibraryAlphaParams) -> Vec<f32> {
+        let sample_mask = match self.maker {
             Maker::Shape(make) => make(params),
             Maker::Glyph(strokes) => glyph(strokes, THICKNESS.value(params)),
         };
-        let (size, ss) = (size.clamp(1, 4096), ss.clamp(1, 4));
-        let mut px = vec![0.0f32; size * size];
-        px.par_chunks_mut(size).enumerate().for_each(|(y, row)| {
-            for (x, out) in row.iter_mut().enumerate() {
+
+        let (size, samples_per_axis) = (size.clamp(1, MAX_RENDER_SIDE), samples_per_axis.clamp(1, MAX_SAMPLES_PER_AXIS));
+        let mut pixels = vec![0.0f32; size * size];
+
+        pixels.par_chunks_mut(size).enumerate().for_each(|(y, row)| {
+            for (x, pixel) in row.iter_mut().enumerate() {
                 let mut sum = 0.0;
-                for i in 0..ss * ss {
-                    let sx = (x as f32 + ((i % ss) as f32 + 0.5) / ss as f32) / size as f32;
-                    let sy = (y as f32 + ((i / ss) as f32 + 0.5) / ss as f32) / size as f32;
-                    sum += g(sx * 2.0 - 1.0, 1.0 - sy * 2.0);
+                for sample_index in 0..samples_per_axis * samples_per_axis {
+                    let sample_x = (x as f32 + ((sample_index % samples_per_axis) as f32 + 0.5) / samples_per_axis as f32) / size as f32;
+                    let sample_y = (y as f32 + ((sample_index / samples_per_axis) as f32 + 0.5) / samples_per_axis as f32) / size as f32;
+                    sum += sample_mask(sample_x * 2.0 - 1.0, 1.0 - sample_y * 2.0);
                 }
-                let v = sum / (ss * ss) as f32;
-                *out = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+                let coverage = sum / (samples_per_axis * samples_per_axis) as f32;
+                *pixel = if coverage.is_finite() { coverage.clamp(0.0, 1.0) } else { 0.0 };
             }
         });
-        px
+
+        pixels
     }
 }
 
-// Sliders can produce many intermediate settings. Keep a small number of custom images globally
-// and let active strokes keep their own reference across eviction.
+// Bound slider-generated images while active strokes retain their own handles
 const CONFIGURED_IMAGES_KEPT: usize = 4;
 type CachedAlpha = (String, LibraryAlphaParams, Arc<OnceLock<Arc<AlphaImage>>>);
 static CONFIGURED_IMAGES: Mutex<VecDeque<CachedAlpha>> = Mutex::new(VecDeque::new());
@@ -275,6 +230,7 @@ pub fn find(name: &str) -> Option<&'static LibraryAlpha> {
     if let Some(alpha) = library().iter().find(|alpha| alpha.id == name) {
         return Some(alpha);
     }
+
     let n = |x: &str| x.to_ascii_lowercase().replace([' ', '_', '-'], "");
     let want = n(name);
     library().iter().find(|a| n(&a.id) == want || n(&a.label) == want)
@@ -409,7 +365,7 @@ fn rectangle(params: &LibraryAlphaParams) -> Gen {
 }
 
 fn triangle(params: &LibraryAlphaParams) -> Gen {
-    // Point up, centered on its bounding box.
+    // Point up, centered on its bounding box
     let softness = SOFTNESS.value(params);
     Box::new(move |x, y| soft_fill(ngon(x, y + 0.24, 3, 0.475, -PI / 2.0), softness))
 }
@@ -466,7 +422,8 @@ fn scratches(params: &LibraryAlphaParams) -> Gen {
     let count = SCRATCH_COUNT.value(params) as u32;
     let width = THICKNESS.value(params);
     let breakup = BREAKUP.value(params);
-    // [a, b, half width, intensity] of thin lines along a dominant direction.
+
+    // [a, b, half width, intensity] of thin lines along a dominant direction
     let lines: Vec<([f32; 2], [f32; 2], f32, f32)> = (0..count)
         .map(|i| {
             let (cx, cy) = (rnd(i, 0, seed) * 1.2 - 0.6, rnd(i, 1, seed) * 1.2 - 0.6);
@@ -479,7 +436,8 @@ fn scratches(params: &LibraryAlphaParams) -> Gen {
     Box::new(move |x, y| {
         let m = lines.iter().fold(0.0f32, |m, &(a, b, w, k)| {
             let (d, t) = seg(x, y, a, b);
-            // Tapered ends.
+
+            // Tapered ends
             m.max(fill(d - w * (1.0 - (t * 2.0 - 1.0).powi(2)).sqrt()) * k)
         });
         m * fade(x, y)
@@ -499,6 +457,7 @@ fn chips(params: &LibraryAlphaParams) -> Gen {
         if id >= 0.45 * density {
             return 0.0;
         }
+
         let rough = noise::fbm([u * 14.0, v * 14.0, 2.3], 3, seed + 1, noise::value);
         fill(0.1 + 0.12 * rough - (f2 - f1)) * fade(x, y)
     })
@@ -509,7 +468,8 @@ fn splatter(params: &LibraryAlphaParams) -> Gen {
     let count = SPLAT_COUNT.value(params) as u32;
     let thickness = THICKNESS.value(params);
     let breakup = BREAKUP.value(params);
-    // Droplets [x, y, radius] around a ragged central blob.
+
+    // Droplets [x, y, radius] around a ragged central blob
     let drops: Vec<[f32; 3]> = (0..count)
         .map(|i| {
             let (a, d) = (rnd(i, 0, seed) * TAU, 0.42 + rnd(i, 1, seed).powf(0.7) * 0.45);
@@ -580,7 +540,8 @@ fn fur(params: &LibraryAlphaParams) -> Gen {
     let seed = random_seed(params);
     let count = FUR_COUNT.value(params) as u32;
     let thickness = THICKNESS.value(params);
-    // Strands rising from the bottom and bending sideways: 4 points, half width, bounding box.
+
+    // Strands rising from the bottom and bending sideways: 4 points, half width, bounding box
     let strands: Vec<([[f32; 2]; 4], f32, [f32; 4])> = (0..count)
         .map(|i| {
             let (x0, y0) = (rnd(i, 0, seed) * 1.4 - 0.7, -0.85 + rnd(i, 1, seed) * 0.3);
@@ -600,6 +561,7 @@ fn fur(params: &LibraryAlphaParams) -> Gen {
             if x < bb[0] || y < bb[1] || x > bb[2] || y > bb[3] {
                 continue;
             }
+
             for (k, pair) in p.windows(2).enumerate() {
                 if let [a, b] = pair {
                     let (d, t) = seg(x, y, *a, *b);
@@ -616,15 +578,17 @@ fn leaf(params: &LibraryAlphaParams) -> Gen {
     let width = THICKNESS.value(params);
     let (s, c) = (PI / 6.0).sin_cos();
     Box::new(move |x, y| {
-        // Leaf frame tilted 30°: u across, v along (base at −0.85, tip at 0.85).
+        // Leaf frame tilted 30°: u across, v along (base at −0.85, tip at 0.85)
         let (u, v) = (x * c - y * s, x * s + y * c);
         let stem = fill(seg(u, v, [0.0, -0.97], [0.0, -0.8]).0 - 0.015);
         let t = (v + 0.85) / 1.7;
         if !(0.0..=1.0).contains(&t) {
             return stem;
         }
+
         let half = 0.38 * (PI * t).sin().max(0.0).powf(0.8) * (1.0 - 0.3 * t);
-        // Midrib and side veins (darker lines).
+
+        // Midrib and side veins (darker lines)
         let q = (v - u.abs() * 0.8) * count;
         let vein = fill(u.abs() - 0.012 * width).max(fill((q - q.round()).abs() / count - 0.006 * width));
         (fill(u.abs() - half) * (1.0 - 0.45 * vein)).max(stem)
@@ -694,7 +658,7 @@ fn vent(params: &LibraryAlphaParams) -> Gen {
 fn fabric(params: &LibraryAlphaParams) -> Gen {
     let scale = 7.0 * SCALE.value(params);
     Box::new(move |x, y| {
-        // Plain weave: the thread on top alternates per cell; its profile runs across it.
+        // Plain weave: the thread on top alternates per cell; its profile runs across it
         let (u, v) = (x * scale, y * scale);
         let over = (u.floor() as i32 + v.floor() as i32).rem_euclid(2) == 0;
         let thread = if over { (PI * v.rem_euclid(1.0)).sin() } else { (PI * u.rem_euclid(1.0)).sin() };

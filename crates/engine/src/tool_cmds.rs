@@ -302,7 +302,7 @@ fn brush(session: &mut Session, params: &Value) -> Result<Value> {
 
     let settings = settings.sanitized();
     if settings.alpha_library != selected_library {
-        // Selecting a generator prepares its tip before the first stroke.
+        // Selecting a generator prepares its tip before the first stroke
         settings.library_alpha_image();
     }
     session.tool.brush = settings;
