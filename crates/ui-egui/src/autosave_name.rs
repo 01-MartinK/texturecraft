@@ -1,6 +1,7 @@
 //! Where a project's autosave copy goes. Each project has a file of its own, `<stem>-copy-<suffix>.tcraft`,
 //! even if several projects share a name or a project is renamed.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -8,6 +9,9 @@ use texturecraft_engine::core::PROJECT_EXT;
 use texturecraft_engine::formats::export::sanitize_file_stem;
 
 use crate::{TextureCraftApp, user_dir};
+
+/// Name of the data subfolder holding autosave copies
+const AUTOSAVE_DIR: &str = "autosave";
 
 /// Hex digits of a copy's suffix
 const SUFFIX_DIGITS: usize = 16;
@@ -25,7 +29,7 @@ impl TextureCraftApp {
             return false;
         };
 
-        if !is_copy_in(Path::new(path), &user_dir("autosave")) {
+        if !is_copy_in(Path::new(path), &user_dir(AUTOSAVE_DIR)) {
             return false;
         }
 
@@ -72,6 +76,19 @@ fn file_name(stem: &str, suffix: u64) -> String {
     format!("{stem}-{COPY_MARK}-{suffix:0SUFFIX_DIGITS$x}.{PROJECT_EXT}")
 }
 
+/// Canonical file name when `path` matches the pattern written by [`file_name`]
+fn canonical_copy_name(path: &Path) -> Option<String> {
+    path.extension().filter(|extension| extension.eq_ignore_ascii_case(PROJECT_EXT))?;
+    let (prefix, suffix) = path.file_stem().and_then(|stem| stem.to_str())?.rsplit_once('-')?;
+    let (stem, mark) = prefix.rsplit_once('-')?;
+
+    if stem.is_empty() || !mark.eq_ignore_ascii_case(COPY_MARK) || suffix.len() != SUFFIX_DIGITS || !suffix.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+        return None;
+    }
+
+    Some(format!("{stem}-{COPY_MARK}-{}.{PROJECT_EXT}", suffix.to_ascii_lowercase()))
+}
+
 /// `path` made absolute, as given when that fails
 fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
@@ -90,40 +107,45 @@ fn same_location(left: &Path, right: &Path) -> bool {
     same_file::is_same_file(left, right).unwrap_or(false)
 }
 
-/// Whether the opened file is a generated autosave in the current profile.
-fn is_copy_in(path: &Path, folder: &Path) -> bool {
-    let Some(extension) = path.extension().filter(|extension| extension.eq_ignore_ascii_case(PROJECT_EXT)) else {
-        return false;
-    };
-
-    let Some((prefix, suffix)) = path.file_stem().and_then(|stem| stem.to_str()).and_then(|stem| stem.rsplit_once('-')) else {
-        return false;
-    };
-
-    let Some((stem, mark)) = prefix.rsplit_once('-') else {
-        return false;
-    };
-
-    if !mark.eq_ignore_ascii_case(COPY_MARK) || suffix.len() != SUFFIX_DIGITS || !suffix.bytes().all(|digit| digit.is_ascii_hexdigit()) {
-        return false;
+/// Whether `parent` is the current autosave folder or another data folder's `autosave` directory
+fn is_autosave_folder(parent: &Path, current: &Path) -> bool {
+    if parent == current || same_location(parent, current) {
+        return true;
     }
+
+    let Some(name) = parent.file_name() else {
+        return false;
+    };
+
+    if name == AUTOSAVE_DIR {
+        return true;
+    }
+
+    // On a case-insensitive volume an alternate casing still names the autosave folder
+    name.eq_ignore_ascii_case(AUTOSAVE_DIR) && same_location(parent, &parent.with_file_name(AUTOSAVE_DIR))
+}
+
+/// Whether the opened file is a generated autosave copy in the current or another data folder
+fn is_copy_in(path: &Path, folder: &Path) -> bool {
+    let Some(generated_name) = canonical_copy_name(path) else {
+        return false;
+    };
 
     let opened = absolute(path);
     let Some(parent) = opened.parent() else {
         return false;
     };
 
-    if parent != folder && !same_location(parent, folder) {
+    if !is_autosave_folder(parent, folder) {
         return false;
     }
 
-    if mark == COPY_MARK && extension == PROJECT_EXT {
+    if path.file_name() == Some(OsStr::new(&generated_name)) {
         return true;
     }
 
     // On a case-sensitive volume the alternate spelling may be a separate user file
-    let generated_name = format!("{stem}-{COPY_MARK}-{}.{PROJECT_EXT}", suffix.to_ascii_lowercase());
-    same_location(path, &folder.join(generated_name))
+    same_location(path, &parent.join(generated_name))
 }
 
 /// A suffix for the unsaved project `project`: from this process and the moment, so another instance or a later run
@@ -246,5 +268,77 @@ mod tests {
         let wide = file_name("hero", u64::MAX);
         assert_eq!(narrow.len(), wide.len(), "every suffix has the same width");
         assert!(file_name(&"a".repeat(500), 1).len() < 200);
+    }
+
+    #[test]
+    fn generated_copy_names_match_the_copy_pattern() {
+        for generated in [file_name("hero", 0x0123_4567_89ab_cdef), file_name("hero-v2", 1), file_name("a", u64::MAX)] {
+            assert_eq!(canonical_copy_name(Path::new(&generated)).as_deref(), Some(generated.as_str()), "{generated}");
+        }
+
+        let invalid = [
+            "hero.tcraft",
+            "hero-0123456789abcdef.tcraft",
+            "-copy-0123456789abcdef.tcraft",
+            "hero-copy-0123456789abcde.tcraft",
+            "hero-copy-0123456789abcdef0.tcraft",
+            "hero-copy-0123456789abcdeg.tcraft",
+            "hero-copy-0123456789abcdef.zip",
+        ];
+        for name in invalid {
+            assert_eq!(canonical_copy_name(Path::new(name)), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_copy_from_another_data_folder_detaches_without_chaining_its_name() {
+        let old_copy = std::env::temp_dir().join("old").join(AUTOSAVE_DIR).join(file_name("hero", 0x0123_4567_89ab_cdef));
+        let mut app = app(project("hero"));
+        app.session.path = Some(old_copy.display().to_string());
+        app.session.modified = false;
+
+        let detached = app.detach_autosave_copy();
+
+        assert!(detached);
+        assert_eq!(app.session.path, None, "recovered copy becomes unsaved");
+        assert!(app.session.modified, "closing asks to save the recovered work");
+
+        let next = app.autosave_path(&user_dir(AUTOSAVE_DIR));
+        let next_name = name_of(&next);
+
+        assert!(!next_name.contains("0123456789abcdef"), "old suffix is not chained: {next_name}");
+        assert_eq!(next_name.matches(&format!("-{COPY_MARK}-")).count(), 1, "{next_name}");
+        assert_eq!(canonical_copy_name(&next).as_deref(), Some(next_name));
+    }
+
+    #[test]
+    fn non_copies_and_files_outside_an_autosave_folder_keep_their_paths() {
+        let old_root = std::env::temp_dir().join("old");
+        let old_autosave = old_root.join(AUTOSAVE_DIR);
+        let generated = file_name("hero", 0x0123_4567_89ab_cdef);
+        let mut app = app(project("hero"));
+
+        let kept = [
+            old_autosave.join("hero.tcraft"),
+            old_autosave.join("hero-20240115.tcraft"),
+            old_autosave.join("hero-copy-0123456789abcde.tcraft"),
+            old_autosave.join("hero-copy-0123456789abcdef0.tcraft"),
+            old_autosave.join("hero-copy-0123456789abcdeg.tcraft"),
+            old_autosave.join("-copy-0123456789abcdef.tcraft"),
+            old_root.join("projects").join(&generated),
+            old_autosave.join("kept").join(&generated),
+        ];
+
+        for project_path in kept {
+            let project_path = project_path.display().to_string();
+            app.session.path = Some(project_path.clone());
+            app.session.modified = false;
+
+            let detached = app.detach_autosave_copy();
+
+            assert!(!detached, "{project_path}");
+            assert_eq!(app.session.path, Some(project_path));
+            assert!(!app.session.modified);
+        }
     }
 }
