@@ -176,7 +176,7 @@ mod tests {
         assert!(bytes.starts_with(b"TCSR"));
         let (packed, ignored) = super::StrokeReplays::load(&data, &session.doc.project, &session.doc.pixels, &session.mesh);
         assert!(!ignored);
-        assert_eq!(recorded(&packed), recorded(replays));
+        assert_close(&packed, replays);
 
         let mut older = super::replay_pack::unpack(&bytes).unwrap();
         older.version = 2;
@@ -184,13 +184,41 @@ mod tests {
         let (from_json, ignored) =
             super::StrokeReplays::load(&StrokeReplayData::snapshot(move || Ok(json.clone())), &session.doc.project, &session.doc.pixels, &session.mesh);
         assert!(!ignored);
-        assert_eq!(recorded(&from_json), recorded(replays));
+        assert_eq!(recorded(&from_json), recorded(&packed));
 
         let cut = bytes[..bytes.len() - 5].to_vec();
         let (cut, ignored) =
             super::StrokeReplays::load(&StrokeReplayData::snapshot(move || Ok(cut.clone())), &session.doc.project, &session.doc.pixels, &session.mesh);
         assert!(ignored);
         assert!(cut.0.targets.is_empty());
+    }
+
+    /// UV strokes come back exactly; a world dab's normal and tangent within the packing's precision, the rest exactly
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assert_close(read: &super::StrokeReplays, recorded: &super::StrokeReplays) {
+        use super::PaintPlacement;
+
+        let operations = |replays: &super::StrokeReplays| replays.0.targets.values().flat_map(|target| target.operations.iter().cloned()).collect::<Vec<_>>();
+        let (read, recorded) = (operations(read), operations(recorded));
+        assert_eq!(read.len(), recorded.len());
+        for (read, recorded) in read.iter().zip(&recorded) {
+            assert_eq!(read.settings, recorded.settings);
+            match (&read.placement, &recorded.placement) {
+                (PaintPlacement::World { world: read }, PaintPlacement::World { world: recorded }) => {
+                    assert_eq!((&read.view, read.material, read.dabs.len()), (&recorded.view, recorded.material, recorded.dabs.len()));
+                    for (read, recorded) in read.dabs.iter().zip(&recorded.dabs) {
+                        assert_eq!(
+                            (read.center, read.radius, read.flow, read.hardness, read.depth, read.seed),
+                            (recorded.center, recorded.radius, recorded.flow, recorded.hardness, recorded.depth, recorded.seed)
+                        );
+                        for (read, recorded) in [(read.normal, recorded.normal), (read.tangent, recorded.tangent), (read.bitangent, recorded.bitangent)] {
+                            assert!(read.abs_diff_eq(recorded, 1e-3), "{read} is not {recorded}");
+                        }
+                    }
+                }
+                (read, recorded) => assert_eq!(serde_json::to_string(read).unwrap(), serde_json::to_string(recorded).unwrap()),
+            }
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]

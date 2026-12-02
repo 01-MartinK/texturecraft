@@ -169,7 +169,7 @@ impl StrokeReplays {
                         operations: operations.iter().map(|operation| packer.pack(operation)).collect(),
                     })
                     .collect();
-                packer.finish(&ReplayArchive { version: ARCHIVE_VERSION, world_mesh, targets }).map_err(|error| FormatError::Invalid(error.to_string()))
+                packer.finish(ARCHIVE_VERSION, world_mesh, targets).map_err(|error| FormatError::Invalid(error.to_string()))
             })
         })
     }
