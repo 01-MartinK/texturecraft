@@ -215,6 +215,61 @@ fn releasing_sets_drops_their_micro_maps() {
     assert!(handles.iter().all(|handle| handle.strong_count() == 0));
 }
 
+#[test]
+fn micro_map_binding_limits_decline_before_creating_the_layout() {
+    let mut project = Project::new("Micro binding limits", "builtin:plane");
+    project.texture_sets.push(TextureSet::new("Plane", 0, TILE));
+    let mut program = super::CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
+    program.micro.requests.push(super::MicroRequest {
+        micro: MicroDetails::defaults(GeneratorKind::Curvature).unwrap(),
+        height: None,
+        normal: None,
+        curvature: true,
+        occlusion: false,
+    });
+
+    for (buffers, textures) in [(6, 2), (7, 1)] {
+        let limits = wgpu::Limits { max_storage_buffers_per_shader_stage: buffers, max_storage_textures_per_shader_stage: textures, ..Default::default() };
+        let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() });
+        let placeholder = super::empty_maps(&device);
+        let mut gpu = None;
+
+        let result = super::MicroGpu::maps(&mut gpu, (&device, &queue), (0, true), &program, (&placeholder, &[]));
+
+        assert!(matches!(result, Err(error) if error.contains("binding limits")));
+        assert!(gpu.is_none(), "no Micro Details layout should be created");
+    }
+}
+
+#[test]
+fn micro_map_budget_includes_the_metadata_row() {
+    let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor { required_limits: wgpu::Limits::default(), ..Default::default() });
+    let placeholder = super::empty_maps(&device);
+    let mut project = Project::new("Micro texture budget", "builtin:plane");
+    project.texture_sets.push(TextureSet::new("Plane", 0, TILE));
+    let mut program = super::CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
+    let request = super::MicroRequest {
+        micro: MicroDetails::defaults(GeneratorKind::Curvature).unwrap(),
+        height: None,
+        normal: None,
+        curvature: false,
+        occlusion: false,
+    };
+    program.micro.requests = vec![request; 2];
+    const BAKE_SIDE: u32 = 4096;
+    let mut maps = std::array::from_fn(|_| None);
+    maps[2] = Some(Arc::new(vec![0.0]));
+    let mut heights = [0; super::super::SEPARATE_MAPS];
+    heights[2] = BAKE_SIDE;
+    program.baked = Some(super::super::BakedInputs { width: BAKE_SIDE, height: BAKE_SIDE, maps, rows: std::array::from_fn(|_| None), heights });
+    let mut gpu = None;
+
+    let result = super::MicroGpu::maps(&mut gpu, (&device, &queue), (0, true), &program, (&placeholder, &[]));
+
+    assert!(matches!(result, Err(error) if error.contains("map memory budget")));
+    assert!(gpu.is_none(), "an over-budget map also skips layout creation");
+}
+
 /// A micro height read from an anchor point matches the CPU: the anchor's height under the
 /// reader, gathered over the whole set, feeds the micro curvature and its detail sizes
 #[test]
@@ -284,6 +339,38 @@ fn anchored_height(project: &mut Project) -> (Layer, LayerId) {
     let anchor = project.alloc_id();
     layer.content_effects.push(Effect::new(anchor, EffectKind::Anchor));
     (layer, anchor)
+}
+
+#[test]
+fn a_live_brush_declines_gpu_micro_height_anchor_captures() {
+    let (device, _) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+    let mut project = Project::new("Live micro anchor", "builtin:plane");
+    project.texture_sets.push(TextureSet::new("Plane", 0, TILE));
+    let donor_id = project.alloc_id();
+    let mut donor = Layer::new(donor_id, "Donor", LayerKind::Paint, &[Channel::Height]);
+    let anchor = project.alloc_id();
+    donor.content_effects.push(Effect::new(anchor, EffectKind::Anchor));
+    project.insert_layer(0, donor, None, false).unwrap();
+    let reader = anchor_reader(&mut project, anchor);
+    let reader_id = reader.id;
+    project.insert_layer(0, reader, None, false).unwrap();
+    let pixels = PixelStore::default();
+    let alpha = super::texture(&device, "live alpha", [TILE, TILE, 1], wgpu::TextureFormat::R16Uint, wgpu::TextureUsages::TEXTURE_BINDING);
+    let brush = super::super::LiveBrush {
+        target: super::super::LiveBrushTarget::Layer { layer: donor_id, values: BTreeMap::from([(Channel::Height, [0.5; 3])]) },
+        opacity: 1.0,
+        erase: false,
+        alpha: alpha.create_view(&Default::default()),
+        stencil: None,
+    };
+
+    let material = super::CompositeProgram::try_compile_with_brush(&project, &pixels, 0, None, Some(brush.clone()));
+    let mask = super::CompositeProgram::try_compile_mask_preview(&project, &pixels, 0, reader_id, None, Some(brush));
+    let committed = super::CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
+
+    assert!(matches!(material, Err(error) if error.contains("Live paint with micro height anchors")));
+    assert!(matches!(mask, Err(error) if error.contains("Live paint with micro height anchors")));
+    assert!(!committed.micro.captures.is_empty(), "committed paint still uses the GPU capture");
 }
 
 #[test]

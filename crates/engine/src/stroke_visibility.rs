@@ -14,9 +14,11 @@ pub(crate) struct StrokeVisibility {
 
 impl Session {
     pub(crate) fn stroke_visibility(&mut self, viewport: Vec2) -> (Arc<Bvh>, Arc<EyeDepth>) {
-        // Stored paths use the same mesh whether their texture set is shown or hidden
-        let sets = if self.painting_paths { &[][..] } else { &self.doc.project.texture_sets };
-        let view = StrokeView::capture(self.camera, viewport, sets);
+        let view = if self.painting_paths {
+            StrokeView::with_hidden_materials(self.camera, viewport, self.path_hidden_materials.clone())
+        } else {
+            StrokeView::capture(self.camera, viewport, &self.doc.project.texture_sets)
+        };
         let cached = self.stroke_visibility.as_ref().filter(|scene| scene.mesh_id == self.mesh_id);
         if let Some(scene) = cached.filter(|scene| scene.view == view) {
             return (scene.bvh.clone(), scene.depth.clone());

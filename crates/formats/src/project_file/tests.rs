@@ -86,6 +86,19 @@ fn round_trip_is_identical_and_deterministic() {
 }
 
 #[test]
+fn oversized_stroke_replay_saves_the_raster() {
+    let mut project = sample().pf;
+    project.stroke_replay = Some(StrokeReplayData::snapshot(|| Ok(vec![0; MAX_STROKE_REPLAY as usize + 1])));
+
+    let (bytes, replay_omitted) = RamReservation::for_save().unwrap().save_bytes_reporting(&project).unwrap();
+    let reopened = load_project_bytes(&bytes).unwrap();
+
+    assert!(replay_omitted);
+    assert!(reopened.stroke_replay.is_none());
+    assert_same(&project, &reopened);
+}
+
+#[test]
 fn shared_project_schema_round_trips_the_app_document() {
     let project = sample().pf.project;
     let original = serde_json::to_value(&project).unwrap();
@@ -352,14 +365,14 @@ fn big_sample() -> ProjectFile {
 
 fn serial_bytes(pf: &ProjectFile) -> Vec<u8> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    entries::write_serial(&mut zip, entries(pf).unwrap()).unwrap();
+    entries::write_serial(&mut zip, entries(pf).unwrap().0).unwrap();
     zip.finish().unwrap().into_inner()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn parallel_bytes(pf: &ProjectFile, workers: usize, budget: u64) -> Vec<u8> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-    entries::parallel::write(&mut zip, entries(pf).unwrap(), workers, budget).unwrap();
+    entries::parallel::write(&mut zip, entries(pf).unwrap().0, workers, budget).unwrap();
     zip.finish().unwrap().into_inner()
 }
 

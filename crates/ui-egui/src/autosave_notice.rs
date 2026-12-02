@@ -1,22 +1,21 @@
-//! Tells the user when an autosave fails: the worker reports back, and one notice stays until a later
-//! autosave works, so a missing backup is not mistaken for a saved one.
+//! Reports failed autosaves and backups that were written without oversized stroke replay data.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::TextureCraftApp;
-use crate::i18n::trf;
+use crate::i18n::{tr, trf};
 
 /// How one autosave ended.
 struct Outcome {
     path: PathBuf,
-    result: Result<(), String>,
+    result: Result<bool, String>,
 }
 
 pub(crate) struct AutosaveNotice {
     sender: Sender<Outcome>,
     receiver: Receiver<Outcome>,
-    /// The failure the user was last told about; cleared by an autosave that works.
+    /// The last warning or failure shown, cleared by a complete autosave.
     shown: Option<String>,
 }
 
@@ -34,9 +33,10 @@ pub(crate) struct Reporter {
 }
 
 impl Reporter {
-    pub(crate) fn report(self, path: PathBuf, result: Result<(), String>) {
+    pub(crate) fn report(self, path: PathBuf, result: Result<bool, String>) {
         match &result {
-            Ok(()) => log::info!("autosaved {}", path.display()),
+            Ok(false) => log::info!("autosaved {}", path.display()),
+            Ok(true) => log::warn!("autosaved {} with raster paint after omitting oversized stroke replay data", path.display()),
             Err(error) => log::warn!("autosave to {} failed: {error}", path.display()),
         }
 
@@ -53,10 +53,14 @@ impl AutosaveNotice {
     }
 }
 
-/// Take in finished autosaves. A failure is announced once, however often it repeats.
+/// Take in finished autosaves. Repeated warnings or failures are announced once.
 pub(crate) fn poll(app: &mut TextureCraftApp) {
     while let Ok(Outcome { path, result }) = app.autosave_notice.receiver.try_recv() {
-        let message = result.err().map(|error| trf("Autosave to {path} failed: {error}", &[("path", &path.display()), ("error", &error)]));
+        let (message, failed) = match result {
+            Ok(false) => (None, false),
+            Ok(true) => (Some(tr(texturecraft_engine::file_cmds::REPLAY_OMITTED_WARNING).to_string()), false),
+            Err(error) => (Some(trf("Autosave to {path} failed: {error}", &[("path", &path.display()), ("error", &error)])), true),
+        };
         if message == app.autosave_notice.shown {
             continue;
         }
@@ -66,13 +70,16 @@ pub(crate) fn poll(app: &mut TextureCraftApp) {
         }
 
         if let Some(message) = &message {
-            app.session.log.error("Autosave", message.clone());
-            app.toast_sticky(message.clone());
+            if failed {
+                app.session.log.error("Autosave", message.clone());
+                app.toast_sticky(message.clone());
+            } else {
+                app.session.log.warn("Autosave", message.clone());
+                app.toast(message.clone(), false);
+            }
 
             // The user's focus is elsewhere, so a screen reader hears the notice only as a live region
-            if let Some(toast) = app.toasts.last_mut() {
-                toast.announce = true;
-            }
+            app.announce_latest_toast();
         }
 
         app.autosave_notice.shown = message;

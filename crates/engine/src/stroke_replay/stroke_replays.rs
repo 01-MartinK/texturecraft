@@ -88,10 +88,19 @@ impl StrokeReplays {
         }
     }
 
-    /// Keep the raster when a replacement mesh invalidates the original stroke coverage.
+    /// Rebind replay to identical geometry, or keep just the raster when coverage changes
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn discard_for_mesh_change(&mut self, previous: &Mesh, replacement: &Mesh) -> bool {
-        if self.0.targets.is_empty() || previous == replacement {
+    pub(crate) fn discard_for_mesh_change(&mut self, previous: &Arc<Mesh>, replacement: &Arc<Mesh>) -> bool {
+        if self.0.targets.is_empty() {
+            return false;
+        }
+
+        if previous == replacement {
+            if self.0.world_mesh.as_ref().is_some_and(|recorded| recorded.matches(previous)) {
+                // Equal geometry can still differ in the float bits used by the archive fingerprint
+                Arc::make_mut(&mut self.0).world_mesh = Some(RecordedMesh::new(replacement));
+            }
+
             return false;
         }
 

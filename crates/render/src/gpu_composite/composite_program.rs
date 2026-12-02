@@ -612,7 +612,7 @@ impl CompositeProgram {
         let (brush_alpha, brush_stencil) = brush.map_or((None, None), |brush| (Some(brush.alpha), brush.stencil));
         let needs_surface = brush_stencil.is_some() || needs_surface(&operations);
 
-        generator_p2::compile_captures(&mut procedural.micro, project, pixels, ts, remaining)?;
+        generator_p2::compile_captures(&mut procedural.micro, project, pixels, ts, remaining, brush_alpha.is_some())?;
 
         Ok(Self {
             underlay: None,
@@ -708,7 +708,7 @@ impl CompositeProgram {
         let needs_surface = brush_stencil.is_some() || needs_surface(&operations);
 
         let mut remaining = generator_p2::MAX_CAPTURE_PROGRAMS;
-        generator_p2::compile_captures(&mut procedural.micro, project, pixels, ts, &mut remaining)?;
+        generator_p2::compile_captures(&mut procedural.micro, project, pixels, ts, &mut remaining, brush_alpha.is_some())?;
 
         Ok(Self {
             underlay: None,

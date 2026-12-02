@@ -26,9 +26,26 @@ fn visible_triangle_mask(mesh: &Mesh, hidden_materials: &BTreeSet<usize>) -> Vec
     shown
 }
 
+pub(crate) fn visible_bvh(mesh: &Mesh, full_bvh: &Arc<Bvh>, hidden_materials: &BTreeSet<usize>) -> Arc<Bvh> {
+    if hidden_materials.is_empty() {
+        return full_bvh.clone();
+    }
+
+    let shown = visible_triangle_mask(mesh, hidden_materials);
+    Arc::new(Bvh::new_filtered(mesh, |triangle| shown.get(triangle).copied().unwrap_or(false)))
+}
+
 impl StrokeView {
     pub(crate) fn capture(camera: OrbitCamera, viewport: Vec2, sets: &[texturecraft_core::TextureSet]) -> Self {
+        Self::with_hidden_materials(camera, viewport, Self::hidden_materials(sets))
+    }
+
+    pub(crate) fn with_hidden_materials(camera: OrbitCamera, viewport: Vec2, hidden_materials: BTreeSet<usize>) -> Self {
         let size = ((viewport.x / 2.0).max(64.0) as u32, (viewport.y / 2.0).max(64.0) as u32);
+        Self { camera, size, hidden_materials }
+    }
+
+    pub(crate) fn hidden_materials(sets: &[texturecraft_core::TextureSet]) -> BTreeSet<usize> {
         let mut hidden_materials = BTreeSet::new();
 
         // The viewport uses the last texture set mapped to each mesh material
@@ -40,7 +57,7 @@ impl StrokeView {
             }
         }
 
-        Self { camera, size, hidden_materials }
+        hidden_materials
     }
 
     /// Identical triangle selection for cursor rays, exact occlusion and camera depth.

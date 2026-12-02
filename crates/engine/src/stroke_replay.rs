@@ -213,6 +213,32 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn rebound_world_strokes_use_the_replacement_archive_fingerprint() {
+        use std::sync::Arc;
+
+        let mut session = Session::new_project("Rebound replay", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+        let viewport = Vec2::splat(500.0);
+        session.stroke_points(&[viewport * 0.5], viewport).unwrap();
+        let before = session.project_file().stroke_replay.unwrap();
+        before.bytes().unwrap();
+
+        let mut replacement = session.mesh.as_ref().clone();
+        replacement.normals[0].x = -replacement.normals[0].x;
+        let replacement = Arc::new(replacement);
+        assert_eq!(replacement, session.mesh, "the signed zero leaves the geometry equal");
+        assert_ne!(super::mesh_fingerprint(&replacement), super::mesh_fingerprint(&session.mesh));
+        let replays = &mut session.doc.stroke_replays;
+        assert!(!replays.discard_for_mesh_change(&session.mesh, &replacement));
+
+        let data = replays.archive(&session.doc.project, &session.doc.pixels, &replacement).unwrap();
+        let (_, ignored) = super::StrokeReplays::load(&data, &session.doc.project, &session.doc.pixels, &replacement);
+
+        assert!(!ignored, "the replacement geometry accepts the saved world strokes");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn mesh_replacement_keeps_clipped_raster_pixels_on_resize() {
         let quad = |right: f32| crate::formats::MeshFile {
             name: "quad.obj".into(),

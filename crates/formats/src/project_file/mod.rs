@@ -145,14 +145,14 @@ fn write_project_atomic(
     path: &std::path::Path,
     project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>,
     progress: Option<&SaveProgress>,
-) -> Result<()> {
+) -> Result<bool> {
     let (temporary_path, file) = crate::create_temp(path)?;
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<bool> {
         let mut file = std::io::BufWriter::new(file);
-        write_project(&mut file, project_file, progress)?;
+        let replay_omitted = write_project(&mut file, project_file, progress)?;
         file.into_inner().map_err(|error| error.into_error())?.sync_all()?;
         std::fs::rename(&temporary_path, path)?;
-        Ok(())
+        Ok(replay_omitted)
     })();
 
     if result.is_err() {
@@ -223,7 +223,7 @@ fn write_baked(w: &mut dyn Write, res: u32, h: u32, comps: usize, data: &[f32]) 
 }
 
 /// The zip entries of a project file, in file order. Bodies run later, possibly on other threads.
-fn entries(project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>) -> Result<Vec<Entry<'_>>> {
+fn entries(project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>) -> Result<(Vec<Entry<'_>>, bool)> {
     project_file.validate_mesh_uvs()?;
 
     let deflate = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated).large_file(true);
@@ -239,14 +239,15 @@ fn entries(project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>
     let json = serde_json::to_vec_pretty(project.as_ref()).map_err(|e| FormatError::Invalid(e.to_string()))?;
     let mut out = vec![Entry { name: "project.json".into(), options: deflate, weight: json.len() as u64, body: Box::new(move |w| w.write_all(&json)) }];
 
+    let mut replay_omitted = false;
     if let Some(replay) = &project_file.stroke_replay {
         let bytes = replay.bytes()?;
         let weight = bytes.len() as u64;
         if weight > MAX_STROKE_REPLAY {
-            return Err(FormatError::Invalid("paint stroke archive data exceeds the supported size".into()));
+            replay_omitted = true;
+        } else {
+            out.push(Entry { name: STROKE_REPLAY_ENTRY.into(), options: deflate, weight, body: Box::new(move |w| w.write_all(&bytes)) });
         }
-
-        out.push(Entry { name: STROKE_REPLAY_ENTRY.into(), options: deflate, weight, body: Box::new(move |w| w.write_all(&bytes)) });
     }
     if let Some((ext, bytes)) = &project_file.mesh {
         let bytes = bytes.borrow();
@@ -348,18 +349,18 @@ fn entries(project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>
         });
     }
 
-    Ok(out)
+    Ok((out, replay_omitted))
 }
 
-fn write_project<W: Write + Seek>(out: W, pf: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>, progress: Option<&SaveProgress>) -> Result<()> {
+fn write_project<W: Write + Seek>(out: W, pf: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>>, progress: Option<&SaveProgress>) -> Result<bool> {
     let mut zip = ZipWriter::new(out);
-    let mut entries = entries(pf)?;
+    let (mut entries, replay_omitted) = entries(pf)?;
     if let Some(progress) = progress {
         progress.track(&mut entries);
     }
     entries::write_entries(&mut zip, entries)?;
     zip.finish().map_err(zip_err)?;
-    Ok(())
+    Ok(replay_omitted)
 }
 
 // ---------------------------------------------------------------------------------------------

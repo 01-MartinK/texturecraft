@@ -20,7 +20,7 @@ mod kernels;
 mod pass;
 
 use kernels::Kernels;
-use pass::Pass;
+use pass::{Pass, block_radii, box_workgroups};
 
 const WORKGROUP: u32 = 8;
 /// Rows per lower bound in the wide distance search, shared with the shader
@@ -197,6 +197,13 @@ impl GeneratorFieldsGpu {
             return Err("The mesh exceeds the GPU's whole-map generator field limits.".into());
         }
 
+        let block = grid.map_or(size, |grid| (size.0 / grid.cols.max(1), size.1 / grid.rows.max(1)));
+        let block = (block.0.clamp(1, size.0.max(1)), block.1.clamp(1, size.1.max(1)));
+        let field_size = [size.0, size.1, block.0, block.1];
+        let scaled = layout.filter(|layout| layout.scaled);
+        let scales = scaled.map_or((&[][..], 0, 0), |layout| (layout.scales.as_slice(), layout.block, layout.grid.cols));
+        check_box_dispatch(field_size, scales, &plan.requests, limits.max_compute_workgroups_per_dimension)?;
+
         let (corners, island_count) = upload_surface_corners(device, mesh, plan.material);
 
         // The occlusion bake's first component, read nearest as BakedMaps::sample_working reads it
@@ -216,19 +223,15 @@ impl GeneratorFieldsGpu {
             None => (plane(device, "tc_generator_field_no_occlusion", (1, 1), 1).create_view(&Default::default()), [0; 4]),
         };
 
-        let block = grid.map_or(size, |grid| (size.0 / grid.cols.max(1), size.1 / grid.rows.max(1)));
-        let block = (block.0.clamp(1, size.0.max(1)), block.1.clamp(1, size.1.max(1)));
         let grid_words = grid.map_or([0.0; 4], |grid| [grid.cols as f32, grid.rows as f32, grid.col as f32, grid.row as f32]);
 
         // A UV tile with a resolution of its own fills a share of its block (TextureSet::block_scales)
-        let scaled = layout.filter(|layout| layout.scaled);
-        let scales = scaled.map_or((&[][..], 0, 0), |layout| (layout.scales.as_slice(), layout.block, layout.grid.cols));
         let bake = [bake[0], bake[1], bake[2], scales.1];
         let block_scales =
             crate::gpu_trace::buffer(device, "tc_generator_field_block_scales", if scales.0.is_empty() { &[0; 4] } else { bytemuck::cast_slice(scales.0) });
         let block_count = (size.0.div_ceil(block.0) * size.1.div_ceil(block.1)) as usize;
         let no_radii = crate::gpu_trace::buffer(device, "tc_generator_field_no_radii", bytemuck::cast_slice(&vec![0u32; block_count.max(1)]));
-        let base = FieldParams { size: [size.0, size.1, block.0, block.1], words: [0; 4], grid: grid_words, bake, values: [[0.0; 4]; 5], taps: [[0.0; 4]; 16] };
+        let base = FieldParams { size: field_size, words: [0; 4], grid: grid_words, bake, values: [[0.0; 4]; 5], taps: [[0.0; 4]; 16] };
         let blank = plane(device, "tc_generator_field_blank", (1, 1), 1).create_view(&Default::default());
         let output = plane(device, "tc_generator_fields", size, layers);
         let kernels = self.kernels.get_or_insert_with(|| Kernels::new(device));
@@ -293,6 +296,32 @@ impl GeneratorFieldsGpu {
     }
 }
 
+fn blur_radius(smoothness: f32, sigma_2k: f32, tile_texels: f32) -> usize {
+    recipe::box_radius(smoothness * sigma_2k * tile_texels / recipe::REFERENCE_TILE_TEXELS)
+}
+
+fn check_box_dispatch(size: [u32; 4], scales: (&[f32], u32, u32), requests: &[FieldRequest], limit: u32) -> Result<(), String> {
+    let workgroups = box_workgroups(size, false).max(box_workgroups(size, true));
+    if workgroups <= u64::from(limit) {
+        return Ok(());
+    }
+
+    // A block whose radius rounds to zero does not require a blur unless another block does
+    let blurs = |smoothness, sigma_2k| block_radii(size, scales, |texels| blur_radius(smoothness, sigma_2k, texels)).any(|radius| radius != 0);
+    let needs_box_pass = requests.iter().any(|request| match &request.controls {
+        KindControls::BorderDistance(border) => border.smoothness > 0.0 && blurs(border.smoothness, recipe::SMOOTHNESS_SIGMA_2K),
+        KindControls::DrippingRust(rust) => {
+            blurs(rust.spreading_smoothness, recipe::SPREADING_SIGMA_2K) || blurs(rust.drips_smoothness, recipe::DRIPS_SIGMA_2K)
+        }
+        _ => false,
+    });
+    if needs_box_pass {
+        return Err("The whole-map generator blur exceeds the GPU dispatch limit.".into());
+    }
+
+    Ok(())
+}
+
 /// UV Border Distance (uv_border_distance.rs build): the gradient, blurred with the empty space by Smoothness
 fn border_distance(
     pass: &Pass,
@@ -303,13 +332,8 @@ fn border_distance(
     target: &wgpu::TextureView,
 ) {
     let reach_per_texel = border.distance * recipe::REACH_PER_DISTANCE;
-    let radii = pass.block_radii(|tile_texels| {
-        if border.smoothness > 0.0 {
-            recipe::box_radius(border.smoothness * recipe::SMOOTHNESS_SIGMA_2K * tile_texels / recipe::REFERENCE_TILE_TEXELS)
-        } else {
-            0
-        }
-    });
+    let radii: Vec<_> =
+        block_radii(pass.base.size, pass.scales, |tile_texels| blur_radius(border.smoothness.max(0.0), recipe::SMOOTHNESS_SIGMA_2K, tile_texels)).collect();
     let params = FieldParams { values: [[reach_per_texel, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]], ..pass.base };
     let inputs = [distances, None, None];
     let Some(radii) = pass.radii_buffer(&radii) else {
@@ -335,17 +359,18 @@ fn dripping_rust(
 ) {
     let Some((_, repeats, mean, spread)) = recipe::rust_grunge() else { return };
 
-    pass.reserve_scratch_planes(planes, SCRATCH_PLANES);
+    pass.reserve_scratch_planes(planes, 1);
     let shape = [recipe::RUST_FLOOR, recipe::RUST_GAIN, recipe::RUST_OCCLUSION, recipe::RUST_POWER];
     let seed_params =
         FieldParams { words: [0, 0, seed, 0], values: [shape, [repeats, mean, spread, recipe::GRUNGE_SPREAD], [0.0; 4], [0.0; 4], [0.0; 4]], ..pass.base };
     pass.run(encoder, &pass.kernels.rust_seed, &seed_params, ([None, None, None], islands), &planes[0], pass.texels());
     let radii = |sigma_2k: f32, smoothness: f32| {
-        pass.block_radii(|tile_texels| recipe::box_radius(smoothness * sigma_2k * tile_texels / recipe::REFERENCE_TILE_TEXELS))
+        block_radii(pass.base.size, pass.scales, |tile_texels| blur_radius(smoothness, sigma_2k, tile_texels)).collect::<Vec<_>>()
     };
     let mut field = pass.blur_over_cover(encoder, islands, &radii(recipe::SPREADING_SIGMA_2K, rust.spreading_smoothness), planes, 0);
 
     if rust.drips_samples > 0 && rust.drips_intensity > 0.0 {
+        pass.reserve_scratch_planes(planes, 2);
         let axis = usize::from(rust.axis.min(2));
         let (low, high) = mesh.bounds();
         let low = low.to_array()[axis];
@@ -396,4 +421,111 @@ fn uv_checker(
     let bordered = checker.border_width > 0.0 && distances.is_some();
     let params = FieldParams { words: [u32::from(bordered), 0, 0, 0], values, ..pass.base };
     pass.run(encoder, &pass.kernels.checker, &params, ([distances.filter(|_| bordered), None, None], islands), target, pass.texels());
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn box_dispatch_checks_both_axes_before_allocating_a_field() {
+        let blurred = FieldRequest { controls: KindControls::BorderDistance(BorderDistanceParameters { smoothness: 1.0, ..Default::default() }), seed: 0 };
+        let plain = FieldRequest { controls: KindControls::BorderDistance(BorderDistanceParameters { smoothness: 0.0, ..Default::default() }), seed: 0 };
+        let limit = wgpu::Limits::default().max_compute_workgroups_per_dimension;
+        let scales = (&[][..], 0, 0);
+
+        let two_by_two = [16384, 16384, 8192, 8192];
+        assert!(check_box_dispatch(two_by_two, scales, std::slice::from_ref(&blurred), limit).is_err());
+        assert!(check_box_dispatch(two_by_two, scales, &[plain], limit).is_ok());
+        assert!(check_box_dispatch([8192, 8192, 4096, 4096], scales, std::slice::from_ref(&blurred), limit).is_ok());
+
+        // Partial blocks can make one orientation use more workgroups than the other
+        let partial = [513, 512, 512, 512];
+        let rows = box_workgroups(partial, false);
+        let columns = box_workgroups(partial, true);
+        assert!(rows > columns);
+        assert!(check_box_dispatch(partial, scales, std::slice::from_ref(&blurred), columns as u32).is_err());
+        let transposed = [512, 513, 512, 512];
+        assert!(check_box_dispatch(transposed, scales, std::slice::from_ref(&blurred), columns as u32).is_err());
+
+        // A smaller device limit exercises the same refusal without a large texture
+        let limits = wgpu::Limits { max_compute_workgroups_per_dimension: 128, ..Default::default() };
+        let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() });
+        let mesh = Arc::new(texturecraft_geom::primitives::plane(1.0, 1));
+        let mut gbuf = UvGBuffer::new(&mesh, 0, 1, 1);
+        (gbuf.width, gbuf.height) = (1024, 1024);
+        let plan = FieldPlan { surface: Some((mesh, Arc::new(gbuf))), requests: vec![blurred], ..Default::default() };
+        let mut gpu = GeneratorFieldsGpu::new(&device);
+        let surface = gpu.empty.clone();
+
+        let result = gpu.fields((&device, &queue), (0, false), &plan, None, &surface);
+
+        assert!(matches!(result, Err(error) if error.contains("blur exceeds the GPU dispatch limit")));
+        assert!(gpu.kernels.is_none() && gpu.built.is_empty(), "a refused field must skip GPU build setup");
+    }
+
+    #[test]
+    fn rust_scratch_planes_follow_executed_passes() {
+        let (device, queue) = wgpu::Device::noop(&wgpu::DeviceDescriptor::default());
+        let kernels = Kernels::new(&device);
+        let (width, height, block) = (128, 64, 64);
+        let image = plane(&device, "rust scratch probe", (width, height), 1).create_view(&Default::default());
+        let surface = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba32Uint,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let scales = [1.0 / 16.0, 1.0];
+        let corners = crate::gpu_trace::buffer(&device, "corners", &[0; 32]);
+        let block_scales = crate::gpu_trace::buffer(&device, "scales", bytemuck::cast_slice(&scales));
+        let no_radii = crate::gpu_trace::buffer(&device, "radii", &[0; 8]);
+        let base = FieldParams {
+            size: [width, height, block, block],
+            words: [0; 4],
+            grid: [2.0, 1.0, 0.0, 0.0],
+            bake: [0, 0, 0, block],
+            values: [[0.0; 4]; 5],
+            taps: [[0.0; 4]; 16],
+        };
+        let pass = Pass {
+            device: &device,
+            kernels: &kernels,
+            surface_uv: &surface,
+            corners: &corners,
+            occlusion: &image,
+            blank: &image,
+            scales: (&scales, block, 2),
+            block_scales: &block_scales,
+            no_radii: &no_radii,
+            base,
+        };
+        let target = plane(&device, "rust result", (width, height), 1).create_view(&Default::default());
+        let mesh = texturecraft_geom::primitives::plane(1.0, 1);
+        let seed_only = DrippingRustParameters { spreading_smoothness: 0.0, drips_intensity: 0.0, drips_smoothness: 0.0, ..Default::default() };
+        let drips = DrippingRustParameters { drips_intensity: 1.0, drips_samples: 1, ..seed_only };
+        let mixed_scale_blur = DrippingRustParameters { spreading_smoothness: 1.0, ..seed_only };
+        assert_eq!(blur_radius(1.0, recipe::SPREADING_SIGMA_2K, block as f32 * scales[0]), 0);
+        assert!(blur_radius(1.0, recipe::SPREADING_SIGMA_2K, block as f32) > 0);
+
+        let requested = [seed_only, drips, mixed_scale_blur].map(|rust| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let mut planes = Vec::new();
+            dripping_rust(&pass, &mut encoder, &kernels.empty_islands, (&rust, 0, &mesh), &mut planes, &target);
+            queue.submit([encoder.finish()]);
+
+            eprintln!(
+                "Dripping Rust {width}x{height}: {} bytes requested in scratch texture descriptors",
+                planes.len() * width as usize * height as usize * size_of::<f32>()
+            );
+            planes.len()
+        });
+        assert_eq!(requested, [1, 2, SCRATCH_PLANES]);
+    }
 }

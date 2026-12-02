@@ -20,6 +20,9 @@ use super::{LINE_WORKGROUP, WORKGROUP, block_groups, dispatch, single_blocks, te
 use crate::gpu_curvature::CurvatureLevels;
 use crate::gpu_trace::{entry, storage};
 
+// Bound one map array independently of the per-pass buffers and baked textures
+const MAX_MICRO_MAP_BYTES: u64 = 256 << 20;
+
 /// The micro detail passes, and each texture set's last maps
 pub(crate) struct MicroGpu {
     pub(super) layout: wgpu::BindGroupLayout,
@@ -146,7 +149,10 @@ impl MicroGpu {
             return Ok(None);
         }
 
-        if !supported {
+        let limits = device.limits();
+
+        // Slots 1 through 7 are storage buffers, and slots 8 and 11 are storage textures
+        if !supported || limits.max_storage_buffers_per_shader_stage < 7 || limits.max_storage_textures_per_shader_stage < 2 {
             return Err("Micro Details exceed the GPU adapter's binding limits.".into());
         }
 
@@ -154,6 +160,7 @@ impl MicroGpu {
         let width = bake.map_or(1, |baked| baked.width);
         let map_rows = |index: usize| bake.and_then(|baked| baked.maps[index].as_ref().map(|_| baked.heights[index])).unwrap_or(0);
         let (occlusion_rows, curvature_rows) = (map_rows(0), map_rows(2));
+        let extent = map_extent(&limits, width, occlusion_rows.max(curvature_rows), plan.requests.len())?;
         let grid = program.udim_layout.as_ref().map_or([1, 1], |layout| [layout.grid.cols, layout.grid.rows]);
         let images = plan.images.iter().map(|pair| pair.each_ref().map(|image| image.as_ref().map(Arc::downgrade))).collect();
         let maps = [0, 2].map(|index| bake.and_then(|baked| baked.maps[index].as_ref().map(Arc::downgrade)));
@@ -173,7 +180,7 @@ impl MicroGpu {
         }
 
         gpu.cache.remove(&ts);
-        let maps = Arc::new(gpu.build((device, queue), program, (baked, captures), (width, occlusion_rows, curvature_rows), grid)?);
+        let maps = Arc::new(gpu.build((device, queue), program, (baked, captures), (extent, occlusion_rows, curvature_rows), grid)?);
 
         // Anchor heights change with the stack below them, which the key does not see
         if captures.is_empty() {
@@ -187,21 +194,16 @@ impl MicroGpu {
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         program: &CompositeProgram,
         (baked, captures): (&wgpu::TextureView, &[(LayerId, wgpu::TextureView)]),
-        (width, occlusion_rows, curvature_rows): (u32, u32, u32),
+        (extent, occlusion_rows, curvature_rows): ([u32; 3], u32, u32),
         grid: [u32; 2],
     ) -> Result<MicroMaps, String> {
         let plan = &program.micro;
         let limits = device.limits();
 
-        // The row counts sit after the tallest map's rows, after one row where no map is baked
-        let tallest = occlusion_rows.max(curvature_rows).max(1);
-        let layers = (plan.requests.len() * 2) as u32;
-        if width.max(tallest + 1) > limits.max_texture_dimension_2d || layers > limits.max_texture_array_layers {
-            return Err("Micro Details exceed the GPU texture dimensions.".into());
-        }
-
+        let [width, height, _] = extent;
+        let metadata_row = height - 1;
         let usage = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
-        let maps = texture(device, "tc_micro_maps", [width, tallest + 1, layers], wgpu::TextureFormat::R32Float, usage);
+        let maps = texture(device, "tc_micro_maps", extent, wgpu::TextureFormat::R32Float, usage);
         let maps_view = maps.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
         let dummy = Dummies::new(device);
         let capture_layout = capture_layout(program, captures);
@@ -221,7 +223,7 @@ impl MicroGpu {
                     wgpu::TexelCopyTextureInfo {
                         texture: &maps,
                         mip_level: 0,
-                        origin: wgpu::Origin3d { x: 0, y: tallest, z: layer },
+                        origin: wgpu::Origin3d { x: 0, y: metadata_row, z: layer },
                         aspect: wgpu::TextureAspect::All,
                     },
                     bytemuck::bytes_of(&(rows as f32)),
@@ -375,6 +377,22 @@ impl MicroGpu {
         ]);
         device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("tc_micro_pass"), layout: &self.layout, entries: &entries })
     }
+}
+
+fn map_extent(limits: &wgpu::Limits, width: u32, rows: u32, requests: usize) -> Result<[u32; 3], String> {
+    // The metadata sits after the tallest map or after one row when no map is baked
+    let height = rows.max(1).checked_add(1).ok_or("Micro Details exceed the GPU texture dimensions.")?;
+    let layers = (requests * 2) as u32;
+    if width.max(height) > limits.max_texture_dimension_2d || layers > limits.max_texture_array_layers {
+        return Err("Micro Details exceed the GPU texture dimensions.".into());
+    }
+
+    let bytes = u64::from(width) * u64::from(height) * u64::from(layers) * size_of::<f32>() as u64;
+    if bytes > MAX_MICRO_MAP_BYTES.min(limits.max_buffer_size) {
+        return Err("Micro Details exceed the GPU map memory budget.".into());
+    }
+
+    Ok([width, height, layers])
 }
 
 /// The levels atlas's bind group layout, and its copy and header pipelines for layouts of `vec4s`

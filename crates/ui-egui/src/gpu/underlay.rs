@@ -12,6 +12,7 @@ pub(super) struct Underlay {
     layer: LayerId,
     mesh: u64,
     revision: u64,
+    size: (u32, u32),
     environment: LitEnvironment,
     key: StackKey,
     cancel: Arc<AtomicBool>,
@@ -48,7 +49,7 @@ impl Underlay {
         let project = &session.doc.project;
         let cache = session.caches.get(ts)?;
         let set = project.texture_set(ts).ok()?;
-        let same_selection = state.as_ref().is_some_and(|state| state.layer == layer && state.mesh == key.mesh);
+        let same_selection = state.as_ref().is_some_and(|state| state.layer == layer && state.mesh == key.mesh && state.size == key.size);
         if !same_selection || state.as_ref().is_some_and(|state| state.revision != key.revision || !state.matches_environment(session)) {
             let empty = BakedMaps::default();
             let baked = session.doc.baked.get(&ts).unwrap_or(&empty);
@@ -75,6 +76,7 @@ impl Underlay {
                     layer,
                     mesh: key.mesh,
                     revision: key.revision,
+                    size,
                     environment: LitEnvironment::of(session),
                     key: stack_key,
                     cancel,
@@ -137,5 +139,35 @@ impl Underlay {
 impl Drop for Underlay {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use texturecraft_engine::{execute, geom::primitives};
+
+    #[test]
+    fn resizing_rebuilds_an_underlay_at_the_same_revision() {
+        let mut session = Session::new_project("Resized underlay", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+        let layer = session.selected_layer().unwrap();
+        let first = (layer, 0);
+        let budget = 16 << 20;
+        let old_key = CompositeKey { mesh: session.mesh_id, revision: session.caches[0].material_revision, size: session.caches[0].size, shift: 0 };
+        let mut state = None;
+        Underlay::material(&mut state, &session, 0, first, old_key, budget);
+        let old_job = state.as_ref().unwrap().cancel.clone();
+
+        execute(&mut session, "textureSet.resolution", &json!({"resolution": 256})).unwrap();
+        let key = CompositeKey { size: session.caches[0].size, ..old_key };
+        let material = Underlay::material(&mut state, &session, 0, first, key, budget);
+
+        assert!(old_job.load(Ordering::Acquire), "a size mismatch cancels the old underlay job");
+        let mut material = material.unwrap_or_else(|| state.as_mut().unwrap().pending.take().unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        drop(state);
+        let first_new_column = old_key.size.0.div_ceil(texturecraft_engine::texel::TILE);
+        assert!(Arc::get_mut(&mut material).unwrap().record_tile((first_new_column, 0), &[], Vec::new()));
     }
 }

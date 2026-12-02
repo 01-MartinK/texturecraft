@@ -30,6 +30,8 @@ type BakePaintMaps = BTreeMap<(usize, texturecraft_core::BakePaintTarget), Arc<t
 /// Recorded strokes the archive saves, with the mesh their world strokes were painted on
 type ReplaySource<'a> = (&'a crate::stroke_replay::StrokeReplays, &'a Arc<Mesh>);
 
+pub const REPLAY_OMITTED_WARNING: &str = "The project was saved with raster paint. The stroke replay data exceeded the supported size and was omitted.";
+
 fn prepare_archive<Bytes>(archive: &mut ProjectFile<Bytes, Bytes>, uv_source: Option<&Mesh>, bake_paint: &BakePaintMaps, (replays, mesh): ReplaySource<'_>) {
     let project = &mut archive.project;
     project.format_version = project.save_format_version();
@@ -391,8 +393,13 @@ impl Session {
     }
 
     pub fn to_project_bytes(&self) -> Result<Vec<u8>> {
+        self.to_project_bytes_reporting().map(|(bytes, _)| bytes)
+    }
+
+    /// Encode the project and report whether oversized stroke replay data was omitted
+    pub fn to_project_bytes_reporting(&self) -> Result<(Vec<u8>, bool)> {
         let mut reservation = texturecraft_formats::RamReservation::for_save().map_err(fe)?;
-        reservation.save_bytes(&self.project_snapshot()).map_err(fe)
+        reservation.save_bytes_reporting(&self.project_snapshot()).map_err(fe)
     }
 
     /// Render every export file for texture sets `sets` (in memory; works on the web). A file
@@ -743,7 +750,12 @@ mod native {
     pub fn save_to(s: &mut Session, path: &str, adopt: bool) -> Result<Value> {
         let output = s.save_task(path, adopt).run(None)?;
         output.apply(s);
-        Ok(json!({ "path": output.path }))
+        let mut reply = json!({ "path": output.path });
+        if output.replay_omitted {
+            reply["warning"] = json!(REPLAY_OMITTED_WARNING);
+        }
+
+        Ok(reply)
     }
 }
 
@@ -1502,6 +1514,21 @@ fn close(s: &mut Session, _: &Value) -> Result<Value> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reimporting_an_identical_mesh_keeps_world_strokes_for_resize() {
+        let obj = b"v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n";
+        let mut session = Session::from_mesh_bytes("quad.obj", obj, 128, "Quad").unwrap();
+        crate::execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+        let viewport = texturecraft_geom::glam::Vec2::splat(500.0);
+        session.stroke_points(&[viewport * 0.5], viewport).unwrap();
+        assert!(session.project_file().stroke_replay.is_some(), "the original stroke must be recorded");
+
+        crate::execute(&mut session, "file.reimportMesh", &Value::Null).unwrap();
+        crate::execute(&mut session, "textureSet.resolution", &json!({"resolution": 256})).unwrap();
+
+        assert!(session.log.iter().any(|entry| entry.message.contains("Replayed 1 recorded paint strokes")));
+    }
 
     /// `file.new` keeps the cameras stored in the mesh file unless `importCameras` is false.
     #[test]

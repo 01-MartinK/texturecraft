@@ -422,8 +422,21 @@ fn dispatch(encoder: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline
 }
 
 /// Compile the capture program of each anchor point whose height a micro details slot reads
-pub(super) fn compile_captures(plan: &mut MicroPlan, project: &Project, pixels: &PixelStore, ts: usize, remaining: &mut usize) -> Result<(), &'static str> {
+pub(super) fn compile_captures(
+    plan: &mut MicroPlan,
+    project: &Project,
+    pixels: &PixelStore,
+    ts: usize,
+    remaining: &mut usize,
+    has_live_brush: bool,
+) -> Result<(), &'static str> {
     let anchors = plan.anchors();
+
+    // Capture programs read committed pixels, so the viewport must materialize an active GPU stroke
+    if has_live_brush && !anchors.is_empty() {
+        return Err("Live paint with micro height anchors uses CPU compositing.");
+    }
+
     *remaining = remaining.checked_sub(anchors.len()).ok_or("The micro height captures exceed the whole-set pass budget.")?;
 
     for anchor in anchors {

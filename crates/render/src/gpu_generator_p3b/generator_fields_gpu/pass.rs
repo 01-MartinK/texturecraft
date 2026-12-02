@@ -32,21 +32,13 @@ impl Pass<'_> {
         (self.base.size[0].div_ceil(WORKGROUP), self.base.size[1].div_ceil(WORKGROUP))
     }
 
-    /// Workgroups of one box-pass invocation per [`BOX_CHUNK`] texels of a line within a block, along rows or along columns
-    fn lines(&self, along_columns: bool) -> (u32, u32) {
-        let [width, height, block_width, block_height] = self.base.size;
-        let (lines, segments, block_length) =
-            if along_columns { (width, height.div_ceil(block_height), block_height) } else { (height, width.div_ceil(block_width), block_width) };
-        ((lines * segments * block_length.div_ceil(BOX_CHUNK)).div_ceil(LINE_WORKGROUP), 1)
-    }
-
     /// The farthest any request reads the distances, in working texels, squared: UV Border
     /// Distance's reach and UV Checker's border (with its texel footprint) at the largest tile
     pub(super) fn distance_reach_squared(&self, requests: &[FieldRequest]) -> f32 {
         let [width, height, block_width, block_height] = self.base.size;
         let largest_tile = (0..height.div_ceil(block_height))
             .flat_map(|row| (0..width.div_ceil(block_width)).map(move |column| (column * block_width, row * block_height)))
-            .map(|(left, top)| block_width as f32 * self.scale_at(left, top))
+            .map(|(left, top)| block_width as f32 * scale_at(self.scales, left, top))
             .fold(block_width as f32, f32::max);
         let reach = requests
             .iter()
@@ -62,27 +54,6 @@ impl Pass<'_> {
         // A texel past the reach reads as just beyond it
         let reach = (reach.ceil() + DISTANCE_REACH_MARGIN).min(MAX_DISTANCE_REACH);
         reach * reach
-    }
-
-    /// The UV tile scale of the block holding working texel (`x`, `y`) (BlockScales::at)
-    fn scale_at(&self, x: u32, y: u32) -> f32 {
-        let (scales, side, columns) = self.scales;
-        if scales.is_empty() {
-            return 1.0;
-        }
-
-        let column = x / side.max(1);
-        let index = (y / side.max(1)) as usize * columns as usize + column as usize;
-        if column >= columns { 1.0 } else { scales.get(index).copied().unwrap_or(1.0) }
-    }
-
-    /// The box radius `radius_of` gives each working block's UV tile texels, row by row (blur_blocks reads them at the block's corner)
-    pub(super) fn block_radii(&self, radius_of: impl Fn(f32) -> usize) -> Vec<u32> {
-        let [width, height, block_width, block_height] = self.base.size;
-        (0..height.div_ceil(block_height))
-            .flat_map(|row| (0..width.div_ceil(block_width)).map(move |column| (column * block_width, row * block_height)))
-            .map(|(left, top)| radius_of(block_width as f32 * self.scale_at(left, top)) as u32)
-            .collect()
     }
 
     /// Run `pipeline` reading `inputs` (unused ones blank) and the island table, writing `output`
@@ -152,7 +123,8 @@ impl Pass<'_> {
             // The first pass turns values into the CPU's fixed point, the last turns them back
             let params = FieldParams { words: [0, axis, u32::from(pass == 0), u32::from(pass == 2 * BOX_PASSES - 1)], ..self.base };
             let written = if pass % 2 == 0 { middle } else { target };
-            self.run_with_radii(encoder, &self.kernels.box_pass, &params, ([Some(read), None, None], islands, radii), written, self.lines(axis != 0));
+            let groups = box_workgroups(self.base.size, axis != 0) as u32;
+            self.run_with_radii(encoder, &self.kernels.box_pass, &params, ([Some(read), None, None], islands, radii), written, (groups, 1));
             read = written;
         }
     }
@@ -170,11 +142,12 @@ impl Pass<'_> {
         encoder: &mut wgpu::CommandEncoder,
         islands: &wgpu::Buffer,
         radii: &[u32],
-        planes: &[wgpu::TextureView],
+        planes: &mut Vec<wgpu::TextureView>,
         values: usize,
     ) -> usize {
         let Some(radii) = self.radii_buffer(radii) else { return values };
 
+        self.reserve_scratch_planes(planes, SCRATCH_PLANES);
         let [sums, cover, blurred_cover, middle] = others(values);
         self.blur(encoder, islands, &radii, (&planes[values], &planes[middle], &planes[sums]));
         self.run(encoder, &self.kernels.cover, &self.base, ([None, None, None], islands), &planes[cover], self.texels());
@@ -184,6 +157,35 @@ impl Pass<'_> {
         self.run(encoder, &self.kernels.over_cover, &params, (inputs, islands), &planes[cover], self.texels());
         cover
     }
+}
+
+/// One box-pass invocation per [`BOX_CHUNK`] texels within a block's row or column
+pub(super) fn box_workgroups([width, height, block_width, block_height]: [u32; 4], along_columns: bool) -> u64 {
+    let (lines, segments, block_length) =
+        if along_columns { (width, height.div_ceil(block_height), block_height) } else { (height, width.div_ceil(block_width), block_width) };
+    (u64::from(lines) * u64::from(segments) * u64::from(block_length.div_ceil(BOX_CHUNK))).div_ceil(u64::from(LINE_WORKGROUP))
+}
+
+/// The UV tile scale at working texel (`x`, `y`), as in `BlockScales::at`
+fn scale_at((scales, side, columns): (&[f32], u32, u32), x: u32, y: u32) -> f32 {
+    if scales.is_empty() {
+        return 1.0;
+    }
+
+    let column = x / side.max(1);
+    let index = (y / side.max(1)) as usize * columns as usize + column as usize;
+    if column >= columns { 1.0 } else { scales.get(index).copied().unwrap_or(1.0) }
+}
+
+/// Box radii for each working block, in the row order read by the shader
+pub(super) fn block_radii(
+    [width, height, block_width, block_height]: [u32; 4],
+    scales: (&[f32], u32, u32),
+    radius_of: impl Fn(f32) -> usize,
+) -> impl Iterator<Item = u32> {
+    (0..height.div_ceil(block_height))
+        .flat_map(move |row| (0..width.div_ceil(block_width)).map(move |column| (column * block_width, row * block_height)))
+        .map(move |(left, top)| radius_of(block_width as f32 * scale_at(scales, left, top)) as u32)
 }
 
 /// The scratch planes other than `plane`, in order
