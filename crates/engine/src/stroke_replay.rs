@@ -51,6 +51,8 @@ const MAX_HIDDEN_MATERIALS: usize = 256;
 /// Cap work amplified by tiny spacing or very large stamp footprints when resizing from a file.
 const MAX_REPLAY_DABS: u64 = 1 << 20;
 const MAX_REPLAY_TEXEL_VISITS: u64 = 1 << 28;
+/// The set size the texel budget is written for; larger sets get a proportionally larger budget.
+const REPLAY_BUDGET_TEXELS: u64 = 2048 * 2048;
 const MAX_REPLAY_GEOMETRY_VISITS: u64 = 1 << 23;
 
 type UvSample = [f32; 3];
@@ -297,6 +299,24 @@ mod tests {
         let deferred = execute(&mut session, "textureSet.resolution", &json!({"resolution": 1024})).unwrap();
         assert_eq!(deferred, json!({"ts": 0, "resolution": 1024, "height": 1024, "deferredReplayTargets": 1}));
         assert_eq!(session.doc.pixels.layers[&broad], broad_resampled);
+    }
+
+    /// A stroke that replays at 2K replays at 4K too: the budget grows with the set's area
+    #[test]
+    fn broad_strokes_replay_at_4k_when_they_replay_at_2k() {
+        let mut session = Session::new_project("Resize 4K", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+        execute(&mut session, "tool.brush", &json!({"size": 3, "spacing": 1})).unwrap();
+        session.begin_stroke_uv(Vec2::new(0.25, 0.5), 1.0).unwrap();
+        for x in [0.75, 0.25].into_iter().cycle().take(8) {
+            session.continue_stroke_uv(Vec2::new(x, 0.5), 1.0);
+        }
+        session.end_stroke().unwrap();
+
+        let at_2k = execute(&mut session, "textureSet.resolution", &json!({"resolution": 2048})).unwrap();
+        assert_eq!(at_2k["deferredReplayTargets"], 0);
+        let at_4k = execute(&mut session, "textureSet.resolution", &json!({"resolution": 4096})).unwrap();
+        assert_eq!(at_4k["deferredReplayTargets"], 0);
     }
 
     /// A resize that changes only the height of a set replays its recorded strokes too

@@ -1,6 +1,7 @@
 use super::{
     ARCHIVE_VERSION, ArchivedTarget, Journal, MAX_REPLAY_DABS, MAX_REPLAY_GEOMETRY_VISITS, MAX_REPLAY_TEXEL_VISITS, MAX_SAMPLES, MAX_STROKES, PaintPlacement,
-    RecordedMesh, RecordedPaint, RecordedTarget, ReplayArchive, ReplayBudget, ReplayScene, ResizeReplays, fingerprint, images, ordinary_set, output_of, set_of,
+    REPLAY_BUDGET_TEXELS, RecordedMesh, RecordedPaint, RecordedTarget, ReplayArchive, ReplayBudget, ReplayScene, ResizeReplays, fingerprint, images,
+    ordinary_set, output_of, set_of,
 };
 use std::sync::{Arc, atomic::Ordering::Relaxed};
 use texturecraft_bake::Progress;
@@ -147,7 +148,7 @@ impl StrokeReplays {
         let mut prepared = ResizeReplays::default();
         let mut budget = ReplayBudget {
             dabs: MAX_REPLAY_DABS,
-            texel_visits: MAX_REPLAY_TEXEL_VISITS,
+            texel_visits: replay_texel_budget(size),
             geometry_visits: MAX_REPLAY_GEOMETRY_VISITS,
             planning_geometry_visits: MAX_REPLAY_GEOMETRY_VISITS,
             view: None,
@@ -259,4 +260,11 @@ impl StrokeReplays {
         }
         (Self(Arc::new(journal)), ignored)
     }
+}
+
+/// A stroke visits texels in proportion to the set's area, so the budget grows with it. A project that replays
+/// at 2K then replays at 4K and 8K as well, only slower.
+pub(super) fn replay_texel_budget((width, height): (u32, u32)) -> u64 {
+    let scale = (u64::from(width) * u64::from(height) / REPLAY_BUDGET_TEXELS).max(1);
+    MAX_REPLAY_TEXEL_VISITS.saturating_mul(scale)
 }
