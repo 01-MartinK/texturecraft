@@ -334,14 +334,6 @@ fn uv_texel_bounds([a, b, c]: [Vec2; 3], (width, height): (u32, u32)) -> (u32, u
     (low.x, low.y, high.x, high.y)
 }
 
-/// Maximum texels the world brush scans for this candidate triangle.
-pub fn triangle_scan_texels(mesh: &Mesh, triangle: u32, size: (u32, u32)) -> u64 {
-    let Some([a, b, c]) = mesh.tri(triangle as usize) else { return 0 };
-    let (Some(a), Some(b), Some(c)) = (mesh.uvs.get(a), mesh.uvs.get(b), mesh.uvs.get(c)) else { return 0 };
-    let (x0, y0, x1, y1) = uv_texel_bounds([*a, *b, *c], size);
-    u64::from(x1.saturating_sub(x0)) * u64::from(y1.saturating_sub(y0))
-}
-
 /// Stroke alpha covering whole triangles (polygon fill): every texel of `tris` gets alpha 1.
 pub fn fill_triangles(canvas: &mut StrokeCanvas, gbuf: &UvGBuffer, tris: &BTreeSet<u32>) {
     fill_coverage(canvas, gbuf, |_, t| if tris.contains(&t) { 1.0 } else { 0.0 });

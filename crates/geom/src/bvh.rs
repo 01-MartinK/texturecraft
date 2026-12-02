@@ -413,20 +413,6 @@ impl Bvh {
         self.search_box(lo, hi, || true, f)
     }
 
-    /// Search a box, charging one visit per node and triangle examined.
-    pub fn query_box_with_budget(&self, lo: Vec3, hi: Vec3, remaining_visits: &mut u64, f: impl FnMut(u32) -> bool) -> bool {
-        self.search_box(
-            lo,
-            hi,
-            || {
-                let Some(remaining) = remaining_visits.checked_sub(1) else { return false };
-                *remaining_visits = remaining;
-                true
-            },
-            f,
-        )
-    }
-
     fn search_box(&self, lo: Vec3, hi: Vec3, mut visit: impl FnMut() -> bool, mut f: impl FnMut(u32) -> bool) -> bool {
         let mut stack = vec![0u32];
         while let Some(i) = stack.pop() {

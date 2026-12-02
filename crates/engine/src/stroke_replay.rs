@@ -154,6 +154,7 @@ mod tests {
     #[test]
     fn the_packed_archive_restores_the_recorded_strokes() {
         use crate::formats::StrokeReplayData;
+        use texturecraft_geom::glam::Vec3;
 
         let mut session = Session::new_project("Packed replay", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
         execute(&mut session, "layer.add.paint", &json!({})).unwrap();
@@ -163,6 +164,10 @@ mod tests {
         execute(&mut session, "layer.add.paint", &json!({})).unwrap();
         let viewport = Vec2::splat(500.0);
         session.stroke_points(&[viewport * 0.4, viewport * 0.6], viewport).unwrap();
+
+        // Jitter gives every dab its own flow and turn
+        execute(&mut session, "tool.brush", &json!({"jitterFlow": 50, "jitterAngle": 50})).unwrap();
+        session.stroke_points(&[viewport * Vec2::new(0.42, 0.5), viewport * Vec2::new(0.58, 0.5)], viewport).unwrap();
         let replays = &session.doc.stroke_replays;
         let recorded = |replays: &super::StrokeReplays| {
             let targets: Vec<Vec<&super::RecordedPaint>> =
@@ -170,6 +175,11 @@ mod tests {
             serde_json::to_string(&targets).unwrap()
         };
         assert_eq!(replays.0.targets.len(), 2);
+        let jittered = replays.0.targets.values().flat_map(|target| target.operations.iter()).find_map(|operation| match &operation.placement {
+            super::PaintPlacement::World { world } if world.dabs.iter().any(|dab| dab.flow != world.dabs[0].flow) => Some(world.dabs.len()),
+            _ => None,
+        });
+        assert!(jittered.is_some(), "the jittered stroke is recorded with a flow per dab");
 
         let data = replays.archive(&session.doc.project, &session.doc.pixels, &session.mesh).unwrap();
         let bytes = data.bytes().unwrap().into_owned();
@@ -191,6 +201,12 @@ mod tests {
             super::StrokeReplays::load(&StrokeReplayData::snapshot(move || Ok(cut.clone())), &session.doc.project, &session.doc.pixels, &session.mesh);
         assert!(ignored);
         assert!(cut.0.targets.is_empty());
+
+        // Normals on every side of the octahedron fold come back
+        for normal in [Vec3::X, Vec3::NEG_Y, Vec3::NEG_Z, Vec3::new(-0.3, 0.5, -0.8).normalize(), Vec3::new(0.6, -0.2, -0.77).normalize()] {
+            let read = super::replay_pack::octahedron_decode(super::replay_pack::octahedron_encode(normal));
+            assert!(read.abs_diff_eq(normal, 1e-3), "{read} is not {normal}");
+        }
     }
 
     /// UV strokes come back exactly; a world dab's normal and tangent within the packing's precision, the rest exactly

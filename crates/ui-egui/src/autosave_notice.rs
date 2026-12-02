@@ -1,4 +1,4 @@
-//! Reports failed autosaves and backups that were written without oversized stroke replay data.
+//! Reports failed autosaves.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
