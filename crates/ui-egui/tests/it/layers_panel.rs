@@ -472,6 +472,31 @@ fn thumbnail_menus_apply_actions_to_the_clicked_layer_and_stack() {
     assert_eq!(layer.mask.as_ref().unwrap().effects.len(), 1);
 }
 
+/// The mask thumbnail keeps the keyboard route from #771: Shift+F10 opens its menu, the arrow
+/// keys move focus into it, Escape dismisses it and focus returns to the thumbnail. This is
+/// separate from the mouse fill case below, not a replacement for it.
+#[test]
+fn focused_mask_thumbnail_opens_and_dismisses_its_menu_from_the_keyboard() {
+    let (mut h, _) = harness();
+
+    h.get_by_label(MASK_THUMBNAIL_NAME).focus();
+    h.run_steps(3);
+    assert!(h.get_by_label(MASK_THUMBNAIL_NAME).is_focused());
+
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F10);
+    h.run_steps(3);
+    assert!(h.query_by_label("Toggle mask").is_some());
+
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(3);
+    assert!(h.get_by_label("Toggle mask").is_focused());
+
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("Toggle mask").is_none());
+    assert!(h.get_by_label(MASK_THUMBNAIL_NAME).is_focused());
+}
+
 #[test]
 fn the_mask_thumbnail_menu_adds_effects_to_the_mask() {
     let (mut h, layer) = harness();
