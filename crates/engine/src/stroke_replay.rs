@@ -38,21 +38,14 @@ pub(crate) use stroke_replays::StrokeReplays;
 use target_id::TargetId;
 pub(crate) use world_paint::WorldPaint;
 
-const MAX_SAMPLES_PER_STROKE: usize = 16_384;
-const MAX_STROKES: usize = 4_096;
-const MAX_SAMPLES: usize = 262_144;
 const ARCHIVE_VERSION: u32 = 2;
-const MAX_RECORDED_DABS: usize = 16_384;
-const WORLD_SAMPLE_WEIGHT: usize = 8;
-const MAX_VIEW_SIDE: u32 = 4096;
-const MAX_HIDDEN_MATERIALS: usize = 256;
 
 type UvSample = [f32; 3];
 
 pub(crate) fn record_sample(placement: &mut Option<PaintPlacement>, uv: Vec2, pressure: f32) {
     let Some(PaintPlacement::Uv { samples, .. }) = placement.as_mut() else { return };
     let sample = [uv.x, uv.y, pressure];
-    if samples.len() < MAX_SAMPLES_PER_STROKE && valid_sample(sample) {
+    if valid_sample(sample) {
         samples.push(sample);
     } else {
         *placement = None;
@@ -60,15 +53,10 @@ pub(crate) fn record_sample(placement: &mut Option<PaintPlacement>, uv: Vec2, pr
 }
 
 /// Freeze the inputs the rasterizer received, including the chosen angle and per-dab seed.
-/// Keep pointer samples as a fallback for older readers and strokes over the dab limit.
+/// Keep pointer samples as a fallback for older readers.
 pub(crate) fn record_uv_dabs(placement: &mut Option<PaintPlacement>, batch: &[UvStamp]) {
     let Some(PaintPlacement::Uv { dabs, .. }) = placement.as_mut() else { return };
     let Some(recorded) = dabs else { return };
-    if batch.len() > MAX_RECORDED_DABS.saturating_sub(recorded.len()) {
-        *dabs = None;
-        return;
-    }
-
     recorded.extend(batch.iter().map(|dab| RecordedUvDab([dab.center.x, dab.center.y, dab.radius, dab.angle, dab.flow, dab.hardness], dab.seed)));
 }
 
