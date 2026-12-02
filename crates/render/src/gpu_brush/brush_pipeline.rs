@@ -1,3 +1,4 @@
+use super::{AlphaImage, IMAGE_ALPHA_KIND, LIBRARY_ALPHA_KIND};
 use super::{
     Arc, BTreeMap, BrushAlpha, BrushInput, Bvh, EyeDepth, GpuBrushStroke, GpuStencil, ImageRes, Mat4, Parameters, SpareAlpha, TILE, Tiles, Visibility, Weak,
     clear_tiles, extent, gpu_stencil, storage, texture,
@@ -10,6 +11,9 @@ pub(crate) struct BrushPipeline {
     pub(super) rays: Option<(Weak<Bvh>, wgpu::Buffer, wgpu::Buffer)>,
     pub(super) depth: Option<(Weak<EyeDepth>, wgpu::TextureView)>,
     pub(super) stencil_image: Option<(Weak<ImageRes>, wgpu::TextureView)>,
+    pub(super) library_tip: Option<(Weak<AlphaImage>, wgpu::TextureView)>,
+    pub(super) image_tip: Option<(Weak<ImageRes>, wgpu::TextureView)>,
+    pub(super) blank_tip: wgpu::TextureView,
     pub(super) projection_readback: Option<wgpu::ComputePipeline>,
     pub(super) spare_alpha: SpareAlpha,
 }
@@ -39,12 +43,14 @@ impl BrushPipeline {
                 storage(7, true),
                 storage(8, true),
                 storage(9, false),
+                texture_entry(10, wgpu::TextureSampleType::Float { filterable: false }),
             ],
         });
         let layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("tc_brush"), bind_group_layouts: &[Some(&inputs)], immediate_size: 0 });
         let source = concat!(include_str!("../shaders/rays.wgsl"), "\n", include_str!("../shaders/noise.wgsl"), "\n", include_str!("../shaders/brush.wgsl"));
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tc_brush"), source: wgpu::ShaderSource::Wgsl(source.into()) });
+        let blank_tip = texture(device, [1, 1], wgpu::TextureFormat::R32Float).create_view(&Default::default());
         Self {
             shader,
             layout,
@@ -52,22 +58,16 @@ impl BrushPipeline {
             rays: None,
             depth: None,
             stencil_image: None,
+            library_tip: None,
+            image_tip: None,
+            blank_tip,
             projection_readback: None,
             spare_alpha: SpareAlpha::default(),
         }
     }
 
-    pub(super) fn pipeline(&mut self, device: &wgpu::Device, alpha: BrushAlpha) -> wgpu::ComputePipeline {
+    pub(super) fn pipeline(&mut self, device: &wgpu::Device, alpha_kind: u32) -> wgpu::ComputePipeline {
         // Specialize by shape so the simple brushes keep their smaller GPU kernels
-        let alpha_kind = match alpha {
-            BrushAlpha::Round => 0,
-            BrushAlpha::Square => 1,
-            BrushAlpha::Spray => 2,
-            BrushAlpha::Grunge => 3,
-            BrushAlpha::Cloud => 4,
-            BrushAlpha::Star => 5,
-            BrushAlpha::Streaks => 6,
-        };
         self.pipelines
             .entry(alpha_kind)
             .or_insert_with(|| {
@@ -81,6 +81,65 @@ impl BrushPipeline {
                 })
             })
             .clone()
+    }
+
+    fn library_tip(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, alpha: &Arc<AlphaImage>) -> wgpu::TextureView {
+        let key = Arc::downgrade(alpha);
+        if let Some((previous, view)) = &self.library_tip
+            && previous.ptr_eq(&key)
+        {
+            return view.clone();
+        }
+
+        let base = texturecraft_paint::alphas::BASE as u32;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("tc_brush_library_tip"),
+            size: extent(base, base),
+            mip_level_count: alpha.levels() as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        for (level, (side, pixels)) in alpha.mip_pixels().enumerate() {
+            let destination = wgpu::TexelCopyTextureInfo { mip_level: level as u32, ..texture.as_image_copy() };
+            let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * size_of::<f32>() as u32), rows_per_image: None };
+            queue.write_texture(destination, bytemuck::cast_slice(pixels), layout, extent(side, side));
+        }
+        let view = texture.create_view(&Default::default());
+        self.library_tip = Some((key, view.clone()));
+        view
+    }
+
+    fn brush_tip(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, input: &BrushInput) -> Result<(wgpu::TextureView, u32), String> {
+        if let Some(image) = &input.alpha_image {
+            let key = Arc::downgrade(image);
+            if let Some((previous, view)) = &self.image_tip
+                && previous.ptr_eq(&key)
+            {
+                return Ok((view.clone(), IMAGE_ALPHA_KIND));
+            }
+
+            let view = gpu_stencil::upload_image(device, queue, image).map_err(|_| "The brush alpha exceeds the adapter's texture layout limits.")?;
+            self.image_tip = Some((key, view.clone()));
+            return Ok((view, IMAGE_ALPHA_KIND));
+        }
+
+        if let Some(alpha) = input.settings.library_alpha_image() {
+            return Ok((self.library_tip(device, queue, &alpha), LIBRARY_ALPHA_KIND));
+        }
+
+        let kind = match input.settings.alpha {
+            BrushAlpha::Round => 0,
+            BrushAlpha::Square => 1,
+            BrushAlpha::Spray => 2,
+            BrushAlpha::Grunge => 3,
+            BrushAlpha::Cloud => 4,
+            BrushAlpha::Star => 5,
+            BrushAlpha::Streaks => 6,
+        };
+        Ok((self.blank_tip.clone(), kind))
     }
 
     pub(super) fn visibility(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, input: &BrushInput) -> Result<Visibility, String> {
@@ -144,6 +203,8 @@ impl BrushPipeline {
         let center = (lo + hi) * 0.5;
         let radius = (hi - lo).length().mul_add(0.5, 0.0).max(1e-4);
         self.stencil_image.take_if(|(source, _)| source.strong_count() == 0);
+        self.image_tip.take_if(|(source, _)| source.strong_count() == 0);
+        self.library_tip.take_if(|(source, _)| source.strong_count() == 0);
         let projection = if let Some(stencil) = &input.stencil {
             let key = Arc::downgrade(&stencil.image);
             if self.stencil_image.as_ref().is_none_or(|(previous, _)| !previous.ptr_eq(&key)) {
@@ -158,7 +219,9 @@ impl BrushPipeline {
             None
         };
         let settings = &input.settings;
-        let pipeline = self.pipeline(device, settings.alpha);
+        let (tip, kind) = self.brush_tip(device, queue, &input)?;
+        let pipeline = self.pipeline(device, kind);
+        let (sin, cos) = settings.alpha_params.rotation.to_radians().sin_cos();
         let mut params = Parameters {
             camera: Mat4::IDENTITY.to_cols_array_2d(),
             eye: [0.0; 4],
@@ -166,12 +229,15 @@ impl BrushPipeline {
             mesh: center.extend(radius).to_array(),
             ortho: [0.0; 4],
             shape: [settings.alpha_params.size_x, settings.alpha_params.size_y, settings.alpha_params.roundness, settings.alpha_params.contrast],
+            alpha_rotation: [sin, cos, 0.0, 0.0],
             flags: [
                 0,
                 u32::from(settings.backface_culling),
                 u32::from(settings.alpha_params.invert),
                 input.limit.as_ref().map_or(0, |(_, invert)| 1 + u32::from(*invert)),
             ],
+            stamp_blending: settings.stamp_blending as u32,
+            padding: [0; 3],
         };
         if let Some(depth) = &input.depth {
             params.camera = depth.view_proj.to_cols_array_2d();
@@ -191,6 +257,7 @@ impl BrushPipeline {
             visibility,
             alpha,
             view,
+            tip,
             params,
             scratch: None,
             projection,

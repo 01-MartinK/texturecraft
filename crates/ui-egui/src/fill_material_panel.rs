@@ -200,15 +200,13 @@ pub(crate) fn source_card(
         sheet.slot(&thumb, slot_of.name(), &line, None, !uniform, procedural)
     };
 
-    // A channel's card keeps the channel menu's Copy settings to: its source copied onto another
-    // channel of the fill, in one step (#483).
     if let SourceSlot::Channel(channel) = slot_of {
-        let channels = app.session.doc.project.texture_set(app.session.ts()).map(|set| set.channel_list()).unwrap_or_default();
         slot.pick.context_menu(|ui| {
             ui.menu_button(tr("Copy settings to"), |ui| {
-                for other in channels.iter().copied().filter(|other| *other != channel) {
-                    if ui.button(tr(other.label())).clicked() {
-                        app.run("layer.fill.copyChannel", with(base, json!({"from": channel.id(), "to": other.id()})));
+                let channels = app.session.doc.project.texture_set(app.session.ts()).map(|set| set.channel_list()).unwrap_or_default();
+                for destination in channels.into_iter().filter(|destination| *destination != channel) {
+                    if ui.button(tr(destination.label())).clicked() {
+                        app.run("layer.fill.copyChannel", with(base, json!({"from": channel.id(), "to": destination.id()})));
                         ui.close();
                     }
                 }

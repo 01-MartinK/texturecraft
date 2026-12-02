@@ -190,6 +190,10 @@ through `tool.brush` too and come back with it: `angleFade` (`[from, to]` in deg
 `minSize`. Setting `sizePressure` to `false` removes pen-pressure scaling. In 3D, `jitterSize`
 still varies stamp size independently.
 
+`tool.brush {stampBlending}` controls coverage where stamps overlap within a stroke.
+`normal` (default) composites each stamp over the existing coverage, `lighten` keeps the strongest
+stamp at each texel, and `add` sums the coverage up to full coverage. Brush presets store this mode.
+
 Bake mode applies an edit in Common Settings or Mesh Map Settings to the texture sets sharing that
 group's settings: Common Settings, and each map's settings, are shared by any set of texture sets
 (at first every set shares them). Each set keeps its own enabled mesh-map checkboxes and Include in
@@ -227,6 +231,10 @@ of Common Settings' bake Output Size. Overridden tiles display a resolution mark
 inherited tile resolutions appear only on hover or while their menu is open. Remove resolution
 override hides the number and restores inheritance from the set, including when their current
 sizes happen to match.
+
+`textureSet.resolution` returns `{ts, resolution, height, deferredReplayTargets}`. The count is the number
+of recorded paint targets whose pixels were resampled because stroke replay exceeded its budget.
+Those targets keep their recorded strokes for a later resize.
 
 Baked maps use a uniform UV tile atlas: every selected tile receives the full bake Output Size,
 including rectangular output sizes. Changing a texture-set or tile working resolution preserves

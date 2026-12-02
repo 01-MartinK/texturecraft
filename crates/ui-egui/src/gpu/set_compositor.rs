@@ -2,12 +2,14 @@
 use super::{GpuBrushStroke, LiveBrush, LiveBrushTarget, PaintTarget};
 
 use super::{
-    Arc, AtomicBool, CompositeKey, CompositeProgram, CompositeRegion, GPU_COMPOSITE_ERROR, LayerId, LitEnvironment, NO_COVERED_TEXELS, Ordering, Session, n_,
-    view_project,
+    Arc, AtomicBool, CompositeKey, CompositeProgram, CompositeRegion, CompositeSubmission, GPU_COMPOSITE_ERROR, LayerId, LitEnvironment, NO_COVERED_TEXELS,
+    Ordering, Session, n_, view_project,
 };
 
 #[derive(Default)]
 pub(super) struct SetCompositor {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) underlay: Option<super::underlay::Underlay>,
     pub(super) current: Option<CompositeKey>,
     pub(super) stroke: Option<u64>,
     pub(super) rejected: Option<(CompositeKey, &'static str)>,
@@ -22,11 +24,37 @@ pub(super) struct SetCompositor {
     /// The GPU reported the program's pipelines still compiling: keep the last result (no CPU
     /// fallback) and plan the program again
     pub(super) pending: Arc<AtomicBool>,
+    /// Whether the renderer has drawn the current hybrid material.
+    pub(super) underlay_drawn: Option<Arc<AtomicBool>>,
 }
 
 impl SetCompositor {
+    pub(super) fn submission(&self, ts: usize, program: CompositeProgram) -> CompositeSubmission {
+        CompositeSubmission { ts, program, failed: self.failed.clone(), pending: self.pending.clone(), underlay_drawn: self.underlay_drawn.clone() }
+    }
+
     pub(super) fn uses_gpu(&self) -> bool {
         self.current.is_some() && !self.failed.load(Ordering::Acquire)
+    }
+
+    /// Stop preparing the CPU material under a paint layer: this set does not composite on the GPU, so nothing reads it
+    fn drop_underlay(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.underlay = None;
+        }
+    }
+
+    pub(super) fn uses_underlay(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.underlay.is_some() && self.uses_gpu()
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 
     pub(super) fn plan(
@@ -36,6 +64,7 @@ impl SetCompositor {
         shift: u32,
         global_reason: &'static str,
         mask: Option<LayerId>,
+        underlay_budget: u64,
     ) -> Result<Option<CompositeProgram>, &'static str> {
         let cache = session.caches.get(ts).ok_or(n_("The texture set is missing."))?;
         let key = CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift };
@@ -45,16 +74,19 @@ impl SetCompositor {
             self.stroke = None;
         }
         if !global_reason.is_empty() {
+            self.drop_underlay();
             return Err(global_reason);
         }
 
         if self.failed_key == Some(key) {
+            self.drop_underlay();
             return Err(GPU_COMPOSITE_ERROR);
         }
 
         if mask.is_none() && cache.dilation.needs_seam_padding() {
             let reason = n_("Padding across UV seams uses CPU compositing.");
             self.rejected = Some((key, reason));
+            self.drop_underlay();
             return Err(reason);
         }
 
@@ -71,26 +103,75 @@ impl SetCompositor {
         }
 
         if uncovered {
+            self.drop_underlay();
             return Err(NO_COVERED_TEXELS);
         }
 
         let stroke_id = stroke.map(|(id, _)| id);
+        #[cfg(not(target_arch = "wasm32"))]
+        let underlay_layer = if mask.is_none()
+            && ts == session.ts()
+            && session.solo.is_none()
+            && underlay_budget > 0
+            && (self.current != Some(key) || self.underlay.is_some())
+        {
+            session.selected_layer().and_then(|id| {
+                let project = &session.doc.project;
+                let stack = &project.texture_sets.get(ts)?.stack;
+                let index = stack.iter().position(|layer| *layer == id)?;
+                let layer = project.content_layer(id)?;
+                if index == 0 || !matches!(layer.kind, texturecraft_engine::core::LayerKind::Paint) {
+                    return None;
+                }
+
+                let lower = project.render_tree(&stack[..index]);
+                let owner = session.stroke_paint_owner().unwrap_or(layer.id);
+                (!lower.contains(&owner)).then_some((id, index))
+            })
+        } else {
+            None
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let same_underlay = {
+            let selected = underlay_layer.map(|(layer, _)| layer);
+            let same_selection = self.underlay.as_ref().is_none_or(|underlay| underlay.matches_selection(session, selected));
+            if !same_selection {
+                self.underlay = None;
+            }
+            same_selection && self.underlay.as_ref().is_none_or(|underlay| underlay.matches_environment(session))
+        };
+        #[cfg(target_arch = "wasm32")]
+        let same_underlay = {
+            let _ = underlay_budget;
+            true
+        };
 
         // A program lit by the environment is current only while the environment stays as it was
         let waited = self.pending.swap(false, Ordering::AcqRel);
-        let current = self.current == Some(key) && !waited && self.environment.as_ref().is_none_or(|lit| lit.matches(session));
+        let underlay_drawn = self.underlay_drawn.as_ref().is_none_or(|drawn| drawn.load(Ordering::Acquire));
+
+        // If the frame was dropped before drawing, its acknowledgement has only this owner
+        let dropped = self.underlay_drawn.as_ref().is_some_and(|drawn| Arc::strong_count(drawn) == 1 && !drawn.load(Ordering::Acquire));
+        let current = self.current == Some(key) && !waited && !dropped && same_underlay && self.environment.as_ref().is_none_or(|lit| lit.matches(session));
         let unchanged_stroke = self.stroke == stroke_id;
         if current && unchanged_stroke && stroke.is_none_or(|(_, tiles)| tiles.is_empty()) {
             return Ok(None);
         }
 
+        let rejected = self.rejected.filter(|(rejected, _)| *rejected == key).map(|(_, reason)| reason);
+        #[cfg(not(target_arch = "wasm32"))]
+        let can_try_underlay = underlay_layer.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let can_try_underlay = false;
         if stroke.is_none()
-            && let Some((_, reason)) = self.rejected.filter(|(rejected, _)| *rejected == key)
+            && !can_try_underlay
+            && let Some(reason) = rejected
         {
             return Err(reason);
         }
 
         let changed_tiles = if current
+            && underlay_drawn
             && (unchanged_stroke || self.stroke.is_none())
             && let Some((_, tiles)) = stroke
         {
@@ -98,6 +179,8 @@ impl SetCompositor {
         } else if stroke.is_none()
             // Only over a preview the renderer accepted: a pending one never wrote its tiles
             && !waited
+            && underlay_drawn
+            && same_underlay
             && let Some(previous_id) = self.stroke
             && let Some(previous) = self.current.filter(|old| old.mesh == key.mesh && old.size == key.size && old.shift == key.shift)
         {
@@ -150,15 +233,39 @@ impl SetCompositor {
         let brush = None;
         let project = view_project(session, mask.is_some());
         let program = match mask {
-            Some(owner) => CompositeProgram::try_compile_mask_preview(&project, pixels, ts, owner, region, brush),
-            None => CompositeProgram::try_compile_with_brush(&project, pixels, ts, region, brush),
+            Some(owner) => CompositeProgram::try_compile_mask_preview(&project, pixels, ts, owner, region, brush.clone()),
+            None => match rejected.filter(|_| stroke.is_none() || can_try_underlay) {
+                Some(reason) => Err(reason),
+                None => CompositeProgram::try_compile_with_brush(&project, pixels, ts, region, brush.clone()),
+            },
         };
         let mut program = match program {
-            Ok(program) => program,
+            Ok(program) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.underlay = None;
+                }
+                program
+            }
             Err(reason) => {
                 if stroke_id.is_none() {
                     self.rejected = Some((key, reason));
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some((layer, first)) = underlay_layer {
+                    let Ok(mut suffix) = CompositeProgram::try_compile_above(&project, pixels, ts, first, region, brush) else {
+                        self.drop_underlay();
+                        return Err(reason);
+                    };
+
+                    let material = super::underlay::Underlay::material(&mut self.underlay, session, ts, (layer, first), key, underlay_budget).ok_or(reason)?;
+                    suffix.set_material_underlay(material)?;
+                    suffix
+                } else {
+                    self.underlay = None;
+                    return Err(reason);
+                }
+                #[cfg(target_arch = "wasm32")]
                 return Err(reason);
             }
         };
@@ -177,6 +284,10 @@ impl SetCompositor {
         self.neutral = program.is_neutral();
         if !current {
             self.failed = Arc::default();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.underlay_drawn = self.underlay.as_ref().map(|_| Arc::default());
+            }
         }
         self.current = Some(key);
         self.stroke = stroke_id;

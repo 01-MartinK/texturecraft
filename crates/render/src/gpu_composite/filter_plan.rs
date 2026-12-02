@@ -1,3 +1,4 @@
+use super::SECOND_GENERATOR_STAGE;
 use super::{
     ANCHOR_PUBLISH_LAYER, ANCHOR_PUBLISH_MASK, ANCHOR_SOURCE, AnchorInputs, BTreeMap, BTreeSet, Channel, ChannelKind, CompositeRegion, ContentProgress,
     FIELD_WORDS, FIRST_EXTENDED_PATTERN, FIRST_GENERATOR, Filter, FilterStage, GENERATOR_STAGE, INPUT_COLOR, INPUT_LAYER, MASK_ANCHOR_STAGE, MASK_STAGE,
@@ -477,6 +478,29 @@ impl FilterPlan {
                         mask_view: [0; 4],
                         level: level as u32,
                     });
+                }
+
+                // P1: a section adjusted between two blurs runs a second stage, which the generator reads
+                if let Some(second) = inputs.generator_second_stages.get(&generator) {
+                    effect.spatial[1] = (self.stages.len() - first) as u32 + 1;
+                    reach = reach.saturating_add(second.first().copied().flatten().map_or(0, NeighbourhoodFilter::reach));
+                    for (level, &filter) in second.iter().enumerate() {
+                        self.stages.push(FilterStage {
+                            layer,
+                            preceding: preceding as u32 | MASK_STAGE | GENERATOR_STAGE | SECOND_GENERATOR_STAGE,
+                            filter,
+                            cell: 1,
+                            anchor: None,
+                            input: 0,
+                            input_kind: 0,
+                            input2: 0,
+                            wrap: false,
+                            whole: false,
+                            view: 0,
+                            mask_view: [0; 4],
+                            level: level as u32,
+                        });
+                    }
                 }
                 continue;
             }

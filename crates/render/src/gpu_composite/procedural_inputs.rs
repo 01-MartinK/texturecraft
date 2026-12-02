@@ -2,6 +2,7 @@ use super::{
     AnchorInputs, BTreeSet, CurvatureDetail, CurvatureMode, ENVIRONMENT_WORDS, Filter, ImageUse, LOOKUP_WORDS, MaterialImages, NEIGHBOURHOOD_OPCODE,
     NeighbourhoodFilter, Operation, Zeroable,
 };
+use super::{BTreeMap, generator_p2, gpu_curvature, p3b};
 
 pub(super) struct ProceduralInputs {
     /// Texels per side of a UV tile at the base stage's scale (the set's resolution, or a UV
@@ -18,8 +19,11 @@ pub(super) struct ProceduralInputs {
     pub(super) levels: Vec<u32>,
     /// P8: each generator stage's (filter, cell) at those further scales, by generator stage
     pub(super) generator_levels: Vec<Vec<(Option<NeighbourhoodFilter>, u32)>>,
+    /// P1: the second stage of a generator stage (by index), its blur at each UV tile scale: the
+    /// global blur after a section adjusted between the two
+    pub(super) generator_second_stages: BTreeMap<usize, Vec<Option<NeighbourhoodFilter>>>,
     pub(super) ramp_words: Vec<u32>,
-    pub(super) curvature_sizes: [bool; CurvatureDetail::BLURRED_SIZES],
+    pub(super) curvature_sizes: [bool; gpu_curvature::SIZES],
     pub(super) filters: Vec<(Filter, f32)>,
     pub(super) materials: MaterialImages,
     pub(super) generator_stages: Vec<(Option<NeighbourhoodFilter>, u32)>,
@@ -41,6 +45,10 @@ pub(super) struct ProceduralInputs {
     pub(super) bake_rows: bool,
     /// The image inputs (`register_input` references) read as colour (`register_color_input`).
     pub(super) color_inputs: BTreeSet<u32>,
+    /// P3b: the whole-map generator fields, one array layer each (`p3b::operation`)
+    pub(super) p3b_fields: Vec<p3b::field_request::FieldRequest>,
+    /// P2: the generators' micro details
+    pub(super) micro: generator_p2::MicroPlan,
 }
 
 impl ProceduralInputs {
@@ -52,8 +60,9 @@ impl ProceduralInputs {
             block: resolution,
             levels: Vec::new(),
             generator_levels: Vec::new(),
+            generator_second_stages: BTreeMap::new(),
             ramp_words: Vec::new(),
-            curvature_sizes: [false; CurvatureDetail::BLURRED_SIZES],
+            curvature_sizes: [false; gpu_curvature::SIZES],
             filters: Vec::new(),
             materials: MaterialImages::default(),
             generator_stages: Vec::new(),
@@ -65,6 +74,8 @@ impl ProceduralInputs {
             environment_word: None,
             bake_rows: false,
             color_inputs: BTreeSet::new(),
+            p3b_fields: Vec::new(),
+            micro: generator_p2::MicroPlan::default(),
         }
     }
 

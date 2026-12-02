@@ -13,6 +13,7 @@ pub struct GpuBrushStroke {
     pub(super) visibility: Visibility,
     pub(super) alpha: wgpu::Texture,
     pub(super) view: wgpu::TextureView,
+    pub(super) tip: wgpu::TextureView,
     pub(super) params: Parameters,
     pub(super) scratch: Option<wgpu::Buffer>,
     pub(super) projection: Option<(GpuStencil, wgpu::ComputePipeline)>,
@@ -164,6 +165,7 @@ impl GpuBrushStroke {
                         wgpu::BindGroupEntry { binding: 7, resource: dabs.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 8, resource: cells.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 9, resource: scratch.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&self.tip) },
                     ],
                 });
                 {

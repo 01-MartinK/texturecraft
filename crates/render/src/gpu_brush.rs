@@ -9,7 +9,7 @@ use texturecraft_geom::{
     Bvh, Mesh, UvGBuffer,
     glam::{Mat4, Vec2},
 };
-use texturecraft_paint::{BrushAlpha, BrushSettings, EyeDepth, Stamp, UvStamp};
+use texturecraft_paint::{BrushAlpha, BrushSettings, EyeDepth, Stamp, UvStamp, alphas::AlphaImage};
 use texturecraft_texel::{TILE, TileImage};
 use wgpu::util::DeviceExt;
 
@@ -24,6 +24,8 @@ type SpareAlpha = Arc<Mutex<Option<(wgpu::Texture, Tiles)>>>;
 const ROW_BYTES: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 const TILE_BYTES: u64 = (ROW_BYTES * TILE) as u64;
 const CHUNK: usize = 256;
+const LIBRARY_ALPHA_KIND: u32 = 7;
+const IMAGE_ALPHA_KIND: u32 = 8;
 const PROJECTION_TILE_BYTES: u64 = (TILE * TILE) as u64 * size_of::<[f32; 4]>() as u64;
 const PROJECTION_READBACK_TILES: usize = 64;
 
@@ -136,7 +138,7 @@ mod tests {
     use super::*;
     use crate::headless::Headless;
     use texturecraft_geom::{OrbitCamera, glam::Vec3, primitives};
-    use texturecraft_paint::{RasterCtx, Shape, StrokeCanvas, rasterize, rasterize_uv};
+    use texturecraft_paint::{RasterCtx, Shape, StampBlending, StrokeCanvas, rasterize, rasterize_uv};
 
     #[test]
     fn gpu_projection_readback_matches_screen_stencil_sampling() {
@@ -164,6 +166,7 @@ mod tests {
                 material: 0,
                 depth: None,
                 settings: BrushSettings::default(),
+                alpha_image: None,
                 stencil: Some(stencil.clone()),
                 limit: None,
             };
@@ -219,6 +222,7 @@ mod tests {
                 material: 0,
                 depth: None,
                 settings: BrushSettings::default(),
+                alpha_image: None,
                 stencil: None,
                 limit: None,
             };
@@ -237,6 +241,7 @@ mod tests {
             material: 0,
             depth: None,
             settings: BrushSettings::default(),
+            alpha_image: None,
             stencil: None,
             limit: None,
         };
@@ -264,6 +269,7 @@ mod tests {
             material: 0,
             depth: None,
             settings: BrushSettings::default(),
+            alpha_image: None,
             stencil: None,
             limit: None,
         };
@@ -279,7 +285,7 @@ mod tests {
         let second_tiles = second.append_uv(&[second_dab]).unwrap();
         let actual = second.read_alpha(&second_tiles).unwrap();
         let mut cpu = StrokeCanvas::new(size, size);
-        let shape = Shape { alpha: BrushAlpha::Round, image: None, library: None, params: BrushSettings::default().alpha_params, level: 0 };
+        let shape = Shape::new(BrushAlpha::Round, None, None, BrushSettings::default().alpha_params);
         rasterize_uv(&mut cpu, &uv, shape, &[second_dab]);
 
         assert!(second.alpha == first_map, "the second stroke reuses the first one's map");
@@ -300,8 +306,9 @@ mod tests {
                 settings.alpha_params.size_x = 0.75;
                 settings.alpha_params.size_y = 0.9;
                 settings.alpha_params.contrast = 1.3;
+                settings.alpha_params.rotation = -27.0;
                 settings.alpha_params.invert = invert;
-                let shape = Shape { alpha, image: None, library: None, params: settings.alpha_params, level: 0 };
+                let shape = Shape::new(alpha, None, None, settings.alpha_params);
                 let input = || BrushInput {
                     mesh: mesh.clone(),
                     bvh: bvh.clone(),
@@ -309,6 +316,7 @@ mod tests {
                     material: 0,
                     depth: None,
                     settings: settings.clone(),
+                    alpha_image: None,
                     stencil: None,
                     limit: None,
                 };
@@ -371,7 +379,20 @@ mod tests {
     }
 
     fn world_brush_coverage(gpu: &mut Headless, mesh: Mesh, settings: BrushSettings, camera: Option<OrbitCamera>, dabs: &[Stamp]) -> (TileImage, TileImage) {
+        world_tip_coverage(gpu, mesh, settings, None, camera, dabs)
+    }
+
+    /// [`world_brush_coverage`] with the settings' library alpha or an image tip on both sides
+    fn world_tip_coverage(
+        gpu: &mut Headless,
+        mesh: Mesh,
+        settings: BrushSettings,
+        alpha_image: Option<Arc<ImageRes>>,
+        camera: Option<OrbitCamera>,
+        dabs: &[Stamp],
+    ) -> (TileImage, TileImage) {
         let size = 128;
+        let library = settings.library_alpha_image();
         let mesh = Arc::new(mesh);
         let bvh = Arc::new(Bvh::new(&mesh));
         let uv = Arc::new(UvGBuffer::new(&mesh, 0, size, size));
@@ -385,12 +406,12 @@ mod tests {
             eye: depth.as_ref().map_or(Vec3::ZERO, |depth| depth.eye),
             backface_culling: settings.backface_culling,
             angle_fade: settings.angle_fade,
-            shape: Shape { alpha: settings.alpha, image: None, library: None, params: settings.alpha_params, level: 0 },
+            shape: Shape::new(settings.alpha, alpha_image.as_deref(), library.as_deref(), settings.alpha_params),
         };
         let mut cpu = StrokeCanvas::new(size, size);
         rasterize(&mut cpu, &context, dabs);
 
-        let input = BrushInput { mesh, bvh, uv, material: 0, depth, settings, stencil: None, limit: None };
+        let input = BrushInput { mesh, bvh, uv, material: 0, depth, settings, alpha_image, stencil: None, limit: None };
         let mut stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).unwrap();
         let tiles = stroke.append_world(dabs).unwrap();
         (cpu.alpha, stroke.read_alpha(&tiles).unwrap())
@@ -531,7 +552,38 @@ mod tests {
     }
 
     #[test]
-    fn world_stroke_paints_both_sides_of_a_uv_seam() {
+    fn symmetry_copies_paint_library_and_image_tips_like_the_cpu() {
+        use texturecraft_geom::glam::Mat3;
+        use texturecraft_paint::StampSource;
+
+        let Ok(mut gpu) = Headless::new() else { return };
+        let camera = OrbitCamera { pitch: 1.2, ..OrbitCamera::default() };
+        let mirror_x = StampSource { origin: Vec3::ZERO, to_source: Mat3::from_diagonal(Vec3::new(-1.0, 1.0, 1.0)) };
+        let stroke = Stamp {
+            center: Vec3::new(-0.25, 0.0, 0.1),
+            normal: Vec3::Y,
+            tangent: Vec3::X,
+            bitangent: Vec3::Z,
+            radius: 0.2,
+            flow: 0.8,
+            hardness: 0.7,
+            depth: 1.0,
+            seed: 3,
+            source: None,
+        };
+        let copy = Stamp { center: Vec3::new(0.25, 0.0, 0.1), tangent: Vec3::NEG_X, bitangent: Vec3::Y.cross(Vec3::NEG_X), source: Some(mirror_x), ..stroke };
+        let letter = BrushSettings { alpha_library: Some("letter_f".into()), ..Default::default() };
+        let (black, white) = ([0.0, 0.0, 0.0, 1.0], [1.0; 4]);
+        let corner = Arc::new(ImageRes::new(2, 2, vec![black, white, white, white], false));
+
+        let (cpu, actual) = world_tip_coverage(&mut gpu, primitives::plane(1.0, 4), letter, None, Some(camera), &[stroke, copy]);
+        assert_coverage_matches(&cpu, &actual, "mirrored library tip");
+        let (cpu, actual) = world_tip_coverage(&mut gpu, primitives::plane(1.0, 4), BrushSettings::default(), Some(corner), Some(camera), &[stroke, copy]);
+        assert_coverage_matches(&cpu, &actual, "mirrored image tip");
+    }
+
+    #[test]
+    fn world_stroke_stamp_blending_paints_both_sides_of_a_uv_seam() {
         let Ok(mut gpu) = Headless::new() else { return };
         let positions = vec![
             Vec3::new(-1.0, 0.0, -1.0),
@@ -546,17 +598,9 @@ mod tests {
         let uvs = [[0.05, 0.35], [0.65, 0.95]].into_iter().flat_map(|us| [0.1, 0.9].into_iter().flat_map(move |v| us.map(|u| Vec2::new(u, v)))).collect();
         let mesh = Arc::new(Mesh::from_parts(positions, Some(vec![Vec3::Y; 8]), uvs, vec![0, 2, 1, 1, 2, 3, 4, 6, 5, 5, 6, 7], "Seam").unwrap());
         let camera = OrbitCamera { pitch: 1.2, ..OrbitCamera::default() };
-        let input = BrushInput {
-            bvh: Arc::new(Bvh::new(&mesh)),
-            uv: Arc::new(UvGBuffer::new(&mesh, 0, 128, 128)),
-            depth: Some(Arc::new(EyeDepth::render(&mesh, &camera, 128, 128))),
-            mesh,
-            material: 0,
-            settings: BrushSettings::default(),
-            stencil: None,
-            limit: None,
-        };
-        let mut stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).unwrap();
+        let bvh = Arc::new(Bvh::new(&mesh));
+        let uv = Arc::new(UvGBuffer::new(&mesh, 0, 128, 128));
+        let depth = Arc::new(EyeDepth::render(&mesh, &camera, 128, 128));
         let dab = Stamp {
             center: Vec3::ZERO,
             normal: Vec3::Y,
@@ -569,15 +613,37 @@ mod tests {
             seed: 0,
             source: None,
         };
-        let tiles = stroke.append_world(&[dab]).unwrap();
-        let coverage = stroke.read_alpha(&tiles).unwrap();
-        let left = coverage.get(42, 64)[0];
-        let right = coverage.get(85, 64)[0];
-        assert!(left > 0 && right > 0, "both islands receive the same dab");
-        assert_eq!(coverage.get(64, 64)[0], 0, "the gap between islands stays clear");
-        assert_eq!(coverage.get(20, 64)[0], 0, "paint stays near the seam on the surface");
-        stroke.append_world(&[dab]).unwrap();
-        let coverage = stroke.read_alpha(&tiles).unwrap();
-        assert!(coverage.get(42, 64)[0] > left && coverage.get(85, 64)[0] > right, "repeated dabs accumulate on both islands");
+        let pixel_coverage = [StampBlending::Lighten, StampBlending::Normal, StampBlending::Add].map(|stamp_blending| {
+            // Every mode sees the same stamp on each island across separate GPU dispatches
+            let input = BrushInput {
+                bvh: bvh.clone(),
+                uv: uv.clone(),
+                depth: Some(depth.clone()),
+                mesh: mesh.clone(),
+                material: 0,
+                settings: BrushSettings { stamp_blending, ..BrushSettings::default() },
+                alpha_image: None,
+                stencil: None,
+                limit: None,
+            };
+            let mut stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).unwrap();
+            let tiles = stroke.append_world(&[dab]).unwrap();
+            let first = stroke.read_alpha(&tiles).unwrap();
+            stroke.append_world(&[dab]).unwrap();
+            let second = stroke.read_alpha(&tiles).unwrap();
+            for x in [42, 85] {
+                let single = first.get(x, 64)[0];
+                assert!(single > 0, "both islands receive the same dab");
+                let a = texturecraft_texel::from_u16(single);
+                let expected = texturecraft_texel::to_u16(stamp_blending.accumulate(a, dab.flow));
+                let blended = second.get(x, 64)[0];
+                assert!(blended.abs_diff(expected) <= 1, "GPU {stamp_blending:?}: {blended} differs from {expected}");
+            }
+            assert_eq!(second.get(64, 64)[0], 0, "the gap between islands stays clear");
+            assert_eq!(second.get(20, 64)[0], 0, "paint stays near the seam on the surface");
+            second.get(42, 64)[0]
+        });
+        let [lighten, normal, add] = pixel_coverage;
+        assert!(lighten < normal && normal < add);
     }
 }

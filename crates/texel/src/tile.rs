@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+pub use crate::tile_identity::TileIdentity;
+
 /// Tile edge in texels.
 pub const TILE: u32 = 64;
 /// Texels per tile.
@@ -165,6 +167,15 @@ impl TileImage {
     /// even if the caller leaves the texels unchanged.
     pub fn same_tiles(&self, other: &TileImage) -> bool {
         Arc::ptr_eq(&self.tiles, &other.tiles)
+    }
+
+    /// Identity of the current raster. Editing any tile invalidates previously issued identities.
+    pub fn identity(&self) -> TileIdentity {
+        TileIdentity(Arc::downgrade(&self.tiles))
+    }
+
+    pub fn matches_identity(&self, identity: &TileIdentity) -> bool {
+        std::ptr::eq(Arc::as_ptr(&self.tiles), identity.0.as_ptr())
     }
 
     /// Drop tiles whose every texel is zero.

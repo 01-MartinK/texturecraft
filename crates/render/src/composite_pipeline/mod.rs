@@ -24,7 +24,11 @@ mod tests {
             })
             .collect();
         variants.push(PipelineFeatures { mask_preview: true, spatial: true, mask_effects: true, packages: ShaderFlags::ALL, ..PipelineFeatures::default() });
+
+        // Generators without authored images: Grayscale Conversion's image read is a stub
+        variants.push(PipelineFeatures { generators: true, mask_effects: true, ..PipelineFeatures::default() });
         variants.push(PipelineFeatures {
+            material_underlay: false,
             patterns: true,
             extended_patterns: true,
             tile_generator: true,
@@ -33,6 +37,7 @@ mod tests {
             mask_preview: false,
             extended_blend_modes: true,
             generators: true,
+            generator_controls: true,
             curvature: true,
             sampled_generator_inputs: true,
             spatial: true,
@@ -42,6 +47,9 @@ mod tests {
             anchors: true,
             material_anchors: true,
             color_selection: true,
+            p3b_fields: true,
+            generator_p2: true,
+            capture: true,
             packages: ShaderFlags::ALL,
         });
         variants
@@ -88,7 +96,8 @@ mod tests {
         for features in variants() {
             for (curvature, id) in [(false, false), (true, true)] {
                 let constants = [false, true].map(|grouped| features.constants(grouped).to_vec());
-                naga_check(&format!("{features:?} curvature {curvature} id {id}"), &features.source(curvature, id), &entry_points(features), &constants);
+                let source = features.source(curvature, id, curvature && id);
+                naga_check(&format!("{features:?} curvature {curvature} id {id}"), &source, &entry_points(features), &constants);
             }
         }
         naga_check("neighbourhood", &NeighbourhoodGpu::source(), &NeighbourhoodGpu::ENTRY_POINTS, &[Vec::new()]);
@@ -244,9 +253,9 @@ mod tests {
             ("UV tile atlas: plain fill", uv_tiles(project(Vec::new(), Vec::new()))),
         ];
         let compositor = GpuCompositor::new(&gpu.device);
-        let (curvature, id) = {
+        let (curvature, id, fields) = {
             let pipelines = compositor.pipelines();
-            (pipelines.supports_curvature, pipelines.supports_id)
+            (pipelines.supports_curvature, pipelines.supports_id, pipelines.supports_fields)
         };
         let programs = cases
             .map(|(label, project)| (label, PipelineFeatures::of(&CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap())));
@@ -255,7 +264,7 @@ mod tests {
         for (label, features) in programs.into_iter().chain(everything) {
             let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("tc_bench"),
-                source: wgpu::ShaderSource::Wgsl(features.source(curvature, id).into()),
+                source: wgpu::ShaderSource::Wgsl(features.source(curvature, id, fields).into()),
             });
             for entry in entry_points(features) {
                 let started = std::time::Instant::now();
@@ -282,9 +291,9 @@ mod tests {
     fn package_shaders_build_compute_pipelines_in_full_and_as_stubs() {
         let Some(gpu) = oracle::headless() else { return };
         let compositor = GpuCompositor::new(&gpu.device);
-        let (curvature, id) = {
+        let (curvature, id, fields) = {
             let pipelines = compositor.pipelines();
-            (pipelines.supports_curvature, pipelines.supports_id)
+            (pipelines.supports_curvature, pipelines.supports_id, pipelines.supports_fields)
         };
 
         // Leave the all-feature prepare pipeline to Naga because llvmpipe exhausts 28 GB
@@ -293,7 +302,7 @@ mod tests {
             let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("tc_gpu_composite_packages"),
-                source: wgpu::ShaderSource::Wgsl(features.source(curvature, id).into()),
+                source: wgpu::ShaderSource::Wgsl(features.source(curvature, id, fields).into()),
             });
             for grouped in [false, true] {
                 for entry in entry_points(features) {

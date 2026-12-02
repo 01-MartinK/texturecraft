@@ -858,7 +858,7 @@ fn fill_copies_one_channels_source_settings_to_another() {
     assert_eq!(disabled.unwrap_err().to_string(), "`layer.fill.copyChannel`: the channel has no source to copy");
     execute(&mut s, "layer.fill.set", &json!({"layer": layer.0, "channel": "metallic", "enabled": true})).unwrap();
 
-    // Both targets start switched off, so each copy must switch its target on.
+    // Start with both targets disabled to exercise channel activation
     execute(&mut s, "layer.fill.set", &json!({"layer": layer.0, "channel": "roughness", "enabled": false})).unwrap();
     execute(&mut s, "layer.fill.set", &json!({"layer": layer.0, "channel": "height", "enabled": false})).unwrap();
     let depth = s.history_labels().len();
@@ -1021,6 +1021,7 @@ fn a_copy_clears_the_whole_material_and_undo_restores_the_channel_and_material()
     let previous = effect_fill(&s).sources[&Channel::Metallic].clone();
 
     execute(&mut s, "layer.fill.copyChannel", &json!({"effect": effect.0, "from": "baseColor", "to": "metallic"})).unwrap();
+
     assert_eq!(effect_fill(&s).material, None, "a channel set on its own is no longer the whole material");
 
     execute(&mut s, "edit.undo", &Value::Null).unwrap();

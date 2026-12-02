@@ -1,6 +1,7 @@
 use super::{Channel, GpuStencil, LayerId, LiveBrushTarget};
 
 /// The active stroke's GPU alpha, sampled in the corresponding paint layer or mask effect.
+#[derive(Clone)]
 pub struct LiveBrush {
     pub target: LiveBrushTarget,
     pub opacity: f32,

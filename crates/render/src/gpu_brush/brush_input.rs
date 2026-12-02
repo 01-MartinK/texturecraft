@@ -1,3 +1,4 @@
+use super::ImageRes;
 use super::{Arc, BrushSettings, Bvh, EyeDepth, Mesh, Stencil, TileImage, UvGBuffer};
 
 pub struct BrushInput {
@@ -7,6 +8,7 @@ pub struct BrushInput {
     pub material: usize,
     pub depth: Option<Arc<EyeDepth>>,
     pub settings: BrushSettings,
+    pub alpha_image: Option<Arc<ImageRes>>,
     pub stencil: Option<Stencil>,
     pub limit: Option<(TileImage, bool)>,
 }

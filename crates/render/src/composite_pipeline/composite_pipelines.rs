@@ -12,6 +12,7 @@ use super::pipeline_variants::PipelineVariants;
 pub(in crate::gpu_composite) struct CompositePipelines {
     pub(super) supports_curvature: bool,
     pub(super) supports_id: bool,
+    pub(super) supports_fields: bool,
     variants: BTreeMap<PipelineFeatures, PipelineVariants>,
 }
 
@@ -19,16 +20,16 @@ pub(in crate::gpu_composite) struct CompositePipelines {
 /// share, [`crate::headless::Headless::for_tests`]) one set for every such compositor, so a test
 /// does not compile the variants an earlier one compiled (llvmpipe keeps what it compiled until
 /// the process ends, and compiling dominates its tests' time).
-pub(in crate::gpu_composite) fn shared(shared: bool, supports_curvature: bool, supports_id: bool) -> Arc<Mutex<CompositePipelines>> {
+pub(in crate::gpu_composite) fn shared(shared: bool, supports_curvature: bool, supports_id: bool, supports_fields: bool) -> Arc<Mutex<CompositePipelines>> {
     #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
     if shared {
         static SHARED: std::sync::OnceLock<Arc<Mutex<CompositePipelines>>> = std::sync::OnceLock::new();
-        return SHARED.get_or_init(|| Arc::new(Mutex::new(CompositePipelines::new(supports_curvature, supports_id)))).clone();
+        return SHARED.get_or_init(|| Arc::new(Mutex::new(CompositePipelines::new(supports_curvature, supports_id, supports_fields)))).clone();
     }
 
     #[cfg(not(all(any(test, feature = "test-support"), not(target_arch = "wasm32"))))]
     let _ = shared;
-    Arc::new(Mutex::new(CompositePipelines::new(supports_curvature, supports_id)))
+    Arc::new(Mutex::new(CompositePipelines::new(supports_curvature, supports_id, supports_fields)))
 }
 
 /// Run a pipeline compile on a worker thread and report how it went. wgpu keeps error scopes per
@@ -48,8 +49,8 @@ fn compile_checked(device: &wgpu::Device, label: &str, compile: impl FnOnce() ->
 }
 
 impl CompositePipelines {
-    pub(in crate::gpu_composite) fn new(supports_curvature: bool, supports_id: bool) -> Self {
-        Self { supports_curvature, supports_id, variants: BTreeMap::new() }
+    pub(in crate::gpu_composite) fn new(supports_curvature: bool, supports_id: bool, supports_fields: bool) -> Self {
+        Self { supports_curvature, supports_id, supports_fields, variants: BTreeMap::new() }
     }
 
     /// Start compiling `program`'s pipelines without waiting (`get` returns them once ready).
@@ -70,10 +71,11 @@ impl CompositePipelines {
         let features = PipelineFeatures::of(program);
         let supports_curvature = self.supports_curvature;
         let supports_id = self.supports_id;
+        let supports_fields = self.supports_fields;
         let variants = self.variants.entry(features).or_insert_with(|| PipelineVariants {
             module: device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("tc_gpu_composite"),
-                source: wgpu::ShaderSource::Wgsl(features.source(supports_curvature, supports_id).into()),
+                source: wgpu::ShaderSource::Wgsl(features.source(supports_curvature, supports_id, supports_fields).into()),
             }),
             render: [None, None],
             prepare: [None, None],

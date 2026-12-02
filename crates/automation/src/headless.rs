@@ -275,17 +275,30 @@ impl Headless {
     }
 
     /// Save as `.tcraft` to `path`, or to the project's own file.
+    /// The reply includes a warning if oversized stroke replay data was omitted.
     pub fn save(&mut self, path: Option<&str>) -> Result<Value, AutomationError> {
         self.require_project()?;
+
         let target = match path.or(self.session.path.as_deref()) {
             Some(p) if ext_of(p) == PROJECT_EXT => p.to_string(),
             Some(p) => format!("{p}.{PROJECT_EXT}"),
             None => return Err(bad("the project has no file yet: give `path`")),
         };
-        self.write(&target, &self.session.to_project_bytes()?)?;
+
+        let replay_omitted = {
+            let (bytes, replay_omitted) = self.session.to_project_bytes_reporting()?;
+            self.write(&target, &bytes)?;
+            replay_omitted
+        };
+
         self.session.path = Some(target.clone());
         self.session.modified = false;
-        Ok(json!({ "path": target }))
+
+        let mut reply = json!({ "path": target });
+        if replay_omitted {
+            reply["warning"] = json!(file_cmds::REPLAY_OMITTED_WARNING);
+        }
+        Ok(reply)
     }
 
     /// Export textures to `dir` (`file.exportTextures` params: preset, ts, format, padding, size…).

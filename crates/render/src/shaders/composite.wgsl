@@ -873,6 +873,23 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     // Grouped by the destination slots assigned by Rust
     var lobe_colors = array<vec3<f32>, 4>(vec3(1.0), vec3(0.04), vec3(0.0), vec3(0.5, 0.5, 1.0));
     var lobe_values = array<f32, 9>(0.0, 0.5, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.5);
+    var underlay = 0u;
+    if covered {
+        underlay = material_underlay_page(pixel);
+    }
+    if underlay != 0u {
+        base = underlay_value(underlay, pixel, 0u, base);
+        normal = underlay_value(underlay, pixel, 7u, normal);
+        for (var index = 0u; index < 6u; index++) {
+            scalars[index] = underlay_value(underlay, pixel, index + 1u, vec3(scalars[index])).x;
+        }
+        for (var index = 0u; index < 4u; index++) {
+            lobe_colors[index] = underlay_value(underlay, pixel, index + 8u, lobe_colors[index]);
+        }
+        for (var index = 0u; index < 9u; index++) {
+            lobe_values[index] = underlay_value(underlay, pixel, index + 12u, vec3(lobe_values[index])).x;
+        }
+    }
     var last_mask = 0xffffffffu;
     var mask_value = 1.0;
     var triangle = 0xffffffffu;
@@ -946,7 +963,8 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         if weight <= 0.0 { continue; }
         let source = content.rgb;
         let destination = layer.ids.x;
-        // FXC tries to unroll the layer loop if its local array writes use dynamic indices.
+
+        // FXC tries to unroll the layer loop if its local array writes use dynamic indices
         if destination == 0u {
             base += (blend_rgb(mode, base, source) - base) * weight;
         } else if destination == 7u {
@@ -1010,7 +1028,9 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         let height = f32(to_u16(scalars[5] * 0.5 + 0.5)) * (2.0 / 65535.0) - 1.0;
         let f0 = quantized_color(lobe_colors[1]);
         let height_index = display_index(3u, index);
-        output[height_index] = pack2x16float(vec2(height, f0.r));
+
+        // P2: a capture program keeps the Height at f32 (gpu_generator_p2's anchor heights)
+        output[height_index] = select(pack2x16float(vec2(height, f0.r)), bitcast<u32>(scalars[5]), composite_capture);
         output[height_index + 1u] = pack2x16float(f0.gb);
     }
     if writes_display(4u) {

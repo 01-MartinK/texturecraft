@@ -1,11 +1,12 @@
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use super::INPUT_LAYER;
+use super::{MaterialUnderlay, generator_p2, generator_p3a, gpu_curvature, p3b};
 
 use super::{
     ANCHOR_PUBLISH_LAYER, ANCHOR_PUBLISH_MASK, Arc, BEGIN_GROUP, BTreeMap, BakedInputs, BakedMaps, BlendMode, COLOR_SELECTION_OPCODE, Channel, CompositeRegion,
-    ContentsOffset, CurvatureDetail, DisplayKind, END_GROUP, Effect, EffectKind, EnvironmentSh, FilterPlan, GeometryMasks, GpuStencil, GroupPlan, IdBake,
-    ImageStore, LOOKUP_WORDS, LateEnvironment, LayerId, LayerKind, LiveBrush, MaterialImages, Mesh, NO_TRI, NOOP_EFFECT_OPCODE, Operation, PaintInputs,
-    PixelStore, ProceduralInputs, Project, Source, StackWork, TILE_GENERATOR_OPCODE, TileImage, TilePatterns, UvGBuffer, Zeroable, bind_generator_sources,
+    ContentsOffset, DisplayKind, END_GROUP, Effect, EffectKind, EnvironmentSh, FilterPlan, GeometryMasks, GpuStencil, GroupPlan, IdBake, ImageStore,
+    LOOKUP_WORDS, LateEnvironment, LayerId, LayerKind, LiveBrush, MaterialImages, Mesh, NO_TRI, NOOP_EFFECT_OPCODE, Operation, PaintInputs, PixelStore,
+    ProceduralInputs, Project, Source, StackWork, TILE_GENERATOR_OPCODE, TileImage, TilePatterns, UvGBuffer, Zeroable, bind_generator_sources,
     bind_input_sources, bind_tile_source, blend_code, blends_per_channel, channel_filter, channel_slot, compile_mask, content_depends_on_channel,
     content_deposit, content_filter, content_paint, display_bit, fill_projection, groups, needs_surface, packages, placed, register_decal, source_operation,
     sparse_channel, stack, udim,
@@ -13,6 +14,7 @@ use super::{
 
 #[derive(Debug)]
 pub struct CompositeProgram {
+    pub(super) underlay: Option<Arc<MaterialUnderlay>>,
     pub(super) operations: Vec<Operation>,
     pub(super) layer_count: u32,
     pub(super) filters: FilterPlan,
@@ -20,7 +22,7 @@ pub struct CompositeProgram {
     pub(super) geometry: GeometryMasks,
     pub(super) paint: Vec<TileImage>,
     pub(super) ramp_words: Vec<u32>,
-    pub(super) curvature_sizes: [bool; CurvatureDetail::BLURRED_SIZES],
+    pub(super) curvature_sizes: [bool; gpu_curvature::SIZES],
     pub(super) tile_patterns: TilePatterns,
     pub(super) material_images: MaterialImages,
     pub(super) brush_alpha: Option<wgpu::TextureView>,
@@ -48,12 +50,39 @@ pub struct CompositeProgram {
     pub(super) udim: u32,
     /// P8: the UV tile atlas's blocks, which say where a level stage has texels to filter
     pub(super) udim_layout: Option<udim::UdimLayout>,
+    /// P3b: the whole-map generator fields the program reads
+    pub(super) p3b_fields: p3b::FieldPlan,
+    /// P2: the micro details the generators read
+    pub(super) micro: generator_p2::MicroPlan,
 }
 
 impl CompositeProgram {
+    /// Maximum size of a resident linear material underlay for this device.
+    pub fn material_underlay_limit(limits: &wgpu::Limits) -> u64 {
+        if limits.max_storage_buffers_per_shader_stage >= 7 && limits.max_bindings_per_bind_group >= 20 {
+            limits.max_storage_buffer_binding_size.min(limits.max_buffer_size)
+        } else {
+            0
+        }
+    }
+
+    /// Start the layer stack from the CPU material before display conversion.
+    pub fn set_material_underlay(&mut self, underlay: Arc<MaterialUnderlay>) -> Result<(), &'static str> {
+        if self.mask_preview || self.filters.stages.iter().any(|stage| stage.anchor.is_some()) {
+            return Err("The GPU layer stack reads across the CPU material boundary.");
+        }
+
+        for channel in Channel::ALL.into_iter().filter(|&channel| underlay.has_channel(channel)) {
+            self.display_outputs |= display_bit(DisplayKind::of_channel(channel));
+        }
+        self.underlay = Some(underlay);
+        Ok(())
+    }
+
     pub fn is_neutral(&self) -> bool {
         !self.mask_preview
             && !self.glossiness
+            && self.underlay.is_none()
             && self.layer_count == 0
             && self.baked.as_ref().is_none_or(|baked| baked.maps[0].is_none() && baked.maps[1].is_none())
     }
@@ -92,6 +121,7 @@ impl CompositeProgram {
     pub fn set_tile_images(&mut self, images: &ImageStore) {
         self.tile_patterns.set_images(images);
         self.material_images.set_images(images);
+        self.micro.set_images(images);
         if let Some(environment) = &mut self.environment {
             environment.set(&EnvironmentSh::of(&environment.display, images));
         }
@@ -142,6 +172,15 @@ impl CompositeProgram {
         }
         self.geometry.resolve(mesh);
 
+        // P3a and P1: the mesh's bounds the 3D generators and the generator controls scale their position by
+        generator_p3a::bind_bounds(&mut self.operations, mesh);
+
+        // P3b: what the whole-map generator fields read
+        self.p3b_fields.set_inputs(mesh, gbuf, baked);
+
+        // P2: what the micro details read
+        self.micro.set_surface_inputs(mesh, gbuf, baked)?;
+
         // Texels no triangle covers keep the channels' defaults, as the CPU leaves them
         let partly_covered = gbuf.tri.contains(&NO_TRI);
         if self.mask_preview || ((partly_covered || !self.filters.stages.is_empty() || !self.geometry.parts.is_empty()) && self.coverage.is_none()) {
@@ -177,7 +216,34 @@ impl CompositeProgram {
         region: Option<CompositeRegion>,
         brush: Option<LiveBrush>,
     ) -> Result<Self, &'static str> {
+        Self::try_compile_above(project, pixels, ts, 0, region, brush)
+    }
+
+    /// Compile the draws after a root-level CPU material boundary.
+    pub fn try_compile_above(
+        project: &Project,
+        pixels: &PixelStore,
+        ts: usize,
+        first_layer: usize,
+        region: Option<CompositeRegion>,
+        brush: Option<LiveBrush>,
+    ) -> Result<Self, &'static str> {
+        let mut remaining = generator_p2::MAX_CAPTURE_PROGRAMS;
+        Self::compile_with_capture_budget(project, pixels, ts, first_layer, region, brush, &mut remaining)
+    }
+
+    pub(super) fn compile_with_capture_budget(
+        project: &Project,
+        pixels: &PixelStore,
+        ts: usize,
+        first_layer: usize,
+        region: Option<CompositeRegion>,
+        brush: Option<LiveBrush>,
+        remaining: &mut usize,
+    ) -> Result<Self, &'static str> {
         let set = project.texture_sets.get(ts).ok_or("The texture set is missing.")?;
+        let stack = set.stack.get(first_layer..).ok_or("The CPU material boundary is outside the layer stack.")?;
+
         packages::check_set(set, false)?;
         if let Some(brush) = &brush {
             brush.validate(set.size())?;
@@ -195,11 +261,11 @@ impl CompositeProgram {
         let mut groups = GroupPlan::default();
         let mut group_depth = 0;
         let mut mask_layers = Vec::new();
-        let mut non_default = [false; Channel::ALL.len()];
+        let mut non_default = [first_layer != 0; Channel::ALL.len()];
         let stencil_pigment = brush.as_ref().is_some_and(|brush| brush.stencil.is_some());
 
         // Each draw carries the Scale and Rotation of the folders holding it (an instanced folder's too)
-        let mut layers: Vec<_> = set.stack.iter().rev().map(|&id| (StackWork::Layer(id, 0, 0), ContentsOffset::NONE)).collect();
+        let mut layers: Vec<_> = stack.iter().rev().map(|&id| (StackWork::Layer(id, 0, 0), ContentsOffset::NONE)).collect();
         while let Some((work, around)) = layers.pop() {
             let (id, depth, inherited_geometry) = match work {
                 StackWork::Layer(id, depth, geometry) => (id, depth, geometry),
@@ -220,6 +286,8 @@ impl CompositeProgram {
             let Some(layer) = project.content_layer(id) else { continue };
             let geometry_mask = geometry.register(inherited_geometry, own.geometry_mask.as_deref());
             let mask = project.layers.get(&project.mask_owner(id)).and_then(|owner| owner.mask.as_ref()).filter(|m| m.enabled);
+            let reads_below_cut = |effect: &Effect| effect.visible && (effect.reads(None) || effect.kind.reads_stack());
+            let mask_reads_below_cut = || first_layer != 0 && mask.is_some_and(|mask| mask.effects.iter().any(reads_below_cut));
             if let LayerKind::Group { children, contents, .. } = &layer.kind {
                 if depth > texturecraft_core::project::MAX_DEPTH {
                     continue;
@@ -253,6 +321,10 @@ impl CompositeProgram {
                     && mask.is_none_or(|mask| !mask.effects.iter().any(|effect| effect.visible && matches!(effect.kind, EffectKind::Anchor)))
                 {
                     continue;
+                }
+
+                if mask_reads_below_cut() {
+                    return Err("The GPU layer stack reads across the CPU material boundary.");
                 }
 
                 let begin = effects.len() as u32;
@@ -297,6 +369,11 @@ impl CompositeProgram {
                 continue;
             }
 
+            // A visible instance draws its resolved content and its effective mask
+            if mask_reads_below_cut() || (first_layer != 0 && layer.content_effects.iter().any(reads_below_cut)) {
+                return Err("The GPU layer stack reads across the CPU material boundary.");
+            }
+
             let mask_start = effects.len() as u32;
             let mask_background = compile_mask(mask, around, pixels, brush.as_ref(), (&mut paint, &mut procedural, &mut tile_patterns), &mut effects)?;
             let shared_content = effects.len() as u32;
@@ -317,13 +394,14 @@ impl CompositeProgram {
                 }
 
                 visible_cut += 1;
-                let first_input = procedural.input_sources.len();
 
                 // A filter laid on each channel apart is lowered once per channel of the set
                 let channel_ops = if blends_per_channel(effect) && !content_depends_on_channel(effect) {
                     let mut ops = BTreeMap::new();
                     for &(channel, _) in &set.channels {
+                        let first_input = procedural.input_sources.len();
                         let op = channel_filter(effect, channel, &mut procedural).ok_or("A layer effect uses CPU compositing.")?;
+                        stack::bind_input_tiles(effect, &mut procedural.input_sources[first_input..], &mut tile_patterns);
                         ops.insert(channel, (procedural.preceding_stage.take(), op));
                     }
                     Some(ops)
@@ -333,9 +411,11 @@ impl CompositeProgram {
                 let op = if content_depends_on_channel(effect) || channel_ops.is_some() {
                     None
                 } else {
-                    Some(content_filter(effect, &mut procedural).ok_or("A layer effect uses CPU compositing.")?)
+                    let first_input = procedural.input_sources.len();
+                    let op = content_filter(effect, &mut procedural).ok_or("A layer effect uses CPU compositing.")?;
+                    stack::bind_input_tiles(effect, &mut procedural.input_sources[first_input..], &mut tile_patterns);
+                    Some(op)
                 };
-                stack::bind_input_tiles(effect, &mut procedural.input_sources[first_input..], &mut tile_patterns);
 
                 // A lowering with a stage before its operation takes two operations, on every channel alike
                 let mut stage = procedural.preceding_stage.take();
@@ -419,6 +499,10 @@ impl CompositeProgram {
                 let content_count = effects.len() as u32 - content_start;
                 let default = channel.default_value();
                 let source = fill.and_then(|fill| fill.sources.get(&channel));
+                if first_layer != 0 && source.is_some_and(|source| source.reads_anchor(None)) {
+                    return Err("The GPU layer stack reads across the CPU material boundary.");
+                }
+
                 let slot = channel_slot(channel);
 
                 // Neutral fills can reset a channel only after its first contribution
@@ -515,6 +599,7 @@ impl CompositeProgram {
         operations.extend(effects);
         bind_input_sources(&mut operations, layer_count, &procedural.input_sources);
         let mut filters = FilterPlan::compile(&mut operations, layer_count, &procedural);
+        generator_p2::bind_sources(&mut procedural, operations.len() as u32);
         bind_generator_sources(&mut operations, &procedural.generator_sources);
         filters.bind_anchors(&mut operations);
         let udim = udim::bind(layout.as_ref(), &mut filters, &mut procedural).ok_or("The UV tile layout exceeds the GPU parameter table.")?;
@@ -526,7 +611,11 @@ impl CompositeProgram {
         let region = filters.expand(region, project.texture_sets.get(ts).map_or((0, 0), texturecraft_core::TextureSet::size));
         let (brush_alpha, brush_stencil) = brush.map_or((None, None), |brush| (Some(brush.alpha), brush.stencil));
         let needs_surface = brush_stencil.is_some() || needs_surface(&operations);
+
+        generator_p2::compile_captures(&mut procedural.micro, project, pixels, ts, remaining, brush_alpha.is_some())?;
+
         Ok(Self {
+            underlay: None,
             operations,
             layer_count,
             filters,
@@ -556,6 +645,8 @@ impl CompositeProgram {
             bake_rows: procedural.bake_rows,
             udim,
             udim_layout: layout,
+            p3b_fields: p3b::FieldPlan::new(procedural.p3b_fields, set.material),
+            micro: procedural.micro,
         })
     }
 
@@ -608,13 +699,19 @@ impl CompositeProgram {
         operations[0].balance[1] = background;
         bind_input_sources(&mut operations, 1, &procedural.input_sources);
         let mut filters = FilterPlan::compile(&mut operations, 1, &procedural);
+        generator_p2::bind_sources(&mut procedural, operations.len() as u32);
         bind_generator_sources(&mut operations, &procedural.generator_sources);
         filters.bind_anchors(&mut operations);
         let udim = udim::bind(layout.as_ref(), &mut filters, &mut procedural).ok_or("The UV tile layout exceeds the GPU parameter table.")?;
         let region = filters.expand(region, project.texture_sets.get(ts).map_or((0, 0), texturecraft_core::TextureSet::size));
         let (brush_alpha, brush_stencil) = brush.map_or((None, None), |brush| (Some(brush.alpha), brush.stencil));
         let needs_surface = brush_stencil.is_some() || needs_surface(&operations);
+
+        let mut remaining = generator_p2::MAX_CAPTURE_PROGRAMS;
+        generator_p2::compile_captures(&mut procedural.micro, project, pixels, ts, &mut remaining, brush_alpha.is_some())?;
+
         Ok(Self {
+            underlay: None,
             operations,
             layer_count: 1,
             filters,
@@ -645,6 +742,8 @@ impl CompositeProgram {
             bake_rows: procedural.bake_rows,
             udim,
             udim_layout: layout,
+            p3b_fields: p3b::FieldPlan::new(procedural.p3b_fields, set.material),
+            micro: procedural.micro,
         })
     }
 }

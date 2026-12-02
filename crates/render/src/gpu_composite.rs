@@ -20,14 +20,17 @@ use texturecraft_core::{
 use texturecraft_geom::{Mesh, NO_TRI, UvGBuffer, glam::Vec3};
 use texturecraft_texel::{TILE, TileImage};
 
-use crate::gpu_curvature::{CurvatureGpu, CurvatureInput, CurvatureLevels};
+use crate::gpu_curvature::{self, CurvatureGpu, CurvatureInput, CurvatureLevels};
 use crate::gpu_image_source::{DECAL_PROJECTION, IMAGE_SOURCE_OPCODE, ImageUse, MaterialImages};
 use crate::gpu_neighbourhood::{self, FIELD_WORDS, NeighbourhoodFilter, NeighbourhoodGpu, NeighbourhoodRegion};
 use crate::gpu_stencil::GpuStencil;
 use crate::gpu_tile_pattern::{TILE_GENERATOR_OPCODE, TileImageAtlas, TilePatterns};
+use crate::material_underlay::MaterialUnderlay;
 use crate::paint_window::CompositePaintWindow;
 use wgpu::util::DeviceExt;
 
+#[path = "gpu_generator_p1.rs"]
+mod generator_p1;
 #[path = "gpu_composite_groups.rs"]
 mod groups;
 #[path = "composite_pipeline/mod.rs"]
@@ -51,6 +54,15 @@ mod point;
 mod stack;
 #[path = "gpu_composite_udim.rs"]
 mod udim;
+// GPU generators P3a: the kinds that read per-texel inputs alone
+#[path = "gpu_generator_p3a.rs"]
+mod generator_p3a;
+// P3b: the whole-map generator kinds (UV Border Distance, Dripping Rust, UV Random Color, UV Checker)
+#[path = "gpu_generator_p3b.rs"]
+mod p3b;
+// The generator GPU port's P2: Micro Details, texture and grunge
+#[path = "gpu_generator_p2/mod.rs"]
+mod generator_p2;
 use groups::{BEGIN_GROUP, END_GROUP, GroupPlan, StackWork};
 use pipelines::CompositePipelines;
 
@@ -67,6 +79,8 @@ const MASK_STAGE: u32 = 1 << 31;
 const GENERATOR_STAGE: u32 = 1 << 30;
 const MATERIAL_ANCHOR_STAGE: u32 = 1 << 29;
 const MASK_ANCHOR_STAGE: u32 = 1 << 28;
+/// P1: a generator's second stage, which adjusts its section between two blurs (`generator_second_stage` in WGSL)
+const SECOND_GENERATOR_STAGE: u32 = 1 << 27;
 const ANCHOR_SOURCE: u32 = 15;
 const ANCHOR_PUBLISH_MASK: u32 = 16;
 const ANCHOR_PUBLISH_LAYER: u32 = 17;
@@ -317,7 +331,7 @@ fn display_bit(kind: DisplayKind) -> u32 {
 }
 
 // Destination slots match the channel groups consumed by composite.wgsl
-fn channel_slot(channel: Channel) -> u32 {
+pub(super) fn channel_slot(channel: Channel) -> u32 {
     use Channel::*;
     match channel {
         BaseColor => 0,
@@ -788,13 +802,23 @@ fn source_operation(
 }
 
 fn generator_operation(generator: &Generator, inputs: &mut ProceduralInputs, patterns: &mut TilePatterns) -> Option<Operation> {
-    // Only the earlier generator model runs on the GPU
-    if !generator.on_earlier_model()
-        || generator.controls.is_some()
-        || generator.texture.is_some()
-        || generator.grunge.is_some()
-        || generator.micro_in_use().is_some()
-    {
+    // Wear, section and light controls take precedence over the generator kind
+    if generator_p1::takes(generator) {
+        return generator_p1::operation(generator, inputs, patterns);
+    }
+
+    // P3a: 3D Distance, 3D Linear Gradient and Grayscale Conversion
+    if generator_p3a::ports(generator.kind) {
+        return generator_p3a::generator_operation(generator, inputs, patterns);
+    }
+
+    // P3b: the whole-map kinds read a field built before the composite
+    if p3b::is_field_kind(generator.kind) {
+        return p3b::operation(generator, inputs);
+    }
+
+    // Any other kind with only its own controls composes on the CPU
+    if generator.kind_controls().is_some() || !generator.on_earlier_model() {
         return None;
     }
 
@@ -849,6 +873,12 @@ fn generator_operation(generator: &Generator, inputs: &mut ProceduralInputs, pat
         let levels: Vec<_> = inputs.levels.iter().map(|&resolution| generator_stage(generator, resolution, inputs)).collect();
         inputs.generator_levels.push(levels);
     }
+
+    // P2: the micro details' maps, and the micro curvature detail sizes read with them blur
+    let reads_levels = op.effects[3] == 0
+        && matches!(generator.kind, GeneratorKind::Curvature | GeneratorKind::EdgeWear)
+        && generator.detail.as_ref().is_some_and(|detail| detail.blurred_sizes_in_use().contains(&true));
+    op.uv[3] = generator_p2::generator_record(generator, reads_levels, inputs)?;
     if matches!(generator.kind, GeneratorKind::Curvature | GeneratorKind::EdgeWear)
         && let Some(detail) = &generator.detail
     {
@@ -1148,6 +1178,93 @@ mod procedural_tests {
     use texturecraft_texel::{srgb_lut, to_u16};
 
     #[test]
+    fn channel_overrides_preserve_both_color_match_tile_inputs() {
+        use texturecraft_core::{ChannelBlend, ChannelFormat, ColorMatch, Filter, ImageInput, SourceColorMode, TargetColorMode};
+
+        let channels = [Channel::BaseColor, Channel::Emissive];
+        let mut project = Project::new("Color Match tiles", "builtin:plane");
+        let mut set = TextureSet::new("Plane", 0, TILE);
+        set.channels = channels.iter().map(|&channel| (channel, ChannelFormat::default_for(channel))).collect();
+        project.texture_sets.push(set);
+        let mut layer = Layer::new(project.alloc_id(), "Fill", LayerKind::Fill(Fill::default()), &channels);
+        let filter = ColorMatch { source_mode: SourceColorMode::Input, target_mode: TargetColorMode::ImageInput, ..ColorMatch::LIBRARY };
+        let mut effect = Effect::new(project.alloc_id(), EffectKind::Filter(Filter::ColorMatch(filter)));
+        effect.channel_blends.insert(Channel::Emissive, ChannelBlend { mode: BlendMode::Normal, opacity: 0.5 });
+        for (seed, input) in [(12, ImageInput::SOURCE_INPUT), (34, ImageInput::TARGET_INPUT)] {
+            let pattern = Procedural { seed, ..Procedural::new(ProceduralKind::TileGenerator) };
+            effect.inputs.insert(input.id.into(), Source::Procedural { pattern, low: [0.0; 3], high: [1.0; 3], ramp: Vec::new() });
+        }
+        layer.content_effects.push(effect);
+        project.insert_layer(0, layer, None, false).unwrap();
+
+        let program = CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
+        let tiles: Vec<_> = program.operations.iter().filter(|op| op.ids[1] == TILE_GENERATOR_OPCODE).map(|op| op.high[3]).collect();
+
+        assert_eq!(tiles.len(), 4);
+        assert_ne!(tiles[0], tiles[1]);
+        assert_eq!(&tiles[..2], &tiles[2..]);
+    }
+
+    #[test]
+    fn material_underlay_checks_drawn_anchor_readers() {
+        let channels = [Channel::BaseColor];
+        let mut project = Project::new("Underlay anchors", "builtin:plane");
+        let mut set = TextureSet::new("Plane", 0, TILE);
+        set.channels.retain(|&(channel, _)| channel == Channel::BaseColor);
+        project.texture_sets.push(set);
+        let below = project.alloc_id();
+        let anchor = project.alloc_id();
+        let mut layer = Layer::new(below, "Underlay", LayerKind::Fill(Fill::default()), &channels);
+        layer.content_effects.push(Effect::new(anchor, EffectKind::Anchor));
+        project.insert_layer(0, layer, None, false).unwrap();
+
+        let paint = project.alloc_id();
+        project.insert_layer(0, Layer::new(paint, "Paint", LayerKind::Paint, &channels), None, false).unwrap();
+        let folder = project.alloc_id();
+        project.insert_layer(0, Layer::new(folder, "Folder", LayerKind::folder(), &channels), None, false).unwrap();
+        let reader = project.alloc_id();
+        let source = Source::Anchor { anchor, channel: Channel::BaseColor, ramp: Vec::new() };
+        let fill = Fill { sources: BTreeMap::from([(Channel::BaseColor, source)]), ..Fill::default() };
+        let mut layer = Layer::new(reader, "Anchor reader", LayerKind::Fill(fill), &channels);
+        layer.visible = false;
+        project.insert_layer(0, layer, Some(folder), true).unwrap();
+
+        let mut pixels = PixelStore::default();
+        pixels.layer_mut(paint, Channel::BaseColor, (TILE, TILE)).set(0, 0, &[u16::MAX; 4]);
+        let compile = |project: &Project| CompositeProgram::try_compile_above(project, &pixels, 0, 1, None, None);
+        let boundary = "The GPU layer stack reads across the CPU material boundary.";
+        assert!(compile(&project).unwrap().layer_count > 0, "the hidden reader must not block the paint draw");
+
+        project.layer_mut(reader).unwrap().visible = true;
+        assert_eq!(compile(&project).err(), Some(boundary));
+        project.layer_mut(folder).unwrap().visible = false;
+        assert!(compile(&project).is_ok(), "a hidden folder does not draw its readers");
+
+        project.layer_mut(reader).unwrap().visible = false;
+        let instance = project.alloc_id();
+        let layer = Layer::new(instance, "Instance", LayerKind::Instance { source: reader }, &[]);
+        project.insert_layer(0, layer, None, false).unwrap();
+        assert_eq!(compile(&project).err(), Some(boundary), "a visible instance still draws its hidden source");
+
+        let mask_effect = project.alloc_id();
+        let mut mask = Mask::new(MaskBackground::White);
+        mask.effects.push(Effect::new(
+            mask_effect,
+            EffectKind::Fill {
+                source: Source::Anchor { anchor, channel: Channel::BaseColor, ramp: Vec::new() },
+                projection: Projection::default(),
+                sampling: Sampling::SAVED_BEFORE,
+            },
+        ));
+        let source = project.layer_mut(reader).unwrap();
+        source.kind = LayerKind::Fill(Fill::default());
+        source.mask = Some(mask);
+        assert_eq!(compile(&project).err(), Some(boundary), "an inherited mask can read the anchor");
+        project.layer_mut(instance).unwrap().mask = Some(Mask::new(MaskBackground::White));
+        assert!(compile(&project).is_ok(), "the instance mask replaces the source mask");
+    }
+
+    #[test]
     fn mask_and_content_anchors_match_cpu_in_material_and_mask_views() {
         use texturecraft_compose::eval::{Composite, Inputs, composite_tiles, mask_image};
         use texturecraft_compose::tile_bytes;
@@ -1200,6 +1317,23 @@ mod procedural_tests {
         generator.inputs.insert(BakedMap::AmbientOcclusion, Source::Anchor { anchor: mask_anchor, channel: Channel::BaseColor, ramp: Vec::new() });
         generator.global.blur = 0.7;
         mask.effects.push(Effect::new(project.alloc_id(), EffectKind::Generator(generator)));
+
+        // P1: the section and light controls read anchors as their inputs too, as a gray and as a direction, and P2's texture slot
+        let anchored = Source::Anchor { anchor: mask_anchor, channel: Channel::BaseColor, ramp: Vec::new() };
+        let mut section = Generator::new(GeneratorKind::AmbientOcclusion);
+        section.inputs.insert(BakedMap::AmbientOcclusion, anchored.clone());
+        section.section = section.section.map(|section| texturecraft_core::SectionParameters { balance: 0.3, ..section });
+
+        // P2: a texture slot holding an anchor reads it unprojected
+        let texture = texturecraft_core::TextureLayer { enabled: true, source: Some(anchored.clone()), opacity: 0.6, ..Default::default() };
+        section.texture = Some(Box::new(texture));
+        let mut light = Generator::new(GeneratorKind::Direction);
+        light.inputs.insert(BakedMap::WorldNormal, anchored);
+        for generator in [section, light] {
+            let mut controls = Effect::new(project.alloc_id(), EffectKind::Generator(generator));
+            controls.opacity = 0.4;
+            mask.effects.push(controls);
+        }
         let mut mix_height = Effect::new(
             project.alloc_id(),
             EffectKind::Fill {
@@ -1664,21 +1798,45 @@ mod procedural_tests {
         }
     }
 
-    /// A generator on the earlier model composes on the GPU; one with the reference app's controls
-    /// (a new generator's), a kind without an earlier model or Micro Details composes on the CPU
+    /// A generator on the earlier model (with Micro Details too, a micro height read from an anchor
+    /// point among them, beside the bake's own detail sizes), new wear, section and light generators
+    /// (also with a section blur before a global blur) and the kinds P3a and P3b port compose on
+    /// the GPU
     #[test]
     fn generators_beyond_the_earlier_model_compose_on_the_cpu() {
-        use texturecraft_core::MicroDetails;
+        use texturecraft_core::{MicroDetails, SectionParameters};
 
         let (mut inputs, mut patterns) = (ProceduralInputs::new(64), TilePatterns::default());
         let mut gpu = |generator: &Generator| generator_operation(generator, &mut inputs, &mut patterns).is_some();
-        let earlier = oracle::earlier_generator(GeneratorKind::Dirt);
-        assert!(gpu(&earlier));
-        assert!(!gpu(&Generator::new(GeneratorKind::Dirt)), "the reference app's controls");
-        assert!(!gpu(&oracle::earlier_generator(GeneratorKind::UvChecker)), "no earlier model");
+        assert!(gpu(&oracle::earlier_generator(GeneratorKind::Dirt)));
+        for kind in [GeneratorKind::Curvature, GeneratorKind::AmbientOcclusion, GeneratorKind::Position, GeneratorKind::Direction] {
+            assert!(gpu(&Generator::new(kind)), "{kind:?}: the section and light controls");
+        }
+        for kind in [GeneratorKind::EdgeWear, GeneratorKind::Dirt, GeneratorKind::FiberGlassEdgeWear] {
+            assert!(gpu(&Generator::new(kind)), "{kind:?}: the wear controls with their grunge");
+        }
+        let section = SectionParameters { blur: 16.0, ..SectionParameters::defaults(GeneratorKind::AmbientOcclusion).unwrap() };
+        let mut twice_blurred = Generator { section: Some(section), ..Generator::new(GeneratorKind::AmbientOcclusion) };
+        twice_blurred.global.blur = 0.5;
+        assert!(gpu(&twice_blurred), "a section blur before a global blur");
+        for kind in [
+            GeneratorKind::ThreeDDistance,
+            GeneratorKind::ThreeDLinearGradient,
+            GeneratorKind::GrayscaleConversion,
+            GeneratorKind::WorldSpaceNormals,
+            GeneratorKind::UvBorderDistance,
+            GeneratorKind::DrippingRust,
+            GeneratorKind::UvRandomColor,
+            GeneratorKind::UvChecker,
+        ] {
+            assert!(gpu(&Generator::new(kind)), "{kind:?} (P3a, P3b)");
+        }
         let micro = MicroDetails { enabled: true, ..MicroDetails::defaults(GeneratorKind::Curvature).unwrap() };
-        let curvature = Generator { micro: Some(Box::new(micro)), ..oracle::earlier_generator(GeneratorKind::Curvature) };
-        assert!(!gpu(&curvature), "Micro Details");
+        let curvature = Generator { micro: Some(Box::new(micro.clone())), ..oracle::earlier_generator(GeneratorKind::Curvature) };
+        assert!(gpu(&curvature), "Micro Details");
+        let anchored = MicroDetails { height_source: Some(Source::Anchor { anchor: LayerId(7), channel: Channel::Height, ramp: Vec::new() }), ..micro };
+        assert!(gpu(&Generator { micro: Some(Box::new(anchored)), ..curvature.clone() }), "a micro height from an anchor point");
+        assert!(gpu(&oracle::earlier_generator(GeneratorKind::Curvature)), "the bake's own detail sizes after micro curvature's");
     }
 
     /// A costly fill splits into narrower bands and more submissions at any update size; only a
@@ -2973,6 +3131,7 @@ mod paint_window_tests {
             }
         }
         let program = CompositeProgram {
+            underlay: None,
             filters: FilterPlan::default(),
             groups: GroupPlan::default(),
             geometry: GeometryMasks::default(),
@@ -2980,7 +3139,7 @@ mod paint_window_tests {
             layer_count: 0,
             paint: vec![paint],
             ramp_words: Vec::new(),
-            curvature_sizes: [false; CurvatureDetail::BLURRED_SIZES],
+            curvature_sizes: [false; gpu_curvature::SIZES],
             tile_patterns: TilePatterns::default(),
             material_images: MaterialImages::default(),
             brush_alpha: None,
@@ -3002,6 +3161,8 @@ mod paint_window_tests {
             bake_rows: false,
             udim: 0,
             udim_layout: None,
+            p3b_fields: p3b::FieldPlan::default(),
+            micro: generator_p2::MicroPlan::default(),
         };
         let region = CompositeRegion { min: [0, 0], max: [128, 128] };
         let limit = 6 * 64 * 64 * 2 + 32;

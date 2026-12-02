@@ -926,6 +926,7 @@ fn a_swatch_menu_left_open_while_the_list_changes_never_removes_another_swatch()
 #[test]
 fn the_copy_settings_menu_copies_a_channel_and_undo_restores_the_channel_and_material() {
     let (mut harness, layer) = app_with_fill(json!({}));
+
     // A gradient map on Base color: stops a scalar channel must not take
     harness.state_mut().run("layer.fill.set", json!({"layer": layer.0, "channel": "baseColor", "procedural": "Clouds", "gradientMap": true})).unwrap();
     harness.run_steps(SETTLE_FRAMES);
@@ -952,6 +953,7 @@ fn the_copy_settings_menu_copies_a_channel_and_undo_restores_the_channel_and_mat
     harness.state_mut().run("layer.fill.material", json!({"layer": layer.0, "material": "copper_hammered"})).unwrap();
     harness.run_steps(SETTLE_FRAMES);
     assert_eq!(fill_of(&harness, layer).material.as_deref(), Some("copper_hammered"));
+
     // A whole material opens the Material side; the channel cards live on the Channels side
     click(&mut harness, Role::RadioButton, "Channels");
     let previous = fill_of(&harness, layer).source(Channel::Metallic);

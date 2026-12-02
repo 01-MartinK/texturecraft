@@ -1,5 +1,6 @@
 use super::{BTreeMap, Channel, LayerId};
 
+#[derive(Clone)]
 pub enum LiveBrushTarget {
     Layer {
         layer: LayerId,

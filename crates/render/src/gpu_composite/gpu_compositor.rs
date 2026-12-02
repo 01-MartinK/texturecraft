@@ -1,5 +1,6 @@
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use super::PRE_PASS_CHUNK_WINDOWS;
+use super::{FIRST_GENERATOR, MaterialUnderlay, generator_p2, generator_p3a, p3b};
 
 use super::{
     Arc, BAKE_ROW_MAPS, BTreeMap, BakeCache, BakedInputs, COLOR_SELECTION_OPCODE, CompositePaintWindow, CompositePipelines, CompositeProgram, CompositeRegion,
@@ -30,6 +31,12 @@ pub(crate) struct GpuCompositor {
     pub(super) baked_budget: u64,
     pub(super) id_bakes: BTreeMap<usize, IdBakeCache>,
     pub(super) curvature: Option<CurvatureResources>,
+    /// P3b: the whole-map generator fields at binding 17 (binding 16 is P2's micro maps), when the adapter has room for them
+    pub(super) generator_fields: Option<p3b::GeneratorFieldsGpu>,
+    /// P2: the micro detail passes and maps, and the empty maps of programs without them (bound
+    /// with the curvature levels: None where the adapter has no room for them)
+    pub(super) micro: Option<generator_p2::MicroGpu>,
+    pub(super) default_micro_maps: Option<wgpu::TextureView>,
     pub(super) default_surface: wgpu::TextureView,
     pub(super) default_vertices: wgpu::Buffer,
     pub(super) default_baked: wgpu::TextureView,
@@ -39,6 +46,8 @@ pub(crate) struct GpuCompositor {
     pub(super) default_tile_images: wgpu::TextureView,
     pub(super) tile_images: BTreeMap<usize, TileImageAtlas>,
     pub(super) paint_upload: Option<wgpu::Buffer>,
+    pub(super) underlay_binding: bool,
+    pub(super) underlays: BTreeMap<usize, (Weak<MaterialUnderlay>, wgpu::Buffer)>,
     /// The working buffer of the last update, reused while the next one fits it
     pub(super) scratch: Option<wgpu::Buffer>,
     /// Bytes of the last update's working space and paint upload (tests report them)
@@ -75,12 +84,14 @@ impl GpuCompositor {
         let array = texture(wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D2Array);
         let float = texture(wgpu::TextureSampleType::Float { filterable: false }, wgpu::TextureViewDimension::D2);
         let limits = device.limits();
-        let supports_curvature = limits.max_sampled_textures_per_shader_stage >= 6
+
+        // Micro maps and detail sizes share the curvature pipeline
+        let supports_curvature = limits.max_sampled_textures_per_shader_stage >= 8
             && limits.max_uniform_buffers_per_shader_stage >= 3
-            && limits.max_bindings_per_bind_group >= 15
+            && limits.max_bindings_per_bind_group >= 19
             && limits.max_storage_textures_per_shader_stage >= 1
             && limits.max_compute_workgroup_size_x >= 64;
-        let supports_id = limits.max_sampled_textures_per_shader_stage >= 6 + u32::from(supports_curvature) && limits.max_bindings_per_bind_group >= 16;
+        let supports_id = limits.max_sampled_textures_per_shader_stage >= 6 + 3 * u32::from(supports_curvature) && limits.max_bindings_per_bind_group >= 16;
         let mut entries = vec![
             binding(0, uniform),
             binding(1, read),
@@ -98,9 +109,27 @@ impl GpuCompositor {
         ];
         if supports_curvature {
             entries.extend([binding(13, uint), binding(14, uniform)]);
+
+            // P2: the micro detail maps and the micro curvature detail sizes
+            entries.push(binding(16, texture(wgpu::TextureSampleType::Float { filterable: false }, wgpu::TextureViewDimension::D2Array)));
+            entries.push(binding(18, uint));
         }
         if supports_id {
             entries.push(binding(15, uint));
+        }
+
+        // Whole-map fields require another sampled texture alongside the curvature and ID inputs
+        let supports_fields = supports_curvature
+            && supports_id
+            && limits.max_sampled_textures_per_shader_stage >= 10
+            && limits.max_bindings_per_bind_group >= 19
+            && limits.max_storage_buffers_per_shader_stage >= 2;
+        if supports_fields {
+            entries.push(binding(17, texture(wgpu::TextureSampleType::Float { filterable: false }, wgpu::TextureViewDimension::D2Array)));
+        }
+        let underlay_binding = CompositeProgram::material_underlay_limit(&limits) > 0;
+        if underlay_binding {
+            entries.push(binding(19, read));
         }
         let bindings = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("tc_gpu_composite_bindings"), entries: &entries });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -129,7 +158,7 @@ impl GpuCompositor {
         let default_brush_alpha =
             input_texture(device, "tc_composite_empty_brush_alpha", (1, 1), 1, wgpu::TextureFormat::R16Uint).create_view(&Default::default());
         Self {
-            pipelines: pipelines::shared(shared, supports_curvature, supports_id),
+            pipelines: pipelines::shared(shared, supports_curvature, supports_id, supports_fields),
             shared_test_kernels: shared,
             asynchronous: false,
             bindings,
@@ -143,6 +172,9 @@ impl GpuCompositor {
             baked_budget: MAX_BAKED_INPUT_BYTES,
             id_bakes: BTreeMap::new(),
             curvature: supports_curvature.then(|| CurvatureResources { gpu: None, empty: CurvatureLevels::empty(device), cache: BTreeMap::new() }),
+            generator_fields: supports_fields.then(|| p3b::GeneratorFieldsGpu::new(device)),
+            micro: None,
+            default_micro_maps: supports_curvature.then(|| generator_p2::empty_maps(device)),
             default_surface,
             default_vertices,
             default_baked,
@@ -153,6 +185,8 @@ impl GpuCompositor {
             default_tile_images: TileImageAtlas::empty_view(device),
             tile_images: BTreeMap::new(),
             paint_upload: None,
+            underlay_binding,
+            underlays: BTreeMap::new(),
             scratch: None,
             update_bytes: [0; 2],
         }
@@ -275,20 +309,40 @@ impl GpuCompositor {
         if let Some(curvature) = &mut self.curvature {
             curvature.cache.retain(|&ts, _| ts < count);
         }
+        if let Some(fields) = &mut self.generator_fields {
+            fields.retain_texture_sets(count);
+        }
+        if let Some(micro) = &mut self.micro {
+            micro.retain_texture_sets(count);
+        }
+
         self.tile_images.retain(|&ts, _| ts < count);
+        self.underlays.retain(|&ts, _| ts < count);
     }
 
     pub(crate) fn release_unused_surfaces(&mut self) {
+        if let Some(micro) = &mut self.micro {
+            micro.release_unused();
+        }
+
         self.tile_images.retain(|_, atlas| atlas.is_live());
+        self.underlays.retain(|_, (material, _)| material.strong_count() != 0);
         self.surfaces.retain(|cache| cache.gbuf.strong_count() != 0);
         self.coverage.retain(|(grid, _)| grid.strong_count() != 0);
         self.id_bakes.retain(|_, cache| cache.data.strong_count() != 0);
         if let Some(curvature) = &mut self.curvature {
             curvature.cache.retain(|_, cache| cache.map.strong_count() != 0 && cache.gbuf.strong_count() != 0);
         }
+        if let Some(fields) = &mut self.generator_fields {
+            fields.release_unused();
+        }
     }
 
     pub(crate) fn clear_baked_inputs(&mut self) {
+        if let Some(micro) = &mut self.micro {
+            micro.retain_texture_sets(0);
+        }
+
         self.baked.clear();
         self.id_bakes.clear();
         if let Some(curvature) = &mut self.curvature {
@@ -302,7 +356,16 @@ impl GpuCompositor {
         if let Some(curvature) = &mut self.curvature {
             curvature.cache.remove(&ts);
         }
+        if let Some(fields) = &mut self.generator_fields {
+            fields.release(ts);
+        }
+        if let Some(micro) = &mut self.micro {
+            micro.release(ts);
+            micro.release(usize::MAX - ts);
+        }
+
         self.tile_images.remove(&ts);
+        self.underlays.remove(&ts);
     }
 
     pub(super) fn id_bake_input(
@@ -527,6 +590,29 @@ impl GpuCompositor {
             return Ok(Some(cache.levels.clone()));
         }
 
+        if let Some(curvature) = self.curvature.as_mut() {
+            curvature.cache.remove(&ts);
+        }
+        let levels = self.curvature_levels(device, queue, program, baked_view)?;
+        let curvature = self.curvature.as_mut().ok_or("The GPU curvature adapter is unavailable.")?;
+        curvature.cache.insert(ts, CurvatureCache { gbuf: key, map, size, needed, levels: levels.clone() });
+        Ok(Some(levels))
+    }
+
+    /// The curvature detail sizes `program` reads, blurred from the curvature in `baked_view`'s
+    /// texels (the bake's, or P2's bake with a micro curvature added); no cache
+    pub(super) fn curvature_levels(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        program: &CompositeProgram,
+        baked_view: &wgpu::TextureView,
+    ) -> Result<CurvatureLevels, String> {
+        let baked = program.baked.as_ref().ok_or("Curvature detail is missing its bake.")?;
+        let (_, gbuf) = program.surface.as_ref().ok_or("Curvature detail is missing its UV coverage.")?;
+        let size = [baked.width, baked.height];
+        let needed = program.curvature_sizes;
+
         // Pad and coarsen each UV block independently, including partially covered blocks
         let layout = program.udim_layout.as_ref();
         let block = layout.map_or(size, |layout| [size[0] / layout.grid.cols.max(1), size[1] / layout.grid.rows.max(1)]);
@@ -534,13 +620,9 @@ impl GpuCompositor {
         let partly_covered = gbuf.covered_count() != gbuf.tri.len() || !scales.1.is_empty();
         let coverage = partly_covered.then(|| self.coverage_buffer(device, Some(gbuf))).transpose()?;
         let curvature = self.curvature.as_mut().ok_or("The GPU curvature adapter is unavailable.")?;
-        curvature.cache.remove(&ts);
         let gpu = curvature.gpu.get_or_insert_with(|| CurvatureGpu::new(device));
         let working_size = [gbuf.width, gbuf.height];
-        let levels =
-            gpu.build(device, queue, CurvatureInput { baked: baked_view, bake_size: size, coverage: coverage.as_ref(), working_size, needed, block, scales })?;
-        curvature.cache.insert(ts, CurvatureCache { gbuf: key, map, size, needed, levels: levels.clone() });
-        Ok(Some(levels))
+        gpu.build(device, queue, CurvatureInput { baked: baked_view, bake_size: size, coverage: coverage.as_ref(), working_size, needed, block, scales })
     }
 
     pub(super) fn tile_atlas(
@@ -578,6 +660,9 @@ impl GpuCompositor {
     ) -> Result<(), String> {
         let (device, queue) = gpu;
         let (ts, source_size, shift, region) = target;
+
+        // P2: the anchor heights micro details read, composited by their capture programs first
+        let captures = if program.micro.captures_anchors() { generator_p2::compose_captures(self, gpu, (ts, source_size), program)? } else { Vec::new() };
         let base = textures.first().ok_or("The GPU output textures are missing.")?;
         let extent = (base.width(), base.height());
         let region = region.map(|r| r.viewport(shift, extent)).unwrap_or(CompositeRegion { min: [0; 2], max: [extent.0, extent.1] });
@@ -602,6 +687,26 @@ impl GpuCompositor {
         let whole = program.filters.whole_set();
         let halo = radius.saturating_add(program.filters.band_reach(whole.as_ref()));
         let limits = device.limits();
+        let underlay = match &program.underlay {
+            Some(material) => {
+                let bytes = (material.words.len() * size_of::<u32>()) as u64;
+                if !self.underlay_binding || material.size != source_size || bytes > limits.max_buffer_size.min(limits.max_storage_buffer_binding_size) {
+                    return Err("The CPU material underlay exceeds the GPU compositor limits.".into());
+                }
+
+                let key = Arc::downgrade(material);
+                if self.underlays.get(&ts).is_none_or(|(old, _)| !old.ptr_eq(&key)) {
+                    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("tc_cpu_material_underlay"),
+                        contents: bytemuck::cast_slice(&material.words),
+                        usage: wgpu::BufferUsages::STORAGE,
+                    });
+                    self.underlays.insert(ts, (key, buffer));
+                }
+                self.underlays.get(&ts).map(|(_, buffer)| buffer.clone())
+            }
+            None => None,
+        };
         let scratch_limit = scratch_limit(&limits);
         let (mut band_width, mut band_rows) = composite_band_size(width, tile_work);
         let filtered = !program.filters.stages.is_empty();
@@ -621,7 +726,32 @@ impl GpuCompositor {
         let (surface, vertices) = self.surface_inputs(device, queue, program)?;
         let baked = self.baked_input(device, queue, ts, program.baked.as_ref())?;
         let curvature = self.curvature_inputs(device, queue, ts, program, &baked)?;
+
+        // P2: a generator's micro details, texture or grunge need P2's bindings, which come with the curvature levels
+        let reads_p2 = program.operations.iter().any(|op| (FIRST_GENERATOR..generator_p3a::GENERATOR_KIND_OPCODE).contains(&op.ids[1]) && op.uv[3] != 0.0);
+        if reads_p2 && self.default_micro_maps.is_none() {
+            return Err("A generator's texture, grunge or Micro Details exceed the GPU adapter's binding limits.".into());
+        }
+
+        // P2: the micro detail maps, and the detail sizes of each micro curvature
+        let micro = generator_p2::MicroGpu::maps(&mut self.micro, (device, queue), (ts, self.default_micro_maps.is_some()), program, (&baked, &captures))?;
+        if let Some(bakes) = micro.as_ref().and_then(|maps| maps.level_bakes()) {
+            let sets = bakes.map(|bake| self.curvature_levels(device, queue, program, bake)).collect::<Result<Vec<_>, _>>()?;
+            if let (Some(gpu), Some(maps)) = (&self.micro, &micro) {
+                gpu.store_levels(device, queue, maps, &sets)?;
+            }
+        }
+        let micro_maps = micro.as_ref().map(|maps| maps.maps.clone()).or_else(|| self.default_micro_maps.clone());
+        let micro_levels =
+            micro.as_ref().and_then(|maps| maps.levels().cloned()).or_else(|| self.curvature.as_ref().map(|curvature| curvature.empty.image.clone()));
         let id_bake = self.id_bake_input(device, queue, ts, program.id_bake.as_ref())?;
+
+        // P3b: the whole-map generator fields, one array layer each
+        let generator_fields = match &mut self.generator_fields {
+            Some(fields) => Some(fields.fields((device, queue), (ts, program.mask_preview), &program.p3b_fields, program.udim_layout.as_ref(), &surface)?),
+            None if !program.p3b_fields.requests.is_empty() => return Err("The GPU adapter cannot bind the whole-map generator fields.".into()),
+            None => None,
+        };
         let [id_width, id_height] = program.id_bake.as_ref().map_or([0; 2], |id| id.size);
         let bake_words = program.baked.as_ref().map_or([0; 2], BakedInputs::uniform_words);
         let mut words_per_pixel = 0;
@@ -898,7 +1028,23 @@ impl GpuCompositor {
                 entries.swap(count, 15);
                 count += 1;
             }
-            device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("tc_composite_band"), layout: &self.bindings, entries: &entries[..count] })
+            let mut entries = entries[..count].to_vec();
+
+            // P2: the micro detail maps, bound with the curvature levels
+            if let (Some(maps), Some(levels)) = (micro_maps.as_ref().filter(|_| curvature.is_some()), &micro_levels) {
+                entries.push(wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(maps) });
+                entries.push(wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(levels) });
+            }
+
+            // P3b: the whole-map generator fields
+            if let Some(fields) = &generator_fields {
+                entries.push(wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(fields) });
+            }
+            if self.underlay_binding {
+                let buffer = underlay.as_ref().unwrap_or(&lookup);
+                entries.push(wgpu::BindGroupEntry { binding: 19, resource: buffer.as_entire_binding() });
+            }
+            device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("tc_composite_band"), layout: &self.bindings, entries: &entries })
         };
         let mut packed = Vec::new();
         let mut pending_bytes = 0;
@@ -1261,6 +1407,10 @@ impl GpuCompositor {
     /// Whether `program`'s pipelines are compiled; starts compiling them otherwise (on worker
     /// threads when [`Self::set_asynchronous_compile`] is on). An error when their compile failed.
     pub(crate) fn pipelines_ready(&mut self, device: &wgpu::Device, program: &CompositeProgram) -> Result<bool, String> {
+        if program.underlay.is_some() && !self.underlay_binding {
+            return Err("The GPU cannot bind a CPU material underlay.".into());
+        }
+
         Ok(self.pipelines().get(device, &self.pipeline_layout, program, self.asynchronous)?.is_some())
     }
 
