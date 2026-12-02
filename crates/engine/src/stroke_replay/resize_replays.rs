@@ -12,16 +12,11 @@ use super::{RecordedPaint, ReplayScene, StrokeReplays};
 #[derive(Default)]
 pub(crate) struct ResizeReplays {
     pub(super) replay: Vec<(PaintTarget, Arc<Vec<Arc<RecordedPaint>>>)>,
-    pub(super) deferred: Vec<PaintTarget>,
 }
 
 impl ResizeReplays {
     pub(crate) fn is_empty(&self) -> bool {
-        self.replay.is_empty() && self.deferred.is_empty()
-    }
-
-    pub(crate) fn deferred_count(&self) -> usize {
-        self.deferred.len()
+        self.replay.is_empty()
     }
 
     pub(crate) fn remove_rasters(&self, pixels: &mut PixelStore) {
@@ -47,10 +42,6 @@ impl ResizeReplays {
         scene: &ReplayScene<'_>,
         progress: &Progress,
     ) -> Result<usize> {
-        // Keep original operations so resampled targets may replay at a smaller size
-        for target in self.deferred {
-            replays.finish_replay(target, pixels);
-        }
         let total_operations: usize = self.replay.iter().map(|(_, operations)| operations.len()).sum();
         let mut completed = 0;
         let mut visibility = None;

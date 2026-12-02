@@ -1,7 +1,6 @@
 use super::{
-    ARCHIVE_VERSION, ArchivedTarget, Journal, MAX_REPLAY_DABS, MAX_REPLAY_GEOMETRY_VISITS, MAX_REPLAY_TEXEL_VISITS, MAX_SAMPLES, MAX_STROKES, PaintPlacement,
-    REPLAY_BUDGET_TEXELS, RecordedMesh, RecordedPaint, RecordedTarget, ReplayArchive, ReplayBudget, ReplayScene, ResizeReplays, fingerprint, images,
-    ordinary_set, output_of, set_of,
+    ARCHIVE_VERSION, ArchivedTarget, Journal, MAX_SAMPLES, MAX_STROKES, PaintPlacement, RecordedMesh, RecordedPaint, RecordedTarget, ReplayArchive,
+    ReplayScene, ResizeReplays, fingerprint, images, ordinary_set, output_of, set_of,
 };
 use std::sync::{Arc, atomic::Ordering::Relaxed};
 use texturecraft_bake::Progress;
@@ -136,24 +135,8 @@ impl StrokeReplays {
         target.world_material.is_none_or(|expected| expected == material && self.0.world_mesh.as_ref().is_some_and(|recorded| recorded.matches(mesh)))
     }
 
-    pub(crate) fn prepare_resize(
-        &self,
-        project: &Project,
-        pixels: &PixelStore,
-        ts: usize,
-        size: (u32, u32),
-        scene: &ReplayScene<'_>,
-        progress: &Progress,
-    ) -> ResizeReplays {
+    pub(crate) fn prepare_resize(&self, project: &Project, pixels: &PixelStore, ts: usize, scene: &ReplayScene<'_>, progress: &Progress) -> ResizeReplays {
         let mut prepared = ResizeReplays::default();
-        let mut budget = ReplayBudget {
-            dabs: MAX_REPLAY_DABS,
-            texel_visits: replay_texel_budget(size),
-            geometry_visits: MAX_REPLAY_GEOMETRY_VISITS,
-            planning_geometry_visits: MAX_REPLAY_GEOMETRY_VISITS,
-            view: None,
-            cancel: &progress.cancel,
-        };
         for (&target, record) in &self.0.targets {
             if progress.cancel.load(Relaxed) {
                 break;
@@ -163,15 +146,7 @@ impl StrokeReplays {
                 continue;
             }
 
-            let mut remaining = budget;
-            if record.operations.iter().all(|operation| remaining.reserve(operation, size, scene)) {
-                budget = remaining;
-                prepared.replay.push((target, record.operations.clone()));
-            } else {
-                // A rejected trial refunds replay work, while its planning work already ran
-                budget.planning_geometry_visits = remaining.planning_geometry_visits;
-                prepared.deferred.push(target);
-            }
+            prepared.replay.push((target, record.operations.clone()));
         }
         prepared
     }
@@ -260,11 +235,4 @@ impl StrokeReplays {
         }
         (Self(Arc::new(journal)), ignored)
     }
-}
-
-/// A stroke visits texels in proportion to the set's area, so the budget grows with it. A project that replays
-/// at 2K then replays at 4K and 8K as well, only slower.
-pub(super) fn replay_texel_budget((width, height): (u32, u32)) -> u64 {
-    let scale = (u64::from(width) * u64::from(height) / REPLAY_BUDGET_TEXELS).max(1);
-    MAX_REPLAY_TEXEL_VISITS.saturating_mul(scale)
 }
