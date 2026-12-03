@@ -107,6 +107,14 @@ impl GpuProjectorDepth {
         texture: &wgpu::Texture,
         origin: [u32; 3],
     ) -> Result<(), String> {
+        // A limit is a refusal (the CPU composites the set), not a device error
+        let limits = device.limits();
+        let binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        let largest = [job.corners.len() * 16, job.triangles.len() * 16, job.row_words() as usize * job.side as usize * 4].into_iter().max().unwrap_or(0);
+        if largest as u64 > binding {
+            return Err("The mesh's projector depth grid exceeds this GPU's buffer limit.".into());
+        }
+
         crate::gpu_trace::scoped(device, "GPU projector depth", || {
             let (mut encoder, front) = self.encode(device, job);
             encoder.copy_buffer_to_texture(

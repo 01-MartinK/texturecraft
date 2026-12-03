@@ -1059,8 +1059,13 @@ thread_local! {
 }
 
 /// Bound scratch by the adapter limits and the shader's 32-bit word addressing.
-/// The paint words one upload may hold: what the device binds as one storage buffer. Larger
-/// updates split into windows; only a single texel whose paint exceeds the device is refused.
+/// Paint words of the windows an update splits into (a working size: a texel whose own paint
+/// needs more uploads up to [`max_paint_words`])
+const PAINT_WINDOW_WORDS: usize = (64 << 20) / size_of::<u32>();
+
+/// The paint words one upload may hold: what the device binds as one storage buffer. Updates
+/// split into windows of [`PAINT_WINDOW_WORDS`]; only a single texel whose paint exceeds the
+/// device is refused.
 fn max_paint_words(limits: &wgpu::Limits) -> usize {
     usize::try_from(scratch_limit(limits) / 4).unwrap_or(usize::MAX)
 }
@@ -1143,7 +1148,7 @@ fn paint_windows(
             }
         }
         let window = CompositePaintWindow::covering(source.min, source.max, [size.0, size.1], &program.paint);
-        if let Some(words) = window.words(&program.paint, limit) {
+        if let Some(words) = window.words(&program.paint, limit.min(PAINT_WINDOW_WORDS)) {
             windows.push((chunk, window, words));
             continue;
         }
@@ -1153,7 +1158,10 @@ fn paint_windows(
         let axis = usize::from(height >= width);
         let length = chunk.max[axis] - chunk.min[axis];
         if length < 2 {
-            return Err("Paint inputs for one GPU texel exceed the adapter's upload budget".into());
+            // One texel's own paint (a far-reaching filter) uploads as much as the device binds
+            let words = window.words(&program.paint, limit).ok_or("Paint inputs for one GPU texel exceed the adapter's buffer limit")?;
+            windows.push((chunk, window, words));
+            continue;
         }
 
         let mut first = chunk;
@@ -3121,25 +3129,9 @@ mod procedural_tests {
 mod paint_window_tests {
     use super::*;
 
-    /// A texel's paint reaching far (Blur Slope at 1:1 on a 4K set reads 4096 texels around it) can
-    /// upload as much as the device binds, not a fixed 64 MB
-    #[test]
-    fn one_paint_upload_holds_what_the_device_binds() {
-        let limits = wgpu::Limits { max_storage_buffer_binding_size: 1 << 30, max_buffer_size: 2 << 30, ..wgpu::Limits::default() };
-
-        assert_eq!(max_paint_words(&limits), (1 << 30) / 4);
-    }
-
-    #[test]
-    fn a_small_paint_budget_splits_the_output_without_losing_padding_sources() {
-        let mut paint = TileImage::new(256, 256, 4);
-        let pixels = Arc::new(vec![65535; 64 * 64 * 4]);
-        for y in 0..4 {
-            for x in 0..4 {
-                paint.set_tile(x, y, Some(pixels.clone()));
-            }
-        }
-        let program = CompositeProgram {
+    /// A program of one paint image and nothing else
+    fn program_of(paint: TileImage) -> CompositeProgram {
+        CompositeProgram {
             underlay: None,
             filters: FilterPlan::default(),
             groups: GroupPlan::default(),
@@ -3172,7 +3164,40 @@ mod paint_window_tests {
             udim_layout: None,
             p3b_fields: p3b::FieldPlan::default(),
             micro: generator_p2::MicroPlan::default(),
-        };
+        }
+    }
+
+    /// A texel whose own paint (a filter reaching the whole 4K set) exceeds an update window
+    /// uploads as much as the device binds
+    #[test]
+    fn one_texel_paint_past_the_window_size_uploads_up_to_the_device_limit() {
+        let mut paint = TileImage::new(4096, 4096, 4);
+        let pixels = Arc::new(vec![65535; (TILE * TILE * 4) as usize]);
+        for y in 0..4096 / TILE {
+            for x in 0..4096 / TILE {
+                paint.set_tile(x, y, Some(pixels.clone()));
+            }
+        }
+        let program = program_of(paint);
+        let region = CompositeRegion { min: [2048, 2048], max: [2049, 2049] };
+        let limits = wgpu::Limits { max_storage_buffer_binding_size: 1 << 30, max_buffer_size: 1 << 30, ..wgpu::Limits::default() };
+
+        let windows = paint_windows(&program, region, (4096, 4096), 0, 4096, max_paint_words(&limits)).unwrap();
+
+        assert_eq!(windows.len(), 1);
+        assert!(windows[0].2 > PAINT_WINDOW_WORDS, "the window holds the whole set's paint");
+    }
+
+    #[test]
+    fn a_small_paint_budget_splits_the_output_without_losing_padding_sources() {
+        let mut paint = TileImage::new(256, 256, 4);
+        let pixels = Arc::new(vec![65535; 64 * 64 * 4]);
+        for y in 0..4 {
+            for x in 0..4 {
+                paint.set_tile(x, y, Some(pixels.clone()));
+            }
+        }
+        let program = program_of(paint);
         let region = CompositeRegion { min: [0, 0], max: [128, 128] };
         let limit = 6 * 64 * 64 * 2 + 32;
         let windows = paint_windows(&program, region, (256, 256), 1, 8, limit).unwrap();

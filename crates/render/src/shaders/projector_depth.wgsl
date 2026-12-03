@@ -38,6 +38,13 @@ fn ordered(value: f32) -> u32 {
     return bits | 0x80000000u;
 }
 
+fn unordered(bits: u32) -> f32 {
+    if (bits & 0x80000000u) != 0u {
+        return bitcast<f32>(bits & 0x7fffffffu);
+    }
+    return bitcast<f32>(~bits);
+}
+
 fn finite(value: f32) -> bool {
     return (bitcast<u32>(value) & 0x7f800000u) != 0x7f800000u;
 }
@@ -106,26 +113,28 @@ fn raster(index: u32, record: bool) {
     let first = vec2<u32>(clamp(ceil(low - 0.5), vec2<f32>(0.0), vec2<f32>(side)));
     let end = vec2<u32>(clamp(floor(high - 0.5) + 1.0, vec2<f32>(0.0), vec2<f32>(side)));
     let area = edge(pa, pb, pc);
-    let facing = select(1.0, -1.0, area < 0.0);
+    let facing = select(1.0, -1.0, area < 0.0 || (area == 0.0 && bitcast<u32>(area) != 0u));
     let tolerance = -params.edge_tolerance * abs(area);
     for (var y = first.y; y < end.y; y++) {
         for (var x = first.x; x < end.x; x++) {
             let centre = vec2<f32>(f32(x) + 0.5, f32(y) + 0.5);
-            if edge(pb, pc, centre) * facing < tolerance || edge(pc, pa, centre) * facing < tolerance || edge(pa, pb, centre) * facing < tolerance {
+            // Written as "all inside" so a NaN weight rejects the cell, as on the CPU
+            let inside = edge(pb, pc, centre) * facing >= tolerance && edge(pc, pa, centre) * facing >= tolerance && edge(pa, pb, centre) * facing >= tolerance;
+            if !inside {
                 continue;
             }
 
             let near = nearness_at(a, surface.slope, x, y);
-            if near != near {
+            if !finite(near) {
                 continue;
             }
             let at = y * params.side + x;
             if record {
-                // Within one step of the kept nearness: the passes are separate pipelines, which a
-                // compiler may fuse differently
-                let stored = atomicLoad(&nearness[at]);
-                let mine = ordered(near);
-                if max(stored, mine) - min(stored, mine) <= 1u {
+                // Close to the kept nearness: the passes are separate pipelines, which a compiler
+                // may fuse differently, so the rounding follows the size of the terms summed
+                let kept = unordered(atomicLoad(&nearness[at]));
+                let terms = abs(a.z) + abs(near - a.z);
+                if abs(near - kept) <= 4.0e-7 * terms {
                     atomicMin(&nearest[at], index);
                 }
             } else {

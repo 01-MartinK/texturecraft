@@ -7,10 +7,10 @@ use super::{
     Cow, CurvatureCache, CurvatureGpu, CurvatureInput, CurvatureLevels, CurvatureResources, DECAL_PROJECTION, DeviceExt, DisplayKind, ENVIRONMENT_WORDS,
     FIELD_WORDS, GPU_PIPELINES_PENDING, GpuStencil, IMAGE_SOURCE_OPCODE, INPUT2, IdBake, IdBakeCache, IndexedParallelIterator, IntoParallelIterator,
     IntoParallelRefIterator, LOOKUP_WORDS, LateEnvironment, MAX_ID_UPLOAD_BYTES, MAX_TILE_WORK_PER_SUBMISSION, Mesh, NeighbourhoodFilter, NeighbourhoodGpu,
-    NeighbourhoodRegion, Operation, ParallelIterator, ParallelSlice, ROWS, SEPARATE_MAPS, SurfaceCache, TILE_GENERATOR_OPCODE, TileImageAtlas, UvGBuffer, Vec3,
-    WORKGROUP, Weak, WholeSetPass, Zeroable, channel_slot, check_texel_work, chunk_paint, composite_band_size, coverage_word, encode_baked_normal,
-    field_bounds, input_texture, max_paint_words, packages, paint_windows, pipelines, pre_pass_budget, pre_pass_paint_words, scratch_limit, udim,
-    validate_triangle_grid, write_input, write_separate_bakes,
+    NeighbourhoodRegion, Operation, PAINT_WINDOW_WORDS, ParallelIterator, ParallelSlice, ROWS, SEPARATE_MAPS, SurfaceCache, TILE_GENERATOR_OPCODE,
+    TileImageAtlas, UvGBuffer, Vec3, WORKGROUP, Weak, WholeSetPass, Zeroable, channel_slot, check_texel_work, chunk_paint, composite_band_size, coverage_word,
+    encode_baked_normal, field_bounds, input_texture, max_paint_words, packages, paint_windows, pipelines, pre_pass_budget, pre_pass_paint_words,
+    scratch_limit, udim, validate_triangle_grid, write_input, write_separate_bakes,
 };
 
 pub(crate) struct GpuCompositor {
@@ -1147,7 +1147,7 @@ impl GpuCompositor {
                 let (low, high) = whole.paint_window(source_size, top, rows);
                 let stripe_window = CompositePaintWindow::covering(low, high, [source_size.0, source_size.1], &program.paint);
                 let paint_words = pre_pass_paint_words(max_words);
-                let stripe_words = stripe_window.words(&program.paint, paint_words);
+                let stripe_words = stripe_window.words(&program.paint, paint_words.min(PAINT_WINDOW_WORDS));
                 if let Some(words) = stripe_words {
                     upload(&stripe_window, words, &mut encoder, (&mut self.paint_upload, &mut packed));
                 }
@@ -1203,9 +1203,12 @@ impl GpuCompositor {
                                 // The chunk's own paint, split in two while it does not fit
                                 let (low, high) = chunk_paint(field_rect, chunk, source_size, wraps);
                                 let window = CompositePaintWindow::covering(low, high, [source_size.0, source_size.1], &program.paint);
-                                let Some(words) = window.words(&program.paint, paint_words) else {
+                                let fits = window.words(&program.paint, paint_words.min(PAINT_WINDOW_WORDS));
+                                // One row's own paint (a far-reaching filter) uploads as much as the device binds
+                                let fits = if fits.is_none() && chunk_rows < 2 { window.words(&program.paint, paint_words) } else { fits };
+                                let Some(words) = fits else {
                                     if chunk_rows < 2 {
-                                        return Err("Paint inputs of the whole-set filter exceed the adapter's upload budget.".into());
+                                        return Err("Paint inputs of the whole-set filter exceed the adapter's buffer limit.".into());
                                     }
 
                                     let half = chunk_rows / 2;

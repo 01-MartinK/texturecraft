@@ -928,7 +928,6 @@ impl Session {
         }
     }
 
-    /// Abandon the active stroke (Esc).
     /// Cancel the active stroke after a GPU brush error, which the commit returns: the CPU does not
     /// redo the GPU's work.
     fn fail_stroke(&mut self, error: String) -> EngineError {
@@ -937,6 +936,7 @@ impl Session {
         EngineError::Other(format!("The stroke was not applied: {error}"))
     }
 
+    /// Abandon the active stroke (Esc).
     pub fn cancel_stroke(&mut self) {
         if let Some(st) = self.stroke.take() {
             let fed = self.fed_revisions(&st).into_iter().map(|(set, revision)| (set, revision, revision)).collect();
