@@ -1,6 +1,7 @@
 //! From pointer samples to stamps: picking, lazy mouse, spacing along the surface, stamp
 //! frames, jitter and symmetry.
 
+use serde::{Deserialize, Serialize};
 use texturecraft_geom::glam::{Mat3, Quat, Vec2, Vec3};
 use texturecraft_geom::{Bvh, Mesh, OrbitCamera, surface_at};
 use texturecraft_texel::noise::pcg3d;
@@ -57,7 +58,7 @@ const HALF_TURN_DEGREES: f32 = 180.0;
 const MIN_JITTERED_SIZE: f32 = 0.05;
 
 /// One brush dab in world space
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stamp {
     pub center: Vec3,
     pub normal: Vec3,
@@ -72,6 +73,19 @@ pub struct Stamp {
     pub seed: u32,
     /// A symmetry copy's way back to its source: it paints where the source would, mirrored
     pub source: Option<StampSource>,
+}
+
+impl Stamp {
+    /// Conservative radius multiplier covering the corners of a rotated square dab.
+    pub const PLANAR_RADIUS_SCALE: f32 = 1.42;
+
+    /// World-space half-extents of the volume tested by the stamp rasterizers.
+    pub fn world_extent(&self) -> Vec3 {
+        // Project the tangent-plane disk of radius sqrt(2) and the normal slab onto each world axis
+        let squared = self.tangent * self.tangent + self.bitangent * self.bitangent;
+        let planar = Vec3::new(squared.x.sqrt(), squared.y.sqrt(), squared.z.sqrt());
+        (planar * Self::PLANAR_RADIUS_SCALE + self.normal.abs() * self.depth) * self.radius
+    }
 }
 
 /// An in-progress stroke.

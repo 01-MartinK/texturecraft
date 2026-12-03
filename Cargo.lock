@@ -6071,6 +6071,7 @@ dependencies = [
  "texturecraft-texel",
  "thiserror 2.0.21",
  "tokio",
+ "web-time",
  "zip",
 ]
 
@@ -6143,6 +6144,7 @@ dependencies = [
  "half",
  "image",
  "log",
+ "naga",
  "pollster 0.4.0",
  "rayon",
  "serde",
@@ -6151,6 +6153,7 @@ dependencies = [
  "texturecraft-core",
  "texturecraft-formats",
  "texturecraft-geom",
+ "texturecraft-paint",
  "texturecraft-texel",
  "wasm-bindgen-futures",
  "wgpu",

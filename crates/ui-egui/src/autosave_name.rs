@@ -11,7 +11,7 @@ use texturecraft_engine::formats::export::sanitize_file_stem;
 use crate::{TextureCraftApp, user_dir};
 
 /// Name of the data subfolder holding autosave copies
-const AUTOSAVE_DIR: &str = "autosave";
+pub(super) const AUTOSAVE_DIR: &str = "autosave";
 
 /// Hex digits of a copy's suffix
 const SUFFIX_DIGITS: usize = 16;
@@ -79,8 +79,8 @@ fn file_name(stem: &str, suffix: u64) -> String {
 /// Canonical file name when `path` matches the pattern written by [`file_name`]
 fn canonical_copy_name(path: &Path) -> Option<String> {
     path.extension().filter(|extension| extension.eq_ignore_ascii_case(PROJECT_EXT))?;
-    let (prefix, suffix) = path.file_stem().and_then(|stem| stem.to_str())?.rsplit_once('-')?;
-    let (stem, mark) = prefix.rsplit_once('-')?;
+    let (stem_and_mark, suffix) = path.file_stem().and_then(|stem| stem.to_str())?.rsplit_once('-')?;
+    let (stem, mark) = stem_and_mark.rsplit_once('-')?;
 
     if stem.is_empty() || !mark.eq_ignore_ascii_case(COPY_MARK) || suffix.len() != SUFFIX_DIGITS || !suffix.bytes().all(|digit| digit.is_ascii_hexdigit()) {
         return None;
@@ -109,17 +109,20 @@ fn same_location(left: &Path, right: &Path) -> bool {
 
 /// Whether `parent` is the current autosave folder or another data folder's `autosave` directory
 fn is_autosave_folder(parent: &Path, current: &Path) -> bool {
+    let folder_name = parent.file_name();
+
+    // A folder named autosave needs no lookup of either data root
+    if folder_name == Some(OsStr::new(AUTOSAVE_DIR)) {
+        return true;
+    }
+
     if parent == current || same_location(parent, current) {
         return true;
     }
 
-    let Some(name) = parent.file_name() else {
+    let Some(name) = folder_name else {
         return false;
     };
-
-    if name == AUTOSAVE_DIR {
-        return true;
-    }
 
     // On a case-insensitive volume an alternate casing still names the autosave folder
     name.eq_ignore_ascii_case(AUTOSAVE_DIR) && same_location(parent, &parent.with_file_name(AUTOSAVE_DIR))
@@ -239,7 +242,7 @@ mod tests {
 
     #[test]
     fn only_a_project_opened_from_a_copy_is_detached_from_its_file() {
-        let folder = user_dir("autosave");
+        let folder = user_dir(AUTOSAVE_DIR);
         let mut app = app(project("hero"));
         let copy = app.autosave_path(&folder);
 
@@ -266,6 +269,7 @@ mod tests {
     fn suffixes_have_a_fixed_width_and_long_names_are_cut() {
         let narrow = file_name("hero", 1);
         let wide = file_name("hero", u64::MAX);
+
         assert_eq!(narrow.len(), wide.len(), "every suffix has the same width");
         assert!(file_name(&"a".repeat(500), 1).len() < 200);
     }
@@ -292,23 +296,28 @@ mod tests {
 
     #[test]
     fn a_copy_from_another_data_folder_detaches_without_chaining_its_name() {
-        let old_copy = std::env::temp_dir().join("old").join(AUTOSAVE_DIR).join(file_name("hero", 0x0123_4567_89ab_cdef));
-        let mut app = app(project("hero"));
-        app.session.path = Some(old_copy.display().to_string());
-        app.session.modified = false;
+        let old_data = tempfile::tempdir().unwrap();
+        let old_autosave = old_data.path().join(AUTOSAVE_DIR);
+        std::fs::create_dir(&old_autosave).unwrap();
+        let original_suffix = 0x0123_4567_89ab_cdef;
+        let old_copy = old_autosave.join(file_name("hero", original_suffix));
+        project("hero").save_task(old_copy.to_str().unwrap(), false).run(None).unwrap();
+        let mut app = app(project("other"));
 
-        let detached = app.detach_autosave_copy();
+        let opened = app.run("file.open", serde_json::json!({"path": old_copy})).unwrap();
 
-        assert!(detached);
+        assert_eq!(opened["path"], Value::Null);
+        assert_eq!(opened["modified"], true);
         assert_eq!(app.session.path, None, "recovered copy becomes unsaved");
         assert!(app.session.modified, "closing asks to save the recovered work");
+        assert_eq!(app.session.doc.project.name, "hero");
 
         let next = app.autosave_path(&user_dir(AUTOSAVE_DIR));
         let next_name = name_of(&next);
 
-        assert!(!next_name.contains("0123456789abcdef"), "old suffix is not chained: {next_name}");
-        assert_eq!(next_name.matches(&format!("-{COPY_MARK}-")).count(), 1, "{next_name}");
-        assert_eq!(canonical_copy_name(&next).as_deref(), Some(next_name));
+        assert!(next_name.starts_with("hero-copy-"), "{next_name}");
+        assert_ne!(next_name, name_of(&old_copy));
+        assert_eq!(next_name.matches("-copy-").count(), 1, "{next_name}");
     }
 
     #[test]

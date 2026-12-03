@@ -200,6 +200,20 @@ pub(crate) fn source_card(
         sheet.slot(&thumb, slot_of.name(), &line, None, !uniform, procedural)
     };
 
+    if let SourceSlot::Channel(channel) = slot_of {
+        slot.pick.context_menu(|ui| {
+            ui.menu_button(tr("Copy settings to"), |ui| {
+                let channels = app.session.doc.project.texture_set(app.session.ts()).map(|set| set.channel_list()).unwrap_or_default();
+                for destination in channels.into_iter().filter(|destination| *destination != channel) {
+                    if ui.button(tr(destination.label())).clicked() {
+                        app.run("layer.fill.copyChannel", with(base, json!({"from": channel.id(), "to": destination.id()})));
+                        ui.close();
+                    }
+                }
+            });
+        });
+    }
+
     let popup = sheet.ui.make_persistent_id(("source_picker", fill_key(base), slot_of.key()));
     if slot.pick.clicked() {
         resource_picker::toggle(sheet.ui.ctx(), popup);

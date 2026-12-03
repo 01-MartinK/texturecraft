@@ -21,7 +21,7 @@ image = { workspace = true }
 craft-image-codecs = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
-# The message box for errors that end the app (a Windows release build has no console).
+# The message box for errors that end the app (the Windows app has no console).
 rfd = { workspace = true }
 # Pass the selected window backend to the title bar and UI runtime
 craft-host = { workspace = true }

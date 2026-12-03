@@ -23,6 +23,19 @@ pub struct PaddingMaps {
 }
 
 impl PaddingMaps {
+    /// A padding map without seam continuation.
+    pub fn from_flat(flat: DilationMap) -> Self {
+        Self { flat, crossed: Vec::new(), row_starts: Vec::new(), crossed_into: BTreeMap::new() }
+    }
+
+    /// Bytes in the dense map, sparse seam arrays, and tile-index entries.
+    pub fn bytes(&self) -> usize {
+        self.flat.src.capacity() * size_of::<u32>()
+            + self.crossed.capacity() * size_of::<(u32, u32)>()
+            + self.row_starts.capacity() * size_of::<u32>()
+            + (self.crossed_into.len() + self.crossed_into.values().map(BTreeSet::len).sum::<usize>()) * size_of::<(u32, u32)>()
+    }
+
     /// The padding for `mode`: `covered` texels of a `width × height` set padded up to `max_dist` texels inside each `block`
     pub fn new(
         mode: UvPaddingMode,

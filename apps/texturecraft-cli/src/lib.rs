@@ -121,8 +121,12 @@ fn open(input: &Path, resolution: Option<u32>) -> Result<Headless, CliError> {
 }
 
 fn save(h: &mut Headless, out: &Path, err: &mut dyn Write) -> Result<(), CliError> {
-    let r = h.save(Some(unicode(out)?))?;
-    outln!(err, "saved {}", r["path"].as_str().unwrap_or_default());
+    let reply = h.save(Some(unicode(out)?))?;
+
+    outln!(err, "saved {}", reply["path"].as_str().unwrap_or_default());
+    if let Some(warning) = reply["warning"].as_str() {
+        outln!(err, "warning: {warning}");
+    }
     Ok(())
 }
 
