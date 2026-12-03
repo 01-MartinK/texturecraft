@@ -13,6 +13,7 @@ use texturecraft_formats::DecodedImage;
 use texturecraft_texel::{TILE, TileImage, from_u16, from_u16_signed, linear_to_srgb, to_u16};
 
 use crate::commands::{CommandSpec, boolp, has_layer, layer_param};
+use crate::flatten_device::DeviceError;
 use crate::flatten_plan::FlattenPlan;
 use crate::session::{Document, StackTarget};
 use crate::{EngineError, Result, Session, cmd};
@@ -291,7 +292,7 @@ fn plan_flatten(s: &Session, id: LayerId) -> Result<FlattenPlan> {
     }
 
     let size = s.caches.get(ts).ok_or_else(|| EngineError::Other("texture set not ready".into()))?.size;
-    let tiles = s.flatten(ts, id).ok_or_else(|| EngineError::Other("nothing to flatten".into()))?;
+    let tiles = s.flatten(ts, id)?.ok_or_else(|| EngineError::Other("nothing to flatten".into()))?;
     Ok(FlattenPlan::Layer { ts, layer: Box::new(layer), channels: content.channels, size, tiles })
 }
 
@@ -341,23 +342,15 @@ fn plan_folder(s: &Session, ts: usize, folder: Layer, drawn: Layer) -> Result<Fl
 
     let size = s.caches.get(ts).ok_or_else(|| EngineError::Other("texture set not ready".into()))?.size;
     let tiles: Vec<(u32, u32)> = s.caches.get(ts).map(|cache| cache.covered_tiles.iter().copied().collect()).unwrap_or_default();
-    // The GPU's answer stands only when it flattened: the CPU decides refusals and errors
-    let on_gpu = s.on_flatten_device(ts, &tiles, |device, request| device.flatten_folder(request, folder.id)).and_then(|flattened| match flattened {
-        Ok(Ok(flattened)) => Some(Ok(flattened)),
-        Ok(Err(error)) => {
-            log::info!("folder {} flattens on the CPU: the GPU found {error:?}", folder.id.0);
-            None
-        }
-        Err(reason) => {
+    // The GPU's answer stands, an out-of-range folder included; the CPU flattens only without a usable GPU
+    let flattened = match s.on_flatten_device(ts, &tiles, |device, request| device.flatten_folder(request, folder.id)) {
+        Some(Ok(flattened)) => flattened,
+        Some(Err(DeviceError::Failed(reason))) => return Err(gpu_failed("folder", &reason)),
+        Some(Err(DeviceError::Unavailable(reason))) => {
             log::info!("folder {} flattens on the CPU: {reason}", folder.id.0);
-            None
+            cpu_folder(s, ts, folder.id, &tiles)?
         }
-    });
-    let flattened = match on_gpu {
-        Some(flattened) => flattened,
-        None => s
-            .with_inputs(ts, |inputs| Some(texturecraft_compose::flatten_folder(inputs, folder.id, &tiles)))
-            .ok_or_else(|| EngineError::Other("texture set not ready".into()))?,
+        None => cpu_folder(s, ts, folder.id, &tiles)?,
     };
     let (content, mask) = flattened.map_err(|error| {
         EngineError::Other(match error {
@@ -419,6 +412,22 @@ fn apply_folder(
     s.select_one(ts, flat);
     s.target = StackTarget::Content;
     Ok((flat, decoded_images))
+}
+
+/// The CPU's flatten of `folder` of texture set `ts` over `tiles`
+fn cpu_folder(
+    s: &Session,
+    ts: usize,
+    folder: LayerId,
+    tiles: &[(u32, u32)],
+) -> Result<std::result::Result<texturecraft_compose::eval::FlattenedFolder, FlattenFolderError>> {
+    s.with_inputs(ts, |inputs| Some(texturecraft_compose::flatten_folder(inputs, folder, tiles)))
+        .ok_or_else(|| EngineError::Other("texture set not ready".into()))
+}
+
+/// The error of a GPU that could not flatten a `what` (layer or folder)
+fn gpu_failed(what: &str, reason: &str) -> EngineError {
+    EngineError::Other(format!("the GPU could not flatten this {what}: {reason}"))
 }
 
 /// Whether a layer staying on screen reads an anchor point that hiding folder `folder` (or folder instance) takes away
@@ -531,16 +540,18 @@ fn channel_images(tiles: Vec<FlatTile>, size: (u32, u32)) -> Result<Vec<(Channel
 impl Session {
     /// Layer `id` of texture set `ts` alone (content times mask) as premultiplied tiles per
     /// channel over the set's covered tiles. None for folders or a set not ready.
-    /// The GPU flattens when a flatten device is set and takes the layer; the CPU otherwise.
-    pub(crate) fn flatten(&self, ts: usize, id: LayerId) -> Option<Vec<texturecraft_compose::eval::FlatTile>> {
-        let tiles: Vec<(u32, u32)> = self.caches.get(ts)?.covered_tiles.iter().copied().collect();
+    /// The GPU flattens when a flatten device is set, and its failure is an error; the CPU flattens without a usable GPU.
+    pub(crate) fn flatten(&self, ts: usize, id: LayerId) -> Result<Option<Vec<texturecraft_compose::eval::FlatTile>>> {
+        let Some(cache) = self.caches.get(ts) else { return Ok(None) };
+        let tiles: Vec<(u32, u32)> = cache.covered_tiles.iter().copied().collect();
         match self.on_flatten_device(ts, &tiles, |device, request| device.flatten_layer(request, id)) {
-            Some(Ok(flat)) => return Some(flat),
-            Some(Err(reason)) => log::info!("layer {} flattens on the CPU: {reason}", id.0),
+            Some(Ok(flat)) => return Ok(Some(flat)),
+            Some(Err(DeviceError::Failed(reason))) => return Err(gpu_failed("layer", &reason)),
+            Some(Err(DeviceError::Unavailable(reason))) => log::info!("layer {} flattens on the CPU: {reason}", id.0),
             None => {}
         }
 
-        self.with_inputs(ts, |inp| texturecraft_compose::flatten_layer(inp, id, &tiles))
+        Ok(self.with_inputs(ts, |inp| texturecraft_compose::flatten_layer(inp, id, &tiles)))
     }
 
     /// `run` on the flatten device with texture set `ts`'s inputs over `tiles`; None without a device or a ready set

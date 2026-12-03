@@ -872,7 +872,8 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     let texel = LayerTexel(pixel, uv, surface, mask_bakes, projected);
 
     // A flatten capture (gpu_flatten.rs) writes four f32 per texel: x the captured slot plus one,
-    // y 1 for the layer alone, z 1 to start every slot at the f32 bits in w
+    // y 1 for the layer alone (2 plus an operation: the layer's draw from it, the stack composited),
+    // z 1 to start every slot at the f32 bits in w (2 plus an operation: start them there)
     let capture = params.packages[3];
     if composite_mask_preview && !covered {
         if capture.x != 0u {
@@ -907,7 +908,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
             lobe_values[index] = underlay_value(underlay, pixel, index + 12u, vec3(lobe_values[index])).x;
         }
     }
-    if capture.z != 0u {
+    if capture.z == 1u {
         let start = bitcast<f32>(capture.w);
         base = vec3(start);
         normal = vec3(start);
@@ -940,6 +941,21 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         end = first + 1u;
     }
     for (var i = first; covered && i < end; i++) {
+        // A folder flatten over the stack below starts every slot again where the folder draws
+        if capture.z >= 2u && i + 2u == capture.z {
+            let start = bitcast<f32>(capture.w);
+            base = vec3(start);
+            normal = vec3(start);
+            for (var slot = 0u; slot < 6u; slot++) {
+                scalars[slot] = start;
+            }
+            for (var slot = 0u; slot < 4u; slot++) {
+                lobe_colors[slot] = vec3(start);
+            }
+            for (var slot = 0u; slot < 9u; slot++) {
+                lobe_values[slot] = start;
+            }
+        }
         let layer = layers[i];
         let group = composite_groups && layer.ids.y == BEGIN_GROUP;
         if composite_groups && layer.ids.y == END_GROUP {
@@ -1002,12 +1018,16 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         let source = content.rgb;
         let destination = layer.ids.x;
         if capture.y != 0u {
-            // Only the captured slot, its blending left out
-            if destination == capture.x - 1u {
+            // Only the captured slot of the layer's draw (every draw, or from operation y - 2 on), its blending left out
+            if destination == capture.x - 1u && (capture.y == 1u || i + 2u >= capture.y) {
                 let shown = clamp(weight, 0.0, 1.0);
                 alone = vec4(alone.rgb * (1.0 - shown) + source * shown, alone.a + shown * (1.0 - alone.a));
             }
-            continue;
+
+            // From an operation on, the stack composites as usual for the layer's anchor points and material
+            if capture.y == 1u {
+                continue;
+            }
         }
 
         // FXC tries to unroll the layer loop if its local array writes use dynamic indices

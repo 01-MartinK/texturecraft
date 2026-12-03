@@ -208,19 +208,38 @@ fn an_instance_with_a_visible_source_flattens_on_the_gpu_as_on_the_cpu() {
     assert_layer_matches(&mut gpu, (&project, &pixels), instance, "instance with a visible source");
 }
 
-/// A layer lighting its own material (PBR Validate reads its metal) is refused, so the CPU flattens it
+/// A Multiply fill reading an anchor point on the paint below it flattens over that paint, as on the CPU
 #[test]
-fn a_layer_lighting_its_material_is_left_to_the_cpu() {
+fn a_layer_reading_an_anchor_point_flattens_on_the_gpu_as_on_the_cpu() {
     let Some(mut gpu) = headless() else { return };
     let mut project = project();
     let mut pixels = PixelStore::default();
-    let layer = paint_layer(&mut project, &mut pixels, None);
+    let paint = paint_layer(&mut project, &mut pixels, None);
+    let anchor = project.alloc_id();
+    project.layers.get_mut(&paint).unwrap().content_effects.push(Effect::new(anchor, EffectKind::Anchor));
+    let reader = project.alloc_id();
+    let sources = BTreeMap::from([(Channel::BaseColor, Source::Anchor { anchor, channel: Channel::BaseColor, ramp: Vec::new() })]);
+    let mut layer = Layer::new(reader, "Reader", LayerKind::Fill(Fill { sources, ..Fill::default() }), &[Channel::BaseColor]);
+    layer.channels.insert(Channel::BaseColor, ChannelBlend { mode: BlendMode::Multiply, opacity: 0.5 });
+    project.insert_layer(0, layer, Some(paint), false).unwrap();
+    ramp_mask(&mut project, &mut pixels, reader);
+
+    assert_layer_matches(&mut gpu, (&project, &pixels), reader, "layer reading an anchor point");
+}
+
+/// A paint layer lighting its own material (PBR Validate reads its metal) flattens over the stack below it, as on the CPU
+#[test]
+fn a_layer_lighting_its_material_flattens_on_the_gpu_as_on_the_cpu() {
+    let Some(mut gpu) = headless() else { return };
+    let mut project = project();
+    let mut pixels = PixelStore::default();
+    let metal = Layer::new(project.alloc_id(), "Metal", LayerKind::Fill(fill(Channel::Metallic, [1.0; 3])), &[Channel::Metallic]);
+    let metal = project.insert_layer(0, metal, None, false).unwrap();
+    let layer = paint_layer(&mut project, &mut pixels, Some((metal, false)));
     let validate = Effect::new(project.alloc_id(), EffectKind::Filter(Filter::PbrValidate(PbrValidate::LIBRARY)));
     project.layers.get_mut(&layer).unwrap().content_effects.push(validate);
-    let scene = Scene::new();
 
-    let refusal = gpu_layer((&gpu.device, &gpu.queue), &mut gpu.renderer, &scene.gpu(&project, &pixels), layer).unwrap_err();
-    assert!(refusal.contains("lights its own material"), "refused for another reason: {refusal}");
+    assert_layer_matches(&mut gpu, (&project, &pixels), layer, "layer lighting its material");
 }
 
 /// A masked folder of a fill at partial opacity over paint flattens on the GPU as on the CPU,
@@ -235,6 +254,46 @@ fn a_masked_folder_flattens_on_the_gpu_as_on_the_cpu() {
     ramp_mask(&mut project, &mut pixels, folder);
 
     assert_folder_matches(&mut gpu, (&project, &pixels), folder, "masked folder");
+}
+
+/// A folder whose Multiply fill reads an anchor point on paint below the folder flattens over that
+/// paint with the anchor point in reach, as on the CPU
+#[test]
+fn a_folder_reading_an_anchor_point_below_it_flattens_on_the_gpu_as_on_the_cpu() {
+    let Some(mut gpu) = headless() else { return };
+    let mut project = project();
+    let mut pixels = PixelStore::default();
+    let paint = paint_layer(&mut project, &mut pixels, None);
+    let anchor = project.alloc_id();
+    project.layers.get_mut(&paint).unwrap().content_effects.push(Effect::new(anchor, EffectKind::Anchor));
+    let folder = folder(&mut project, &mut pixels, Some((paint, false)));
+    let sources = BTreeMap::from([(Channel::BaseColor, Source::Anchor { anchor, channel: Channel::BaseColor, ramp: Vec::new() })]);
+    let mut reader = Layer::new(project.alloc_id(), "Reader", LayerKind::Fill(Fill { sources, ..Fill::default() }), &[Channel::BaseColor]);
+    reader.channels.insert(Channel::BaseColor, ChannelBlend { mode: BlendMode::Multiply, opacity: 0.5 });
+    let first = project.layers[&folder].children()[0];
+    project.insert_layer(0, reader, Some(first), false).unwrap();
+    ramp_mask(&mut project, &mut pixels, folder);
+
+    assert_folder_matches(&mut gpu, (&project, &pixels), folder, "folder reading an anchor point");
+}
+
+/// A folder holding a paint layer that lights its own material (PBR Validate) is refused with its reason:
+/// the CPU lights it with the stack as it is also over black and white
+#[test]
+fn a_folder_lighting_its_material_is_refused_with_its_reason() {
+    let Some(mut gpu) = headless() else { return };
+    let mut project = project();
+    let mut pixels = PixelStore::default();
+    let below = project.texture_sets[0].stack[0];
+    let folder = folder(&mut project, &mut pixels, Some((below, false)));
+    let paint = project.layers[&folder].children()[0];
+    let validate = Effect::new(project.alloc_id(), EffectKind::Filter(Filter::PbrValidate(PbrValidate::LIBRARY)));
+    project.layers.get_mut(&paint).unwrap().content_effects.push(validate);
+
+    let scene = Scene::new();
+
+    let refusal = gpu_folder((&gpu.device, &gpu.queue), &mut gpu.renderer, &scene.gpu(&project, &pixels), folder).unwrap_err();
+    assert!(refusal.contains("lights its own material"), "refused for another reason: {refusal}");
 }
 
 /// A masked folder at Multiply half opacity with an instance of it lower in the set flattens over
@@ -255,26 +314,50 @@ fn a_folder_over_an_instance_of_itself_flattens_on_the_gpu_as_on_the_cpu() {
     assert_folder_matches(&mut gpu, (&project, &pixels), folder, "folder over an instance of itself");
 }
 
-/// An instance of a folder's outer folder below them is refused: the probes would draw it with the outer folder's blending changed
+/// A folder inside a masked Multiply folder, with a fill after it, over an instance of that outer
+/// folder lower in the set flattens over the instance as it draws (the outer folder's blending,
+/// mask and fill kept), as on the CPU
 #[test]
-fn a_folder_over_an_instance_of_its_outer_folder_is_left_to_the_cpu() {
+fn a_folder_over_an_instance_of_its_outer_folder_flattens_on_the_gpu_as_on_the_cpu() {
     let Some(mut gpu) = headless() else { return };
     let mut project = project();
     let mut pixels = PixelStore::default();
     let below = project.texture_sets[0].stack[0];
     let outer = project.alloc_id();
     project.insert_layer(0, Layer::new(outer, "Outer", LayerKind::folder(), &CHANNELS), Some(below), false).unwrap();
+    project.layers.get_mut(&outer).unwrap().channels.insert(Channel::BaseColor, ChannelBlend { mode: BlendMode::Multiply, opacity: 0.5 });
+    ramp_mask(&mut project, &mut pixels, outer);
     let inner = folder(&mut project, &mut pixels, Some((outer, true)));
+    let after = Layer::new(project.alloc_id(), "After", LayerKind::Fill(fill(Channel::BaseColor, [0.7, 0.2, 0.1])), &[Channel::BaseColor]);
+    project.insert_layer(0, after, Some(inner), false).unwrap();
     let instance = project.alloc_id();
     project.insert_layer(0, Layer::new(instance, "Instance", LayerKind::Instance { source: outer }, &[]), Some(below), false).unwrap();
-    let scene = Scene::new();
+    assert_eq!(project.texture_sets[0].stack, vec![below, instance, outer], "the instance draws between the fill and the outer folder");
 
-    let refusal = gpu_folder((&gpu.device, &gpu.queue), &mut gpu.renderer, &scene.gpu(&project, &pixels), inner).unwrap_err();
-    assert!(refusal.contains("holding the folder"), "refused for another reason: {refusal}");
+    assert_folder_matches(&mut gpu, (&project, &pixels), inner, "folder over an instance of its outer folder");
 }
 
-/// A folder instance drawing through a hidden instance of a folder in another set flattens with the
-/// blending it draws, as on the CPU
+/// An instance of a masked Multiply folder drawn lower in the same set flattens over that folder
+/// as it draws, as on the CPU
+#[test]
+fn an_instance_over_its_folder_in_the_same_set_flattens_on_the_gpu_as_on_the_cpu() {
+    let Some(mut gpu) = headless() else { return };
+    let mut project = project();
+    let mut pixels = PixelStore::default();
+    let below = project.texture_sets[0].stack[0];
+    let source = folder(&mut project, &mut pixels, Some((below, false)));
+    ramp_mask(&mut project, &mut pixels, source);
+    project.layers.get_mut(&source).unwrap().channels.insert(Channel::BaseColor, ChannelBlend { mode: BlendMode::Multiply, opacity: 0.5 });
+    let instance = project.alloc_id();
+    project.insert_layer(0, Layer::new(instance, "Instance", LayerKind::Instance { source }, &[]), Some(source), false).unwrap();
+    assert_eq!(project.texture_sets[0].stack, vec![below, source, instance], "the folder draws under its instance");
+
+    assert_folder_matches(&mut gpu, (&project, &pixels), instance, "instance over its folder");
+}
+
+/// A folder instance drawing through a hidden instance of a masked folder in another set flattens
+/// with the blending it draws and the folder's mask once, over another instance through the same
+/// hidden instance that keeps the folder's blending, as on the CPU
 #[test]
 fn an_instance_of_an_instance_of_a_folder_in_another_set_flattens_on_the_gpu_as_on_the_cpu() {
     let Some(mut gpu) = headless() else { return };
@@ -283,6 +366,7 @@ fn an_instance_of_an_instance_of_a_folder_in_another_set_flattens_on_the_gpu_as_
     let below = project.texture_sets[0].stack[0];
     let source = folder(&mut project, &mut pixels, Some((below, false)));
     project.layers.get_mut(&source).unwrap().channels.insert(Channel::BaseColor, ChannelBlend { mode: BlendMode::Multiply, opacity: 0.5 });
+    ramp_mask(&mut project, &mut pixels, source);
     project.texture_sets[0].stack.retain(|&id| id != source);
     let mut other = TextureSet::new("Other", 0, SIZE);
     other.stack.push(source);
@@ -293,6 +377,9 @@ fn an_instance_of_an_instance_of_a_folder_in_another_set_flattens_on_the_gpu_as_
     project.insert_layer(0, hidden, Some(below), false).unwrap();
     let instance = project.alloc_id();
     project.insert_layer(0, Layer::new(instance, "Instance", LayerKind::Instance { source: through }, &[]), Some(through), false).unwrap();
+    let lower = project.alloc_id();
+    project.insert_layer(0, Layer::new(lower, "Lower", LayerKind::Instance { source: through }, &[]), Some(below), false).unwrap();
+    assert_eq!(project.texture_sets[0].stack, vec![below, lower, through, instance], "the other instance draws below");
 
     assert_folder_matches(&mut gpu, (&project, &pixels), instance, "instance of an instance");
 }

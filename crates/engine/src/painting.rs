@@ -230,9 +230,9 @@ impl Session {
 
         // Cloning from the selected layer reads that layer alone
         let layer_source = match self.selected_layer() {
-            Some(id) if pickup.is_some() && tool == Tool::Clone && self.tool.clone_from == CloneFrom::Layer && !self.paints_mask() => {
-                Some(self.flatten(ts, id).ok_or_else(|| EngineError::Other("clone from a paint or fill layer (folders have no content of their own)".into()))?)
-            }
+            Some(id) if pickup.is_some() && tool == Tool::Clone && self.tool.clone_from == CloneFrom::Layer && !self.paints_mask() => Some(
+                self.flatten(ts, id)?.ok_or_else(|| EngineError::Other("clone from a paint or fill layer (folders have no content of their own)".into()))?,
+            ),
             _ => None,
         };
 

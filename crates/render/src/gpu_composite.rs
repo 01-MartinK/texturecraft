@@ -3166,6 +3166,7 @@ mod paint_window_tests {
             p3b_fields: p3b::FieldPlan::default(),
             micro: generator_p2::MicroPlan::default(),
             capture: None,
+            draws: Vec::new(),
         };
         let region = CompositeRegion { min: [0, 0], max: [128, 128] };
         let limit = 6 * 64 * 64 * 2 + 32;

@@ -69,13 +69,18 @@ Flatten layer, Flatten folder, Flatten all instances and Clone from layer work o
 the GPU while GPU compositing is on: `engine::flatten_device` is the hook, which the desktop app (its
 viewport device) and the CLI and MCP server (`automation::headless_flattener`, a device of its own)
 set. `render::gpu_flatten` runs the compositor's capture programs, which write four f32 per texel
-instead of the display maps, in bands of rows: a layer's content times its mask over nothing, or one
-channel's composited value over the layers drawn before a folder, or over black or white. The CPU
-flattens when the GPU is off or missing, on the web, and for what the capture leaves out: a layer or
-folder reading anchor points or the stack below it, or lighting its own material (Environment
-Lighting, Baked Lighting Stylized highlights, PBR Validate), a folder mask with a geometry or height
-part, an instance of a folder drawn in its own texture set, and anything the GPU compositor does not
-compile. The smudge and clone brushes' composite pickup, layer thumbnails and export stay on the CPU.
+instead of the display maps, in bands of rows: a layer's content times its mask over nothing (over
+the stack below it, composited as usual, when it reads anchor points or the stack or lights its own
+material), or one channel's composited value over the layers drawn before a folder, or over black or
+white (every slot started again where the folder draws when a layer in it reads anchor points or the
+stack). The probes draw copies of what they change (the folders holding the target, a folder or an
+instance target), so other instances keep drawing the layers as they are. The CPU flattens only when
+GPU compositing is off, the adapter cannot composite, or on the web (the result is read back with a
+blocking wait). Otherwise a case the GPU cannot flatten stops the flatten with its reason: a folder
+with a layer lighting its own material, a folder mask reading anchor points or the stack or with a
+geometry or height part, and anything the GPU compositor does not compile. Out of GPU memory, a
+capture frees its texture and the compositor's buffers and tries once more. The smudge and clone
+brushes' composite pickup, layer thumbnails and export stay on the CPU.
 
 The CPU compositor is the reference for everything users see and export. Export
 (`formats::export`) reads the same composite, adds height-to-normal (Sobel) combined with the

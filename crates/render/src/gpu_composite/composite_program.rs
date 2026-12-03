@@ -56,6 +56,8 @@ pub struct CompositeProgram {
     pub(super) micro: generator_p2::MicroPlan,
     /// A flatten capture's f32 output in place of the display maps
     pub(super) capture: Option<super::FlattenCapture>,
+    /// A flatten program's layer draws: each stack layer and the operation its draw starts at
+    pub(super) draws: Vec<(LayerId, u32)>,
 }
 
 impl CompositeProgram {
@@ -101,6 +103,11 @@ impl CompositeProgram {
 
     pub fn is_capture(&self) -> bool {
         self.capture.is_some()
+    }
+
+    /// The operation where the first draw of layer `id` starts (flatten programs only)
+    pub fn draw_start(&self, id: LayerId) -> Option<u32> {
+        self.draws.iter().find(|(draw, _)| *draw == id).map(|(_, start)| *start)
     }
 
     /// Work per output texel that sizes bands and submissions: Tile Generator placements per
@@ -285,10 +292,16 @@ impl CompositeProgram {
         let stencil_pigment = brush.as_ref().is_some_and(|brush| brush.stencil.is_some());
 
         // Each draw carries the Scale and Rotation of the folders holding it (an instanced folder's too)
+        let mut draws = Vec::new();
         let mut layers: Vec<_> = stack.iter().rev().map(|&id| (StackWork::Layer(id, 0, 0), ContentsOffset::NONE)).collect();
         while let Some((work, around)) = layers.pop() {
             let (id, depth, inherited_geometry) = match work {
-                StackWork::Layer(id, depth, geometry) => (id, depth, geometry),
+                StackWork::Layer(id, depth, geometry) => {
+                    if flatten {
+                        draws.push((id, operations.len() as u32));
+                    }
+                    (id, depth, geometry)
+                }
                 StackWork::EndGroup(start) => {
                     let end = operations.len() as u32 + 1;
                     let weights = operations[start].ids[2];
@@ -669,6 +682,7 @@ impl CompositeProgram {
             p3b_fields: p3b::FieldPlan::new(procedural.p3b_fields, set.material),
             micro: procedural.micro,
             capture: None,
+            draws,
         })
     }
 
@@ -767,6 +781,7 @@ impl CompositeProgram {
             p3b_fields: p3b::FieldPlan::new(procedural.p3b_fields, set.material),
             micro: procedural.micro,
             capture: None,
+            draws: Vec::new(),
         })
     }
 }

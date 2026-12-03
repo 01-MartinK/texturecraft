@@ -1844,7 +1844,8 @@ impl Renderer {
 
     /// Run flatten capture `program` ([`CompositeProgram::set_capture`]) over rows `rows` of
     /// texture set `ts` of `size` texels and read their four f32 per texel back, row by row. Its
-    /// pipelines compile now: the command that asked waits for the result.
+    /// pipelines compile now: the command that asked waits for the result. Out of GPU memory, it
+    /// frees the capture texture and the compositor's buffers and tries once more.
     pub fn capture_on_gpu(
         &mut self,
         device: &wgpu::Device,
@@ -1860,13 +1861,32 @@ impl Renderer {
             return Err("The program is not a flatten capture.".into());
         }
 
+        match self.capture_once((device, queue), (ts, size), rows.clone(), program) {
+            Err((reason, true)) => {
+                log::warn!("{reason}: the flatten tries once more with its GPU memory freed");
+                self.capture_texture = None;
+                self.compositor = None;
+                self.capture_once((device, queue), (ts, size), rows, program).map_err(|(reason, _)| reason)
+            }
+            result => result.map_err(|(reason, _)| reason),
+        }
+    }
+
+    /// One try of [`Self::capture_on_gpu`]: the error and whether the GPU ran out of memory
+    fn capture_once(
+        &mut self,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
+        (ts, size): (usize, (u32, u32)),
+        rows: std::ops::Range<u32>,
+        program: &CompositeProgram,
+    ) -> Result<Vec<f32>, (String, bool)> {
         let compile = (false, self.shared_test_pipelines);
         let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
         compositor.set_asynchronous_compile(false);
         let reused = self.capture_texture.take().filter(|texture| (texture.width(), texture.height()) == size);
         let region = CompositeRegion { min: [0, rows.start], max: [size.0, rows.end] };
         let mut submitted = None;
-        let result = crate::gpu_trace::scoped(device, "GPU flatten", || {
+        let result = crate::gpu_trace::scoped_memory(device, "GPU flatten", || {
             let texture = reused.unwrap_or_else(|| {
                 device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("tc_flatten_capture"),
@@ -1882,10 +1902,13 @@ impl Renderer {
             compositor.compose((device, queue), program, (ts, size, 0, Some(region)), &[&texture], &mut submitted).map(|()| texture)
         });
         compositor.set_asynchronous_compile(self.asynchronous_compile);
-        let texture = Self::keep_compositor_unless_gpu_failed(&mut self.compositor, compositor, result)?;
-        let read = crate::gpu_trace::scoped(device, "GPU flatten readback", || crate::readback::Readback::blocking_rows(device, queue, &texture, rows));
+        // A GPU error drops the compositor; a refusal keeps it
+        let composed = result?;
+        self.compositor = Some(compositor);
+        let texture = composed.map_err(|reason| (reason, false))?;
+        let read = crate::gpu_trace::scoped_memory(device, "GPU flatten readback", || crate::readback::Readback::blocking_rows(device, queue, &texture, rows));
         self.capture_texture = Some(texture);
-        let (_, _, bytes) = read?.ok_or("The GPU flatten result could not be read back.")?;
+        let (_, _, bytes) = read?.ok_or(("The GPU flatten result could not be read back.".to_string(), false))?;
         Ok(bytes.as_chunks::<4>().0.iter().map(|word| f32::from_le_bytes(*word)).collect())
     }
 
