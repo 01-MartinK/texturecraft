@@ -274,6 +274,8 @@ pub struct GpuLink {
     #[cfg(not(target_arch = "wasm32"))]
     depth_device: Option<Arc<dyn texturecraft_engine::depth_device::DepthDevice>>,
     pub(crate) prefer_gpu_layers: bool,
+    /// The device's largest texture side, which can halve a set's display beyond `shift`
+    max_texture_side: u32,
     /// Megabytes of the GPU memory budget setting (0: automatic)
     pub(crate) memory_budget_mb: u32,
     pub(crate) material_start_preview: bool,
@@ -386,6 +388,7 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         #[cfg(not(target_arch = "wasm32"))]
         depth_device: Some(Arc::new(ViewportDepthDevice { render_state: rs.clone(), passes: Default::default() })),
         prefer_gpu_layers: true,
+        max_texture_side: rs.device.limits().max_texture_dimension_2d,
         memory_budget_mb: 0,
         material_start_preview: true,
         compositors: Vec::new(),
@@ -403,6 +406,11 @@ impl GpuLink {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn supports_gpu_resize(&self) -> bool {
         self.gpu_composite_enabled
+    }
+
+    /// How many times the renderer halves a set of `size` texels for display
+    fn set_shift(&self, size: (u32, u32)) -> u32 {
+        texturecraft_render::set_shift(size, self.shift, self.max_texture_side)
     }
 
     /// The device rasterizing the paint camera's depth: the GPU unless compositing is off or the
@@ -918,7 +926,7 @@ impl GpuLink {
                         let extent = session
                             .caches
                             .get(texture_set)
-                            .map_or((MASK_VIEW_FALLBACK_RESOLUTION, MASK_VIEW_FALLBACK_RESOLUTION), |cache| texturecraft_render::mask_view_extent(cache.size, self.shift));
+                            .map_or((MASK_VIEW_FALLBACK_RESOLUTION, MASK_VIEW_FALLBACK_RESOLUTION), |cache| texturecraft_render::mask_view_extent(cache.size, self.set_shift(cache.size)));
                         let rgba = session.mask_view_rgba(id, extent).unwrap_or_else(|| MASK_VIEW_BLANK.repeat((extent.0 * extent.1) as usize));
                         out.aux.push((texture_set, extent, rgba));
                         self.aux.insert(texture_set, key);
@@ -929,7 +937,7 @@ impl GpuLink {
                 let shown = session.doc.project.locate(id).map(|(texture_set, _, _)| texture_set);
                 for texture_set in (0..session.caches.len()).filter(|set| Some(*set) != shown) {
                     let Some(cache) = session.caches.get(texture_set) else { continue };
-                    let resolution = texturecraft_render::aux_size(cache.size, self.shift);
+                    let resolution = texturecraft_render::aux_size(cache.size, self.set_shift(cache.size));
                     let key = ("maskblank".to_owned(), u64::from(resolution));
                     if self.aux.get(&texture_set) != Some(&key) {
                         out.aux.push((texture_set, (resolution, resolution), MASK_VIEW_BLANK.repeat((resolution * resolution) as usize)));
@@ -954,7 +962,7 @@ impl GpuLink {
                         continue;
                     }
 
-                    let resolution = texturecraft_render::aux_size(cache.size, self.shift);
+                    let resolution = texturecraft_render::aux_size(cache.size, self.set_shift(cache.size));
                     let (sets, _) = out.image_aux.entry(resolution).or_insert_with(|| {
                         let rgba = session.image_view_rgba(resolution).unwrap_or_else(|| MASK_VIEW_BLANK.repeat((resolution * resolution) as usize));
                         (Vec::new(), rgba)
@@ -988,7 +996,7 @@ impl GpuLink {
                         ));
                         out.quick_mask_failed = Some(self.quick_mask_failed.clone());
                     } else {
-                        let resolution = texturecraft_render::aux_size(cache.size, self.shift);
+                        let resolution = texturecraft_render::aux_size(cache.size, self.set_shift(cache.size));
                         if let Some(rgba) = session.quick_mask_rgba(texture_set, resolution) {
                             out.aux.push((texture_set, (resolution, resolution), rgba));
                         }
@@ -1021,7 +1029,7 @@ impl GpuLink {
             }
 
             let Some(cache) = session.caches.get(texture_set) else { continue };
-            let resolution = texturecraft_render::aux_size(cache.size, self.shift);
+            let resolution = texturecraft_render::aux_size(cache.size, self.set_shift(cache.size));
             let rgba = if preview.is_some() && have.is_none() {
                 texturecraft_render::mesh_maps::neutral_rgba(map, resolution)
             } else {
@@ -1040,7 +1048,7 @@ impl GpuLink {
         };
 
         let cache = session.caches.get(texture_set)?;
-        let resolution = texturecraft_render::aux_size(cache.size, self.shift);
+        let resolution = texturecraft_render::aux_size(cache.size, self.set_shift(cache.size));
         let key = (format!("idMask{}:{resolution}", effect.0), Arc::as_ptr(image) as u64);
         let same_image = self.aux_id_mask.as_ref().is_some_and(|previous| std::ptr::eq(previous.as_ptr(), Arc::as_ptr(image)));
         if (!same_image || self.aux.get(&texture_set) != Some(&key))
@@ -1378,6 +1386,7 @@ pub(crate) mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             depth_device: None,
             prefer_gpu_layers: true,
+            max_texture_side: u32::MAX,
             memory_budget_mb: 0,
             material_start_preview: true,
             compositors: Vec::new(),

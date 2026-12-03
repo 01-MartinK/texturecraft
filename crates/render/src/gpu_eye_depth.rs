@@ -23,7 +23,12 @@ pub struct GpuEyeDepth {
 }
 
 impl GpuEyeDepth {
-    pub fn new(device: &wgpu::Device) -> Self {
+    /// The passes, or the device's error compiling them
+    pub fn new(device: &wgpu::Device) -> Result<Self, String> {
+        crate::gpu_trace::scoped(device, "GPU paint visibility pipelines", || Self::compile(device))
+    }
+
+    fn compile(device: &wgpu::Device) -> Self {
         let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -203,7 +208,7 @@ mod tests {
     #[test]
     fn gpu_eye_depth_matches_the_software_raster() {
         let Some(gpu) = Headless::for_required_tests() else { return };
-        let eye_depth = GpuEyeDepth::new(&gpu.device);
+        let eye_depth = GpuEyeDepth::new(&gpu.device).unwrap();
         let mut mesh = primitives::sphere(1.0, 48, 24);
         mesh.append(&primitives::cube(0.6));
         for (ortho, size, record) in [(false, (5000, 40), true), (true, (96, 80), false)] {

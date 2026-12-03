@@ -404,17 +404,27 @@ fn display_dims(size: (u32, u32), shift: u32) -> (u32, u32) {
     ((size.0 >> shift).max(1), (size.1 >> shift).max(1))
 }
 
-/// Side of the square aux (mesh map / mask / quick mask) texture of a set of `size` texels shown
-/// at 1/2^`shift` of its size (the display shift, `Renderer::set_display_shift`); it stretches
-/// over the set like its other textures.
-pub fn aux_size(size: (u32, u32), shift: u32) -> u32 {
-    (size.0.max(size.1) >> shift).max(1)
+/// How many times a set of `size` texels is halved for display: the display shift
+/// (`Renderer::set_display_shift`), or more where the device's textures cannot hold the set
+/// (`max_side`: `max_texture_dimension_2d`).
+pub fn set_shift(size: (u32, u32), display_shift: u32, max_side: u32) -> u32 {
+    (0..31).find(|s| size.0.max(size.1) >> s <= max_side.max(1)).unwrap_or(0).max(display_shift)
 }
 
-/// Width and height of the mask view's aux texture for a set of `size` texels shown at
-/// 1/2^`shift` of its size, keeping the set's shape: a set of UV tiles shows each tile as the
-/// square its block is. Output texel (x, y) shows the set's texel (x · width / mask width, y ·
-/// height / mask height), as `texturecraft_compose::mask_image_sized` samples it.
+/// Side of the square aux (mesh map / image / ID mask / quick mask) texture of a set of `size`
+/// texels halved `shift` times ([`set_shift`]); it stretches over the set like its other
+/// textures. These overlays are still produced on the CPU, which [`MAX_AUX_SIDE`] bounds.
+pub fn aux_size(size: (u32, u32), shift: u32) -> u32 {
+    (size.0.max(size.1) >> shift).clamp(1, MAX_AUX_SIDE)
+}
+
+/// The longest side of a square aux texture produced on the CPU.
+const MAX_AUX_SIDE: u32 = 2048;
+
+/// Width and height of the mask view's aux texture for a set of `size` texels halved `shift`
+/// times ([`set_shift`]), the set's display size: a set of UV tiles shows each tile as the square
+/// its block is. Output texel (x, y) shows the set's texel (x · width / mask width, y · height /
+/// mask height), as `texturecraft_compose::mask_image_sized` samples it.
 pub fn mask_view_extent(size: (u32, u32), shift: u32) -> (u32, u32) {
     display_dims(size, shift)
 }
@@ -1604,7 +1614,7 @@ impl Renderer {
         let max = device.limits().max_texture_dimension_2d.max(1);
         for (i, &(size, material)) in sets.iter().enumerate() {
             // Downscale sets that exceed the device's texture dimension limit
-            let shift = (0..31).find(|s| size.0.max(size.1) >> s <= max).unwrap_or(0).max(self.display_shift);
+            let shift = set_shift(size, self.display_shift, max);
             if self.sets.get(i).is_some_and(|s| s.size == size && s.shift == shift && s.material == material) {
                 continue;
             }
@@ -1669,6 +1679,14 @@ impl Renderer {
     pub fn release_composite_inputs(&mut self, ts: usize) {
         if let Some(compositor) = &mut self.compositor {
             compositor.release_inputs(ts);
+        }
+    }
+
+    /// Free every texture set's cached compositor inputs, keeping the compiled pipelines: room
+    /// for other GPU work that ran out of memory.
+    pub fn release_all_composite_inputs(&mut self) {
+        if let Some(compositor) = &mut self.compositor {
+            compositor.release_all_inputs();
         }
     }
 
@@ -1887,25 +1905,54 @@ impl Renderer {
             return Err("The mask preview layout uses CPU compositing.".into());
         }
 
-        let reuse = (old.texture.width(), old.texture.height()) == (width, height);
+        let mut reuse = (old.texture.width(), old.texture.height()) == (width, height);
         let region = if reuse { program.region } else { None };
         let mut submitted = None;
         let compile = (self.asynchronous_compile, self.shared_test_pipelines);
-        let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
-        let result = crate::gpu_trace::scoped(device, "viewport GPU mask preview", || {
-            let tex = if reuse {
-                old.clone()
-            } else {
-                Tex::new(device, "tc_gpu_mask_preview", width, height, wgpu::TextureFormat::Rgba8Unorm, mip_count(width.max(height)))
+        let budget = self.memory_budget.bytes();
+        let mut retried = false;
+
+        // The viewport composite's budget and recovery: evict other sets' inputs past the budget,
+        // and after running out of GPU memory free every cached input and try once more
+        let tex = loop {
+            let set = self.sets.get(ts).ok_or("texture set does not exist")?;
+            let old = set.tex.get(slot).ok_or("The GPU aux texture is missing.")?;
+            let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
+            compositor.memory_budget = budget;
+            compositor.make_room(ts);
+            let result = crate::gpu_trace::scoped(device, "viewport GPU mask preview", || {
+                let tex = if reuse {
+                    old.clone()
+                } else {
+                    Tex::new(device, "tc_gpu_mask_preview", width, height, wgpu::TextureFormat::Rgba8Unorm, mip_count(width.max(height)))
+                };
+                compositor.compose((device, queue), program, (ts, set.size, shift, region.filter(|_| reuse)), &[&tex.texture], &mut submitted)?;
+                compositor.make_room(ts);
+                Ok::<_, String>(tex)
+            });
+            #[cfg(test)]
+            let result = match std::mem::take(&mut self.fail_next_composite_for_memory) {
+                true => Err(crate::gpu_memory::out_of_memory_error("a test mask preview", "simulated")),
+                false => result,
             };
-            compositor.compose((device, queue), program, (ts, set.size, shift, region), &[&tex.texture], &mut submitted)?;
-            Ok::<_, String>(tex)
-        });
-        let tex = match Self::keep_compositor_unless_gpu_failed(&mut self.compositor, compositor, result) {
-            Ok(tex) => tex,
-            Err(error) => {
-                self.invalidate_gpu_writes(ts, submitted, reuse.then_some(slot));
-                return Err(error);
+            let out_of_memory = matches!(&result, Err(error) | Ok(Err(error)) if crate::gpu_memory::is_out_of_memory(error));
+            if out_of_memory && !retried {
+                self.invalidate_gpu_writes(ts, submitted.take(), reuse.then_some(slot));
+                compositor.release_all_inputs();
+                self.compositor = Some(compositor);
+                retried = true;
+
+                // The aux texture may hold a partial write: compose the whole preview into a new one
+                reuse = false;
+                continue;
+            }
+
+            match Self::keep_compositor_unless_gpu_failed(&mut self.compositor, compositor, result) {
+                Ok(tex) => break tex,
+                Err(error) => {
+                    self.invalidate_gpu_writes(ts, submitted, reuse.then_some(slot));
+                    return Err(error);
+                }
             }
         };
         let set = &mut self.sets[ts];
@@ -3257,8 +3304,8 @@ mod tests {
     use super::*;
     use crate::headless::Headless;
 
-    /// A composite that runs out of GPU memory frees the compositor's caches and composites
-    /// again on the GPU instead of failing
+    /// A composite or mask preview that runs out of GPU memory frees the compositor's caches and
+    /// composites again on the GPU instead of failing
     #[test]
     fn a_composite_out_of_gpu_memory_frees_caches_and_retries() {
         let Some(mut h) = Headless::for_required_tests() else { return };
@@ -3267,28 +3314,34 @@ mod tests {
         let id = project.alloc_id();
         let color = texturecraft_core::Source::Uniform([0.6, 0.3, 0.2]);
         let fill = texturecraft_core::Fill { sources: [(texturecraft_core::Channel::BaseColor, color)].into(), ..Default::default() };
-        let layer = texturecraft_core::Layer::new(id, "Fill", texturecraft_core::LayerKind::Fill(fill), &[texturecraft_core::Channel::BaseColor]);
+        let mut layer = texturecraft_core::Layer::new(id, "Fill", texturecraft_core::LayerKind::Fill(fill), &[texturecraft_core::Channel::BaseColor]);
+        layer.mask = Some(texturecraft_core::Mask::new(texturecraft_core::MaskBackground::White));
         project.insert_layer(0, layer, None, false).unwrap();
-        let program = crate::gpu_composite::CompositeProgram::try_compile_region(&project, &Default::default(), 0, None).unwrap();
+        let material = crate::gpu_composite::CompositeProgram::try_compile_region(&project, &Default::default(), 0, None).unwrap();
+        let mask = crate::gpu_composite::CompositeProgram::try_compile_mask_preview(&project, &Default::default(), 0, id, None, None).unwrap();
         h.renderer.set_texture_sets(&h.device, &h.queue, &[((64, 64), 0), ((64, 64), 0)], 1);
-        h.renderer.composite_on_gpu(&h.device, &h.queue, 1, &program).unwrap();
+        for (label, program) in [("composite", &material), ("mask preview", &mask)] {
+            h.renderer.composite_on_gpu(&h.device, &h.queue, 1, program).unwrap();
 
-        h.renderer.fail_next_composite_for_memory = true;
-        let result = h.renderer.composite_on_gpu(&h.device, &h.queue, 0, &program);
+            h.renderer.fail_next_composite_for_memory = true;
+            let result = h.renderer.composite_on_gpu(&h.device, &h.queue, 0, program);
 
-        assert_eq!(result, Ok(()), "the retry composites on the GPU");
-        let compositor = h.renderer.compositor.as_ref().unwrap();
-        assert!(!compositor.last_use.contains_key(&1), "the other set's cached inputs were freed");
+            assert_eq!(result, Ok(()), "the {label} retries on the GPU");
+            assert!(!h.renderer.fail_next_composite_for_memory, "the {label} met the refusal");
+            let compositor = h.renderer.compositor.as_ref().unwrap();
+            assert!(!compositor.last_use.contains_key(&1), "the {label} freed the other set's cached inputs");
+            assert!(compositor.last_use.contains_key(&0), "the {label} counts toward the budget");
+        }
     }
 
-    /// Aux textures keep a large set's full size and follow only the display shift: the mask
-    /// view samples every 2^shift-th texel, as the CPU does, and keeps the set's shape.
+    /// The mask view shows a large set at its display size, halved only by the display shift or
+    /// the device's texture limit: every 2^shift-th texel, as the CPU samples it, in the set's shape.
     #[test]
-    fn aux_textures_follow_the_display_shift_only() {
-        for (size, shift) in [((8192, 8192), 0), ((6144, 4096), 0), ((3072, 1024), 1), ((16384, 8192), 2)] {
+    fn the_mask_view_keeps_the_display_size() {
+        for (size, display_shift, max_side, shift) in [((8192, 8192), 0, 16384, 0), ((6144, 4096), 1, 16384, 1), ((16384, 8192), 0, 8192, 1)] {
+            assert_eq!(set_shift(size, display_shift, max_side), shift, "{size:?}");
             let extent = mask_view_extent(size, shift);
             assert_eq!((extent.0 << shift, extent.1 << shift), size, "{size:?}: every 2^shift-th texel, as the CPU samples it");
-            assert_eq!(aux_size(size, shift), extent.0.max(extent.1), "{size:?}: the square aux spans the longer side");
         }
     }
 

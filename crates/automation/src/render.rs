@@ -25,7 +25,7 @@ pub struct Gpu {
     /// Whether texture sets composite their layers on the GPU (the default); off, every set
     /// composites on the CPU
     gpu_compositing: bool,
-    /// Per texture set, what its display textures hold from the GPU compositor (None: CPU tiles)
+    /// Per texture set, the material the GPU last composited or refused (None: neither yet)
     composited: Vec<Option<GpuComposite>>,
 }
 
@@ -36,7 +36,10 @@ struct GpuComposite {
     mesh: u64,
     revision: u64,
     size: (u32, u32),
-    environment: Option<(String, f32)>,
+    /// The environment's name, image and turn, for a program lit by it
+    environment: Option<(String, usize, f32)>,
+    /// Whether the GPU composited the set (false: the GPU refused it, so the CPU composites it)
+    on_gpu: bool,
 }
 
 impl Gpu {
@@ -98,7 +101,7 @@ impl Gpu {
         }
         let mut on_gpu = vec![false; session.caches.len()];
         for (ts, gpu) in on_gpu.iter_mut().enumerate() {
-            let was_gpu = self.composited[ts].is_some();
+            let was_gpu = self.composited[ts].as_ref().is_some_and(|done| done.on_gpu);
             *gpu = self.gpu_compositing && composite_set(headless, session, ts, &mut self.composited[ts]);
             if was_gpu && !*gpu {
                 // Back on the CPU: every tile it has ready replaces the GPU's
@@ -132,7 +135,8 @@ impl Gpu {
             }
 
             // The aux texture behind the mesh-map and mask views (rebuilt every render)
-            let resolution = texturecraft_render::aux_size(cache.size, 0);
+            let shift = texturecraft_render::set_shift(cache.size, 0, headless.device.limits().max_texture_dimension_2d);
+            let resolution = texturecraft_render::aux_size(cache.size, shift);
             let aux = match session.view {
                 ViewMode::MeshMap(map) => Some((
                     (resolution, resolution),
@@ -142,7 +146,7 @@ impl Gpu {
                     if self.gpu_compositing && composite_mask(headless, session, set_index, id) {
                         None
                     } else {
-                        let extent = texturecraft_render::mask_view_extent(cache.size, 0);
+                        let extent = texturecraft_render::mask_view_extent(cache.size, shift);
                         session.mask_view_rgba(id, extent).map(|rgba| (extent, rgba))
                     }
                 }
@@ -157,9 +161,10 @@ impl Gpu {
     /// Upload one resampled image at a time to the sets this viewport draws.
     fn upload_view_image(&mut self, session: &Session, kind: ViewKind) {
         let mut sets_by_resolution = BTreeMap::<u32, Vec<usize>>::new();
+        let max_side = self.h.device.limits().max_texture_dimension_2d;
         for (index, set) in session.doc.project.texture_sets.iter().enumerate() {
             if set.visible && !matches!(kind, ViewKind::Uv { ts, .. } if ts != index) {
-                sets_by_resolution.entry(texturecraft_render::aux_size(set.size(), 0)).or_default().push(index);
+                sets_by_resolution.entry(texturecraft_render::aux_size(set.size(), texturecraft_render::set_shift(set.size(), 0, max_side))).or_default().push(index);
             }
         }
 
@@ -226,38 +231,46 @@ fn view_project(session: &Session, mask_view: bool) -> std::borrow::Cow<'_, text
 fn composite_set(h: &mut texturecraft_render::headless::Headless, session: &Session, ts: usize, composited: &mut Option<GpuComposite>) -> bool {
     let Some(cache) = session.caches.get(ts) else { return false };
     let display = &session.doc.project.display;
-    let current = |lit: bool| GpuComposite {
+    let image = display.environment_resource().and_then(|name| session.images.get(name)).map_or(0, |image| Arc::as_ptr(image) as usize);
+    let current = |lit: bool, on_gpu: bool| GpuComposite {
         mesh: session.mesh_id,
         revision: cache.material_revision,
         size: cache.size,
-        environment: lit.then(|| (display.environment.clone(), display.env_rotation)),
+        environment: lit.then(|| (display.environment.clone(), image, display.env_rotation)),
+        on_gpu,
     };
-    if composited.as_ref().is_some_and(|done| *done == current(done.environment.is_some())) {
-        return true;
+    if let Some(done) = composited.as_ref().filter(|done| **done == current(done.environment.is_some(), done.on_gpu)) {
+        return done.on_gpu;
     }
 
-    *composited = None;
+    let on_gpu = composite_program(h, session, ts).is_ok_and(|lit| {
+        *composited = Some(current(lit, true));
+        true
+    });
+    if !on_gpu {
+        *composited = Some(current(false, false));
+    }
+    on_gpu
+}
+
+/// Compile texture set `ts`'s layers for the GPU and composite them; whether the program reads
+/// the environment, or Err where the set composites on the CPU
+fn composite_program(h: &mut texturecraft_render::headless::Headless, session: &Session, ts: usize) -> Result<bool, ()> {
+    let cache = session.caches.get(ts).ok_or(())?;
     let padding = cache.dilation.mixed_coverage();
     if cache.dilation.needs_seam_padding() || (!cache.dilation.fully_covered() && padding.is_none()) {
-        return false;
+        return Err(());
     }
 
     let project = view_project(session, false);
-    let Ok(mut program) = CompositeProgram::try_compile_region(&project, &session.doc.pixels, ts, None) else { return false };
+    let mut program = CompositeProgram::try_compile_region(&project, &session.doc.pixels, ts, None).map_err(|_| ())?;
     if let Some(padding) = padding {
         program.set_coverage(padding, texturecraft_engine::session::DISPLAY_PADDING);
     }
-    if program.set_surface_inputs(&session.mesh, &cache.gbuf, session.doc.baked.get(&ts)).is_err() {
-        return false;
-    }
-
+    program.set_surface_inputs(&session.mesh, &cache.gbuf, session.doc.baked.get(&ts)).map_err(|_| ())?;
     program.set_tile_images(&session.images);
-    if h.renderer.composite_on_gpu(&h.device, &h.queue, ts, &program).is_err() {
-        return false;
-    }
-
-    *composited = Some(current(program.environment().is_some()));
-    true
+    h.renderer.composite_on_gpu(&h.device, &h.queue, ts, &program).map_err(|_| ())?;
+    Ok(program.environment().is_some())
 }
 
 /// Composite the mask view of `layer` on texture set `ts` into its aux texture on the GPU; false

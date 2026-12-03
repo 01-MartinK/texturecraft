@@ -108,7 +108,11 @@ fn raster(index: u32, record: bool) {
 
             let at = row * params.width + column;
             if record {
-                if atomicLoad(&depth[at]) == ordered(key) {
+                // Within one step of the kept key: the passes are separate pipelines, which a
+                // compiler may fuse differently
+                let stored = atomicLoad(&depth[at]);
+                let mine = ordered(key);
+                if max(stored, mine) - min(stored, mine) <= 1u {
                     atomicMin(&nearest[at], triangle.w);
                 }
             } else {
