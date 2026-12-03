@@ -183,3 +183,24 @@ fn a_udim_image_gives_each_uv_tile_its_own_file() {
     assert!(redness(1) < 0.0, "tile 1002 shows its own blue file, not tile 1001's");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The image files and their decoded pixels share Max RAM for file work: a material that needs more fails and adds nothing
+#[test]
+fn a_material_over_the_file_work_memory_fails_and_adds_nothing() {
+    let dir = folder("budget");
+    png(&dir.join("tex/base.png"), [200, 40, 40]);
+    let file = std::fs::read(dir.join("tex/base.png")).unwrap();
+    let material = texturecraft_formats::materialx_read::read_materialx(MATERIAL.as_bytes(), None).unwrap();
+    let load = |name: &str| if name.ends_with("base.png") { Ok(file.clone()) } else { Err("missing".to_string()) };
+    let mut s = session();
+    let resources = s.doc.resources.len();
+
+    // The 4 x 4 file decodes to 256 bytes of RGBA floats: its file bytes fit, its pixels do not
+    let error = s.import_material_within(material.clone(), None, &load, file.len() as u64 + 100).unwrap_err();
+
+    assert!(error.to_string().contains("Max RAM for file work"), "{error}");
+    assert_eq!(s.doc.resources.len(), resources);
+    assert!(!s.can_undo(), "no layer was added");
+    s.import_material_within(material, None, &load, file.len() as u64 + 256).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

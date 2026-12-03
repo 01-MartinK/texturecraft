@@ -63,10 +63,10 @@ impl<'a> MapRenderer<'a> {
         Ok((scale(w), scale(h)))
     }
 
-    /// The most bytes map `map_index`'s file of `tile` holds while it renders and encodes at
-    /// `bit_depth`: the render buffer beside the resized one, then the resized one beside the
-    /// encoder's integer samples and the file
-    pub(super) fn working_bytes(&self, map_index: usize, tile: Option<u32>, bit_depth: u8) -> Result<u64> {
+    /// The most bytes map `map_index`'s file of `tile` holds while it renders and encodes as
+    /// `format` at `bit_depth`: the render buffer beside the diffusion fill's scratch, then beside
+    /// the resized one, then the resized one beside the encoder's samples and the file
+    pub(super) fn working_bytes(&self, map_index: usize, tile: Option<u32>, format: FileFormat, bit_depth: u8) -> Result<u64> {
         let map = self.options.preset.maps.get(map_index).ok_or_else(|| FormatError::Invalid("planned map out of range".into()))?;
         let component_count = layout(self.set, map).len() as u64;
         let (_, _, width, height) = self.region(tile)?;
@@ -75,9 +75,22 @@ impl<'a> MapRenderer<'a> {
         let resized_texels = u64::from(size_width).saturating_mul(u64::from(size_height));
         let rendered_bytes = u64::from(width).saturating_mul(u64::from(height)).saturating_mul(float_texel_bytes);
         let resized_bytes = resized_texels.saturating_mul(float_texel_bytes);
-        let encoded_bytes = resized_texels.saturating_mul(component_count).saturating_mul(u64::from(bit_depth.div_ceil(8)).max(1));
 
-        Ok(rendered_bytes.saturating_add(resized_bytes).max(resized_bytes.saturating_add(encoded_bytes.saturating_mul(2))))
+        // Diffusion fills one block at a time: its coverage weights (one float per texel), a copy
+        // of the block unless it is the whole region, and the coarser levels (a third of both)
+        let diffusion_bytes = if matches!(self.options.padding, Padding::DilationDiffusion(_)) && self.padding.is_some() {
+            let block = if tile.is_none() && self.grid.is_some() { self.block } else { (width, height) };
+            let block_texels = u64::from(block.0.min(width)).saturating_mul(u64::from(block.1.min(height)));
+            let weights = block_texels.saturating_mul(size_of::<f32>() as u64);
+            let block_bytes = block_texels.saturating_mul(float_texel_bytes);
+            let copy = if block == (width, height) { 0 } else { block_bytes };
+            weights.saturating_add(copy).saturating_add(block_bytes.saturating_add(weights) / 3)
+        } else {
+            0
+        };
+
+        let encoding_bytes = encoding_bytes(format, bit_depth, component_count, resized_texels, resized_bytes);
+        Ok(rendered_bytes.saturating_add(diffusion_bytes.max(resized_bytes)).max(encoding_bytes))
     }
 
     /// The composite texels a file of `tile` covers: one tile, or the whole set
@@ -169,4 +182,38 @@ impl<'a> MapRenderer<'a> {
         let embed = (options.color_space.is_some() && map.is_color() && component_count >= 3).then_some(space);
         Ok(RenderedMap { data, size, component_count, srgb, embed })
     }
+}
+
+/// The most bytes encoding `texels` samples of `component_count` components as `format` at
+/// `bit_depth` holds, with the `resized_bytes` float samples it starts from: the encoder's samples
+/// beside the file, and the wider copies formats that rearrange channels make first
+fn encoding_bytes(format: FileFormat, bit_depth: u8, component_count: u64, texels: u64, resized_bytes: u64) -> u64 {
+    let sample_bytes = u64::from(bit_depth.div_ceil(8)).max(1);
+    let samples = |components: u64| texels.saturating_mul(components).saturating_mul(sample_bytes);
+    let mut peak = resized_bytes.saturating_add(samples(component_count).saturating_mul(2));
+
+    // Float gray widens to RGB (or RGBA): the widened floats, then their bytes beside them
+    let widened = match (format, component_count) {
+        (FileFormat::Hdr, 1 | 2) | (FileFormat::Tiff, 1) if format.holds_float(bit_depth) => Some(3),
+        (FileFormat::Tiff, 2) if format.holds_float(bit_depth) => Some(4),
+        _ => None,
+    };
+    if let Some(components) = widened {
+        let widened_bytes = texels.saturating_mul(components).saturating_mul(size_of::<f32>() as u64);
+        peak = peak.max(resized_bytes.saturating_add(widened_bytes)).max(widened_bytes.saturating_mul(2));
+    }
+
+    // Integer channel remaps and PGM's gray copy the floats first, then quantize beside them
+    let remapped = match (format, component_count) {
+        (FileFormat::Jpeg, 2) => Some((resized_bytes, 1)),
+        (FileFormat::Jpeg, 4) => Some((resized_bytes, 3)),
+        (FileFormat::Tiff, 2) if !format.holds_float(bit_depth) => Some((resized_bytes, 4)),
+        (FileFormat::Pgm, 2..) => Some((texels.saturating_mul(size_of::<f32>() as u64), 1)),
+        _ => None,
+    };
+    if let Some((copy_bytes, components)) = remapped {
+        peak = peak.max(resized_bytes.saturating_add(copy_bytes).saturating_add(samples(components))).max(samples(components).saturating_mul(2));
+    }
+
+    peak
 }

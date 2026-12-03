@@ -61,6 +61,14 @@ pub fn unqualified_preset_name(name: &str) -> &str {
     name
 }
 
+/// The names (trimmed, lowercase) and file keys of the presets a library read so far
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct TakenNames {
+    names: HashSet<String>,
+    keys: HashSet<String>,
+}
+
 /// Library file stem: two names with the same stem would share a file.
 fn file_key(name: &str) -> String {
     sanitize_library_stem(name.trim()).to_ascii_lowercase()
@@ -82,14 +90,19 @@ impl UserPresets {
         self.list.iter().enumerate().any(|(i, preset)| Some(i) != skip && (same_name(&preset.name, name) || file_key(&preset.name) == key))
     }
 
-    /// Restore a saved preset under the name existing settings use.
-    pub fn restore(&mut self, preset: ExportPreset) -> std::result::Result<(), String> {
+    /// Restore a saved preset under the name existing settings use. `taken` holds the names and
+    /// file keys of the presets restored so far, so each check is one lookup however large the library.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn restore(&mut self, preset: ExportPreset, taken: &mut TakenNames) -> std::result::Result<(), String> {
         preset.validate().map_err(|error| error.to_string())?;
         let reserved = builtin_preset(&preset.name).is_some_and(|builtin| !NEW_BUILTIN_PRESET_NAMES.contains(&builtin.name.as_str()));
-        if reserved || self.user_name_taken(&preset.name, None) {
+        let (name, key) = (preset.name.trim().to_ascii_lowercase(), file_key(&preset.name));
+        if reserved || taken.names.contains(&name) || taken.keys.contains(&key) {
             return Err(format!("preset \"{}\" exists already or its name is reserved", preset.name));
         }
 
+        taken.names.insert(name);
+        taken.keys.insert(key);
         self.list.push(preset);
         Ok(())
     }
@@ -174,8 +187,9 @@ impl Session {
             .unwrap_or_default();
         files.sort();
         let mut lib = UserPresets { list: Vec::new(), dir: Some(dir) };
+        let mut taken = TakenNames::default();
         for path in files {
-            if let Err(error) = texturecraft_formats::load_preset(&path).map_err(|error| error.to_string()).and_then(|preset| lib.restore(preset)) {
+            if let Err(error) = texturecraft_formats::load_preset(&path).map_err(|error| error.to_string()).and_then(|preset| lib.restore(preset, &mut taken)) {
                 warnings.push(format!("{}: {error}", path.display()));
             }
         }

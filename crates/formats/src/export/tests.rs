@@ -2706,3 +2706,26 @@ fn greek_sigmas_that_a_file_system_may_merge_are_one_file() {
         assert_eq!(files.len(), 1, "{first} and {second}");
     }
 }
+
+#[test]
+fn the_working_memory_estimate_counts_diffusion_scratch_and_widened_float_gray() {
+    let fx = Fx::new(&default_channels());
+    let texels = u64::from(RES) * u64::from(RES);
+    let estimate = |options: &ExportOptions, format| {
+        let planned = list_outputs(&fx.project, 0, "sphere", options).unwrap();
+        MapRenderer::new(&fx.input(), options, &planned).unwrap().working_bytes(0, None, format, 32).unwrap()
+    };
+
+    // One gray float TIFF component widens to three floats, then to their bytes beside them
+    let mut tiff = one_map(FileFormat::Tiff, 32, roughness());
+    tiff.padding = Padding::Dilation(4);
+    assert!(estimate(&tiff, FileFormat::Tiff) >= 24 * texels, "widened floats and their byte copy");
+
+    // Diffusion holds the full-size render, its weights and the coarser levels at once, however small the file
+    let mut diffused = one_map(FileFormat::Exr, 32, roughness());
+    diffused.padding = Padding::DilationDiffusion(4);
+    diffused.maps.insert(0, MapOverride { size: Some(RES / 8), ..MapOverride::default() });
+    let rendered = 4 * texels;
+    let weights = 4 * texels;
+    assert!(estimate(&diffused, FileFormat::Exr) >= rendered + weights + (rendered + weights) / 3);
+}

@@ -42,16 +42,50 @@ pub fn specs() -> Vec<CommandSpec> {
 pub type Loader<'a> = &'a dyn Fn(&str) -> std::result::Result<Vec<u8>, String>;
 
 type LocatedImage = (Vec<u8>, Option<texturecraft_core::ResourceSource>);
-type LocatedLoader<'a> = &'a dyn Fn(&str) -> std::result::Result<LocatedImage, String>;
+
+/// Loads an image file named in the document with at most the given bytes
+type LocatedLoader<'a> = &'a dyn Fn(&str, u64) -> std::result::Result<LocatedImage, Skipped>;
+
+/// Bytes a decoded image holds per texel (RGBA floats)
+const DECODED_TEXEL_BYTES: u64 = size_of::<[f32; 4]>() as u64;
+
+/// Why an image file of the material was not added
+enum Skipped {
+    /// The file cannot be used: the import goes on without it
+    Unreadable(String),
+    /// The files read so far and this one need more than Max RAM for file work: the import stops
+    OverBudget,
+}
+
+/// The share of memory Max RAM for file work gives an import (unbounded in the browser)
+fn file_work_budget() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    return texturecraft_formats::configured_ram_budget();
+    #[cfg(target_arch = "wasm32")]
+    return u64::MAX;
+}
 
 impl Session {
     /// Add `material` as a fill layer on the active texture set, loading its images with `load`.
     /// Returns the reply of `file.importMaterialX`.
     pub fn import_material(&mut self, material: Material, name: Option<&str>, load: Loader) -> Result<Value> {
-        self.import_material_with_sources(material, name, &|file| load(file).map(|bytes| (bytes, None)))
+        self.import_material_within(material, name, load, file_work_budget())
     }
 
-    fn import_material_with_sources(&mut self, material: Material, name: Option<&str>, load: LocatedLoader) -> Result<Value> {
+    /// [`Session::import_material`] whose image files and decoded images together hold at most
+    /// `budget_bytes`; more fails the import and changes nothing
+    pub fn import_material_within(&mut self, material: Material, name: Option<&str>, load: Loader, budget_bytes: u64) -> Result<Value> {
+        let load = |file: &str, max_bytes: u64| {
+            let bytes = load(file).map_err(Skipped::Unreadable)?;
+            if bytes.len() as u64 > max_bytes {
+                return Err(Skipped::OverBudget);
+            }
+            Ok((bytes, None))
+        };
+        self.import_material_with_sources(material, name, &load, budget_bytes)
+    }
+
+    fn import_material_with_sources(&mut self, material: Material, name: Option<&str>, load: LocatedLoader, budget_bytes: u64) -> Result<Value> {
         let mut warnings = material.warnings.clone();
         let ts = self.ts();
         let available = self.doc.project.texture_set(ts).map(|t| t.channel_list()).unwrap_or_default();
@@ -65,14 +99,22 @@ impl Session {
         let mut names: BTreeMap<String, String> = BTreeMap::new();
         let mut channels: Vec<Channel> = Vec::new();
 
+        // Every file's bytes and decoded texels stay until the import ends: they share Max RAM for file work
+        let mut remaining_bytes = budget_bytes;
+        let mut over_budget = false;
+
         // The resource holding image file `file`: loaded once, however many channels name it
-        let mut resource_of = |file: &str| -> std::result::Result<String, String> {
+        let mut resource_of = |file: &str| -> std::result::Result<String, Skipped> {
             if let Some(name) = names.get(file) {
                 return Ok(name.clone());
             }
 
-            let (bytes, source) = load(file)?;
-            let image = texturecraft_formats::decode_image(&bytes).map_err(|e| e.to_string())?;
+            let (bytes, source) = load(file, remaining_bytes)?;
+            remaining_bytes = remaining_bytes.checked_sub(bytes.len() as u64).ok_or(Skipped::OverBudget)?;
+            let (width, height) = texturecraft_formats::image_dimensions(&bytes).map_err(|e| Skipped::Unreadable(e.to_string()))?;
+            let decoded_bytes = u64::from(width).saturating_mul(u64::from(height)).saturating_mul(DECODED_TEXEL_BYTES);
+            remaining_bytes = remaining_bytes.checked_sub(decoded_bytes).ok_or(Skipped::OverBudget)?;
+            let image = texturecraft_formats::decode_image(&bytes).map_err(|e| Skipped::Unreadable(e.to_string()))?;
             let leaf = file.rsplit(['/', '\\']).next().unwrap_or(file);
             let base = texturecraft_formats::sanitize_resource_name(leaf);
             let unique = crate::resource_cmds::unique_resource_name(base, |name| {
@@ -101,7 +143,8 @@ impl Session {
                             Ok(resource) => {
                                 tiles.insert(*tile, resource);
                             }
-                            Err(e) => warnings.push(format!("{} tile {tile} was skipped: {tile_file}: {e}", channel.id())),
+                            Err(Skipped::Unreadable(e)) => warnings.push(format!("{} tile {tile} was skipped: {tile_file}: {e}", channel.id())),
+                            Err(Skipped::OverBudget) => over_budget = true,
                         }
                     }
                     if tiles.is_empty() {
@@ -115,8 +158,12 @@ impl Session {
                     let file = file.replace(UDIM_TOKEN, &FIRST_UDIM_TILE.to_string());
                     match resource_of(&file) {
                         Ok(resource) => Source::image(resource),
-                        Err(e) => {
+                        Err(Skipped::Unreadable(e)) => {
                             warnings.push(format!("{} was skipped: {file}: {e}", channel.id()));
+                            continue;
+                        }
+                        Err(Skipped::OverBudget) => {
+                            over_budget = true;
                             continue;
                         }
                     }
@@ -124,6 +171,12 @@ impl Session {
             };
             fill.sources.insert(*channel, source);
             channels.push(*channel);
+        }
+        if over_budget {
+            return Err(EngineError::Other(format!(
+                "file.importMaterialX: the image files of {:?} and their decoded pixels need more memory than Max RAM for file work allows",
+                material.name
+            )));
         }
         if channels.is_empty() {
             let why = if warnings.is_empty() { String::new() } else { format!(" ({})", warnings.join("; ")) };
@@ -165,30 +218,33 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let material = texturecraft_formats::materialx_read::read_materialx(&bytes, strp(p, "material")).map_err(|e| bad(cmd, format!("{path}: {e}")))?;
     let folder = Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let dir = folder.canonicalize().map_err(|e| bad(cmd, format!("cannot read the folder of {path}: {e}")))?;
-    let load = |file: &str| -> std::result::Result<LocatedImage, String> {
+    let load = |file: &str, max_bytes: u64| -> std::result::Result<LocatedImage, Skipped> {
         let rel = Path::new(&file);
-        let outside = "the file is outside the material's folder";
+        let outside = || Skipped::Unreadable("the file is outside the material's folder".into());
         if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir)) {
-            return Err(outside.into());
+            return Err(outside());
         }
 
-        let full = dir.join(rel).canonicalize().map_err(|e| e.to_string())?;
+        let full = dir.join(rel).canonicalize().map_err(|e| Skipped::Unreadable(e.to_string()))?;
         if !full.starts_with(&dir) {
-            return Err(outside.into());
+            return Err(outside());
         }
 
-        let meta = std::fs::metadata(&full).map_err(|e| e.to_string())?;
+        let meta = std::fs::metadata(&full).map_err(|e| Skipped::Unreadable(e.to_string()))?;
 
         // Avoid blocking on pipes and devices
         if !meta.is_file() {
-            return Err("it is not a regular file".into());
+            return Err(Skipped::Unreadable("it is not a regular file".into()));
+        }
+        if meta.len() > max_bytes {
+            return Err(Skipped::OverBudget);
         }
 
         let source = full.to_str().map(crate::resource_update_cmds::file_source);
-        let bytes = crate::resource_cmds::read_resource_file(cmd, &full, u64::MAX).map_err(|e| e.to_string())?;
+        let bytes = crate::resource_cmds::read_resource_file(cmd, &full, max_bytes).map_err(|e| Skipped::Unreadable(e.to_string()))?;
         Ok((bytes, source))
     };
-    s.import_material_with_sources(material, strp(p, "name"), &load)
+    s.import_material_with_sources(material, strp(p, "name"), &load, file_work_budget())
 }
 
 #[cfg(target_arch = "wasm32")]

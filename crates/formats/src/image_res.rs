@@ -33,6 +33,24 @@ pub fn decode_image_within(bytes: &[u8], max_texels: u64) -> Result<DecodedImage
     decode_image_with_limits(bytes, max_texels, image::Limits::no_limits())
 }
 
+/// The width and height an image file's header gives, read without decoding any pixel
+pub fn image_dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+    if craft_image_codecs::detect(bytes) == Some(Format::Png)
+        && let Ok((width, height, _)) = craft_image_codecs::png_probe::header(bytes)
+    {
+        return Ok((width, height));
+    }
+
+    // TGA has no magic signature; its decoder validates the header when no format was recognized
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| FormatError::Malformed { kind: "image", msg: error.to_string() })?;
+    let format = reader.format().unwrap_or(image::ImageFormat::Tga);
+    image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
+        .into_dimensions()
+        .map_err(|error| FormatError::Malformed { kind: "image", msg: error.to_string() })
+}
+
 /// Error unless a `width` × `height` image of RGBA floats can be addressed in memory
 fn check_addressable(width: u32, height: u32) -> Result<usize> {
     let texels = u64::from(width) * u64::from(height);

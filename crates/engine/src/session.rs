@@ -79,6 +79,11 @@ pub struct SetCache {
 impl SetCache {
     /// Fails with a plain message when the set's UV buffers do not fit in memory
     pub(crate) fn new(mesh: &Arc<Mesh>, ts: &TextureSet) -> Result<SetCache> {
+        #[cfg(test)]
+        if failing_caches::fails_now() {
+            return Err(EngineError::Other("Not enough memory (injected)".into()));
+        }
+
         let (w, h) = ts.size();
         let gbuf = UvGBuffer::try_new(mesh, ts.material, w, h).map_err(|_| EngineError::Other(format!("Not enough memory for a {w} x {h} texture set")))?;
         let gbuf = Arc::new(gbuf);
@@ -1121,13 +1126,22 @@ impl Session {
             return Ok(());
         }
 
-        self.mesh = tiled_mesh(&self.source, &self.doc.project);
+        // Build every new cache before any is used: a set that does not fit leaves the mesh and every cache as they were
+        let mesh = tiled_mesh(&self.source, &self.doc.project);
+        let mut rebuilt = Vec::with_capacity(changed.len());
+        for ts in changed {
+            if let Some(set) = self.doc.project.texture_sets.get(ts).filter(|_| ts < self.caches.len()) {
+                rebuilt.push((ts, SetCache::new(&mesh, set)?));
+            }
+        }
+
+        self.mesh = mesh;
         self.mesh_id = next_mesh_id();
         self.stroke_visibility = None;
         self.projector_depth_cache = Default::default();
-        for ts in changed {
-            if let (Some(c), Some(set)) = (self.caches.get_mut(ts), self.doc.project.texture_sets.get(ts)) {
-                *c = SetCache::new(&self.mesh, set)?;
+        for (ts, cache) in rebuilt {
+            if let Some(slot) = self.caches.get_mut(ts) {
+                *slot = cache;
             }
         }
 
@@ -1875,4 +1889,56 @@ fn tiled_mesh(source: &Arc<Mesh>, project: &Project) -> Arc<Mesh> {
         }
     }
     Arc::new(mesh)
+}
+
+/// Tests make set caches fail from a chosen build on, as when memory runs out
+#[cfg(test)]
+mod failing_caches {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Builds left before every further build fails (None: none fails)
+        static BUILDS_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// Let `builds` more set caches build on this thread, then fail every one after them
+    pub(super) fn fail_after(builds: usize) {
+        BUILDS_LEFT.set(Some(builds));
+    }
+
+    pub(super) fn fails_now() -> bool {
+        match BUILDS_LEFT.get() {
+            Some(0) => true,
+            Some(left) => {
+                BUILDS_LEFT.set(Some(left - 1));
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod uv_layout_tests {
+    use super::*;
+
+    /// A set that runs out of memory after another set's new cache was built leaves the mesh and every cache as they were
+    #[test]
+    fn a_layout_change_that_runs_out_of_memory_keeps_the_old_mesh_and_caches() {
+        let mut session = Session::new_project("Two sets", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        assert_eq!(session.caches.len(), 2);
+        let before = session.doc.project.clone();
+        let (mesh_id, old_buffers) = (session.mesh_id, session.caches.iter().map(|cache| cache.gbuf.clone()).collect::<Vec<_>>());
+        for set in &mut session.doc.project.texture_sets {
+            set.uv_tiles = vec![1001, 1002];
+        }
+
+        failing_caches::fail_after(1);
+        let result = session.follow_uv_layouts(&before);
+        failing_caches::fail_after(usize::MAX);
+
+        assert!(result.is_err());
+        assert_eq!(session.mesh_id, mesh_id, "the old mesh stays");
+        assert!(session.caches.iter().zip(&old_buffers).all(|(cache, old)| Arc::ptr_eq(&cache.gbuf, old)), "every old cache stays");
+    }
 }

@@ -154,6 +154,16 @@ fn template_keys_overlap(name: &str, label: &str, other: &ProjectTemplate, built
         || matches_template_label(label, &other.name, builtin)
 }
 
+/// The keys a template named `name` reserves, trimmed and lowercase: a key equal to one of them
+/// overlaps it as [`template_keys_overlap`] tells (its name, or its display label)
+#[cfg(not(target_arch = "wasm32"))]
+fn reserved_template_keys(name: &str, builtin: bool) -> [String; 2] {
+    let (label_name, suffix) = template_label_parts(name, builtin);
+    let label_name = label_name.trim_start();
+    let suffix = if label_name.is_empty() { suffix.trim_start() } else { suffix };
+    [name.trim().to_ascii_lowercase(), format!("{label_name}{suffix}").to_ascii_lowercase()]
+}
+
 /// Checks a template from untrusted input: name, resolution, channels (base color first in
 /// the list order of the channel enum, no duplicates).
 fn validated(mut t: ProjectTemplate) -> std::result::Result<ProjectTemplate, String> {
@@ -237,7 +247,10 @@ impl Session {
             .unwrap_or_default();
         files.sort();
 
-        let builtins = builtin_templates();
+        // The keys (names and display labels) of the built-in and accepted templates, so each
+        // check is one lookup however large the library
+        let mut reserved: std::collections::HashSet<String> =
+            builtin_templates().iter().flat_map(|builtin| reserved_template_keys(&builtin.name, true)).collect();
         let mut library = UserTemplates { list: Vec::new(), dir: Some(dir) };
         let mut template_files = std::collections::BTreeMap::new();
         for path in files {
@@ -261,13 +274,12 @@ impl Session {
 
             // Reserve both keys so a later file cannot shadow an accepted template
             let label = template_label(&template.name, false);
-            if builtins.iter().any(|other| template_keys_overlap(&template.name, &label, other, true))
-                || library.list.iter().any(|other| template_keys_overlap(&template.name, &label, other, false))
-            {
+            if [&template.name, &label].iter().any(|key| reserved.contains(&key.trim().to_ascii_lowercase())) {
                 warnings.push(format!("{}: template \"{}\" conflicts with an existing name or display label", path.display(), template.name));
                 continue;
             }
 
+            reserved.extend(reserved_template_keys(&template.name, false));
             template_files.insert(template.name.to_ascii_lowercase(), path);
             library.list.push(template);
         }

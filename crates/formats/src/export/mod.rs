@@ -1440,7 +1440,7 @@ fn render_planned_maps_streaming_within(
     for (index, file) in planned.iter().enumerate() {
         working_bytes.push(match psd_plans.get(index).copied().flatten() {
             Some((_, psd_working_bytes)) => psd_working_bytes,
-            None => renderer.working_bytes(file.map, file.tile, file.bit_depth)?,
+            None => renderer.working_bytes(file.map, file.tile, file.format, file.bit_depth)?,
         });
     }
 
