@@ -565,7 +565,7 @@ mod tests {
         assert!(execute(&mut s, "viewport.view", &json!({"mode": "image"})).is_err(), "the image is required");
         assert!(execute(&mut s, "viewport.view", &json!({"mode": "image", "image": "stone.png"})).is_err(), "unknown resources are rejected");
         assert_eq!(s.view, ViewMode::Material);
-        assert!(s.image_view_rgba(8).is_none(), "no image is chosen");
+        assert!(s.image_view_rgba((8, 8)).is_none(), "no image is chosen");
 
         let mut png = Vec::new();
         let img = image::RgbaImage::from_fn(2, 2, |x, y| image::Rgba([if x == 0 { 255 } else { 0 }, if y == 0 { 255 } else { 0 }, 0, 255]));
@@ -575,14 +575,14 @@ mod tests {
         assert_eq!((s.view, s.view_image.as_deref()), (ViewMode::Image, Some(name.as_str())));
 
         // The 2x2 image is stretched over the UV square: each quadrant keeps its texel's color
-        let rgba = s.image_view_rgba(8).unwrap();
+        let rgba = s.image_view_rgba((8, 8)).unwrap();
         assert_eq!(rgba.len(), 8 * 8 * 4);
         let at = |x: usize, y: usize| rgba[(y * 8 + x) * 4..(y * 8 + x) * 4 + 3].to_vec();
         assert_eq!(at(0, 0), [255, 255, 0], "top left: red and green");
         assert_eq!(at(7, 0), [0, 255, 0], "top right: green");
         assert_eq!(at(0, 7), [255, 0, 0], "bottom left: red");
         assert_eq!(at(7, 7), [0, 0, 0], "bottom right: black");
-        assert!(s.image_view_rgba(u32::MAX).is_none(), "reject an oversized raster before allocating it");
+        assert!(s.image_view_rgba((u32::MAX, 1)).is_none(), "reject an oversized raster before allocating it");
     }
 
     #[test]

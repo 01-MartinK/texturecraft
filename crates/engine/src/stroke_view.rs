@@ -68,15 +68,15 @@ impl StrokeView {
         full_bvh: &Arc<Bvh>,
         previous: Option<(&Self, &Arc<Bvh>)>,
         device: Option<&dyn crate::depth_device::DepthDevice>,
-    ) -> (Arc<Bvh>, EyeDepth) {
+    ) -> Result<(Arc<Bvh>, EyeDepth), String> {
         if self.hidden_materials.is_empty() {
-            (full_bvh.clone(), crate::depth_device::eye_depth(device, mesh, &self.camera, self.size, false, &|_| true))
+            Ok((full_bvh.clone(), crate::depth_device::eye_depth(device, mesh, &self.camera, self.size, false, &|_| true)?))
         } else {
             let shown = visible_triangle_mask(mesh, &self.hidden_materials);
             let include = |triangle: usize| shown.get(triangle).copied().unwrap_or(false);
             let existing = previous.filter(|(view, _)| self.hidden_materials == view.hidden_materials);
             let bvh = existing.map_or_else(|| Arc::new(Bvh::new_filtered(mesh, include)), |(_, bvh)| bvh.clone());
-            (bvh, crate::depth_device::eye_depth(device, mesh, &self.camera, self.size, false, &include))
+            Ok((bvh, crate::depth_device::eye_depth(device, mesh, &self.camera, self.size, false, &include)?))
         }
     }
 }

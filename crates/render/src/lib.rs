@@ -18,6 +18,7 @@ pub mod bake_visualization;
 pub mod cage_geometry;
 mod cage_gpu;
 pub mod displace;
+pub mod gpu_aux_view;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpu_bake;
 #[cfg(not(target_arch = "wasm32"))]
@@ -58,8 +59,7 @@ pub use cage_geometry::CageGeometry;
 pub use neutral_material::NeutralMaterial;
 pub use overlay_quad::OverlayQuad;
 pub use renderer::{
-    COLOR_FORMAT, DEFAULT_BACKGROUND, Frame, MSAA, Renderer, Shade, UV_VIEW_MAX_ZOOM, UV_VIEW_MIN_ZOOM, ViewKind, aux_size, mask_view_extent, set_shift,
-    uv_view_scale,
+    COLOR_FORMAT, DEFAULT_BACKGROUND, Frame, MSAA, Renderer, Shade, UV_VIEW_MAX_ZOOM, UV_VIEW_MIN_ZOOM, ViewKind, aux_extent, set_shift, uv_view_scale,
 };
 pub use set_highlight::SetHighlight;
 pub use wgpu;

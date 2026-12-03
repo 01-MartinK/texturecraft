@@ -33,3 +33,18 @@ pub(crate) fn out_of_memory_error(what: &str, cause: &str) -> String {
 pub fn is_out_of_memory(error: &str) -> bool {
     error.starts_with(OUT_OF_MEMORY)
 }
+
+/// How an error the GPU device reported (other than a lack of memory) starts
+const DEVICE_ERROR: &str = "The GPU reported an error";
+
+/// The error the GPU device reported while doing `what`
+pub(crate) fn device_error(what: &str, cause: &str) -> String {
+    format!("{DEVICE_ERROR} in {what}: {cause}")
+}
+
+/// Whether `error` is one the GPU device reported (out of memory included), not a refusal to run
+/// work on the GPU. Such work is not redone on the CPU: callers show the error.
+pub fn is_device_error(error: &str) -> bool {
+    // Pipeline compiles wrap the device's error in their own message
+    is_out_of_memory(error) || error.contains(DEVICE_ERROR)
+}

@@ -76,7 +76,10 @@ impl RecordedPaint {
                 if visibility.as_ref().is_none_or(|cached| cached.view != world.view) {
                     // Release the old depth buffer before rendering the new view
                     let previous = visibility.take().map(|cached| (cached.view, cached.bvh));
-                    let (bvh, depth) = world.view.visibility(scene.mesh, scene.bvh, previous.as_ref().map(|(view, bvh)| (view.as_ref(), bvh)), None);
+                    let (bvh, depth) = world
+                        .view
+                        .visibility(scene.mesh, scene.bvh, previous.as_ref().map(|(view, bvh)| (view.as_ref(), bvh)), None)
+                        .map_err(EngineError::Other)?;
                     *visibility = Some(ReplayVisibility { view: world.view.clone(), bvh, depth });
                 }
 

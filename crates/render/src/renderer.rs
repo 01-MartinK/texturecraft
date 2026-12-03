@@ -34,6 +34,7 @@ use texturecraft_texel::TILE;
 use crate::bake_visualization::BakeVisualization;
 use crate::cage_geometry::CageGeometry;
 use crate::cage_gpu::CageGpu;
+use crate::gpu_aux_view::{AuxSource, AuxViewGpu};
 use crate::gpu_composite::{CompositeProgram, CompositeRegion, GpuCompositor};
 use crate::gpu_quick_mask::{QuickMaskAlpha, QuickMaskGpu, QuickMaskOverlay};
 use crate::gpu_trace::{Checked, checked};
@@ -411,21 +412,12 @@ pub fn set_shift(size: (u32, u32), display_shift: u32, max_side: u32) -> u32 {
     (0..31).find(|s| size.0.max(size.1) >> s <= max_side.max(1)).unwrap_or(0).max(display_shift)
 }
 
-/// Side of the square aux (mesh map / image / ID mask / quick mask) texture of a set of `size`
-/// texels halved `shift` times ([`set_shift`]); it stretches over the set like its other
-/// textures. These overlays are still produced on the CPU, which [`MAX_AUX_SIDE`] bounds.
-pub fn aux_size(size: (u32, u32), shift: u32) -> u32 {
-    (size.0.max(size.1) >> shift).clamp(1, MAX_AUX_SIDE)
-}
-
-/// The longest side of a square aux texture produced on the CPU.
-const MAX_AUX_SIDE: u32 = 2048;
-
-/// Width and height of the mask view's aux texture for a set of `size` texels halved `shift`
-/// times ([`set_shift`]), the set's display size: a set of UV tiles shows each tile as the square
-/// its block is. Output texel (x, y) shows the set's texel (x · width / mask width, y · height /
-/// mask height), as `texturecraft_compose::mask_image_sized` samples it.
-pub fn mask_view_extent(size: (u32, u32), shift: u32) -> (u32, u32) {
+/// Width and height of the aux (mesh map / image / ID mask / quick mask / mask view) texture of
+/// a set of `size` texels halved `shift` times ([`set_shift`]): the set's display size, so a set
+/// of UV tiles shows each tile as the square its block is. Output texel (x, y) shows the set's
+/// texel (x · width / aux width, y · height / aux height), as
+/// `texturecraft_compose::mask_image_sized` samples it.
+pub fn aux_extent(size: (u32, u32), shift: u32) -> (u32, u32) {
     display_dims(size, shift)
 }
 
@@ -700,15 +692,16 @@ pub struct Renderer {
     compositor: Option<GpuCompositor>,
     /// How much GPU memory the compositor's cached inputs may hold (`set_memory_budget`)
     memory_budget: crate::gpu_memory::GpuMemoryBudget,
-    /// Tests: the next composite runs out of GPU memory once
-    #[cfg(test)]
-    fail_next_composite_for_memory: bool,
+    /// Tests: this many next composite, mask preview or aux view attempts run out of GPU memory
+    #[cfg(any(test, feature = "test-support"))]
+    failing_gpu_attempts: u32,
     /// The compositor compiles new pipelines on worker threads (`set_asynchronous_compile`)
     asynchronous_compile: bool,
     /// The compositor takes the pipelines the tests on the shared device share
     /// (`Renderer::share_test_pipelines`)
     shared_test_pipelines: bool,
     quick_mask: Option<QuickMaskGpu>,
+    aux_view: Option<AuxViewGpu>,
     #[cfg(not(target_arch = "wasm32"))]
     brush: Option<crate::gpu_brush::BrushPipeline>,
     mip_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
@@ -1360,11 +1353,12 @@ impl Renderer {
             mip_pipelines: HashMap::new(),
             compositor: None,
             memory_budget: Default::default(),
-            #[cfg(test)]
-            fail_next_composite_for_memory: false,
+            #[cfg(any(test, feature = "test-support"))]
+            failing_gpu_attempts: 0,
             asynchronous_compile: false,
             shared_test_pipelines: false,
             quick_mask: None,
+            aux_view: None,
             #[cfg(not(target_arch = "wasm32"))]
             brush: None,
             util_module,
@@ -1839,10 +1833,13 @@ impl Renderer {
                 compositor.make_room(ts);
                 Ok::<_, String>(maps)
             });
-            #[cfg(test)]
-            let result = match std::mem::take(&mut self.fail_next_composite_for_memory) {
-                true => Err(crate::gpu_memory::out_of_memory_error("a test composite", "simulated")),
-                false => result,
+            #[cfg(any(test, feature = "test-support"))]
+            let result = match self.failing_gpu_attempts.checked_sub(1) {
+                Some(left) => {
+                    self.failing_gpu_attempts = left;
+                    Err(crate::gpu_memory::out_of_memory_error("a test composite", "simulated"))
+                }
+                None => result,
             };
             let out_of_memory = matches!(&result, Err(error) | Ok(Err(error)) if crate::gpu_memory::is_out_of_memory(error));
 
@@ -1898,7 +1895,7 @@ impl Renderer {
         let slot = DisplayKind::ALL.len();
         let old = set.tex.get(slot).ok_or("The GPU aux texture is missing.")?;
         let shift = set.shift;
-        let (width, height) = mask_view_extent(set.size, shift);
+        let (width, height) = aux_extent(set.size, shift);
 
         // The GPU reads every 2^shift-th texel: the CPU's nearest texel only when both sides divide
         if (width << shift, height << shift) != set.size {
@@ -1930,10 +1927,13 @@ impl Renderer {
                 compositor.make_room(ts);
                 Ok::<_, String>(tex)
             });
-            #[cfg(test)]
-            let result = match std::mem::take(&mut self.fail_next_composite_for_memory) {
-                true => Err(crate::gpu_memory::out_of_memory_error("a test mask preview", "simulated")),
-                false => result,
+            #[cfg(any(test, feature = "test-support"))]
+            let result = match self.failing_gpu_attempts.checked_sub(1) {
+                Some(left) => {
+                    self.failing_gpu_attempts = left;
+                    Err(crate::gpu_memory::out_of_memory_error("a test mask preview", "simulated"))
+                }
+                None => result,
             };
             let out_of_memory = matches!(&result, Err(error) | Ok(Err(error)) if crate::gpu_memory::is_out_of_memory(error));
             if out_of_memory && !retried {
@@ -2239,15 +2239,19 @@ impl Renderer {
             return Err("The Quick Mask coverage does not match the texture set.".into());
         }
 
-        let size = aux_size(set.size, set.shift);
+        let extent = aux_extent(set.size, set.shift);
         let slot = DisplayKind::ALL.len();
         let old = set.tex.get(slot).ok_or("The GPU aux texture is missing.")?;
-        let reused = (old.texture.width(), old.texture.height()) == (size, size);
+        let reused = (old.texture.width(), old.texture.height()) == extent;
         let (gpu, tex) = crate::gpu_trace::scoped(device, "GPU Quick Mask overlay", || {
             let mut gpu = self.quick_mask.take().unwrap_or_else(|| QuickMaskGpu::new(device));
-            let aux = if reused { old.clone() } else { Tex::new(device, "tc_quick_mask", size, size, wgpu::TextureFormat::Rgba8Unorm, mip_count(size)) };
+            let aux = if reused {
+                old.clone()
+            } else {
+                Tex::new(device, "tc_quick_mask", extent.0, extent.1, wgpu::TextureFormat::Rgba8Unorm, mip_count(extent.0.max(extent.1)))
+            };
             let view = aux.texture.create_view(&wgpu::TextureViewDescriptor { mip_level_count: Some(1), ..Default::default() });
-            let bindings = gpu.bindings((device, queue), ts, size, &set.tex[DisplayKind::BaseColor as usize].view, overlay);
+            let bindings = gpu.bindings((device, queue), ts, extent, &set.tex[DisplayKind::BaseColor as usize].view, overlay);
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_quick_mask") });
             fullscreen(&mut encoder, "tc_quick_mask", &view, CLEAR, &gpu.pipeline, &bindings);
             queue.submit([encoder.finish()]);
@@ -2266,21 +2270,115 @@ impl Renderer {
         Ok(())
     }
 
-    /// Upload the aux (mesh map / debug) texture of a set: RGBA8, `size × size` with `size` from
-    /// [`aux_size`]. The first upload allocates it.
-    pub fn upload_aux(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, texture_set: usize, size: u32, rgba: &[u8]) {
-        self.upload_aux_sized(device, queue, texture_set, (size, size), rgba);
+    /// Draw `source` into the aux texture of set `ts` at its [`aux_extent`] on the GPU: the
+    /// mesh-map, image and ID-mask views where layers composite on the GPU. Running out of GPU
+    /// memory frees the uploaded view sources and the compositor's cached inputs and tries once
+    /// more; another failure is returned.
+    pub fn draw_aux_view(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ts: usize, source: &AuxSource) -> Result<(), String> {
+        let set = self.sets.get(ts).ok_or("texture set does not exist")?;
+        let (extent, working) = (aux_extent(set.size, set.shift), set.size);
+        let slot = DisplayKind::ALL.len();
+        let mut retried = false;
+        let tex = loop {
+            let set = self.sets.get(ts).ok_or("texture set does not exist")?;
+            let old = set.tex.get(slot).ok_or("The GPU aux texture is missing.")?;
+            // The pass overwrites every texel, so even the retry draws into the installed texture
+            let reuse = (old.texture.width(), old.texture.height()) == extent;
+            let mut gpu = self.aux_view.take().unwrap_or_else(|| AuxViewGpu::new(device));
+            let result = crate::gpu_trace::scoped(device, "GPU aux view", || {
+                let aux = if reuse {
+                    old.clone()
+                } else {
+                    Tex::new(device, "tc_aux_view", extent.0, extent.1, wgpu::TextureFormat::Rgba8Unorm, mip_count(extent.0.max(extent.1)))
+                };
+                let view = aux.texture.create_view(&wgpu::TextureViewDescriptor { mip_level_count: Some(1), ..Default::default() });
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_aux_view") });
+                match (source, gpu.bindings((device, queue), source, extent, working)) {
+                    (_, Some(bindings)) => fullscreen(&mut encoder, "tc_aux_view", &view, CLEAR, &gpu.pipeline, &bindings),
+                    (AuxSource::Fill(rgba), None) => {
+                        let channel = |k: usize| f64::from(rgba[k]) / 255.0;
+                        let color = wgpu::Color { r: channel(0), g: channel(1), b: channel(2), a: channel(3) };
+                        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("tc_aux_view_fill"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &view,
+                                resolve_target: None,
+                                depth_slice: None,
+                                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(color), store: wgpu::StoreOp::Store },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                    }
+                    (_, None) => {}
+                }
+                queue.submit([encoder.finish()]);
+                aux
+            });
+            #[cfg(any(test, feature = "test-support"))]
+            let result = match self.failing_gpu_attempts.checked_sub(1) {
+                Some(left) => {
+                    self.failing_gpu_attempts = left;
+                    Err(crate::gpu_memory::out_of_memory_error("a test aux view", "simulated"))
+                }
+                None => result,
+            };
+            match result {
+                Ok(tex) => {
+                    self.aux_view = Some(gpu);
+                    break (tex, reuse);
+                }
+                Err(error) if crate::gpu_memory::is_out_of_memory(&error) && !retried => {
+                    gpu.release_sources();
+                    self.aux_view = Some(gpu);
+                    self.release_all_composite_inputs();
+                    retried = true;
+                }
+                // The caller reports the error; no CPU view replaces it
+                Err(error) => {
+                    gpu.release_sources();
+                    self.aux_view = Some(gpu);
+                    return Err(error);
+                }
+            }
+        };
+        let (tex, reused) = tex;
+        let set = &mut self.sets[ts];
+        set.pending[slot] = None;
+        set.failed[slot] = false;
+        if reused {
+            set.mips_dirty[slot] = MipsDirty::All;
+        } else {
+            install(set, slot, tex, device, &self.set_bgl, &self.sampler);
+        }
+        self.content_rev += 1;
+        Ok(())
     }
 
-    /// [`Renderer::upload_aux`] at `extent` (width, height): `aux_size` × `aux_size`, or the
-    /// mask view's [`mask_view_extent`].
-    pub fn upload_aux_sized(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, texture_set: usize, extent: (u32, u32), rgba: &[u8]) {
+    /// Tests: make the next `attempts` composites, mask previews or aux views run out of GPU
+    /// memory (two outlast the one retry)
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_next_gpu_attempts(&mut self, attempts: u32) {
+        self.failing_gpu_attempts = attempts;
+    }
+
+    /// Drop the view sources [`Renderer::draw_aux_view`] uploaded (the aux view is no longer shown).
+    pub fn release_aux_view_sources(&mut self) {
+        if let Some(gpu) = &mut self.aux_view {
+            gpu.release_sources();
+        }
+    }
+
+    /// Upload the aux (mesh map / mask / debug) texture of a set produced on the CPU: RGBA8 at
+    /// its [`aux_extent`]. The first upload allocates it.
+    pub fn upload_aux(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, texture_set: usize, extent: (u32, u32), rgba: &[u8]) {
         let Some(set) = self.sets.get_mut(texture_set) else { return };
-        let square = aux_size(set.size, set.shift);
         let aux_index = set.tex.len().saturating_sub(1);
         let Some(texture) = set.tex.last() else { return };
         let (width, height) = extent;
-        let known = extent == (square, square) || extent == mask_view_extent(set.size, set.shift);
+        let known = extent == aux_extent(set.size, set.shift);
         if !known || rgba.len() < (width as usize) * (height as usize) * 4 {
             return;
         }
@@ -2386,9 +2484,9 @@ impl Renderer {
         }
     }
 
-    /// Size of the aux texture of a set (1 until a mesh map or mask was shown).
-    pub fn aux_size(&self, ts: usize) -> Option<u32> {
-        self.aux_texture(ts).map(wgpu::Texture::width)
+    /// Width and height of the aux texture of a set ((1, 1) until a mesh map or mask was shown).
+    pub fn aux_extent(&self, ts: usize) -> Option<(u32, u32)> {
+        self.aux_texture(ts).map(|texture| (texture.width(), texture.height()))
     }
 
     pub fn aux_texture(&self, ts: usize) -> Option<&wgpu::Texture> {
@@ -3323,11 +3421,11 @@ mod tests {
         for (label, program) in [("composite", &material), ("mask preview", &mask)] {
             h.renderer.composite_on_gpu(&h.device, &h.queue, 1, program).unwrap();
 
-            h.renderer.fail_next_composite_for_memory = true;
+            h.renderer.fail_next_gpu_attempts(1);
             let result = h.renderer.composite_on_gpu(&h.device, &h.queue, 0, program);
 
             assert_eq!(result, Ok(()), "the {label} retries on the GPU");
-            assert!(!h.renderer.fail_next_composite_for_memory, "the {label} met the refusal");
+            assert_eq!(h.renderer.failing_gpu_attempts, 0, "the {label} met the refusal");
             let compositor = h.renderer.compositor.as_ref().unwrap();
             assert!(!compositor.last_use.contains_key(&1), "the {label} freed the other set's cached inputs");
             assert!(compositor.last_use.contains_key(&0), "the {label} counts toward the budget");
@@ -3340,7 +3438,7 @@ mod tests {
     fn the_mask_view_keeps_the_display_size() {
         for (size, display_shift, max_side, shift) in [((8192, 8192), 0, 16384, 0), ((6144, 4096), 1, 16384, 1), ((16384, 8192), 0, 8192, 1)] {
             assert_eq!(set_shift(size, display_shift, max_side), shift, "{size:?}");
-            let extent = mask_view_extent(size, shift);
+            let extent = aux_extent(size, shift);
             assert_eq!((extent.0 << shift, extent.1 << shift), size, "{size:?}: every 2^shift-th texel, as the CPU samples it");
         }
     }

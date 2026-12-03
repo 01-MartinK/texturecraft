@@ -13,7 +13,8 @@ pub(crate) struct StrokeVisibility {
 }
 
 impl Session {
-    pub(crate) fn stroke_visibility(&mut self, viewport: Vec2) -> (Arc<Bvh>, Arc<EyeDepth>) {
+    /// The stroke view's BVH and camera depth; the depth device's error when it reports one.
+    pub(crate) fn stroke_visibility(&mut self, viewport: Vec2) -> Result<(Arc<Bvh>, Arc<EyeDepth>), String> {
         let view = if self.painting_paths {
             StrokeView::with_hidden_materials(self.camera, viewport, self.path_hidden_materials.clone())
         } else {
@@ -21,12 +22,12 @@ impl Session {
         };
         let cached = self.stroke_visibility.as_ref().filter(|scene| scene.mesh_id == self.mesh_id);
         if let Some(scene) = cached.filter(|scene| scene.view == view) {
-            return (scene.bvh.clone(), scene.depth.clone());
+            return Ok((scene.bvh.clone(), scene.depth.clone()));
         }
 
-        let (bvh, depth) = view.visibility(&self.mesh, &self.bvh, cached.map(|scene| (&scene.view, &scene.bvh)), self.depth_device.as_deref());
+        let (bvh, depth) = view.visibility(&self.mesh, &self.bvh, cached.map(|scene| (&scene.view, &scene.bvh)), self.depth_device.as_deref())?;
         let depth = Arc::new(depth);
         self.stroke_visibility = Some(StrokeVisibility { mesh_id: self.mesh_id, view, bvh: bvh.clone(), depth: depth.clone() });
-        (bvh, depth)
+        Ok((bvh, depth))
     }
 }

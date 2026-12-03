@@ -28,6 +28,7 @@ use texturecraft_render::{
     gpu_composite::{LiveBrush, LiveBrushTarget},
 };
 
+use texturecraft_render::gpu_aux_view::AuxSource;
 use texturecraft_render::gpu_quick_mask::{QuickMaskAlpha, QuickMaskOverlay};
 
 use crate::bake_scene::{BakeSceneLink, CageUpload};
@@ -106,12 +107,16 @@ pub struct SceneSync {
     memory_budget: texturecraft_render::gpu_memory::GpuMemoryBudget,
     pub tiles: Vec<(usize, DisplayKind, u32, u32, Vec<u8>)>,
     released_dabs: Vec<ReleasedDab>,
+    /// Aux textures produced on the CPU (layers composite on the CPU): set, extent, RGBA8
     pub aux: Vec<(usize, (u32, u32), Vec<u8>)>,
+    /// Aux views the GPU draws from their sources (layers composite on the GPU)
+    aux_views: Vec<(usize, AuxSource)>,
+    release_aux_views: bool,
     quick_masks: Vec<(usize, QuickMaskOverlay)>,
     quick_mask_failed: Option<Arc<AtomicBool>>,
     release_quick_mask: bool,
-    /// One image buffer per resolution, with all texture sets that need it.
-    pub image_aux: BTreeMap<u32, (Vec<usize>, Vec<u8>)>,
+    /// One image buffer per aux extent, with all texture sets that need it.
+    pub image_aux: BTreeMap<(u32, u32), (Vec<usize>, Vec<u8>)>,
     /// Bake mode's high poly (`None` removes it) and the id it is sent under
     pub bake_high: Option<(Option<Arc<Mesh>>, u64)>,
     /// Which vertices of the high poly (by its id) the bake's rays miss (1) or reach (0)
@@ -160,6 +165,10 @@ impl SceneSync {
                     pending.store(true, Ordering::Release);
                     waiting = true;
                 }
+                // A GPU error (after the renderer's one retry when memory ran out) is shown, and
+                // the set keeps its last textures: nothing composites on the CPU instead
+                Err(error) if texturecraft_render::gpu_memory::is_device_error(&error) => errors.push((*ts, error)),
+                // A refusal (a layout or limit the compositor cannot take) composites on the CPU
                 Err(error) => {
                     failed.store(true, Ordering::Release);
                     errors.push((*ts, error));
@@ -182,11 +191,21 @@ impl SceneSync {
         }
         for (ts, overlay) in &self.quick_masks {
             if let Err(err) = renderer.draw_quick_mask(device, queue, *ts, overlay) {
-                if let Some(failed) = &self.quick_mask_failed {
+                // Only a refusal (coverage that does not match the set) draws the overlay on the CPU
+                if let Some(failed) = self.quick_mask_failed.as_ref().filter(|_| !texturecraft_render::gpu_memory::is_device_error(&err)) {
                     failed.store(true, Ordering::Release);
                 }
                 errors.push((*ts, err));
                 break;
+            }
+        }
+        if self.release_aux_views {
+            renderer.release_aux_view_sources();
+        }
+        for (ts, source) in &self.aux_views {
+            // No CPU view replaces a failed GPU view: the error is shown
+            if let Err(error) = renderer.draw_aux_view(device, queue, *ts, source) {
+                errors.push((*ts, error));
             }
         }
         for dab in &self.released_dabs {
@@ -220,7 +239,7 @@ pub struct GpuReports {
 const MAX_GPU_ERRORS: usize = 8;
 /// How often a frame looks again while a composite waits for its pipelines
 const PIPELINE_POLL: std::time::Duration = std::time::Duration::from_millis(30);
-const GPU_COMPOSITE_ERROR: &str = n_("GPU compositing reported a device error. See the app log for details.");
+const GPU_COMPOSITE_REFUSED: &str = n_("The GPU compositor cannot take this material. See the app log for details.");
 const NO_COVERED_TEXELS: &str = n_("The texture set has no covered UV texels.");
 
 /// The project the GPU compositor compiles for the view: while a layer is soloed, the material
@@ -269,6 +288,9 @@ pub struct GpuLink {
     gpu_composite_enabled: bool,
     /// Why the adapter never composites on the GPU (None: it may), shown as the status reason
     composite_refusal: Option<&'static str>,
+    /// A hardware adapter (not a software rasterizer): it draws the aux views even where the
+    /// layer compositor is refused (GL, Direct3D 12 with FXC)
+    real_gpu: bool,
     #[cfg(not(target_arch = "wasm32"))]
     brush_device: Option<Arc<dyn brush_device::BrushDevice>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -383,6 +405,7 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
             && composite_refusal.is_none()
             && std::env::var("TEXTURECRAFT_GPU_COMPOSITE").as_deref() != Ok("0"),
         composite_refusal,
+        real_gpu: !cfg!(target_arch = "wasm32") && info.device_type != wgpu::DeviceType::Cpu,
         #[cfg(not(target_arch = "wasm32"))]
         brush_device: Some(Arc::new(ViewportBrushDevice(rs.clone()))),
         #[cfg(not(target_arch = "wasm32"))]
@@ -406,6 +429,12 @@ impl GpuLink {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn supports_gpu_resize(&self) -> bool {
         self.gpu_composite_enabled
+    }
+
+    /// Whether the GPU draws the mesh-map, image and ID-mask views from their sources: on a
+    /// hardware adapter unless the user chose CPU compositing (then the CPU resamples them)
+    fn gpu_aux_views(&self) -> bool {
+        self.prefer_gpu_layers && self.real_gpu
     }
 
     /// How many times the renderer halves a set of `size` texels for display
@@ -514,14 +543,14 @@ impl GpuLink {
                 return (n_("Mask: GPU"), n_("The graphics card composes the displayed mask."));
             }
 
-            let reason = if compositor.failed.load(Ordering::Acquire) { GPU_COMPOSITE_ERROR } else { compositor.reason };
+            let reason = if compositor.failed.load(Ordering::Acquire) { GPU_COMPOSITE_REFUSED } else { compositor.reason };
             return (n_("Mask: CPU"), reason);
         }
 
         let cpu = self.compositors.iter().find(|set| !set.uses_gpu());
         let uses_gpu = self.compositors.iter().any(|set| set.uses_gpu() && !set.neutral);
         let reason =
-            cpu.map_or(n_("Waiting for the first material update"), |set| if set.failed.load(Ordering::Acquire) { GPU_COMPOSITE_ERROR } else { set.reason });
+            cpu.map_or(n_("Waiting for the first material update"), |set| if set.failed.load(Ordering::Acquire) { GPU_COMPOSITE_REFUSED } else { set.reason });
         match (uses_gpu, cpu) {
             (true, None) if self.compositors.iter().any(SetCompositor::uses_underlay) => {
                 (n_("Layers: GPU + CPU"), n_("The GPU composites over cached material from the CPU."))
@@ -913,6 +942,8 @@ impl GpuLink {
             self.aux_id_mask = None;
         }
 
+        let gpu_views = self.gpu_aux_views();
+        out.release_aux_views = !gpu_views || !matches!(aux_map, Some(AuxView::MeshMap(_) | AuxView::IdMask(_) | AuxView::Image));
         match aux_map {
             Some(AuxView::MeshMap(map)) => self.sync_mesh_maps(session, map, None, &mut out),
             Some(AuxView::IdMask(effect)) => {
@@ -920,12 +951,13 @@ impl GpuLink {
                 self.sync_mesh_maps(session, BakedMap::Id, shown, &mut out);
             }
             Some(AuxView::Mask(id)) => {
-                if !gpu_mask && let Some((texture_set, _, _)) = session.doc.project.locate(id) {
+                if !gpu_mask
+                    && let Some((texture_set, _, _)) = session.doc.project.locate(id)
+                    && let Some(cache) = session.caches.get(texture_set)
+                {
                     let key = (format!("mask{}", id.0), session.revision);
                     if self.aux.get(&texture_set) != Some(&key) && !session.stroke_active() {
-                        let extent = session.caches.get(texture_set).map_or((MASK_VIEW_FALLBACK_RESOLUTION, MASK_VIEW_FALLBACK_RESOLUTION), |cache| {
-                            texturecraft_render::mask_view_extent(cache.size, self.set_shift(cache.size))
-                        });
+                        let extent = texturecraft_render::aux_extent(cache.size, self.set_shift(cache.size));
                         let rgba = session.mask_view_rgba(id, extent).unwrap_or_else(|| MASK_VIEW_BLANK.repeat((extent.0 * extent.1) as usize));
                         out.aux.push((texture_set, extent, rgba));
                         self.aux.insert(texture_set, key);
@@ -936,10 +968,14 @@ impl GpuLink {
                 let shown = session.doc.project.locate(id).map(|(texture_set, _, _)| texture_set);
                 for texture_set in (0..session.caches.len()).filter(|set| Some(*set) != shown) {
                     let Some(cache) = session.caches.get(texture_set) else { continue };
-                    let resolution = texturecraft_render::aux_size(cache.size, self.set_shift(cache.size));
-                    let key = ("maskblank".to_owned(), u64::from(resolution));
+                    let extent = texturecraft_render::aux_extent(cache.size, self.set_shift(cache.size));
+                    let key = (format!("maskblank{}x{}", extent.0, extent.1), 0);
                     if self.aux.get(&texture_set) != Some(&key) {
-                        out.aux.push((texture_set, (resolution, resolution), MASK_VIEW_BLANK.repeat((resolution * resolution) as usize)));
+                        if gpu_views {
+                            out.aux_views.push((texture_set, AuxSource::Fill(MASK_VIEW_BLANK)));
+                        } else {
+                            out.aux.push((texture_set, extent, MASK_VIEW_BLANK.repeat((extent.0 * extent.1) as usize)));
+                        }
                         self.aux.insert(texture_set, key);
                     }
                 }
@@ -961,12 +997,16 @@ impl GpuLink {
                         continue;
                     }
 
-                    let resolution = texturecraft_render::aux_size(cache.size, self.set_shift(cache.size));
-                    let (sets, _) = out.image_aux.entry(resolution).or_insert_with(|| {
-                        let rgba = session.image_view_rgba(resolution).unwrap_or_else(|| MASK_VIEW_BLANK.repeat((resolution * resolution) as usize));
-                        (Vec::new(), rgba)
-                    });
-                    sets.push(texture_set);
+                    if gpu_views {
+                        out.aux_views.push((texture_set, shown.map_or(AuxSource::Fill(MASK_VIEW_BLANK), |image| AuxSource::Image(image.clone()))));
+                    } else {
+                        let extent = texturecraft_render::aux_extent(cache.size, self.set_shift(cache.size));
+                        let (sets, _) = out.image_aux.entry(extent).or_insert_with(|| {
+                            let rgba = session.image_view_rgba(extent).unwrap_or_else(|| MASK_VIEW_BLANK.repeat((extent.0 * extent.1) as usize));
+                            (Vec::new(), rgba)
+                        });
+                        sets.push(texture_set);
+                    }
                     self.aux.insert(texture_set, ("image".into(), 0));
                 }
             }
@@ -995,9 +1035,9 @@ impl GpuLink {
                         ));
                         out.quick_mask_failed = Some(self.quick_mask_failed.clone());
                     } else {
-                        let resolution = texturecraft_render::aux_size(cache.size, self.set_shift(cache.size));
-                        if let Some(rgba) = session.quick_mask_rgba(texture_set, resolution) {
-                            out.aux.push((texture_set, (resolution, resolution), rgba));
+                        let extent = texturecraft_render::aux_extent(cache.size, self.set_shift(cache.size));
+                        if let Some(rgba) = session.quick_mask_rgba(texture_set, extent) {
+                            out.aux.push((texture_set, extent, rgba));
                         }
                     }
                     self.aux.insert(texture_set, key);
@@ -1028,13 +1068,20 @@ impl GpuLink {
             }
 
             let Some(cache) = session.caches.get(texture_set) else { continue };
-            let resolution = texturecraft_render::aux_size(cache.size, self.set_shift(cache.size));
-            let rgba = if preview.is_some() && have.is_none() {
-                texturecraft_render::mesh_maps::neutral_rgba(map, resolution)
+            let gpu_view = self.gpu_aux_views();
+            if gpu_view {
+                let source =
+                    if preview.is_some() && have.is_none() { AuxSource::neutral(map) } else { AuxSource::mesh_map(baked, map, &cache.composite.block_scales) };
+                out.aux_views.push((texture_set, source));
             } else {
-                texturecraft_render::mesh_maps::mesh_map_rgba(baked, map, resolution, cache.size, &cache.composite.block_scales)
-            };
-            out.aux.push((texture_set, (resolution, resolution), rgba));
+                let extent = texturecraft_render::aux_extent(cache.size, self.set_shift(cache.size));
+                let rgba = if preview.is_some() && have.is_none() {
+                    texturecraft_render::mesh_maps::neutral_rgba(map, extent)
+                } else {
+                    texturecraft_render::mesh_maps::mesh_map_rgba(baked, map, extent, cache.size, &cache.composite.block_scales)
+                };
+                out.aux.push((texture_set, extent, rgba));
+            }
             self.aux.insert(texture_set, key);
         }
     }
@@ -1047,13 +1094,17 @@ impl GpuLink {
         };
 
         let cache = session.caches.get(texture_set)?;
-        let resolution = texturecraft_render::aux_size(cache.size, self.set_shift(cache.size));
-        let key = (format!("idMask{}:{resolution}", effect.0), Arc::as_ptr(image) as u64);
+        let extent = texturecraft_render::aux_extent(cache.size, self.set_shift(cache.size));
+        let key = (format!("idMask{}:{}x{}", effect.0, extent.0, extent.1), Arc::as_ptr(image) as u64);
         let same_image = self.aux_id_mask.as_ref().is_some_and(|previous| std::ptr::eq(previous.as_ptr(), Arc::as_ptr(image)));
-        if (!same_image || self.aux.get(&texture_set) != Some(&key))
-            && let Some(rgba) = session.id_mask_view_rgba(effect, resolution)
-        {
-            out.aux.push((texture_set, (resolution, resolution), rgba));
+        let gpu_view = self.gpu_aux_views();
+        let rgba = (!gpu_view && (!same_image || self.aux.get(&texture_set) != Some(&key))).then(|| session.id_mask_view_rgba(effect, extent)).flatten();
+        if gpu_view && (!same_image || self.aux.get(&texture_set) != Some(&key)) {
+            out.aux_views.push((texture_set, AuxSource::IdMask(image.clone())));
+            self.aux.insert(texture_set, key);
+            self.aux_id_mask = Some(Arc::downgrade(image));
+        } else if let Some(rgba) = rgba {
+            out.aux.push((texture_set, extent, rgba));
             self.aux.insert(texture_set, key);
 
             // A weak owner keeps the address unique without retaining the decoded pixels
@@ -1095,9 +1146,6 @@ fn record_recreated_uploads(recreated: &mut BTreeMap<usize, BTreeSet<DisplayKind
         }
     }
 }
-
-/// Mask view resolution for a texture set without a composite cache
-const MASK_VIEW_FALLBACK_RESOLUTION: u32 = 1024;
 
 /// RGBA of the texel the other texture sets show in the mask view
 const MASK_VIEW_BLANK: [u8; 4] = [38, 38, 38, 255];
@@ -1147,9 +1195,15 @@ impl CallbackTrait for ViewCallback {
             });
             if !errors.is_empty() {
                 let mut reports = gpu.reports.lock().unwrap_or_else(PoisonError::into_inner);
-                reports
-                    .performance
-                    .extend(errors.into_iter().map(|(ts, error)| (sync.mesh_id, format!("GPU layer submission failed for texture set {}: {error}", ts + 1))));
+                for (ts, error) in errors {
+                    let message = format!("GPU work failed for texture set {}: {error}", ts + 1);
+
+                    // A GPU error is not redone on the CPU: tell the user, not only the log
+                    if texturecraft_render::gpu_memory::is_device_error(&error) && reports.errors.len() < MAX_GPU_ERRORS && !reports.errors.contains(&message) {
+                        reports.errors.push(message.clone());
+                    }
+                    reports.performance.push((sync.mesh_id, message));
+                }
                 drop(reports);
                 gpu.ctx.request_repaint();
             }
@@ -1172,11 +1226,11 @@ impl CallbackTrait for ViewCallback {
             }
             record_recreated_uploads(&mut gpu.recreated.lock().unwrap_or_else(PoisonError::into_inner), &reset, &sync);
             for (texture_set, extent, bytes) in &sync.aux {
-                gpu.renderer.upload_aux_sized(device, queue, *texture_set, *extent, bytes);
+                gpu.renderer.upload_aux(device, queue, *texture_set, *extent, bytes);
             }
-            for (size, (sets, bytes)) in &sync.image_aux {
+            for (extent, (sets, bytes)) in &sync.image_aux {
                 for &texture_set in sets {
-                    gpu.renderer.upload_aux(device, queue, texture_set, *size, bytes);
+                    gpu.renderer.upload_aux(device, queue, texture_set, *extent, bytes);
                 }
             }
             if let Some((high, id)) = &sync.bake_high
@@ -1380,6 +1434,7 @@ pub(crate) mod tests {
             active_overviews: BTreeSet::new(),
             gpu_composite_enabled: false,
             composite_refusal: None,
+            real_gpu: false,
             #[cfg(not(target_arch = "wasm32"))]
             brush_device: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1495,7 +1550,7 @@ pub(crate) mod tests {
         execute(&mut s, "textureSet.resolution", &json!({"resolution": resolution})).unwrap();
         let out = gpu.sync(&mut s, Some(AuxView::Image), None, 0, 0.0);
         assert!(out.sets.is_some());
-        assert_eq!(out.image_aux.get(&resolution).unwrap().0, [0], "the resized set gets pixels at its new resolution");
+        assert_eq!(out.image_aux.get(&(resolution, resolution)).unwrap().0, [0], "the resized set gets pixels at its new resolution");
 
         // Switching images leaves the previous decoded image owned only by the session
         let original = Arc::downgrade(s.images.get(&name).unwrap());
@@ -1815,6 +1870,27 @@ pub(crate) mod tests {
         session
     }
 
+    /// A GPU error that outlasts the renderer's one retry is reported, and the set stays on the
+    /// GPU with its last textures instead of compositing on the CPU
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_gpu_composite_error_is_reported_without_a_cpu_composite() {
+        let Some(mut headless) = texturecraft_render::headless::Headless::for_required_tests() else { return };
+        let mut session = Session::new_project("plane", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+        let mut link = link();
+        link.gpu_composite_enabled = true;
+        let scene = link.sync(&mut session, None, None, 0, 0.0);
+        headless.renderer.fail_next_gpu_attempts(2);
+
+        let (_, errors, _) = scene.apply_display(&mut headless.renderer, &headless.device, &headless.queue);
+
+        assert!(errors.iter().any(|(_, error)| texturecraft_render::gpu_memory::is_device_error(error)), "{errors:?}");
+        let next = link.sync(&mut session, None, None, 0, 0.0);
+        assert!(next.composites.is_empty(), "no automatic retry before the material changes");
+        assert_ne!(link.compositor_status().0, "Layers: CPU", "the set does not move to the CPU");
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn gpu_layers_cover_uv_islands_and_their_padding() {
@@ -1865,12 +1941,12 @@ pub(crate) mod tests {
         assert_eq!(link.compositor_status().0, "Layers: GPU");
         assert_eq!(session.memory().geometry, geometry_bytes);
 
-        // A device error still enables the dense padding only on the CPU path
+        // A refusal still enables the dense padding only on the CPU path
         scene.composites[0].failed.store(true, Ordering::Release);
         let scene = link.sync(&mut session, None, None, 0, 0.0);
         assert!(scene.composites.is_empty());
         assert_eq!(link.compositor_status().0, "Layers: CPU");
-        assert!(session.log.iter().any(|entry| entry.message.contains(GPU_COMPOSITE_ERROR)));
+        assert!(session.log.iter().any(|entry| entry.message.contains(GPU_COMPOSITE_REFUSED)));
         assert!(session.memory().geometry > geometry_bytes, "only the CPU path allocates the dense padding map");
     }
 
@@ -2673,7 +2749,7 @@ pub(crate) mod tests {
         failed.store(true, Ordering::Release);
         for _ in 0..2 {
             assert!(link.sync(&mut session, None, None, 0, 0.0).composites.is_empty());
-            assert_eq!(link.compositor_status(), ("Layers: CPU", GPU_COMPOSITE_ERROR));
+            assert_eq!(link.compositor_status(), ("Layers: CPU", GPU_COMPOSITE_REFUSED));
         }
 
         execute(&mut session, "layer.add.fill", &json!({"color": [0.45, 0.15, 0.35]})).unwrap();
@@ -3431,7 +3507,7 @@ pub(crate) mod tests {
             assert!(errors.is_empty(), "{size}²: {errors:?}");
             let _ = reset;
             for (ts, extent, bytes) in &scene.aux {
-                gpu.renderer.upload_aux_sized(&gpu.device, &gpu.queue, *ts, *extent, bytes);
+                gpu.renderer.upload_aux(&gpu.device, &gpu.queue, *ts, *extent, bytes);
             }
             let tex = if inspect_aux { gpu.renderer.aux_texture(0).unwrap() } else { gpu.renderer.display_textures()[0][0] };
             [center, outside].map(|uv| {

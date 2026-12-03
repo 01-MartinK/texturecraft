@@ -163,7 +163,7 @@ pub(crate) fn scoped<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> T
     }
 
     match invalid {
-        Some(e) => Err(format!("{what}: {e}")),
+        Some(e) => Err(crate::gpu_memory::device_error(what, &e.to_string())),
         None => Ok(out),
     }
 }
@@ -193,7 +193,7 @@ pub(crate) fn checked<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> 
         // out-of-memory error is the cause.
         match oom {
             Some(e) => Some(crate::gpu_memory::out_of_memory_error(&what, &e.to_string())),
-            None => invalid.map(|e| format!("{what}: {e}")),
+            None => invalid.map(|e| crate::gpu_memory::device_error(&what, &e.to_string())),
         }
     });
     #[cfg(not(target_arch = "wasm32"))]

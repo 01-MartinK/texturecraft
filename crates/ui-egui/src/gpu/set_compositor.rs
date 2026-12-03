@@ -2,7 +2,7 @@
 use super::{GpuBrushStroke, LiveBrush, LiveBrushTarget, PaintTarget};
 
 use super::{
-    Arc, AtomicBool, CompositeKey, CompositeProgram, CompositeRegion, CompositeSubmission, GPU_COMPOSITE_ERROR, LayerId, LitEnvironment, NO_COVERED_TEXELS,
+    Arc, AtomicBool, CompositeKey, CompositeProgram, CompositeRegion, CompositeSubmission, GPU_COMPOSITE_REFUSED, LayerId, LitEnvironment, NO_COVERED_TEXELS,
     Ordering, Session, n_, view_project,
 };
 
@@ -80,7 +80,7 @@ impl SetCompositor {
 
         if self.failed_key == Some(key) {
             self.drop_underlay();
-            return Err(GPU_COMPOSITE_ERROR);
+            return Err(GPU_COMPOSITE_REFUSED);
         }
 
         if mask.is_none() && cache.dilation.needs_seam_padding() {

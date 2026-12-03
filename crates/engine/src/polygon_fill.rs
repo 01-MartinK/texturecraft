@@ -119,7 +119,7 @@ impl Session {
             if drag.ts == ts && drag.target == target && drag.viewport == viewport && drag.quick_mask_before.is_some() == quick_mask {
                 // A camera move (a wheel zoom mid-drag) keeps the drag, which then sees the mesh from the new camera
                 if drag.camera != self.camera {
-                    let (points, depth) = self.box_space(viewport);
+                    let (points, depth) = self.box_space(viewport)?;
                     if let Some(drag) = self.polygon_fill_drag.as_mut() {
                         (drag.points, drag.depth, drag.camera, drag.last_box) = (points, depth, self.camera, None);
                     }
@@ -132,7 +132,7 @@ impl Session {
         }
 
         let material = self.fill_material()?;
-        let (points, depth) = self.box_space(viewport);
+        let (points, depth) = self.box_space(viewport)?;
         let polygons = match self.tool.fill_mode {
             FillMode::Triangle | FillMode::Polygon => None,
             FillMode::UvIsland | FillMode::Mesh => Some(TrianglePartition::new(&self.mesh, material, polygon_edges)),
@@ -156,15 +156,20 @@ impl Session {
     }
 
     /// Each vertex where a box sees it (viewport pixels for a 3D view of size `viewport`, else texture coordinates) and, for visible polygons only in 3D, what the camera sees
-    fn box_space(&self, viewport: Option<Vec2>) -> (Vec<Option<Vec2>>, Option<EyeDepth>) {
-        let Some(size) = viewport else { return (self.mesh.uvs.iter().copied().map(Some).collect(), None) };
+    fn box_space(&self, viewport: Option<Vec2>) -> Result<(Vec<Option<Vec2>>, Option<EyeDepth>)> {
+        let Some(size) = viewport else { return Ok((self.mesh.uvs.iter().copied().map(Some).collect(), None)) };
 
         let view_proj = self.camera.view_proj(size.x / size.y);
         let points = self.mesh.positions.iter().map(|position| screen_point(view_proj, *position, size)).collect();
-        let depth = self.tool.fill_visible_only.then(|| {
-            crate::depth_device::eye_depth(self.depth_device.as_deref(), &self.shown_mesh(), &self.camera, (size.x as u32, size.y as u32), true, &|_| true)
-        });
-        (points, depth)
+        let depth = self
+            .tool
+            .fill_visible_only
+            .then(|| {
+                crate::depth_device::eye_depth(self.depth_device.as_deref(), &self.shown_mesh(), &self.camera, (size.x as u32, size.y as u32), true, &|_| true)
+            })
+            .transpose()
+            .map_err(EngineError::Other)?;
+        Ok((points, depth))
     }
 
     /// The mesh material of the texture set being painted

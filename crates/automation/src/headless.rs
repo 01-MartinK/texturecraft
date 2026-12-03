@@ -412,8 +412,8 @@ impl Headless {
         let session = &mut self.session;
         let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu.render(session, kind, size, camera)));
         let (w, h, rgba) = match out {
-            Ok(Some(px)) => px,
-            Ok(None) => return Err(AutomationError::Other("the GPU returned no image".into())),
+            Ok(Ok(px)) => px,
+            Ok(Err(error)) => return Err(AutomationError::Other(format!("cannot render: {error}"))),
             Err(_) => {
                 self.gpu = None;
                 return Err(AutomationError::Other("the GPU renderer failed".into()));

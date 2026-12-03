@@ -275,7 +275,14 @@ impl Session {
         let (bvh, depth) = if uv_mode {
             (self.bvh.clone(), None)
         } else {
-            let (bvh, depth) = self.stroke_visibility(viewport);
+            // A GPU depth error ends the stroke with that error; no software depth replaces it
+            let (bvh, depth) = match self.stroke_visibility(viewport) {
+                Ok(visibility) => visibility,
+                Err(error) => {
+                    self.doc = before;
+                    return Err(EngineError::Other(error));
+                }
+            };
             (bvh, Some(depth))
         };
         let stroke = Stroke::new(&self.tool.brush, &self.mesh);
