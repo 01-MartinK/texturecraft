@@ -18,7 +18,9 @@ pub use flatten_inputs::FlattenInputs;
 /// The device and queue a flatten runs on
 type Gpu<'a> = (&'a wgpu::Device, &'a wgpu::Queue);
 
-/// Rows a capture composites and reads back at once, so a large set never sits in memory whole
+/// Rows a capture composites and reads back at once, so a large set never sits in host memory
+/// whole. This bounds the work and the readback of one pass, not the capture texture: that stays
+/// the size of the whole texture set (1 GiB at 8192 x 8192) for as long as the renderer keeps it.
 const BAND_ROWS: u32 = 8 * TILE;
 
 /// Layer `layer` alone (its content times its mask) as premultiplied (value, coverage) tiles per
@@ -32,9 +34,7 @@ pub fn flatten_layer(gpu: Gpu<'_>, renderer: &mut Renderer, inputs: &FlattenInpu
     }
 
     let owners = [layer, project.mask_owner(layer), content.id];
-    if owners.iter().filter_map(|id| project.layers.get(id)).any(|owner| owner.reads_stack() || lights_material_of(owner)) {
-        return Err("The layer reads the stack below it or lights its own material.".into());
-    }
+    refuse_reads_or_lighting(owners.iter().filter_map(|id| project.layers.get(id)), "The layer")?;
 
     let set = project.texture_set(inputs.ts).map_err(|error| error.to_string())?;
     let channels = drawn_channels(content, &set.channel_list());
@@ -75,9 +75,7 @@ pub fn flatten_folder(
     let mask_owner = project.layers.get(&project.mask_owner(folder)).ok_or("The folder's mask owner is missing.")?;
     let mut read = project.render_tree(&[folder]);
     read.extend([folder, mask_owner.id]);
-    if read.iter().filter_map(|id| project.layers.get(id)).any(|layer| layer.reads_stack() || lights_material_of(layer)) {
-        return Err("The folder reads the stack below it or lights its own material.".into());
-    }
+    refuse_reads_or_lighting(read.iter().filter_map(|id| project.layers.get(id)), "The folder")?;
     if mask_owner.geometry_mask.is_some() || mask_owner.height_mask.enabled {
         return Err("The folder's mask has a geometry or height part.".into());
     }
@@ -158,6 +156,17 @@ fn bands(inputs: &FlattenInputs<'_>) -> Vec<Band> {
         })
         .filter(|(_, tiles): &(_, Vec<_>)| !tiles.is_empty())
         .collect()
+}
+
+/// Refuse (as `what`) when any of `layers` reads the stack below it or lights its own material
+fn refuse_reads_or_lighting<'a>(mut layers: impl Iterator<Item = &'a Layer> + Clone, what: &str) -> Result<(), String> {
+    if layers.clone().any(Layer::reads_stack) {
+        return Err(format!("{what} reads the stack below it."));
+    }
+    if layers.any(lights_material_of) {
+        return Err(format!("{what} lights its own material."));
+    }
+    Ok(())
 }
 
 /// Whether a base colour effect of `layer` reads its other channels as a material (lighting, PBR Validate)

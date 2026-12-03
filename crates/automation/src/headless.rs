@@ -90,10 +90,9 @@ impl Headless {
         // CLI and MCP bakes use GPU rays when available
         texturecraft_engine::bake::install_gpu_tracer(std::sync::Arc::new(texturecraft_render::gpu_bake::GpuBaker::new()));
 
-        // And flatten on the GPU (the coverage build stays on the CPU, as its bakes do)
-        if !cfg!(coverage) {
-            session.flatten_device = Some(std::sync::Arc::new(crate::headless_flattener::HeadlessFlattener::default()));
-        }
+        // And flatten on the GPU (the coverage build stays on the CPU, as its bakes do, even
+        // when the session came with a device of its own)
+        session.flatten_device = if cfg!(coverage) { None } else { Some(std::sync::Arc::new(crate::headless_flattener::HeadlessFlattener::default())) };
         Headless { session, fs, gpu: None }
     }
 

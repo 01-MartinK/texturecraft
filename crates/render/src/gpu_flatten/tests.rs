@@ -126,14 +126,22 @@ impl Scene {
 /// The largest difference between the GPU's and the CPU's tiles, after checking they hold the same tiles
 fn difference(gpu: &[FlatTile], cpu: &[FlatTile], label: &str) -> u16 {
     let keyed = |tiles: &[FlatTile]| tiles.iter().map(|(channel, tile, data)| ((channel.index(), *tile), data.clone())).collect::<BTreeMap<_, _>>();
-    let (gpu, cpu) = (keyed(gpu), keyed(cpu));
-    assert_eq!(gpu.keys().collect::<Vec<_>>(), cpu.keys().collect::<Vec<_>>(), "{label}: the same channels and tiles");
-    gpu.values().zip(cpu.values()).flat_map(|(gpu, cpu)| gpu.iter().zip(cpu).map(|(gpu, cpu)| gpu.abs_diff(*cpu))).max().unwrap_or(0)
+    let (keyed_gpu, keyed_cpu) = (keyed(gpu), keyed(cpu));
+    // A repeated channel and tile would replace its earlier entry in the map
+    assert_eq!((keyed_gpu.len(), keyed_cpu.len()), (gpu.len(), cpu.len()), "{label}: no channel and tile twice");
+    assert_eq!(keyed_gpu.keys().collect::<Vec<_>>(), keyed_cpu.keys().collect::<Vec<_>>(), "{label}: the same channels and tiles");
+    keyed_gpu.values().zip(keyed_cpu.values()).map(|(gpu, cpu)| max_difference(gpu, cpu, label)).max().unwrap_or(0)
 }
 
 fn mask_difference(gpu: &[FlatMaskTile], cpu: &[FlatMaskTile]) -> u16 {
     assert_eq!(gpu.iter().map(|(tile, _)| *tile).collect::<Vec<_>>(), cpu.iter().map(|(tile, _)| *tile).collect::<Vec<_>>(), "the same mask tiles");
-    gpu.iter().zip(cpu).flat_map(|((_, gpu), (_, cpu))| gpu.iter().zip(cpu).map(|(gpu, cpu)| gpu.abs_diff(*cpu))).max().unwrap_or(0)
+    gpu.iter().zip(cpu).map(|((_, gpu), (_, cpu))| max_difference(gpu, cpu, "mask")).max().unwrap_or(0)
+}
+
+/// The largest difference between two tile payloads of the same length
+fn max_difference(gpu: &[u16], cpu: &[u16], label: &str) -> u16 {
+    assert_eq!(gpu.len(), cpu.len(), "{label}: a tile of the same length");
+    gpu.iter().zip(cpu).map(|(gpu, cpu)| gpu.abs_diff(*cpu)).max().unwrap_or(0)
 }
 
 /// Layer `layer` flattens on the GPU as on the CPU, every channel within the tolerance
@@ -211,7 +219,8 @@ fn a_layer_lighting_its_material_is_left_to_the_cpu() {
     project.layers.get_mut(&layer).unwrap().content_effects.push(validate);
     let scene = Scene::new();
 
-    assert!(gpu_layer((&gpu.device, &gpu.queue), &mut gpu.renderer, &scene.gpu(&project, &pixels), layer).is_err());
+    let refusal = gpu_layer((&gpu.device, &gpu.queue), &mut gpu.renderer, &scene.gpu(&project, &pixels), layer).unwrap_err();
+    assert!(refusal.contains("lights its own material"), "refused for another reason: {refusal}");
 }
 
 /// A masked folder of a fill at partial opacity over paint flattens on the GPU as on the CPU,
