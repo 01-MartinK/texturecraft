@@ -341,9 +341,13 @@ fn plan_folder(s: &Session, ts: usize, folder: Layer, drawn: Layer) -> Result<Fl
 
     let size = s.caches.get(ts).ok_or_else(|| EngineError::Other("texture set not ready".into()))?.size;
     let tiles: Vec<(u32, u32)> = s.caches.get(ts).map(|cache| cache.covered_tiles.iter().copied().collect()).unwrap_or_default();
-    let flattened = s
-        .with_inputs(ts, |inputs| Some(texturecraft_compose::flatten_folder(inputs, folder.id, &tiles)))
-        .ok_or_else(|| EngineError::Other("texture set not ready".into()))?;
+    let on_gpu = s.on_flatten_device(ts, &tiles, |device, request| device.flatten_folder(request, folder.id)).and_then(|flattened| flattened.ok());
+    let flattened = match on_gpu {
+        Some(flattened) => flattened,
+        None => s
+            .with_inputs(ts, |inputs| Some(texturecraft_compose::flatten_folder(inputs, folder.id, &tiles)))
+            .ok_or_else(|| EngineError::Other("texture set not ready".into()))?,
+    };
     let (content, mask) = flattened.map_err(|error| {
         EngineError::Other(match error {
             FlattenFolderError::NotAFolder => "nothing to flatten".into(),
@@ -516,9 +520,37 @@ fn channel_images(tiles: Vec<FlatTile>, size: (u32, u32)) -> Result<Vec<(Channel
 impl Session {
     /// Layer `id` of texture set `ts` alone (content times mask) as premultiplied tiles per
     /// channel over the set's covered tiles. None for folders or a set not ready.
+    /// The GPU flattens when a flatten device is set and takes the layer; the CPU otherwise.
     pub(crate) fn flatten(&self, ts: usize, id: LayerId) -> Option<Vec<texturecraft_compose::eval::FlatTile>> {
         let tiles: Vec<(u32, u32)> = self.caches.get(ts)?.covered_tiles.iter().copied().collect();
+        if let Some(Ok(flat)) = self.on_flatten_device(ts, &tiles, |device, request| device.flatten_layer(request, id)) {
+            return Some(flat);
+        }
+
         self.with_inputs(ts, |inp| texturecraft_compose::flatten_layer(inp, id, &tiles))
+    }
+
+    /// `run` on the flatten device with texture set `ts`'s inputs over `tiles`; None without a device or a ready set
+    pub(crate) fn on_flatten_device<R>(
+        &self,
+        ts: usize,
+        tiles: &[(u32, u32)],
+        run: impl FnOnce(&dyn crate::flatten_device::FlattenDevice, &crate::flatten_device::FlattenRequest<'_>) -> R,
+    ) -> Option<R> {
+        let device = self.flatten_device.as_deref()?;
+        let cache = self.caches.get(ts)?;
+        let empty = texturecraft_compose::BakedMaps::default();
+        let request = crate::flatten_device::FlattenRequest {
+            project: &self.doc.project,
+            pixels: &self.doc.pixels,
+            images: &self.images,
+            mesh: &self.mesh,
+            gbuf: &cache.gbuf,
+            baked: self.doc.baked.get(&ts).unwrap_or(&empty),
+            ts,
+            tiles,
+        };
+        Some(run(device, &request))
     }
 }
 

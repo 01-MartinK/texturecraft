@@ -17,6 +17,7 @@
 pub mod bridge;
 pub mod budgets;
 pub mod headless;
+pub mod headless_flattener;
 pub mod render;
 pub mod rpc;
 pub mod security;

@@ -54,6 +54,8 @@ pub struct CompositeProgram {
     pub(super) p3b_fields: p3b::FieldPlan,
     /// P2: the micro details the generators read
     pub(super) micro: generator_p2::MicroPlan,
+    /// A flatten capture's f32 output in place of the display maps
+    pub(super) capture: Option<super::FlattenCapture>,
 }
 
 impl CompositeProgram {
@@ -89,6 +91,16 @@ impl CompositeProgram {
 
     pub fn is_mask_preview(&self) -> bool {
         self.mask_preview
+    }
+
+    /// Write `capture`'s four f32 per texel in place of the display maps (a mask preview: its mask)
+    pub fn set_capture(&mut self, capture: super::FlattenCapture) {
+        self.capture = Some(capture);
+        self.display_outputs = display_bit(DisplayKind::BaseColor);
+    }
+
+    pub fn is_capture(&self) -> bool {
+        self.capture.is_some()
     }
 
     /// Work per output texel that sizes bands and submissions: Tile Generator placements per
@@ -647,6 +659,7 @@ impl CompositeProgram {
             udim_layout: layout,
             p3b_fields: p3b::FieldPlan::new(procedural.p3b_fields, set.material),
             micro: procedural.micro,
+            capture: None,
         })
     }
 
@@ -744,6 +757,7 @@ impl CompositeProgram {
             udim_layout: layout,
             p3b_fields: p3b::FieldPlan::new(procedural.p3b_fields, set.material),
             micro: procedural.micro,
+            capture: None,
         })
     }
 }

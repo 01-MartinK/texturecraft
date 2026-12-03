@@ -1839,6 +1839,46 @@ impl Renderer {
         Ok(())
     }
 
+    /// Run flatten capture `program` ([`CompositeProgram::set_capture`]) over texture set `ts`
+    /// of `size` texels and read its four f32 per texel back, row by row. Its pipelines compile
+    /// now: the command that asked waits for the result.
+    pub fn capture_on_gpu(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        ts: usize,
+        size: (u32, u32),
+        program: &CompositeProgram,
+    ) -> Result<Vec<f32>, String> {
+        if cfg!(target_arch = "wasm32") || !GpuCompositor::supports(device) {
+            return Err("GPU flattening is unavailable on this device".into());
+        }
+        if !program.is_capture() {
+            return Err("The program is not a flatten capture.".into());
+        }
+
+        let compile = (false, self.shared_test_pipelines);
+        let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
+        compositor.set_asynchronous_compile(false);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("tc_flatten_capture"),
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut submitted = None;
+        let result =
+            crate::gpu_trace::scoped(device, "GPU flatten", || compositor.compose((device, queue), program, (ts, size, 0, None), &[&texture], &mut submitted));
+        compositor.set_asynchronous_compile(self.asynchronous_compile);
+        Self::keep_compositor_unless_gpu_failed(&mut self.compositor, compositor, result)?;
+        let (_, _, bytes) = crate::readback::Readback::blocking(device, queue, &texture).ok_or("The GPU flatten result could not be read back.")?;
+        Ok(bytes.as_chunks::<4>().0.iter().map(|word| f32::from_le_bytes(*word)).collect())
+    }
+
     fn composite_mask_preview(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ts: usize, program: &CompositeProgram) -> Result<(), String> {
         if cfg!(target_arch = "wasm32") || !GpuCompositor::supports(device) {
             return Err("GPU mask preview is unavailable on this device".into());

@@ -32,6 +32,7 @@ pub mod fill_mode;
 pub mod fill_reset_cmds;
 pub mod filter_about;
 pub mod filter_lib;
+pub mod flatten_device;
 mod flatten_plan;
 pub mod folder_cmds;
 mod frame_target;

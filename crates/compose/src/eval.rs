@@ -5769,6 +5769,27 @@ fn normal_over(under: &[f32; 3], shown: &[f32; 3], coverage: f32, comps: usize, 
     Some(premultiplied)
 }
 
+/// One channel of a flattened folder at one texel, from the folder's children over black, over
+/// white and over the stack below, and the stack below alone (`[low, high, shown, under]`): the
+/// premultiplied value and coverage it lays down (None where it shows the stack as it is), and
+/// whether the result leaves the channel's range
+pub fn folder_texel([low, high, shown, under]: [&[f32; 3]; 4], comps: usize, signed: bool) -> (Option<[f32; 4]>, bool) {
+    let comps = comps.clamp(1, 3);
+    let hidden = low.iter().zip(high).take(comps).map(|(low, high)| 1.0 - (high - low)).sum::<f32>() / comps as f32;
+    let range = if signed { (-1.0, 1.0) } else { (0.0, 1.0) };
+    let premultiplied = normal_over(under, shown, hidden.clamp(0.0, 1.0), comps, range);
+    let clipped = match premultiplied {
+        Some(values) => {
+            let coverage = values[3];
+            let min = range.0 * coverage - RANGE_TOLERANCE;
+            let max = range.1 * coverage + RANGE_TOLERANCE;
+            values.iter().take(comps).any(|value| *value < min || *value > max)
+        }
+        None => shown.iter().zip(under).take(comps).any(|(shown, under)| (shown - under).abs() > RANGE_TOLERANCE),
+    };
+    (premultiplied, clipped)
+}
+
 /// One tile of a flattened folder's mask: (tile, mask value + coverage data)
 pub type FlatMaskTile = ((u32, u32), Vec<u16>);
 
@@ -5846,21 +5867,9 @@ pub fn flatten_folder(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Res
                     else {
                         continue;
                     };
-                    let comps = planned.comps.min(3);
-                    let hidden = low.iter().zip(high).take(comps).map(|(low, high)| 1.0 - (high - low)).sum::<f32>() / comps as f32;
-                    let range = if channel.kind() == ChannelKind::Signed { (-1.0, 1.0) } else { (0.0, 1.0) };
-                    let premultiplied = normal_over(under, shown, hidden.clamp(0.0, 1.0), comps, range);
+                    let (premultiplied, clipped) = folder_texel([low, high, shown, under], planned.comps, channel.kind() == ChannelKind::Signed);
 
                     // Clipping matters only where the folder mask exposes the result
-                    let clipped = match premultiplied {
-                        Some(values) => {
-                            let coverage = values[3];
-                            let min = range.0 * coverage - RANGE_TOLERANCE;
-                            let max = range.1 * coverage + RANGE_TOLERANCE;
-                            values.iter().take(comps).any(|value| *value < min || *value > max)
-                        }
-                        None => shown.iter().zip(under).take(comps).any(|(shown, under)| (shown - under).abs() > RANGE_TOLERANCE),
-                    };
                     if clipped && folder_mask > 0.0 {
                         return None;
                     }

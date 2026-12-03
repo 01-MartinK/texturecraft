@@ -13,6 +13,9 @@ use super::{
     pre_pass_budget, pre_pass_paint_words, scratch_limit, udim, validate_triangle_grid, write_input, write_separate_bakes,
 };
 
+/// Bytes per texel a flatten capture writes: four f32 ([`super::FlattenCapture`])
+const CAPTURE_BYTES_PER_TEXEL: u32 = 16;
+
 pub(crate) struct GpuCompositor {
     pub(super) pipelines: Arc<std::sync::Mutex<CompositePipelines>>,
     /// Compile new pipelines on worker threads (`set_asynchronous_compile`)
@@ -760,7 +763,8 @@ impl GpuCompositor {
                 return None;
             }
 
-            let bytes_per_texel = kind.bytes_per_texel() as u32;
+            // A flatten capture writes four f32 per texel
+            let bytes_per_texel = if program.capture.is_some() { CAPTURE_BYTES_PER_TEXEL } else { kind.bytes_per_texel() as u32 };
             let offset = words_per_pixel;
             words_per_pixel += u64::from(bytes_per_texel / 4);
             Some((offset, bytes_per_texel))

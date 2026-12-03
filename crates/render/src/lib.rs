@@ -24,6 +24,7 @@ pub mod gpu_bake;
 pub mod gpu_brush;
 pub mod gpu_composite;
 mod gpu_curvature;
+pub mod gpu_flatten;
 mod gpu_image_source;
 mod gpu_neighbourhood;
 pub mod gpu_quick_mask;

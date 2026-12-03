@@ -760,6 +760,15 @@ fn writes_display(kind: u32) -> bool {
     return (params.program.z & (1u << kind)) != 0u;
 }
 
+// A flatten capture's texel: four f32 in the first output plane
+fn write_capture(index: u32, value: vec4<f32>) {
+    let at = 4u * index;
+    output[at] = bitcast<u32>(value.x);
+    output[at + 1u] = bitcast<u32>(value.y);
+    output[at + 2u] = bitcast<u32>(value.z);
+    output[at + 3u] = bitcast<u32>(value.w);
+}
+
 fn display_index(kind: u32, index: u32) -> u32 {
     // Normal and Height need two words per texel while other active outputs need one
     let earlier = params.program.z & ((1u << kind) - 1u);
@@ -861,7 +870,15 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let index = id.y * params.program.y + id.x;
     let texel = LayerTexel(pixel, uv, surface, mask_bakes, projected);
+
+    // A flatten capture (gpu_flatten.rs) writes four f32 per texel: x the captured slot plus one,
+    // y 1 for the layer alone, z 1 to start every slot at the f32 bits in w
+    let capture = params.packages[3];
     if composite_mask_preview && !covered {
+        if capture.x != 0u {
+            write_capture(index, vec4(0.0));
+            return;
+        }
         output[index] = 0xff000000u;
         return;
     }
@@ -890,6 +907,23 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
             lobe_values[index] = underlay_value(underlay, pixel, index + 12u, vec3(lobe_values[index])).x;
         }
     }
+    if capture.z != 0u {
+        let start = bitcast<f32>(capture.w);
+        base = vec3(start);
+        normal = vec3(start);
+        for (var slot = 0u; slot < 6u; slot++) {
+            scalars[slot] = start;
+        }
+        for (var slot = 0u; slot < 4u; slot++) {
+            lobe_colors[slot] = vec3(start);
+        }
+        for (var slot = 0u; slot < 9u; slot++) {
+            lobe_values[slot] = start;
+        }
+    }
+
+    // The layer alone: premultiplied value and coverage over nothing
+    var alone = vec4(0.0);
     var last_mask = 0xffffffffu;
     var mask_value = 1.0;
     var triangle = 0xffffffffu;
@@ -931,6 +965,10 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
             }
             if composite_mask_preview {
+                if capture.x != 0u {
+                    write_capture(index, vec4(mask, 0.0, 0.0, 0.0));
+                    return;
+                }
                 output[index] = (u32(mask * 255.0 + 0.5) * 0x00010101u) | 0xff000000u;
                 return;
             }
@@ -963,6 +1001,14 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         if weight <= 0.0 { continue; }
         let source = content.rgb;
         let destination = layer.ids.x;
+        if capture.y != 0u {
+            // Only the captured slot, its blending left out
+            if destination == capture.x - 1u {
+                let shown = clamp(weight, 0.0, 1.0);
+                alone = vec4(alone.rgb * (1.0 - shown) + source * shown, alone.a + shown * (1.0 - alone.a));
+            }
+            continue;
+        }
 
         // FXC tries to unroll the layer loop if its local array writes use dynamic indices
         if destination == 0u {
@@ -1006,6 +1052,29 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
                 default: { scalars[5] = value; }
             }
         }
+    }
+    if capture.x != 0u {
+        if capture.y != 0u {
+            write_capture(index, alone);
+            return;
+        }
+
+        // The captured slot's composited value
+        let slot = capture.x - 1u;
+        var value = vec3(0.0);
+        if slot == 0u {
+            value = base;
+        } else if slot == 7u {
+            value = normal;
+        } else if slot >= 12u {
+            value = vec3(lobe_values[slot - 12u]);
+        } else if slot >= 8u {
+            value = lobe_colors[slot - 8u];
+        } else {
+            value = vec3(scalars[slot - 1u]);
+        }
+        write_capture(index, vec4(value, 1.0));
+        return;
     }
     output[index] = pack_srgb(base, scalars[0]);
     let ao = clamp(display_ao * f32(to_u16(scalars[1])) / 65535.0, 0.0, 1.0);
