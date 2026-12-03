@@ -403,6 +403,8 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
     let (_, rect) = ui.allocate_space(vec2(ui.available_width(), row_height));
     let row = ui.interact(rect, ui.scope_id().with(("layer_row", layer.id.0)), Sense::click_and_drag());
     row.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, highlighted, &layer.name));
+    // Add bitmap mask's texture picker, opened from the empty mask slot or the context menus
+    let picker = ui.make_persistent_id(("bitmap_mask_picker", layer.id.0));
     if app.layer_panel.reveal == Some(layer.id) {
         app.layer_panel.reveal = None;
         row.scroll_to_me(None);
@@ -520,7 +522,7 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
         }
     }
 
-    thumbnail_context_menu(ui, &content_response, content_label, &layer.name, content_target, |ui| layer_context_menu(app, ui, layer, true));
+    thumbnail_context_menu(ui, &content_response, content_label, &layer.name, content_target, |ui| layer_context_menu(app, ui, layer, true, picker));
     effect_stack_thumbnail(app, &painter, &tokens, &content_response, content_stack);
 
     x = thumbnail.right() + THUMBNAIL_SPACING;
@@ -604,9 +606,7 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
         if slot.hovered() {
             painter.text(mask_rect.center(), egui::Align2::CENTER_CENTER, ic::PLUS, egui::FontId::proportional(EYE_FONT_SIZE), tokens.text);
         }
-        let picker = ui.make_persistent_id(("bitmap_mask_picker", layer.id.0));
         egui::Popup::menu(&slot).show(|ui| crate::layer_toolbar::mask_slot_menu(app, ui, layer, picker));
-        crate::layer_toolbar::bitmap_picker(app, &row, picker, layer.id);
     }
 
     x = mask_rect.right() + THUMBNAIL_GAP;
@@ -768,7 +768,8 @@ fn layer_row(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, depth: usize
         }
         Some(Asset::Alpha(_) | Asset::Texture(_)) | None => {}
     }
-    row.context_menu(|ui| layer_context_menu(app, ui, layer, false));
+    row.context_menu(|ui| layer_context_menu(app, ui, layer, false, picker));
+    crate::layer_toolbar::bitmap_picker(app, &row, picker, layer.id);
 }
 
 /// Expose the thumbnail as a focusable control and use the same popup for pointer and keyboard.
@@ -1323,7 +1324,8 @@ const CONTEXT_MENU_MIN_WIDTH: f32 = 230.0;
 const TAG_SWATCH_SIZE: f32 = 16.0;
 const TAG_SWATCH_RADIUS: f32 = 2.0;
 
-fn layer_context_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, content_thumbnail: bool) {
+/// `picker`: the row's Add bitmap mask texture picker
+fn layer_context_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, content_thumbnail: bool, picker: egui::Id) {
     let tokens = Tokens::get(ui.ctx());
     ui.set_min_width(CONTEXT_MENU_MIN_WIDTH);
     let layer_id = layer.id.0;
@@ -1351,6 +1353,10 @@ fn layer_context_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, con
 
     run(app, ui, tr("Add white mask"), "mask.add.white", json!({"layer": layer_id}), layer.mask.is_none());
     run(app, ui, tr("Add black mask"), "mask.add.black", json!({"layer": layer_id}), layer.mask.is_none());
+    if ui.button(tr("Add bitmap mask")).clicked() {
+        crate::resource_picker::toggle(ui.ctx(), picker);
+        ui.close();
+    }
     run(app, ui, tr("Add mask with color selection"), "mask.add.colorSelection", json!({"layer": layer_id}), true);
     run(app, ui, tr("Add mask with height combination"), "mask.add.heightCombination", json!({"layer": layer_id}), true);
     if !content_thumbnail {
@@ -1364,6 +1370,10 @@ fn layer_context_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, con
     ui.separator();
     let flatten = if layer.is_group() { tr("Flatten folder") } else { tr("Flatten layer") };
     run(app, ui, flatten, "layer.flatten", json!({"layer": layer_id}), true);
+    let project = &app.session.doc.project;
+    let source = project.content_layer(layer.id).map_or(layer.id, |source| source.id);
+    let instanced = !texturecraft_engine::layer_ops::instances_of(project, source).is_empty();
+    run(app, ui, tr("Flatten all instances"), "layer.flattenInstances", json!({"layer": layer_id}), instanced);
     #[cfg(not(target_arch = "wasm32"))]
     if ui.button(tr("Create smart material")).clicked() {
         let file = crate::library_dir().join(format!("{}.tcmat", texturecraft_engine::formats::sanitize_resource_name(&layer.name)));
@@ -1457,6 +1467,18 @@ fn mask_management_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, m
     if ui.add_enabled(mask_on, egui::Button::new(tr("Export mask to file..."))).clicked() {
         export_mask_file(app, layer);
         ui.close();
+    }
+    let can_paste = app.session.mask_clipboard.is_some();
+    for (label, command, enabled) in [(tr("Copy mask"), "mask.copy", has_mask), (tr("Paste mask"), "mask.paste", can_paste)] {
+        let mut button = egui::Button::new(label);
+        if let Some(shortcut) = crate::keymap::shortcut_of(&app.ui.keymap, command) {
+            button = button.shortcut_text(shortcut);
+        }
+        if ui.add_enabled(enabled, button).clicked() {
+            app.run("layer.select", json!({"layer": layer_id, "target": target}));
+            app.run(command, json!({"layer": layer_id}));
+            ui.close();
+        }
     }
     if ui.add_enabled(mask_on, egui::Button::new(tr("Copy mask to clipboard"))).clicked() {
         copy_mask(app, ui.ctx(), layer.id);

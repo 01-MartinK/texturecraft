@@ -57,6 +57,11 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
   as they look over them at that moment. Flattening is refused for a texture set with several UV
   tiles, when an outside layer reads one of the folder's anchor points, or when the resulting
   values cannot be reproduced within the generated images' value ranges.
+- **Flatten all instances** (right-click a layer that has instances) flattens every instance of
+  it, in every texture set, in one undo step; the layer itself stays as it is.
+- **Copy mask** (Ctrl+Alt+C) and **Paste mask** (Ctrl+Alt+V), in the mask menus, put one layer's
+  mask, painted pixels included, on another layer in any texture set, replacing its own mask.
+  **Add bitmap mask** is also in the layer's right-click menu.
 - **Effect rows:** a generator is named after its kind; the cross removes an effect; the menu's
   Move up / down / to top / to bottom and Alt+Up / Alt+Down reorder its stack.
 - **Smart materials from the Layers panel:** the toolbar's button opens a picker of the built-in

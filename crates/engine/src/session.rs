@@ -620,6 +620,8 @@ pub struct Session {
     pub clipboard: Option<(Document, LayerId)>,
     /// Channel blending copied from an effect (see [`crate::effect_blending_cmds`])
     pub blending_clipboard: Option<crate::effect_blending_cmds::CopiedBlending>,
+    /// Mask copied from a layer (see [`crate::mask_clipboard`])
+    pub mask_clipboard: Option<crate::copied_mask::CopiedMask>,
     /// Decoded image resources (rebuilt from `doc.resources` by `Session::sync_images`).
     pub images: texturecraft_compose::ImageStore,
     /// Resource names whose decoded pixels match a library alpha.
@@ -724,6 +726,7 @@ impl Session {
             display_stroke_end: None,
             clipboard: None,
             blending_clipboard: None,
+            mask_clipboard: None,
             images: Default::default(),
             library_alphas: BTreeSet::new(),
             #[cfg(not(target_arch = "wasm32"))]

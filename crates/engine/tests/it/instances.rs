@@ -167,6 +167,34 @@ fn paste_as_instance_and_instantiate_or_copy_across_sets() {
 }
 
 #[test]
+fn flatten_all_instances_flattens_each_instance_in_one_undo_step_and_keeps_the_source() {
+    let mut s = session();
+    let src = id(execute(&mut s, "layer.add.fill", &json!({"roughness": 0.8})).unwrap(), "layer");
+    let here = id(execute(&mut s, "layer.instance", &json!({"layer": src.0, "ts": 0})).unwrap(), "layer");
+    let there = id(execute(&mut s, "layer.instance", &json!({"layer": here.0, "ts": 1})).unwrap(), "layer");
+    let looks = (rough(&mut s, 0), rough(&mut s, 1));
+    let steps = s.history_labels().len();
+
+    // Called on an instance, it reaches its source's instances
+    let flattened = execute(&mut s, "layer.flattenInstances", &json!({"layer": there.0})).unwrap();
+
+    let mut ids: Vec<u64> = flattened["layers"].as_array().unwrap().iter().filter_map(Value::as_u64).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, [here.0, there.0]);
+    for instance in [here, there] {
+        assert!(matches!(s.doc.project.layer(instance).unwrap().kind, LayerKind::Paint), "{instance:?} is a plain paint layer");
+    }
+    assert!(matches!(s.doc.project.layer(src).unwrap().kind, LayerKind::Fill(_)), "the source stays a fill layer");
+    assert!((rough(&mut s, 0) - looks.0).abs() < 2e-3 && (rough(&mut s, 1) - looks.1).abs() < 2e-3, "the look stays");
+    assert_eq!(s.history_labels().len(), steps + 1, "one undo step");
+
+    execute(&mut s, "edit.undo", &Value::Null).unwrap();
+    for instance in [here, there] {
+        assert_eq!(s.doc.project.layer(instance).unwrap().instance_source(), Some(src), "one undo brings back {instance:?}");
+    }
+}
+
+#[test]
 fn mask_with_height_through_layer_set() {
     let mut s = session();
     let l = id(execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 1.0, 1.0], "height": 0.5})).unwrap(), "layer");

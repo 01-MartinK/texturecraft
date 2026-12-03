@@ -54,6 +54,7 @@ mod instances;
 mod ior_specular;
 mod layer_multi_select;
 mod layer_pick;
+mod mask_clipboard;
 mod mask_clone_smudge;
 mod mask_export;
 mod mask_fill_source;
