@@ -62,8 +62,10 @@ pub fn flatten_layer(gpu: Gpu<'_>, renderer: &mut Renderer, inputs: &FlattenInpu
         let (program, from) = if over_stack {
             let alone = alone_project(project, inputs.ts, layer, &shown, (content.id, &[channel]))?;
             own = compile(inputs, &alone)?;
+            let drawn = alone.drawn.filter(|&drawn| own.has_draw(drawn)).ok_or("The layer's draw is missing from its program.")?;
+
             // A layer drawing nothing in this channel lays nothing down
-            let Some(from) = alone.drawn.and_then(|drawn| own.draw_start(drawn)) else { continue };
+            let Some(from) = own.draw_start(drawn) else { continue };
             (&mut own, Some(from))
         } else {
             if shared.is_none() {
@@ -128,9 +130,14 @@ pub fn flatten_folder(
 
     // Over black and white: alone, or with the shown probe, every slot started again where the
     // folder draws, when a layer in it reads anchor points or the stack (a folder drawing nothing lays nothing down either way)
-    let from = shown_project.drawn.and_then(|id| shown.draw_start(id)).filter(|_| tree.iter().any(|layer| layer.reads_stack()));
-    if from.is_some() && holding_folders(project, folder)?.iter().filter_map(|id| project.layers.get(id)).any(publishes_mask_anchor) {
-        return Err("A folder holding the folder publishes an anchor point in its mask, which the GPU flatten leaves out.".into());
+    let draw = shown_project.drawn.filter(|&id| shown.has_draw(id)).ok_or("The folder's draw is missing from its program.")?;
+    let from = shown.draw_start(draw).filter(|_| tree.iter().any(|layer| layer.reads_stack()));
+
+    // The probes leave the masks of the folder and the folders holding it out, with the anchor points they publish
+    let publishers = holding_folders(project, folder)?.into_iter().chain([folder, mask_owner.id]);
+    let reads = from.is_some() || below.iter().filter_map(|id| project.layers.get(id)).any(Layer::reads_stack);
+    if reads && publishers.filter_map(|id| project.layers.get(&id)).any(publishes_mask_anchor) {
+        return Err("The folder or a folder holding it publishes an anchor point in its mask, which the GPU flatten leaves out.".into());
     }
     let alone = match from {
         Some(_) => None,
@@ -210,7 +217,12 @@ fn mask_reads_stack(layer: &Layer) -> bool {
 
 /// Whether `layer`'s mask publishes an anchor point
 fn publishes_mask_anchor(layer: &Layer) -> bool {
-    layer.mask.iter().flat_map(|mask| mask.effects.iter()).any(|effect| effect.visible && matches!(effect.kind, texturecraft_core::EffectKind::Anchor))
+    layer
+        .mask
+        .iter()
+        .filter(|mask| mask.enabled)
+        .flat_map(|mask| mask.effects.iter())
+        .any(|effect| effect.visible && matches!(effect.kind, texturecraft_core::EffectKind::Anchor))
 }
 
 /// The visible layers folder `folder` draws, through folders and instances (an instance draws its source whatever the source's own visibility)

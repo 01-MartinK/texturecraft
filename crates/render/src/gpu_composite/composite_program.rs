@@ -105,6 +105,11 @@ impl CompositeProgram {
         self.capture.is_some()
     }
 
+    /// Whether the program has a draw of layer `id` (flatten programs only), also one at the end of the program
+    pub fn has_draw(&self, id: LayerId) -> bool {
+        self.draws.iter().any(|(draw, _)| *draw == id)
+    }
+
     /// The operation where the first draw of layer `id` starts (flatten programs only); none when it draws nothing at the end of the program
     pub fn draw_start(&self, id: LayerId) -> Option<u32> {
         self.draws.iter().find(|(draw, _)| *draw == id).map(|(_, start)| *start).filter(|&start| start < self.layer_count)

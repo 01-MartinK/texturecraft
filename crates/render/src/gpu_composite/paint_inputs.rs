@@ -8,9 +8,9 @@ pub(super) struct PaintInputs {
 
 impl PaintInputs {
     pub(super) fn register(&mut self, id: LayerId, channel: Option<Channel>, image: &TileImage) -> u32 {
-        // A flatten probe's copy of a paint layer shares the layer's tiles: they are packed once
-        let shared = self.images.iter().position(|known| known.same_tiles(image) && known.comps() == image.comps());
         *self.indices.entry((id, channel)).or_insert_with(|| {
+            // A flatten probe's copy of a paint layer shares the layer's tiles: they are packed once
+            let shared = self.images.iter().position(|known| known.same_tiles(image) && known.comps() == image.comps());
             shared.map_or_else(
                 || {
                     self.images.push(image.clone());

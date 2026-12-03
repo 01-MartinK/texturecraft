@@ -8,8 +8,8 @@ use std::sync::Arc;
 use texturecraft_compose::eval::{FlatMaskTile, FlatTile, Inputs, flatten_folder, flatten_layer};
 use texturecraft_compose::{BakedMaps, ImageStore, PixelStore};
 use texturecraft_core::{
-    BlendMode, Channel, ChannelBlend, Effect, EffectKind, Fill, Filter, Layer, LayerId, LayerKind, Mask, MaskBackground, PbrValidate, Project, Source,
-    TextureSet,
+    BlendMode, Channel, ChannelBlend, CompareOp, CompareSource, Effect, EffectKind, Fill, Filter, Layer, LayerId, LayerKind, Mask, MaskBackground, PbrValidate,
+    Project, Source, TextureSet,
 };
 use texturecraft_geom::{Mesh, UvGBuffer, primitives};
 use texturecraft_texel::{TILE, to_u16, to_u16_signed};
@@ -410,4 +410,78 @@ fn a_nested_folder_flattens_on_the_gpu_as_on_the_cpu() {
     let inner = folder(&mut project, &mut pixels, Some((base, false)));
 
     assert_folder_matches(&mut gpu, (&project, &pixels), inner, "nested folder");
+}
+
+/// A folder whose first layer has a mask comparing the layers below (the fill's colour above a
+/// threshold) flattens over black and white with that stack read restarted at the folder, as on the CPU
+#[test]
+fn a_folder_whose_first_layer_reads_the_stack_below_flattens_on_the_gpu_as_on_the_cpu() {
+    let Some(mut gpu) = headless() else { return };
+    let mut project = project();
+    let mut pixels = PixelStore::default();
+    let below = project.texture_sets[0].stack[0];
+    let folder = folder(&mut project, &mut pixels, Some((below, false)));
+    let first = project.layers[&folder].children()[0];
+    let mut mask = Mask::new(MaskBackground::Black);
+    let compare = EffectKind::Compare {
+        op: CompareOp::GreaterThan,
+        value: 0.5,
+        tolerance: 0.0,
+        left: CompareSource::LayersBelow,
+        right: CompareSource::Constant,
+        channel: Channel::BaseColor,
+        hardness: 1.0,
+    };
+    mask.effects.push(Effect::new(project.alloc_id(), compare));
+    project.layers.get_mut(&first).unwrap().mask = Some(mask);
+
+    assert_folder_matches(&mut gpu, (&project, &pixels), folder, "folder whose first layer reads the stack below");
+}
+
+/// A layer under a folder whose mask is switched off but holds an anchor point flattens: nothing is
+/// published, so nothing is left out
+#[test]
+fn a_layer_under_a_folder_with_a_disabled_anchor_mask_flattens_on_the_gpu_as_on_the_cpu() {
+    let Some(mut gpu) = headless() else { return };
+    let mut project = project();
+    let mut pixels = PixelStore::default();
+    let below = project.texture_sets[0].stack[0];
+    let folder = folder(&mut project, &mut pixels, Some((below, false)));
+    let paint = project.layers[&folder].children()[0];
+    let anchor = project.alloc_id();
+    project.layers.get_mut(&paint).unwrap().content_effects.push(Effect::new(anchor, EffectKind::Anchor));
+    let mut mask = Mask::new(MaskBackground::White);
+    mask.effects.push(Effect::new(project.alloc_id(), EffectKind::Anchor));
+    mask.enabled = false;
+    project.layers.get_mut(&folder).unwrap().mask = Some(mask);
+    let sources = BTreeMap::from([(Channel::BaseColor, Source::Anchor { anchor, channel: Channel::BaseColor, ramp: Vec::new() })]);
+    let mut reader = Layer::new(project.alloc_id(), "Reader", LayerKind::Fill(Fill { sources, ..Fill::default() }), &[Channel::BaseColor]);
+    reader.channels.insert(Channel::BaseColor, ChannelBlend { mode: BlendMode::Multiply, opacity: 0.5 });
+    let reader = project.insert_layer(0, reader, Some(paint), false).unwrap();
+
+    assert_layer_matches(&mut gpu, (&project, &pixels), reader, "layer under a folder with a disabled anchor mask");
+}
+
+/// A folder whose mask publishes an anchor point that a layer in it reads is refused with its reason:
+/// the probes leave the folder's mask out, so the layer would read the default
+#[test]
+fn a_folder_reading_an_anchor_point_of_its_own_mask_is_refused_with_its_reason() {
+    let Some(mut gpu) = headless() else { return };
+    let mut project = project();
+    let mut pixels = PixelStore::default();
+    let below = project.texture_sets[0].stack[0];
+    let folder = folder(&mut project, &mut pixels, Some((below, false)));
+    let anchor = project.alloc_id();
+    let mut mask = Mask::new(MaskBackground::White);
+    mask.effects.push(Effect::new(anchor, EffectKind::Anchor));
+    project.layers.get_mut(&folder).unwrap().mask = Some(mask);
+    let paint = project.layers[&folder].children()[0];
+    let sources = BTreeMap::from([(Channel::BaseColor, Source::Anchor { anchor, channel: Channel::BaseColor, ramp: Vec::new() })]);
+    let reader = Layer::new(project.alloc_id(), "Reader", LayerKind::Fill(Fill { sources, ..Fill::default() }), &[Channel::BaseColor]);
+    project.insert_layer(0, reader, Some(paint), false).unwrap();
+
+    let scene = Scene::new();
+
+    let refusal = gpu_folder((&gpu.device, &gpu.queue), &mut gpu.renderer, &scene.gpu(&project, &pixels), folder).unwrap_err();
+    assert!(refusal.contains("publishes an anchor point"), "refused for another reason: {refusal}");
 }
