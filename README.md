@@ -239,7 +239,7 @@ are built, signed and published. Every bundled asset is listed with its licence 
 | Build | File | Notes |
 |---|---|---|
 | App, universal (Apple silicon + Intel) | `texturecraft-<ver>-macos-universal.dmg` | Signed and notarized |
-| Command-line tool, universal | `texturecraft-cli-<ver>-macos-universal.zip` | Signed and notarized |
+| Command-line tool, universal | `texturecraft-cli-<ver>-macos-universal.zip` | Signed and notarized; the app also carries it as `TextureCraft.app/Contents/MacOS/texturecraft-cli` |
 
 ### Linux
 
