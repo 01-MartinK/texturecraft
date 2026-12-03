@@ -5681,10 +5681,7 @@ pub fn flatten_layer(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Opti
     let channels: Vec<Channel> = set.channel_list();
 
     // Plan the layer forced visible so hidden layers flatten too
-    let mut solo = inputs.project.clone();
-    if let Some(l) = solo.layers.get_mut(&id) {
-        l.visible = true;
-    }
+    let solo = shown_in_place(inputs.project, id);
     let visible_inputs = Inputs { project: &solo, preview: None, block_scales: inputs.block_scales.clone(), ..*inputs };
     let projectors = ProjectorDepthCache::default();
     let mut visible_inputs = EvaluationInputs::new(&visible_inputs, &projectors);
@@ -5790,6 +5787,21 @@ pub fn folder_texel([low, high, shown, under]: [&[f32; 3]; 4], comps: usize, sig
     (premultiplied, clipped)
 }
 
+/// `project` with layer `id` and the folders holding it forced visible: a flatten gives what the
+/// layer draws where it is, over the stack below it, as when they are all shown
+fn shown_in_place(project: &Project, id: LayerId) -> Project {
+    let mut shown = project.clone();
+    let mut layer = Some(id);
+    for _ in 0..=texturecraft_core::project::MAX_DEPTH + 1 {
+        let Some(id) = layer else { break };
+        if let Some(own) = shown.layers.get_mut(&id) {
+            own.visible = true;
+        }
+        layer = project.locate(id).and_then(|(_, parent, _)| parent);
+    }
+    shown
+}
+
 /// One tile of a flattened folder's mask: (tile, mask value + coverage data)
 pub type FlatMaskTile = ((u32, u32), Vec<u16>);
 
@@ -5807,10 +5819,7 @@ pub fn flatten_folder(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Res
     }
 
     // Force visibility so hidden folders can be flattened
-    let mut forced_visible = inputs.project.clone();
-    if let Some(layer) = forced_visible.layers.get_mut(&id) {
-        layer.visible = true;
-    }
+    let forced_visible = shown_in_place(inputs.project, id);
     let visible_inputs = Inputs { project: &forced_visible, preview: None, block_scales: inputs.block_scales.clone(), ..*inputs };
     let projectors = ProjectorDepthCache::default();
     let mut visible_inputs = EvaluationInputs::new(&visible_inputs, &projectors);

@@ -54,7 +54,8 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
 - **Flatten folder:** a folder's right-click menu (or Ctrl+M) adds a fill layer holding the
   folder's result as one image per channel, with the folder's mask painted into the new layer's
   mask; the folder is kept and hidden. Layers that blend over the layers below the folder are baked
-  as they look over them at that moment. Flattening is refused for a texture set with several UV
+  as they look over them at that moment, also inside a hidden folder (as when it is shown).
+  Flattening is refused for a texture set with several UV
   tiles, when an outside layer reads one of the folder's anchor points, or when the resulting
   values cannot be reproduced within the generated images' value ranges.
 - **Flatten all instances** (right-click a layer that has instances) flattens every instance of

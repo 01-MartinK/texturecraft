@@ -50,9 +50,6 @@ pub fn flatten_layer(gpu: Gpu<'_>, renderer: &mut Renderer, inputs: &FlattenInpu
 
     let set = project.texture_set(inputs.ts).map_err(|error| error.to_string())?;
     let channels = drawn_channels(content, &set.channel_list());
-    if over_stack && holding_folders(project, layer)?.iter().filter_map(|id| project.layers.get(id)).any(publishes_mask_anchor) {
-        return Err("A folder holding the layer publishes an anchor point in its mask, which the GPU flatten leaves out.".into());
-    }
 
     // Over the stack, each channel draws on its own: the layer's other channels keep their blending for the material it reads
     let mut flat = Vec::new();
@@ -60,7 +57,7 @@ pub fn flatten_layer(gpu: Gpu<'_>, renderer: &mut Renderer, inputs: &FlattenInpu
     for channel in channels.iter().copied() {
         let mut own;
         let (program, from) = if over_stack {
-            let alone = alone_project(project, inputs.ts, layer, &shown, (content.id, &[channel]))?;
+            let alone = alone_project(project, inputs.ts, layer, &shown, (content.id, &[channel]), false)?;
             own = compile(inputs, &alone)?;
             let drawn = alone.drawn.filter(|&drawn| own.has_draw(drawn)).ok_or("The layer's draw is missing from its program.")?;
 
@@ -69,11 +66,11 @@ pub fn flatten_layer(gpu: Gpu<'_>, renderer: &mut Renderer, inputs: &FlattenInpu
             (&mut own, Some(from))
         } else {
             if shared.is_none() {
-                shared = Some(compile(inputs, &alone_project(project, inputs.ts, layer, &shown, (content.id, &channels))?)?);
+                shared = Some(compile(inputs, &alone_project(project, inputs.ts, layer, &shown, (content.id, &channels), false)?)?);
             }
             (shared.as_mut().ok_or("The layer's program is missing.")?, None)
         };
-        program.set_capture(FlattenCapture { slot: channel_slot(channel), alone: true, from, start: None });
+        program.set_capture(FlattenCapture { slot: channel_slot(channel), alone: true, from, ..FlattenCapture::default() });
         for (rows, tiles) in bands(inputs) {
             let values = renderer.capture_on_gpu(gpu.0, gpu.1, (inputs.ts, set.size()), rows.clone(), program)?;
             flat.extend(tiles.iter().filter_map(|&tile| layer_tile(inputs, channel, (&values, rows.start), tile)));
@@ -84,9 +81,10 @@ pub fn flatten_layer(gpu: Gpu<'_>, renderer: &mut Renderer, inputs: &FlattenInpu
 
 /// Folder `folder` (or folder instance) as `compose::flatten_folder` gives it: what its layers lay
 /// down over the stack below, per channel, and its mask. A folder whose layers read anchor points
-/// or the stack draws over the stack below with every slot started again where it draws. A folder
-/// whose layers light their own material, or whose mask reads anchor points or the stack or has a
-/// geometry or height part, is refused (the outer error).
+/// or the stack draws over the stack below with every slot started again where it draws. The
+/// probes draw the folders holding it, and the folder itself, whole: their masks publish their
+/// anchor points but hide nothing. The folder's mask (with its geometry and height parts) comes
+/// from a probe that stops where the folder's group opens, over the stack composited below it.
 pub fn flatten_folder(
     gpu: Gpu<'_>,
     renderer: &mut Renderer,
@@ -99,22 +97,9 @@ pub fn flatten_folder(
         return Err("The folder is not in the texture set.".into());
     }
 
+    let own = project.layers.get(&folder).ok_or("The folder is missing.")?;
     let mask_owner = project.layers.get(&project.mask_owner(folder)).ok_or("The folder's mask owner is missing.")?;
     let tree = drawn_tree(project, drawn);
-
-    // The CPU lights a layer in the folder with the material of the stack as it is, also over black and white: a probe has one stack
-    if tree.iter().any(|layer| lights_material_of(layer)) {
-        return Err("A layer in the folder lights its own material, which the GPU flatten cannot draw over black and white yet.".into());
-    }
-
-    // The mask preview draws the folder's mask alone, without the stack below and the geometry and height parts
-    if [folder, mask_owner.id].iter().filter_map(|id| project.layers.get(id)).any(mask_reads_stack) {
-        return Err("The folder's mask reads anchor points or the stack below it.".into());
-    }
-    if mask_owner.geometry_mask.is_some() || mask_owner.height_mask.enabled {
-        return Err("The folder's mask has a geometry or height part.".into());
-    }
-
     let set = project.texture_set(inputs.ts).map_err(|error| error.to_string())?;
     let channels = drawn_channels(drawn, &set.channel_list());
 
@@ -124,26 +109,25 @@ pub fn flatten_folder(
     let below: Vec<LayerId> = walk.iter().take(at).map(|&(id, _)| id).collect();
     let mut with_folder = below.clone();
     with_folder.push(folder);
-    let under = compile(inputs, &alone_project(project, inputs.ts, folder, &below, (drawn.id, &[]))?)?;
-    let shown_project = alone_project(project, inputs.ts, folder, &with_folder, (drawn.id, &channels))?;
+    let under = compile(inputs, &alone_project(project, inputs.ts, folder, &below, (drawn.id, &[]), false)?)?;
+    let shown_project = alone_project(project, inputs.ts, folder, &with_folder, (drawn.id, &channels), false)?;
     let shown = compile(inputs, &shown_project)?;
 
     // Over black and white: alone, or with the shown probe, every slot started again where the
     // folder draws, when a layer in it reads anchor points or the stack (a folder drawing nothing lays nothing down either way)
     let draw = shown_project.drawn.filter(|&id| shown.has_draw(id)).ok_or("The folder's draw is missing from its program.")?;
     let from = shown.draw_start(draw).filter(|_| tree.iter().any(|layer| layer.reads_stack()));
-
-    // The probes leave the masks of the folder and the folders holding it out, with the anchor points they publish
-    let publishers = holding_folders(project, folder)?.into_iter().chain([folder, mask_owner.id]);
-    let reads = from.is_some() || below.iter().filter_map(|id| project.layers.get(id)).any(Layer::reads_stack);
-    if reads && publishers.filter_map(|id| project.layers.get(&id)).any(publishes_mask_anchor) {
-        return Err("The folder or a folder holding it publishes an anchor point in its mask, which the GPU flatten leaves out.".into());
-    }
     let alone = match from {
         Some(_) => None,
-        None => Some(compile(inputs, &alone_project(project, inputs.ts, folder, &[folder], (drawn.id, &channels))?)?),
+        None => Some(compile(inputs, &alone_project(project, inputs.ts, folder, &[folder], (drawn.id, &channels), false)?)?),
     };
-    let mut mask = folder_mask(inputs, folder, mask_owner)?;
+
+    // The CPU gives mask tiles for an enabled mask or a geometry part (it reads the parts of the folder's own layer)
+    let masked = mask_owner.mask.as_ref().is_some_and(|mask| mask.enabled) || own.geometry_mask.is_some();
+    let mut mask = match masked && !channels.is_empty() {
+        true => Some(folder_mask(inputs, folder, (drawn.id, &channels), &with_folder)?),
+        false => None,
+    };
     let mut probes: Vec<CompositeProgram> = [Some(under), Some(shown), alone].into_iter().flatten().collect();
     let over_black_and_white = probes.len() - 1;
     let mut content = Vec::new();
@@ -158,7 +142,7 @@ pub fn flatten_folder(
             let mut values = Vec::with_capacity(4);
             for (program, start) in [(0, None), (1, None), (over_black_and_white, Some(0.0)), (over_black_and_white, Some(1.0))] {
                 let program = &mut probes[program];
-                program.set_capture(FlattenCapture { slot, alone: false, from: start.and(from), start });
+                program.set_capture(FlattenCapture { slot, from: start.and(from), start, ..FlattenCapture::default() });
                 values.push(renderer.capture_on_gpu(gpu.0, gpu.1, (inputs.ts, set.size()), rows.clone(), program)?);
             }
             let [under, shown, low, high] = <[Vec<f32>; 4]>::try_from(values).map_err(|_| "A folder probe is missing.")?;
@@ -177,21 +161,15 @@ pub fn flatten_folder(
     Ok(Ok((content, masks)))
 }
 
-/// The mask preview program of `folder`'s enabled mask (none without one), forced visible
-fn folder_mask(inputs: &FlattenInputs<'_>, folder: LayerId, owner: &Layer) -> Result<Option<CompositeProgram>, String> {
-    if !owner.mask.as_ref().is_some_and(|mask| mask.enabled) {
-        return Ok(None);
-    }
-
-    let mut visible = inputs.project.clone();
-    if let Some(layer) = visible.layers.get_mut(&folder) {
-        layer.visible = true;
-    }
-    let mut program = CompositeProgram::try_compile_mask_preview(&visible, inputs.pixels, inputs.ts, folder, None, None)?;
-    program.set_surface_inputs(inputs.mesh, inputs.gbuf, Some(inputs.baked))?;
-    program.set_tile_images(inputs.images);
-    program.set_capture(FlattenCapture { slot: 0, alone: false, from: None, start: None });
-    Ok(Some(program))
+/// The probe of `folder`'s mask (drawing `content`'s `channels`) over the stack `shown` below it:
+/// the mask with its geometry and height parts where the folder's group opens. A folder with only
+/// a geometry part gets a white mask, so its group opens and its parts limit it.
+fn folder_mask(inputs: &FlattenInputs<'_>, folder: LayerId, content: (LayerId, &[Channel]), shown: &[LayerId]) -> Result<CompositeProgram, String> {
+    let alone = alone_project(inputs.project, inputs.ts, folder, shown, content, true)?;
+    let mut program = compile(inputs, &alone)?;
+    let at = alone.drawn.and_then(|drawn| program.group_start(drawn)).ok_or("The folder's mask is missing from its program.")?;
+    program.set_capture(FlattenCapture { mask: Some(at), ..FlattenCapture::default() });
+    Ok(program)
 }
 
 /// Rows of the set and the tiles to flatten in them
@@ -208,21 +186,6 @@ fn bands(inputs: &FlattenInputs<'_>) -> Vec<Band> {
         })
         .filter(|(_, tiles): &(_, Vec<_>)| !tiles.is_empty())
         .collect()
-}
-
-/// Whether `layer`'s mask reads an anchor point or the stack below it
-fn mask_reads_stack(layer: &Layer) -> bool {
-    layer.mask.iter().flat_map(|mask| mask.effects.iter()).any(|effect| effect.visible && (effect.reads(None) || effect.kind.reads_stack()))
-}
-
-/// Whether `layer`'s mask publishes an anchor point
-fn publishes_mask_anchor(layer: &Layer) -> bool {
-    layer
-        .mask
-        .iter()
-        .filter(|mask| mask.enabled)
-        .flat_map(|mask| mask.effects.iter())
-        .any(|effect| effect.visible && matches!(effect.kind, texturecraft_core::EffectKind::Anchor))
 }
 
 /// The visible layers folder `folder` draws, through folders and instances (an instance draws its source whatever the source's own visibility)
@@ -251,23 +214,32 @@ fn drawn_channels(drawn: &Layer, set: &[Channel]) -> Vec<Channel> {
     set.iter().copied().filter(|&channel| drawn.blend(channel).is_some_and(|blend| blend.mode != BlendMode::Disable && blend.opacity > 0.0)).collect()
 }
 
-/// What a probe draws: its document, what draws the shown target, and the copies of paint layers
-/// with the layer whose painted pixels they read
+/// What a probe draws: its document, what draws the shown target, the copies of paint layers
+/// with the layer whose painted pixels they read, and the folders it draws whole
 struct Alone {
     project: Project,
     drawn: Option<LayerId>,
     aliases: Vec<(LayerId, LayerId)>,
+    open: Vec<LayerId>,
 }
 
 /// `project` whose texture set `ts` draws only `shown` and the folders holding `target` (a shown
 /// target folder with its contents). The probes change copies, never the layers themselves, so
 /// every instance elsewhere (of the target, of a folder holding it or of the layer it draws) keeps
-/// drawing them as they are. The holding folders' copies draw in place: visible, their masks left
-/// out, every channel at Normal full opacity, and listing only what the probe keeps. A shown
-/// `target` draws visible, its mask left out when it draws a folder, and `channels` of the layer
-/// it draws (`content`) blend Normal at full opacity. The target itself is forced visible, as the
-/// CPU's flatten forces it.
-fn alone_project(project: &Project, ts: usize, target: LayerId, shown: &[LayerId], (content, channels): (LayerId, &[Channel])) -> Result<Alone, String> {
+/// drawing them as they are. The holding folders' copies draw in place, whole: visible, their masks
+/// publishing their anchor points but hiding nothing, every channel at Normal full opacity, and
+/// listing only what the probe keeps. A shown `target` draws visible and `channels` of the layer it
+/// draws (`content`) blend Normal at full opacity; a folder draws whole too, or with `masked` with
+/// its mask (a white one when it has none). The target and the folders holding it are forced
+/// visible, as the CPU's flatten forces them.
+fn alone_project(
+    project: &Project,
+    ts: usize,
+    target: LayerId,
+    shown: &[LayerId],
+    (content, channels): (LayerId, &[Channel]),
+    masked: bool,
+) -> Result<Alone, String> {
     let mut alone = project.clone();
     let set = alone.texture_set(ts).map_err(|error| error.to_string())?;
     let (set_channels, stack) = (set.channel_list(), set.stack.clone());
@@ -277,11 +249,30 @@ fn alone_project(project: &Project, ts: usize, target: LayerId, shown: &[LayerId
     }
 
     let mut aliases = Vec::new();
+    let mut open = Vec::new();
     let drawn = shown.contains(&target).then(|| isolated_target(&mut alone, (target, content), channels, &mut aliases));
+    if let Some(drawn) = drawn.filter(|&drawn| alone.content_layer(drawn).is_some_and(Layer::is_group)) {
+        if masked {
+            with_mask(&mut alone, drawn);
+        } else {
+            open.push(drawn);
+        }
+    }
     let probe = Probe { holding: &holding, shown, target: (target, drawn), set_channels: &set_channels };
-    let stack = probe.list(&mut alone, &stack, 0);
+    let stack = probe.list(&mut alone, &stack, 0, &mut open);
     alone.texture_sets.get_mut(ts).ok_or("The texture set is missing.")?.stack = stack;
-    Ok(Alone { project: alone, drawn, aliases })
+    Ok(Alone { project: alone, drawn, aliases, open })
+}
+
+/// Folder `id` with an enabled mask: its own, its source's, or a white one
+fn with_mask(project: &mut Project, id: LayerId) {
+    let owner = project.mask_owner(id);
+    if project.layers.get(&owner).and_then(|layer| layer.mask.as_ref()).is_some_and(|mask| mask.enabled) {
+        return;
+    }
+    if let Some(layer) = project.layers.get_mut(&id) {
+        layer.mask = Some(Mask::new(MaskBackground::White));
+    }
 }
 
 /// What a probe of [`alone_project`] draws
@@ -294,22 +285,24 @@ struct Probe<'a> {
 }
 
 impl Probe<'_> {
-    /// `list` (a stack or a folder's children) with only what the probe draws: a copy of each holding folder, the target's draw, and the shown layers
-    fn list(&self, project: &mut Project, list: &[LayerId], depth: usize) -> Vec<LayerId> {
+    /// `list` (a stack or a folder's children) with only what the probe draws: a copy of each
+    /// holding folder (drawn whole, listed in `open`), the target's draw, and the shown layers
+    fn list(&self, project: &mut Project, list: &[LayerId], depth: usize, open: &mut Vec<LayerId>) -> Vec<LayerId> {
         let mut kept = Vec::new();
         for &id in list {
             if self.holding.contains(&id) && depth <= texturecraft_core::project::MAX_DEPTH {
                 let Some(mut copy) = project.layers.get(&id).cloned() else { continue };
-                let children = self.list(project, copy.children(), depth + 1);
+                let children = self.list(project, copy.children(), depth + 1, open);
                 if let texturecraft_core::LayerKind::Group { children: listed, .. } = &mut copy.kind {
                     *listed = children;
                 }
                 copy.visible = true;
-                mask_off(&mut copy);
                 for &channel in self.set_channels {
                     copy.channels.insert(channel, texturecraft_core::ChannelBlend { mode: BlendMode::Normal, opacity: 1.0 });
                 }
-                kept.push(insert_copy(project, copy));
+                let copy = insert_copy(project, copy);
+                open.push(copy);
+                kept.push(copy);
             } else if id == self.target.0 {
                 kept.extend(self.target.1);
             } else if self.shown.contains(&id) {
@@ -321,34 +314,31 @@ impl Probe<'_> {
 }
 
 /// What draws in place of a shown `target`: a copy of the layer it draws (`content`) with `channels`
-/// at Normal full opacity, and a folder's mask left out, so the content's other draws keep it as it
-/// is. A paint layer's copy reads its pixels (`aliases`).
+/// at Normal full opacity, so the content's other draws keep it as it is. A paint layer's copy
+/// reads its pixels (`aliases`).
 fn isolated_target(project: &mut Project, (target, content): (LayerId, LayerId), channels: &[Channel], aliases: &mut Vec<(LayerId, LayerId)>) -> LayerId {
     let Some(copy) = project.layers.get(&content).cloned() else { return target };
-    let (folder, paint) = (copy.is_group(), matches!(copy.kind, texturecraft_core::LayerKind::Paint));
+    let paint = matches!(copy.kind, texturecraft_core::LayerKind::Paint);
     let drawn = insert_copy(project, copy);
     if paint {
         aliases.push((drawn, content));
     }
     full_blend(project, drawn, channels);
     if target == content {
-        return content_drawn(project, drawn, folder);
+        return shown_layer(project, drawn);
     }
 
     // An instance, through any other instances, draws the content's copy
     let Some(mut copy) = project.layers.get(&target).cloned() else { return drawn };
     copy.kind = texturecraft_core::LayerKind::Instance { source: drawn };
     let copy = insert_copy(project, copy);
-    content_drawn(project, copy, folder)
+    shown_layer(project, copy)
 }
 
-/// `id` forced visible, its mask left out when it draws a folder
-fn content_drawn(project: &mut Project, id: LayerId, folder: bool) -> LayerId {
+/// `id` forced visible
+fn shown_layer(project: &mut Project, id: LayerId) -> LayerId {
     if let Some(layer) = project.layers.get_mut(&id) {
         layer.visible = true;
-        if folder {
-            mask_off(layer);
-        }
     }
     id
 }
@@ -373,18 +363,6 @@ fn holding_folders(project: &Project, id: LayerId) -> Result<Vec<LayerId>, Strin
     Ok(holding)
 }
 
-/// Leave `layer`'s mask out: an instance without a mask of its own gets a disabled one, as the solo view does
-fn mask_off(layer: &mut Layer) {
-    let instance = layer.instance_source().is_some();
-    match layer.mask.as_mut() {
-        Some(mask) => mask.enabled = false,
-        None if instance => layer.mask = Some(Mask { enabled: false, ..Mask::new(MaskBackground::White) }),
-        None => {}
-    }
-    layer.geometry_mask = None;
-    layer.height_mask.enabled = false;
-}
-
 /// Channels `channels` of layer `id` blending Normal at full opacity
 fn full_blend(project: &mut Project, id: LayerId, channels: &[Channel]) {
     let Some(layer) = project.layers.get_mut(&id) else { return };
@@ -406,7 +384,7 @@ fn compile(inputs: &FlattenInputs<'_>, alone: &Alone) -> Result<CompositeProgram
             }
         }
     }
-    let mut program = CompositeProgram::try_compile_flatten(&alone.project, &pixels, inputs.ts)?;
+    let mut program = CompositeProgram::try_compile_flatten(&alone.project, &pixels, inputs.ts, &alone.open)?;
     program.set_surface_inputs(inputs.mesh, inputs.gbuf, Some(inputs.baked))?;
     program.set_tile_images(inputs.images);
     Ok(program)

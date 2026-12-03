@@ -73,13 +73,15 @@ instead of the display maps, in bands of rows: a layer's content times its mask 
 the stack below it, composited as usual, when it reads anchor points or the stack or lights its own
 material), or one channel's composited value over the layers drawn before a folder, or over black or
 white (every slot started again where the folder draws when a layer in it reads anchor points or the
-stack). The probes draw copies of what they change (the folders holding the target and the target's
-content; a paint layer's copy shares its tiles), so other instances keep drawing the layers as they are. The CPU flattens only when
+stack). A folder's mask, with its geometry and height parts, is captured where its group opens, over
+the stack composited below it. The probes draw copies of what they change (the folders holding the
+target and the target's content; a paint layer's copy shares its tiles), so other instances keep
+drawing the layers as they are. They draw the folders holding the target, and a flattened folder,
+whole: their masks still publish their anchor points but hide nothing (`OPEN_GROUP`). The target and
+the folders holding it are flattened as if shown, on the GPU and on the CPU. The CPU flattens only when
 GPU compositing is off, the adapter cannot composite, or on the web (the result is read back with a
-blocking wait). Otherwise a case the GPU cannot flatten stops the flatten with its reason: a folder
-with a layer lighting its own material, a folder mask reading anchor points or the stack or with a
-geometry or height part, a layer or folder reading the stack under a folder whose mask publishes an
-anchor point, and anything the GPU compositor does not compile. Out of GPU memory, a
+blocking wait). Otherwise a case the GPU cannot flatten (anything the GPU compositor does not compile)
+stops the flatten with its reason. Out of GPU memory, a
 capture frees its texture and the compositor's buffers and tries once more. The smudge and clone
 brushes' composite pickup, layer thumbnails and export stay on the CPU.
 

@@ -760,6 +760,9 @@ fn writes_display(kind: u32) -> bool {
     return (params.program.z & (1u << kind)) != 0u;
 }
 
+// A flatten capture's x for the mask of the folder whose group opens at operation w
+const MASK_CAPTURE: u32 = 0xffffffffu;
+
 // A flatten capture's texel: four f32 in the first output plane
 fn write_capture(index: u32, value: vec4<f32>) {
     let at = 4u * index;
@@ -873,13 +876,10 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
 
     // A flatten capture (gpu_flatten.rs) writes four f32 per texel: x the captured slot plus one,
     // y 1 for the layer alone (2 plus an operation: the layer's draw from it, the stack composited),
-    // z 1 to start every slot at the f32 bits in w (2 plus an operation: start them there)
+    // z 1 to start every slot at the f32 bits in w (2 plus an operation: start them there). x
+    // MASK_CAPTURE writes the mask of the folder whose group opens at operation w instead
     let capture = params.packages[3];
     if composite_mask_preview && !covered {
-        if capture.x != 0u {
-            write_capture(index, vec4(0.0));
-            return;
-        }
         output[index] = 0xff000000u;
         return;
     }
@@ -974,17 +974,19 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         // A folder's mask, or a layer's mask when its mask range changes
         if composite_mask_preview || group || (layer.effects.y != 0u && last_mask != layer.effects.x) {
             var mask = 0.0;
-            if composite_mask_preview || !group || geometry_allows(layer.constraints.x, triangle) {
+            if group && (layer.ids.w & OPEN_GROUP) != 0u {
+                mask = 1.0;
+            } else if composite_mask_preview || !group || geometry_allows(layer.constraints.x, triangle) {
                 mask = layer_mask(layer, texel, layer.effects.y);
                 if !composite_mask_preview {
                     mask = mask_with_height(layer, texel, mask);
                 }
             }
+            if group && capture.x == MASK_CAPTURE && i == capture.w {
+                write_capture(index, vec4(mask, 0.0, 0.0, 0.0));
+                return;
+            }
             if composite_mask_preview {
-                if capture.x != 0u {
-                    write_capture(index, vec4(mask, 0.0, 0.0, 0.0));
-                    return;
-                }
                 output[index] = (u32(mask * 255.0 + 0.5) * 0x00010101u) | 0xff000000u;
                 return;
             }
@@ -995,7 +997,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
             } else {
                 if mask <= 0.0 {
                     // The instruction stores the first operation after its END_GROUP
-                    i = layer.ids.w - 1u;
+                    i = (layer.ids.w & ~OPEN_GROUP) - 1u;
                     continue;
                 }
 
@@ -1076,6 +1078,12 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     if capture.x != 0u {
         if capture.y != 0u {
             write_capture(index, alone);
+            return;
+        }
+
+        // A folder's mask that never opened its group: nothing shown
+        if capture.x == MASK_CAPTURE {
+            write_capture(index, vec4(0.0));
             return;
         }
 

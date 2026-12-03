@@ -181,12 +181,16 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
         let channel = params.anchor.x;
         let color_channel = channel == 0u || (channel >= 7u && channel <= 11u);
         var result = params.anchor_default.rgb;
+
+        // A flatten over black or white starts the stack there (gpu_flatten.rs), again where the folder draws
+        let flatten_start = params.packages[3];
+        if flatten_start.z == 1u {
+            result = vec3(bitcast<f32>(flatten_start.w));
+        }
         var parents: array<vec3<f32>, 17>;
         var group_masks: array<f32, 17>;
         var depth = 0u;
         for (var i = first; i < end; i++) {
-            // A folder flatten over the stack below starts again where the folder draws (gpu_flatten.rs)
-            let flatten_start = params.packages[3];
             if flatten_start.z >= 2u && i + 2u == flatten_start.z {
                 result = vec3(bitcast<f32>(flatten_start.w));
             }
@@ -222,7 +226,7 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
 
                 if composite_groups && source.ids.y == BEGIN_GROUP {
                     parents[depth] = result;
-                    group_masks[depth] = value;
+                    group_masks[depth] = select(value, 1.0, (source.ids.w & OPEN_GROUP) != 0u);
                     depth += 1u;
                     continue;
                 }

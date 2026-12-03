@@ -8,10 +8,10 @@ use std::sync::Arc;
 use texturecraft_compose::eval::{FlatMaskTile, FlatTile, Inputs, flatten_folder, flatten_layer};
 use texturecraft_compose::{BakedMaps, ImageStore, PixelStore};
 use texturecraft_core::{
-    BlendMode, Channel, ChannelBlend, CompareOp, CompareSource, Effect, EffectKind, Fill, Filter, Layer, LayerId, LayerKind, Mask, MaskBackground, PbrValidate,
-    Project, Source, TextureSet,
+    BlendMode, Channel, ChannelBlend, CompareOp, CompareSource, Effect, EffectKind, Fill, Filter, HeightMask, Layer, LayerId, LayerKind, Mask, MaskBackground,
+    PbrValidate, Project, Source, TextureSet,
 };
-use texturecraft_geom::{Mesh, UvGBuffer, primitives};
+use texturecraft_geom::{Mesh, SubMesh, UvGBuffer, primitives};
 use texturecraft_texel::{TILE, to_u16, to_u16_signed};
 
 use super::{FlattenInputs, flatten_folder as gpu_folder, flatten_layer as gpu_layer};
@@ -97,7 +97,20 @@ struct Scene {
 
 impl Scene {
     fn new() -> Scene {
-        let mesh = Arc::new(primitives::plane(1.0, 1));
+        Scene::of(primitives::plane(1.0, 1))
+    }
+
+    /// The plane in two parts, a triangle each: "Plane" and "Other part"
+    fn in_two_parts() -> Scene {
+        let mut mesh = primitives::plane(1.0, 1);
+        let first = mesh.submeshes[0].clone();
+        mesh.submeshes[0].count = 3;
+        mesh.submeshes.push(SubMesh { name: "Other part".into(), start: 3, count: 3, ..first });
+        Scene::of(mesh)
+    }
+
+    fn of(mesh: Mesh) -> Scene {
+        let mesh = Arc::new(mesh);
         let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, SIZE, SIZE));
         let tiles = (0..SIZE / TILE).flat_map(|ty| (0..SIZE / TILE).map(move |tx| (tx, ty))).collect();
         Scene { mesh, gbuf, baked: BakedMaps::default(), images: ImageStore::default(), tiles }
@@ -157,7 +170,11 @@ fn assert_layer_matches(gpu: &mut Headless, (project, pixels): (&Project, &Pixel
 
 /// Folder `folder` flattens on the GPU as on the CPU, its content and its mask within the tolerance
 fn assert_folder_matches(gpu: &mut Headless, (project, pixels): (&Project, &PixelStore), folder: LayerId, label: &str) {
-    let scene = Scene::new();
+    assert_folder_matches_on(&Scene::new(), gpu, (project, pixels), folder, label);
+}
+
+/// [`assert_folder_matches`] on `scene`'s mesh
+fn assert_folder_matches_on(scene: &Scene, gpu: &mut Headless, (project, pixels): (&Project, &PixelStore), folder: LayerId, label: &str) {
     let (cpu, cpu_mask) = flatten_folder(&scene.cpu(project, pixels), folder, &scene.tiles).unwrap();
     assert!(!cpu.is_empty(), "{label}: the folder lays something down");
     let flattened =
@@ -286,10 +303,10 @@ fn a_folder_reading_an_anchor_point_below_it_flattens_on_the_gpu_as_on_the_cpu()
     assert_folder_matches(&mut gpu, (&project, &pixels), folder, "folder reading an anchor point");
 }
 
-/// A folder holding a paint layer that lights its own material (PBR Validate) is refused with its reason:
-/// the CPU lights it with the stack as it is also over black and white
+/// A folder holding a paint layer that lights its own material (PBR Validate) flattens on the GPU as
+/// on the CPU: over black and white the layer's material reads black and white too
 #[test]
-fn a_folder_lighting_its_material_is_refused_with_its_reason() {
+fn a_folder_lighting_its_material_flattens_on_the_gpu_as_on_the_cpu() {
     let Some(mut gpu) = headless() else { return };
     let mut project = project();
     let mut pixels = PixelStore::default();
@@ -299,10 +316,7 @@ fn a_folder_lighting_its_material_is_refused_with_its_reason() {
     let validate = Effect::new(project.alloc_id(), EffectKind::Filter(Filter::PbrValidate(PbrValidate::LIBRARY)));
     project.layers.get_mut(&paint).unwrap().content_effects.push(validate);
 
-    let scene = Scene::new();
-
-    let refusal = gpu_folder((&gpu.device, &gpu.queue), &mut gpu.renderer, &scene.gpu(&project, &pixels), folder).unwrap_err();
-    assert!(refusal.contains("lights its own material"), "refused for another reason: {refusal}");
+    assert_folder_matches(&mut gpu, (&project, &pixels), folder, "folder lighting its material");
 }
 
 /// A masked folder at Multiply half opacity with an instance of it lower in the set flattens over
@@ -462,26 +476,153 @@ fn a_layer_under_a_folder_with_a_disabled_anchor_mask_flattens_on_the_gpu_as_on_
     assert_layer_matches(&mut gpu, (&project, &pixels), reader, "layer under a folder with a disabled anchor mask");
 }
 
-/// A folder whose mask publishes an anchor point that a layer in it reads is refused with its reason:
-/// the probes leave the folder's mask out, so the layer would read the default
+/// A folder whose mask publishes an anchor point that a layer in it reads, inside a folder whose mask
+/// publishes one that the same layer reads, flattens on the GPU as on the CPU: both masks publish
+/// in every probe, neither hides what the folder lays down
 #[test]
-fn a_folder_reading_an_anchor_point_of_its_own_mask_is_refused_with_its_reason() {
+fn a_folder_reading_anchor_points_of_its_own_and_its_holding_folders_masks_flattens_on_the_gpu_as_on_the_cpu() {
+    let Some(mut gpu) = headless() else { return };
+    let mut project = project();
+    let mut pixels = PixelStore::default();
+    let below = project.texture_sets[0].stack[0];
+    let outer = folder(&mut project, &mut pixels, Some((below, false)));
+    let outer_anchor = anchor_mask(&mut project, &mut pixels, outer);
+    let paint = project.layers[&outer].children()[0];
+    let folder = folder(&mut project, &mut pixels, Some((paint, false)));
+    let anchor = anchor_mask(&mut project, &mut pixels, folder);
+    let first = project.layers[&folder].children()[0];
+    let reader = anchor_reader(&mut project, (anchor, outer_anchor));
+    project.insert_layer(0, reader, Some(first), false).unwrap();
+
+    assert_folder_matches(&mut gpu, (&project, &pixels), folder, "folder reading anchor points of its own and its holding folder's masks");
+}
+
+/// A Multiply fill reading an anchor point in a mask of a folder holding it flattens over the stack
+/// below it, the mask publishing but hiding nothing, as on the CPU
+#[test]
+fn a_layer_reading_an_anchor_point_of_a_holding_folders_mask_flattens_on_the_gpu_as_on_the_cpu() {
     let Some(mut gpu) = headless() else { return };
     let mut project = project();
     let mut pixels = PixelStore::default();
     let below = project.texture_sets[0].stack[0];
     let folder = folder(&mut project, &mut pixels, Some((below, false)));
-    let anchor = project.alloc_id();
-    let mut mask = Mask::new(MaskBackground::White);
-    mask.effects.push(Effect::new(anchor, EffectKind::Anchor));
-    project.layers.get_mut(&folder).unwrap().mask = Some(mask);
+    let anchor = anchor_mask(&mut project, &mut pixels, folder);
     let paint = project.layers[&folder].children()[0];
-    let sources = BTreeMap::from([(Channel::BaseColor, Source::Anchor { anchor, channel: Channel::BaseColor, ramp: Vec::new() })]);
-    let reader = Layer::new(project.alloc_id(), "Reader", LayerKind::Fill(Fill { sources, ..Fill::default() }), &[Channel::BaseColor]);
-    project.insert_layer(0, reader, Some(paint), false).unwrap();
+    let reader = anchor_reader(&mut project, (anchor, anchor));
+    let reader = project.insert_layer(0, reader, Some(paint), false).unwrap();
 
-    let scene = Scene::new();
+    assert_layer_matches(&mut gpu, (&project, &pixels), reader, "layer reading an anchor point of a holding folder's mask");
+}
 
-    let refusal = gpu_folder((&gpu.device, &gpu.queue), &mut gpu.renderer, &scene.gpu(&project, &pixels), folder).unwrap_err();
-    assert!(refusal.contains("publishes an anchor point"), "refused for another reason: {refusal}");
+/// A folder whose mask reads an anchor point below it and compares the layers below flattens on the
+/// GPU as on the CPU: the mask reads the stack composited below the folder
+#[test]
+fn a_folder_whose_mask_reads_the_stack_below_flattens_on_the_gpu_as_on_the_cpu() {
+    let Some(mut gpu) = headless() else { return };
+    let mut project = project();
+    let mut pixels = PixelStore::default();
+    let paint = paint_layer(&mut project, &mut pixels, None);
+    let anchor = project.alloc_id();
+    project.layers.get_mut(&paint).unwrap().content_effects.push(Effect::new(anchor, EffectKind::Anchor));
+    let folder = folder(&mut project, &mut pixels, Some((paint, false)));
+    let mut mask = Mask::new(MaskBackground::Black);
+    let read = EffectKind::Fill {
+        source: Source::Anchor { anchor, channel: Channel::BaseColor, ramp: Vec::new() },
+        projection: Default::default(),
+        sampling: Default::default(),
+    };
+    mask.effects.push(Effect::new(project.alloc_id(), read));
+    let compare = EffectKind::Compare {
+        op: CompareOp::GreaterThan,
+        value: 0.3,
+        tolerance: 0.0,
+        left: CompareSource::LayersBelow,
+        right: CompareSource::Constant,
+        channel: Channel::Roughness,
+        hardness: 0.5,
+    };
+    let mut compare = Effect::new(project.alloc_id(), compare);
+    compare.blend = BlendMode::Multiply;
+    mask.effects.push(compare);
+    project.layers.get_mut(&folder).unwrap().mask = Some(mask);
+
+    assert_folder_matches(&mut gpu, (&project, &pixels), folder, "folder whose mask reads the stack below");
+}
+
+/// A masked folder with a geometry part and a height mask, and a folder with only a geometry part,
+/// flatten on the GPU as on the CPU on a mesh in two parts: their masks hold their parts
+#[test]
+fn folders_with_geometry_and_height_parts_flatten_on_the_gpu_as_on_the_cpu() {
+    let Some(mut gpu) = headless() else { return };
+    let scene = Scene::in_two_parts();
+    for masked in [true, false] {
+        let mut project = project();
+        let mut pixels = PixelStore::default();
+        let below = project.texture_sets[0].stack[0];
+        let folder = folder(&mut project, &mut pixels, Some((below, false)));
+        if masked {
+            ramp_mask(&mut project, &mut pixels, folder);
+            project.layers.get_mut(&folder).unwrap().height_mask = HeightMask { enabled: true, contrast: 8.0, offset: 0.5 };
+        }
+        project.layers.get_mut(&folder).unwrap().geometry_mask = Some(vec!["Other part".into()]);
+
+        let label = if masked { "masked folder with geometry and height parts" } else { "folder with only a geometry part" };
+        assert_folder_matches_on(&scene, &mut gpu, (&project, &pixels), folder, label);
+    }
+}
+
+/// A layer reading an anchor point, and a folder whose first layer reads the stack below, in a
+/// hidden folder flatten on the GPU as on the CPU: as they draw with the folder shown
+#[test]
+fn layers_and_folders_in_a_hidden_folder_flatten_on_the_gpu_as_on_the_cpu() {
+    let Some(mut gpu) = headless() else { return };
+    let mut project = project();
+    let mut pixels = PixelStore::default();
+    let below = project.texture_sets[0].stack[0];
+    let outer = folder(&mut project, &mut pixels, Some((below, false)));
+    let paint = project.layers[&outer].children()[0];
+    let anchor = project.alloc_id();
+    project.layers.get_mut(&paint).unwrap().content_effects.push(Effect::new(anchor, EffectKind::Anchor));
+    let reader = anchor_reader(&mut project, (anchor, anchor));
+    let reader = project.insert_layer(0, reader, Some(paint), false).unwrap();
+    let inner = folder(&mut project, &mut pixels, Some((reader, false)));
+    let first = project.layers[&inner].children()[0];
+    let mut mask = Mask::new(MaskBackground::Black);
+    let compare = EffectKind::Compare {
+        op: CompareOp::GreaterThan,
+        value: 0.5,
+        tolerance: 0.0,
+        left: CompareSource::LayersBelow,
+        right: CompareSource::Constant,
+        channel: Channel::BaseColor,
+        hardness: 1.0,
+    };
+    mask.effects.push(Effect::new(project.alloc_id(), compare));
+    project.layers.get_mut(&first).unwrap().mask = Some(mask);
+    project.layers.get_mut(&outer).unwrap().visible = false;
+
+    assert_layer_matches(&mut gpu, (&project, &pixels), reader, "layer reading an anchor point in a hidden folder");
+    assert_folder_matches(&mut gpu, (&project, &pixels), inner, "folder reading the stack below in a hidden folder");
+}
+
+/// A white mask on `layer` with a painted ramp over it and an anchor point after the ramp: the anchor's id
+fn anchor_mask(project: &mut Project, pixels: &mut PixelStore, layer: LayerId) -> LayerId {
+    ramp_mask(project, pixels, layer);
+    let anchor = project.alloc_id();
+    let mask = project.layers.get_mut(&layer).unwrap().mask.as_mut().unwrap();
+    mask.effects.push(Effect::new(anchor, EffectKind::Anchor));
+    anchor
+}
+
+/// A fill at Multiply half opacity reading anchor point `colour` in its colour and `rough` in its roughness
+fn anchor_reader(project: &mut Project, (colour, rough): (LayerId, LayerId)) -> Layer {
+    let sources = BTreeMap::from([
+        (Channel::BaseColor, Source::Anchor { anchor: colour, channel: Channel::BaseColor, ramp: Vec::new() }),
+        (Channel::Roughness, Source::Anchor { anchor: rough, channel: Channel::Roughness, ramp: Vec::new() }),
+    ]);
+    let mut reader = Layer::new(project.alloc_id(), "Reader", LayerKind::Fill(Fill { sources, ..Fill::default() }), &[Channel::BaseColor, Channel::Roughness]);
+    for channel in [Channel::BaseColor, Channel::Roughness] {
+        reader.channels.insert(channel, ChannelBlend { mode: BlendMode::Multiply, opacity: 0.5 });
+    }
+    reader
 }
