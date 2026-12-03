@@ -45,18 +45,15 @@ struct GpuComposite {
 impl Gpu {
     /// Errors when there is no GPU (or software) adapter.
     pub fn new() -> Result<Gpu, String> {
-        Ok(Gpu {
-            h: texturecraft_render::headless::Headless::new()?,
-            mesh_id: 0,
-            sets: Vec::new(),
-            env: Default::default(),
-            tracer: None,
-            gpu_compositing: true,
-            composited: Vec::new(),
-        })
+        let h = texturecraft_render::headless::Headless::new()?;
+
+        // A software or GL adapter is no GPU to composite on: like the desktop app, the CPU does
+        let info = h.device.adapter_info();
+        let gpu_compositing = info.device_type != texturecraft_render::wgpu::DeviceType::Cpu && info.backend != texturecraft_render::wgpu::Backend::Gl;
+        Ok(Gpu { h, mesh_id: 0, sets: Vec::new(), env: Default::default(), tracer: None, gpu_compositing, composited: Vec::new() })
     }
 
-    /// Composite layers on the GPU (`true`, the default) or on the CPU only.
+    /// Composite layers on the GPU (the default on a hardware adapter) or on the CPU only.
     pub fn set_gpu_compositing(&mut self, on: bool) {
         if on != self.gpu_compositing {
             self.gpu_compositing = on;
