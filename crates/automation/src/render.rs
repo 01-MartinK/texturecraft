@@ -65,6 +65,9 @@ impl Gpu {
     /// Composite layers on the GPU (the default on a hardware adapter) or on the CPU only.
     pub fn set_gpu_compositing(&mut self, on: bool) {
         self.gpu_views = on && self.h.device.adapter_info().device_type != texturecraft_render::wgpu::DeviceType::Cpu;
+        if !self.gpu_views {
+            self.h.renderer.release_aux_view_sources();
+        }
         if on != self.gpu_compositing {
             self.gpu_compositing = on;
             self.composited.clear();

@@ -2241,22 +2241,46 @@ impl Renderer {
 
         let extent = aux_extent(set.size, set.shift);
         let slot = DisplayKind::ALL.len();
-        let old = set.tex.get(slot).ok_or("The GPU aux texture is missing.")?;
-        let reused = (old.texture.width(), old.texture.height()) == extent;
-        let (gpu, tex) = crate::gpu_trace::scoped(device, "GPU Quick Mask overlay", || {
-            let mut gpu = self.quick_mask.take().unwrap_or_else(|| QuickMaskGpu::new(device));
-            let aux = if reused {
-                old.clone()
-            } else {
-                Tex::new(device, "tc_quick_mask", extent.0, extent.1, wgpu::TextureFormat::Rgba8Unorm, mip_count(extent.0.max(extent.1)))
+        let mut retried = false;
+
+        // Out of GPU memory: free the uploaded coverage and the compositor's cached inputs, and
+        // try once more on the GPU
+        let (gpu, tex, reused) = loop {
+            let set = self.sets.get(ts).ok_or("texture set does not exist")?;
+            let old = set.tex.get(slot).ok_or("The GPU aux texture is missing.")?;
+            let reused = (old.texture.width(), old.texture.height()) == extent;
+            let result = crate::gpu_trace::scoped(device, "GPU Quick Mask overlay", || {
+                let mut gpu = self.quick_mask.take().unwrap_or_else(|| QuickMaskGpu::new(device));
+                let aux = if reused {
+                    old.clone()
+                } else {
+                    Tex::new(device, "tc_quick_mask", extent.0, extent.1, wgpu::TextureFormat::Rgba8Unorm, mip_count(extent.0.max(extent.1)))
+                };
+                let view = aux.texture.create_view(&wgpu::TextureViewDescriptor { mip_level_count: Some(1), ..Default::default() });
+                let bindings = gpu.bindings((device, queue), ts, extent, &set.tex[DisplayKind::BaseColor as usize].view, overlay);
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_quick_mask") });
+                fullscreen(&mut encoder, "tc_quick_mask", &view, CLEAR, &gpu.pipeline, &bindings);
+                queue.submit([encoder.finish()]);
+                (gpu, aux)
+            });
+            #[cfg(any(test, feature = "test-support"))]
+            let result = match self.failing_gpu_attempts.checked_sub(1) {
+                Some(left) => {
+                    self.failing_gpu_attempts = left;
+                    Err(crate::gpu_memory::out_of_memory_error("a test Quick Mask overlay", "simulated"))
+                }
+                None => result,
             };
-            let view = aux.texture.create_view(&wgpu::TextureViewDescriptor { mip_level_count: Some(1), ..Default::default() });
-            let bindings = gpu.bindings((device, queue), ts, extent, &set.tex[DisplayKind::BaseColor as usize].view, overlay);
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_quick_mask") });
-            fullscreen(&mut encoder, "tc_quick_mask", &view, CLEAR, &gpu.pipeline, &bindings);
-            queue.submit([encoder.finish()]);
-            (gpu, aux)
-        })?;
+            match result {
+                Ok((gpu, tex)) => break (gpu, tex, reused),
+                Err(error) if crate::gpu_memory::is_out_of_memory(&error) && !retried => {
+                    self.quick_mask = None;
+                    self.release_all_composite_inputs();
+                    retried = true;
+                }
+                Err(error) => return Err(error),
+            }
+        };
         self.quick_mask = Some(gpu);
         let set = &mut self.sets[ts];
         set.pending[slot] = None;

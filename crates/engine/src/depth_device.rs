@@ -6,8 +6,7 @@ use texturecraft_paint::EyeDepth;
 pub trait DepthDevice: Send + Sync {
     /// [`EyeDepth::rasterize`] of `mesh` seen by `camera` at `size` (width, height): only the
     /// triangles `include` accepts, and the nearest triangle per pixel when `record_triangles`.
-    /// None when the device cannot take the raster (a limit it refuses), the device's error when
-    /// it reports one.
+    /// The device's error when it reports one or cannot take the raster (a limit).
     fn eye_depth(
         &self,
         mesh: &Mesh,
@@ -15,12 +14,11 @@ pub trait DepthDevice: Send + Sync {
         size: (u32, u32),
         record_triangles: bool,
         include: &dyn Fn(usize) -> bool,
-    ) -> Result<Option<EyeDepth>, String>;
+    ) -> Result<EyeDepth, String>;
 }
 
 /// The camera's depth from `device`, or from the software raster without one (GPU compositing
-/// off, or no GPU) or where it refuses the raster. A device error is returned, not redone in
-/// software.
+/// off, or no GPU). The device's error is returned, not redone in software.
 pub(crate) fn eye_depth(
     device: Option<&dyn DepthDevice>,
     mesh: &Mesh,
@@ -29,11 +27,10 @@ pub(crate) fn eye_depth(
     record_triangles: bool,
     include: &dyn Fn(usize) -> bool,
 ) -> Result<EyeDepth, String> {
-    let on_device = match device {
-        Some(device) => device.eye_depth(mesh, camera, (width, height), record_triangles, include)?,
-        None => None,
-    };
-    Ok(on_device.unwrap_or_else(|| EyeDepth::rasterize(mesh, camera, width, height, record_triangles, include)))
+    match device {
+        Some(device) => device.eye_depth(mesh, camera, (width, height), record_triangles, include),
+        None => Ok(EyeDepth::rasterize(mesh, camera, width, height, record_triangles, include)),
+    }
 }
 
 #[cfg(test)]
@@ -55,7 +52,7 @@ mod tests {
     struct FailingDevice;
 
     impl DepthDevice for FailingDevice {
-        fn eye_depth(&self, _: &Mesh, _: &OrbitCamera, _: (u32, u32), _: bool, _: &dyn Fn(usize) -> bool) -> Result<Option<EyeDepth>, String> {
+        fn eye_depth(&self, _: &Mesh, _: &OrbitCamera, _: (u32, u32), _: bool, _: &dyn Fn(usize) -> bool) -> Result<EyeDepth, String> {
             Err("The GPU reported an error in a test".into())
         }
     }
@@ -80,9 +77,9 @@ mod tests {
             size: (u32, u32),
             record_triangles: bool,
             include: &dyn Fn(usize) -> bool,
-        ) -> Result<Option<EyeDepth>, String> {
+        ) -> Result<EyeDepth, String> {
             self.0.fetch_add(1, Ordering::Relaxed);
-            Ok(Some(EyeDepth::rasterize(mesh, camera, size.0, size.1, record_triangles, include)))
+            Ok(EyeDepth::rasterize(mesh, camera, size.0, size.1, record_triangles, include))
         }
     }
 

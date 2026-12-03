@@ -21,10 +21,10 @@ impl DepthDevice for ViewportDepthDevice {
         size: (u32, u32),
         record_triangles: bool,
         include: &dyn Fn(usize) -> bool,
-    ) -> Result<Option<EyeDepth>, String> {
+    ) -> Result<EyeDepth, String> {
         let (device, queue) = (&self.render_state.device, &self.render_state.queue);
         let passes = self.passes.get_or_init(|| GpuEyeDepth::new(device)).as_ref().map_err(Clone::clone)?;
-        let result = match passes.render((device, queue), mesh, camera, size, record_triangles, include) {
+        match passes.render((device, queue), mesh, camera, size, record_triangles, include) {
             // Out of GPU memory: free the compositor's cached inputs and try once more
             Err(error) if texturecraft_render::gpu_memory::is_out_of_memory(&error) => {
                 if let Some(gpu) = self.render_state.renderer.write().callback_resources.get_mut::<GpuState>() {
@@ -33,12 +33,6 @@ impl DepthDevice for ViewportDepthDevice {
                 passes.render((device, queue), mesh, camera, size, record_triangles, include)
             }
             result => result,
-        };
-        match result {
-            Ok(depth) => Ok(Some(depth)),
-            // A limit the device refuses (a buffer too large) leaves the raster to the software
-            Err(error) if !texturecraft_render::gpu_memory::is_device_error(&error) => Ok(None),
-            Err(error) => Err(error),
         }
     }
 }

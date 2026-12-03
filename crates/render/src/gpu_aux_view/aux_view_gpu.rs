@@ -146,7 +146,11 @@ impl AuxViewGpu {
         let width = count.min(side);
         let rows = count.div_ceil(width);
         let height = rows.min(side);
-        let layers = rows.div_ceil(height);
+        // GL picks a texture's target from its layers: at least two keep it an array (six of a square, a cube)
+        let layers = match rows.div_ceil(height).max(2) {
+            6 if width == height => 7,
+            layers => layers,
+        };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("tc_aux_view_values"),
             size: wgpu::Extent3d { width: width as u32, height: height as u32, depth_or_array_layers: layers as u32 },
