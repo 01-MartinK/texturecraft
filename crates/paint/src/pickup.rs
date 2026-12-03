@@ -271,6 +271,11 @@ impl Pickup {
         self.put_back(lane, painted)
     }
 
+    /// Actual deposits of the last successful stamp, in footprint order.
+    pub(crate) fn deposits(&self) -> &[(u32, u32, f32)] {
+        &self.reads
+    }
+
     /// The lane of the copy `source`, started when the copy first stamps.
     fn take_lane(&mut self, source: Option<StampSource>, alpha: &TileImage) -> Lane {
         match self.lanes.iter().position(|l| l.source == source) {

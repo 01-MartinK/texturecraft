@@ -108,6 +108,8 @@ pub struct Stencil {
     pub tile: bool,
     /// The Projection tool paints the image's colors; every other tool paints through its gray
     pub colors: bool,
+    /// Stroke-local RGB and mask factor where several surfaces share one texture coordinate.
+    pub surface_samples: Option<Arc<crate::stencil_samples::StencilSamples>>,
 }
 
 impl Stencil {
@@ -129,6 +131,15 @@ impl Stencil {
     /// The paint a stroke receives at world point `point`: the stencil's color (Projection only) and the factor scaling the stroke there, None where nothing is painted
     pub fn paint_world(&self, point: Vec3) -> Option<(Option<[f32; 3]>, f32)> {
         if self.colors { self.sample_world(point).map(|(color, alpha)| (Some(color), alpha)) } else { Some((None, self.mask_world(point))) }
+    }
+
+    /// Sample a painted texel using its contributing surfaces when the world rasterizer supplied them.
+    pub fn paint_texel(&self, x: u32, y: u32, world: impl FnOnce() -> Option<Vec3>) -> Option<(Option<[f32; 3]>, f32)> {
+        if let Some([red, green, blue, factor]) = self.surface_samples.as_ref().and_then(|samples| samples.get(x, y)) {
+            return Some((self.colors.then_some([red, green, blue]), factor));
+        }
+
+        self.paint_world(world()?)
     }
 
     /// The stored image value under world point `point` (None outside the image)
@@ -3331,7 +3342,7 @@ impl<'a, 'b> Texel<'a, 'b> {
 
     /// What the live stroke's `stencil` lets through here, sampled once for all of the texel's channels
     fn stencil_paint(&mut self, stencil: &Stencil) -> StencilPaint {
-        let sample = |texel: &Self| texel.world().and_then(|world| stencil.paint_world(world));
+        let sample = |texel: &Self| stencil.paint_texel(texel.x, texel.y, || texel.world());
 
         // A symmetric fill's copy sees another surface point, so only the texel's own sample is kept
         if self.copy.is_some() {
