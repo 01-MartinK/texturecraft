@@ -56,7 +56,10 @@ pub use mesh_export::{
     GlbTextures, NamedFiles, UsdExport, UsdFormat, UsdTextureBinding, glb_bytes, glb_export_options, obj_bytes, obj_with_mtl, usd_bytes, usd_export_options,
     usd_layer_with_textures, usd_texture_bindings,
 };
-pub use mesh_import::{HighPolyMesh, ImportedMesh, MeshFile, MeshReport, import_high_poly_bytes, import_mesh_bytes, mesh_report, self_contained_mesh};
+pub use mesh_import::{
+    HighPolyMesh, ImportedMesh, MeshFile, MeshReference, MeshReport, import_high_poly_bytes, import_mesh_bytes, mesh_report, self_contained_mesh,
+    self_contained_mesh_confined,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use presets::load_preset;
 pub use presets::{DEFAULT_PRESET, NEW_BUILTIN_PRESET_NAMES, builtin_preset, builtin_preset_catalog, builtin_presets, preset_from_json, preset_to_json};
@@ -68,7 +71,7 @@ pub use project_file::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use export::write_files;
 #[cfg(not(target_arch = "wasm32"))]
-pub use mesh_import::{import_mesh, read_mesh_file};
+pub use mesh_import::{import_mesh, read_mesh_file, read_mesh_reference};
 #[cfg(not(target_arch = "wasm32"))]
 pub use project_file::{
     DEFAULT_RAM_PERCENT, DEFAULT_RESERVED_CORES, available_save_resources, configured_ram_budget, load_project, save_project, save_ram_budget,
@@ -112,17 +115,42 @@ pub(crate) fn guard<T>(kind: &'static str, f: impl FnOnce() -> Result<T>) -> Res
 /// Largest image edge accepted or produced anywhere in this crate.
 pub const MAX_IMAGE_SIZE: u32 = 16_384;
 
-/// Read a whole file, refusing files over `cap` bytes.
+/// Read a whole file, refusing files over `cap` bytes. The size check and the read use one open
+/// handle, and a file that changes length while it is read is an error ([`read_whole`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_capped(path: &std::path::Path, cap: u64) -> Result<Vec<u8>> {
-    let meta = std::fs::metadata(path)?;
+    // Checked before opening too: opening a FIFO would wait for a writer
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(FormatError::Invalid(format!("{} is not a regular file", path.display())));
+    }
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(FormatError::Invalid(format!("{} is not a regular file", path.display())));
     }
     if meta.len() > cap {
         return Err(FormatError::TooLarge(format!("{} is {} bytes (limit {cap})", path.display(), meta.len())));
     }
-    Ok(std::fs::read(path)?)
+    read_whole(file, meta.len(), path)
+}
+
+/// Read exactly the `len` bytes a file had when it was opened (`len` from its metadata). A file
+/// that is still being written grows or shrinks while it is read: rather than return part of it,
+/// this is an error that says so.
+pub fn read_whole(file: impl std::io::Read, len: u64, path: &std::path::Path) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let changed = || FormatError::Invalid(format!("{} changed while it was read: try again once it is saved", path.display()));
+    let capacity = usize::try_from(len).map_err(|_| FormatError::TooLarge(format!("{} is {len} bytes, more than this system can address", path.display())))?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(capacity).map_err(|error| FormatError::TooLarge(format!("{}: {error}", path.display())))?;
+    let mut file = file.take(len.saturating_add(1));
+    file.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != len {
+        return Err(changed());
+    }
+
+    Ok(bytes)
 }
 
 /// Create a new temporary file beside `path`, refusing to reuse an existing (possibly symlinked) name.
@@ -733,5 +761,20 @@ mod atomic_tests {
 
         let _ = std::fs::remove_dir_all(&directory);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod read_whole_tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_changes_length_while_it_is_read_is_an_error() {
+        let path = std::path::Path::new("map.png");
+        assert_eq!(read_whole(&b"pixels"[..], 6, path).unwrap(), b"pixels");
+        for (contents, len) in [(&b"pixels and more"[..], 6), (&b"pix"[..], 6)] {
+            let error = read_whole(contents, len, path).unwrap_err().to_string();
+            assert!(error.contains("changed while it was read"), "{error}");
+        }
     }
 }

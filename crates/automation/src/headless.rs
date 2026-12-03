@@ -265,7 +265,13 @@ impl Headless {
     fn read_mesh(&self, path: &str) -> Result<texturecraft_formats::MeshFile, AutomationError> {
         let bytes = self.read(path)?;
         let dir = Path::new(path).parent().and_then(|d| d.to_str()).filter(|d| !d.is_empty()).unwrap_or(".");
-        texturecraft_formats::self_contained_mesh(path, bytes, &mut |rel| self.read(&join(dir, rel)).ok()).map_err(|e| bad(format!("{path}: {e}")))
+        // The references stay in the mesh's folder: a link out of it is not followed, under either access
+        let mut read = |rel: &str| match &self.fs {
+            Filesystem::Workspace(w) => w.read_reference(dir, rel),
+            Filesystem::TrustedLocal => texturecraft_formats::read_mesh_reference(Path::new(dir), rel),
+            Filesystem::Denied => texturecraft_formats::MeshReference::Missing,
+        };
+        texturecraft_formats::self_contained_mesh_confined(path, bytes, &mut read).map_err(|e| bad(format!("{path}: {e}")))
     }
 
     /// Add a high-definition mesh for baking from `path` (or, with `cage`, set the bake cage).
@@ -517,6 +523,28 @@ pub fn batch_reply(results: Vec<Value>, failed: Option<(usize, &str, String)>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A link in the mesh's folder to another folder of the same workspace is not followed:
+    /// the references stay in the mesh's folder, not just in the read root
+    #[cfg(unix)]
+    #[test]
+    fn a_mesh_reference_cannot_leave_the_mesh_folder_through_a_link() {
+        let root = std::env::temp_dir().join(format!("tc-headless-mesh-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("mesh")).unwrap();
+        std::fs::create_dir_all(root.join("other")).unwrap();
+        std::fs::write(root.join("other/secret.bin"), b"private").unwrap();
+        std::os::unix::fs::symlink("../other/secret.bin", root.join("mesh/linked.bin")).unwrap();
+        std::fs::write(root.join("mesh/m.gltf"), br#"{"asset": {"version": "2.0"}, "buffers": [{"uri": "linked.bin", "byteLength": 7}]}"#).unwrap();
+        let workspace = crate::workspace::AuthorizedWorkspace::new(Some(&root), None).unwrap();
+        let client = Headless::new(Session::closed().unwrap(), Filesystem::Workspace(workspace));
+
+        let mesh = client.read_mesh("mesh/m.gltf").unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!String::from_utf8_lossy(&mesh.bytes).contains("cHJpdmF0ZQ"), "the linked file outside the mesh folder was inlined");
+        assert!(mesh.warnings.iter().any(|w| w.contains("linked.bin is outside the mesh's folder")), "{:?}", mesh.warnings);
+    }
 
     #[test]
     fn closed_session_rejects_bake_mesh_before_reading_it() {

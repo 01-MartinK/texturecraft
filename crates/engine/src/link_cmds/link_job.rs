@@ -7,7 +7,7 @@ use texturecraft_core::LayerId;
 #[cfg(not(target_arch = "wasm32"))]
 use {
     super::{CookedMap, LinkMemoryBudget, MaterialInterface, cook_report::CookReport, materialcraft_tool, quiet},
-    std::{io::Read, path::Path},
+    std::path::Path,
     texturecraft_core::{BakedMap, Channel},
 };
 
@@ -46,9 +46,6 @@ pub(super) fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
         return Err(io(format!("invalid or oversized cook output: {}", path.display())));
     }
 
-    let mut bytes = Vec::new();
-    let capacity = usize::try_from(metadata.len()).map_err(io)?;
-    bytes.try_reserve_exact(capacity).map_err(io)?;
     #[cfg(unix)]
     let mut file = {
         use rustix::fs::{Mode, OFlags, open};
@@ -64,10 +61,8 @@ pub(super) fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
         return Err(io(format!("invalid cook output: {}", path.display())));
     }
 
-    file.by_ref().take(metadata.len()).read_to_end(&mut bytes).map_err(io)?;
-    if file.read(&mut [0u8]).map_err(io)? != 0 {
-        return Err(io("cook output grew while reading"));
-    }
+    // Output that changes length while it is read is an error, not part of it
+    let bytes = texturecraft_formats::read_whole(&mut file, metadata.len(), path).map_err(io)?;
 
     if bytes.len() as u64 > limit {
         return Err(io("cook output exceeds the remaining budget"));
@@ -79,12 +74,72 @@ pub(super) fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
 #[cfg(not(target_arch = "wasm32"))]
 const CANCEL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
 
+/// Longest one MaterialCraft cook may run: a cook takes about a second at 2K, so a cook still
+/// running after this has hung. It is then stopped, its process ended and reaped, and its work
+/// folder removed, and the cook fails with an error that says so.
+#[cfg(not(target_arch = "wasm32"))]
+pub const COOK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The cook processes running now, and whether the app is closing: every cook then stops
+#[cfg(not(target_arch = "wasm32"))]
+static RUNNING_COOKS: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+#[cfg(not(target_arch = "wasm32"))]
+static APP_CLOSING: AtomicBool = AtomicBool::new(false);
+
+/// Stop every MaterialCraft cook, now and later, and return once their processes are ended and
+/// reaped: for the app to call as it closes, so no cook outlives it.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn stop_running_cooks() {
+    APP_CLOSING.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (count, done) = &RUNNING_COOKS;
+    let mut running = count.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    while *running > 0 {
+        running = done.wait(running).unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+/// Counts one cook process as running until it is dropped
+#[cfg(not(target_arch = "wasm32"))]
+struct RunningCook;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RunningCook {
+    fn start() -> RunningCook {
+        *RUNNING_COOKS.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+        RunningCook
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for RunningCook {
+    fn drop(&mut self) {
+        let (count, done) = &RUNNING_COOKS;
+        let mut running = count.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *running = running.saturating_sub(1);
+        done.notify_all();
+    }
+}
+
+/// Why a running cook must stop now, if it must
+#[cfg(not(target_arch = "wasm32"))]
+fn stop_reason(canceled: &AtomicBool, started: std::time::Instant, deadline: std::time::Duration) -> Option<String> {
+    use std::sync::atomic::Ordering;
+
+    if canceled.load(Ordering::Relaxed) || APP_CLOSING.load(Ordering::Relaxed) {
+        Some("MaterialCraft cook canceled".into())
+    } else if started.elapsed() >= deadline {
+        Some(format!("MaterialCraft cook did not finish within {deadline:?}, so it was stopped"))
+    } else {
+        None
+    }
+}
+
 #[cfg(windows)]
 #[path = "windows_cook.rs"]
 mod windows_cook;
 
 #[cfg(not(target_arch = "wasm32"))]
-fn invoke(command: std::process::Command, dir: &Path, budget: LinkMemoryBudget, canceled: &AtomicBool) -> Result<Vec<u8>> {
+fn invoke(command: std::process::Command, dir: &Path, budget: LinkMemoryBudget, canceled: &AtomicBool, deadline: std::time::Duration) -> Result<Vec<u8>> {
     use std::sync::atomic::Ordering;
 
     const MAX_DIAGNOSTIC_BYTES: u64 = 1 << 20;
@@ -96,7 +151,7 @@ fn invoke(command: std::process::Command, dir: &Path, budget: LinkMemoryBudget, 
     let stdout = dir.join("reply.json");
     let stderr = dir.join("diagnostic.txt");
     let child_allowance = budget.child_allowance();
-    let (success, status) = run_bounded(&command, &stdout, &stderr, child_allowance, canceled)?;
+    let (success, status) = run_bounded(&command, &stdout, &stderr, child_allowance, canceled, deadline)?;
     if !success {
         let diagnostic = read_bounded(&stderr, MAX_DIAGNOSTIC_BYTES.min(budget.remaining()))?;
         return Err(io(format!(
@@ -112,10 +167,17 @@ fn invoke(command: std::process::Command, dir: &Path, budget: LinkMemoryBudget, 
 use windows_cook::run_bounded;
 
 #[cfg(not(any(target_arch = "wasm32", windows)))]
-fn run_bounded(command: &std::process::Command, stdout: &Path, stderr: &Path, remaining_bytes: u64, canceled: &AtomicBool) -> Result<(bool, String)> {
-    use std::sync::atomic::Ordering;
-
+fn run_bounded(
+    command: &std::process::Command,
+    stdout: &Path,
+    stderr: &Path,
+    remaining_bytes: u64,
+    canceled: &AtomicBool,
+    deadline: std::time::Duration,
+) -> Result<(bool, String)> {
     let mut command = bounded_cook_command(command, remaining_bytes)?;
+    let _running = RunningCook::start();
+    let started = std::time::Instant::now();
     let mut child = command
         .stdout(std::fs::File::create(stdout).map_err(io)?)
         .stderr(std::fs::File::create(stderr).map_err(io)?)
@@ -123,10 +185,10 @@ fn run_bounded(command: &std::process::Command, stdout: &Path, stderr: &Path, re
         .map_err(|error| io(format!("could not start the MaterialCraft cook: {error}. Install MaterialCraft next to TextureCraft or in a sibling MaterialCraft folder, or set MATERIALCRAFT_CLI")))?;
 
     loop {
-        if canceled.load(Ordering::Relaxed) {
+        if let Some(reason) = stop_reason(canceled, started, deadline) {
             let _ = child.kill();
             child.wait().map_err(io)?;
-            return Err(io("MaterialCraft cook canceled"));
+            return Err(io(reason));
         }
 
         match child.try_wait() {
@@ -226,7 +288,7 @@ impl LinkJob {
                     inspect.arg("run").arg(&source).arg("material.info");
                 }
 
-                let interface: MaterialInterface = serde_json::from_slice(&invoke(inspect, dir, budget, &self.canceled)?).map_err(io)?;
+                let interface: MaterialInterface = serde_json::from_slice(&invoke(inspect, dir, budget, &self.canceled, COOK_DEADLINE)?).map_err(io)?;
                 identifiers = interface.inputs.into_iter().map(|input| input.identifier).collect();
             }
 
@@ -249,7 +311,7 @@ impl LinkJob {
             }
         }
 
-        let reply: CookReport = serde_json::from_slice(&invoke(export, dir, budget, &self.canceled)?).map_err(io)?;
+        let reply: CookReport = serde_json::from_slice(&invoke(export, dir, budget, &self.canceled, COOK_DEADLINE)?).map_err(io)?;
         let mut maps = Vec::<CookedMap>::new();
         let mut size = 0;
         let has_base_color = reply.maps.iter().any(|map| map.usage == Channel::BaseColor.id());
@@ -304,5 +366,54 @@ impl LinkJob {
 impl LinkJob {
     pub fn run(&self) -> Result<CookedMaterial> {
         self.run_reserved(CookReservation::for_cook().map_err(|error| EngineError::Other(error.to_string()))?)
+    }
+}
+
+#[cfg(test)]
+#[cfg(target_os = "linux")]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A cook that writes its process id to `pid` and then hangs
+    fn hanging_cook(pid: &Path) -> std::process::Command {
+        let mut command = std::process::Command::new("sh");
+        command.arg("-c").arg(format!("echo $$ > '{}'; exec sleep 60", pid.display()));
+        command
+    }
+
+    /// The cook's process is gone: ended and reaped, not left as a zombie
+    fn assert_reaped(pid: &Path) {
+        let pid = std::fs::read_to_string(pid).unwrap();
+        assert!(!Path::new("/proc").join(pid.trim()).exists(), "the cook process {} is still there", pid.trim());
+    }
+
+    /// One test for both stops, in this order: once the app closes, every later cook stops as well
+    #[test]
+    fn a_hanging_cook_is_ended_at_its_deadline_and_every_cook_when_the_app_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let budget = LinkMemoryBudget::new(8 << 30);
+        let pid = dir.path().join("deadline.pid");
+
+        let started = Instant::now();
+        let error = invoke(hanging_cook(&pid), dir.path(), budget, &AtomicBool::new(false), Duration::from_millis(300)).unwrap_err().to_string();
+
+        assert!(error.contains("did not finish within 300ms"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(30), "the cook ran past its deadline");
+        assert_reaped(&pid);
+
+        let pid = dir.path().join("closing.pid");
+        let (worker_dir, worker_pid) = (dir.path().to_path_buf(), pid.clone());
+        let worker = std::thread::spawn(move || invoke(hanging_cook(&worker_pid), &worker_dir, budget, &AtomicBool::new(false), COOK_DEADLINE));
+        while std::fs::read_to_string(&pid).map_or(true, |text| !text.ends_with('\n')) {
+            assert!(!worker.is_finished(), "the cook did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        stop_running_cooks();
+
+        assert_reaped(&pid);
+        let error = worker.join().unwrap().unwrap_err().to_string();
+        assert!(error.contains("canceled"), "{error}");
     }
 }

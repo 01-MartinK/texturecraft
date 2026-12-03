@@ -18,6 +18,25 @@ pub struct MeshFile {
     pub warnings: Vec<String>,
 }
 
+/// What reading one file a mesh references gave.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MeshReference {
+    Read(Vec<u8>),
+    /// Missing or unreadable.
+    Missing,
+    /// It leads outside the mesh's folder (through a link), so it was not read.
+    Outside,
+}
+
+impl MeshReference {
+    pub fn into_bytes(self) -> Option<Vec<u8>> {
+        match self {
+            MeshReference::Read(bytes) => Some(bytes),
+            MeshReference::Missing | MeshReference::Outside => None,
+        }
+    }
+}
+
 /// `bytes` of mesh `name` with the files it references folded in: a `.gltf`'s external buffers
 /// and images become data URIs, a `.usd`/`.usda`/`.usdc` layer whose materials use texture files
 /// becomes a `.usdz` package holding them, and an FBX whose base color textures are files becomes
@@ -25,10 +44,30 @@ pub struct MeshFile {
 /// the mesh's folder (`/`-separated); files outside that folder (absolute paths, URLs, `..` above
 /// it) are not read. Other formats, and meshes that reference nothing, come back unchanged.
 pub fn self_contained_mesh(name: &str, bytes: Vec<u8>, read: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Result<MeshFile> {
+    self_contained_mesh_confined(name, bytes, &mut |path| read(path).map_or(MeshReference::Missing, MeshReference::Read))
+}
+
+/// [`self_contained_mesh`] with a reader that also says when a reference leads outside the
+/// mesh's folder (a link out of it): such a file, like an absolute path or one above the folder,
+/// is not read, and its warning says it is outside the folder.
+pub fn self_contained_mesh_confined(name: &str, bytes: Vec<u8>, read: &mut dyn FnMut(&str) -> MeshReference) -> Result<MeshFile> {
+    let outside = std::cell::RefCell::new(Vec::<String>::new());
+    let mut read = |path: &str| match read(path) {
+        MeshReference::Read(bytes) => Some(bytes),
+        MeshReference::Missing => None,
+        MeshReference::Outside => {
+            outside.borrow_mut().push(path.to_string());
+            None
+        }
+    };
+    let message = |asset: &str| match below(asset) {
+        Some(path) if !outside.borrow().contains(&path) => format!("{name}: {asset} was not found next to the mesh"),
+        _ => format!("{name}: {asset} is outside the mesh's folder and was not read"),
+    };
     let mut warnings = Vec::new();
     let mut found = |asset: &str| {
         let data = below(asset).and_then(|p| read(&p));
-        let msg = format!("{name}: {asset} was not found next to the mesh");
+        let msg = message(asset);
         if data.is_none() && !warnings.contains(&msg) {
             warnings.push(msg);
         }
@@ -38,7 +77,7 @@ pub fn self_contained_mesh(name: &str, bytes: Vec<u8>, read: &mut dyn FnMut(&str
         "gltf" => (name.to_string(), inline_gltf(bytes, &mut found)?),
         "fbx" => {
             let (package, missing) = super::fbx::package(name, &bytes, &mut |asset| below(asset).and_then(|p| read(&p)))?;
-            warnings.extend(missing.into_iter().map(|asset| format!("{name}: {asset} was not found next to the mesh")));
+            warnings.extend(missing.iter().map(|asset| message(asset)));
             (name.to_string(), package.unwrap_or(bytes))
         }
         "usd" | "usda" | "usdc" => match super::usd::package(name, &bytes, &mut found)? {
@@ -53,33 +92,74 @@ pub fn self_contained_mesh(name: &str, bytes: Vec<u8>, read: &mut dyn FnMut(&str
 /// Read mesh file `path` with the files it references from its folder (see
 /// [`self_contained_mesh`]). A referenced file is used only
 /// when, after symbolic links and junctions are followed, it is still inside the mesh's folder;
-/// one that leads outside counts as not found (a warning, like a missing file), while links that
-/// stay inside the folder work. Hard links cannot be told apart by path: see [`read_inside`].
+/// one that leads outside is not read (a warning says so), while links that stay inside the
+/// folder work. Hard links cannot be told apart by path (see `MeshFolder::read`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_mesh_file(path: &std::path::Path) -> Result<MeshFile> {
     let bytes = crate::read_capped(path, u64::MAX)?;
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new(""));
-    self_contained_mesh(&path.to_string_lossy(), bytes, &mut |rel| read_inside(dir, rel))
+    let folder = MeshFolder::open(dir);
+    self_contained_mesh_confined(&path.to_string_lossy(), bytes, &mut |rel| folder.as_ref().map_or(MeshReference::Missing, |folder| folder.read(rel)))
 }
 
-/// `rel` (already checked by [`below`]) read from below `dir`, or None when it is missing, unreadable,
-/// or, once symbolic links and junctions are followed, is not inside `dir`: `below` only looks at
-/// the text of the path, so a link in the folder could otherwise lead to any file.
-///
-/// Limit: a HARD link is an ordinary directory entry, so a hard link in the folder to a file
-/// outside it looks like a file inside it and is read. Telling them apart needs the link count,
-/// which std offers only on Unix (and a count above one is also what legitimate files can have);
-/// we don't use `unsafe`, so it is not checked. Making a hard link needs write access to the
-/// folder and read access to the target.
+/// `rel` (a path below the mesh folder `dir`, as [`self_contained_mesh`] asks for it) read only
+/// when it stays inside that folder (see [`read_mesh_file`]).
 #[cfg(not(target_arch = "wasm32"))]
-fn read_inside(dir: &std::path::Path, rel: &str) -> Option<Vec<u8>> {
-    let root = std::fs::canonicalize(if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir }).ok()?;
-    let file = std::fs::canonicalize(dir.join(rel)).ok()?;
-    if !file.starts_with(&root) {
-        return None;
+pub fn read_mesh_reference(dir: &std::path::Path, rel: &str) -> MeshReference {
+    MeshFolder::open(dir).map_or(MeshReference::Missing, |folder| folder.read(rel))
+}
+
+/// A mesh's folder, held open: references are opened beneath this handle, so a link swapped in
+/// while the import runs cannot lead the read outside it.
+#[cfg(not(target_arch = "wasm32"))]
+struct MeshFolder {
+    handle: cap_std::fs::Dir,
+    /// The folder with links resolved, to tell whether a reference stays inside it
+    canonical: std::path::PathBuf,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MeshFolder {
+    fn open(dir: &std::path::Path) -> Option<MeshFolder> {
+        let dir = if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir };
+        let handle = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority()).ok()?;
+        Some(MeshFolder { handle, canonical: std::fs::canonicalize(dir).ok()? })
     }
 
-    crate::read_capped(&file, u64::MAX).ok()
+    /// `rel` (already checked by [`below`]), or Outside when, once symbolic links and junctions
+    /// are followed, it is not inside the folder: `below` only looks at the text of the path, so a
+    /// link in the folder could otherwise lead to any file.
+    ///
+    /// Limit: a HARD link is an ordinary directory entry, so a hard link in the folder to a file
+    /// outside it looks like a file inside it and is read. Telling them apart needs the link count,
+    /// which std offers only on Unix (and a count above one is also what legitimate files can have);
+    /// we don't use `unsafe`, so it is not checked. Making a hard link needs write access to the
+    /// folder and read access to the target.
+    fn read(&self, rel: &str) -> MeshReference {
+        let Ok(file) = std::fs::canonicalize(self.canonical.join(rel)) else { return MeshReference::Missing };
+        let Ok(inside) = file.strip_prefix(&self.canonical) else { return MeshReference::Outside };
+        if !std::fs::metadata(&file).is_ok_and(|meta| meta.is_file()) {
+            return MeshReference::Missing;
+        }
+
+        // Opened beneath the held folder: a link swapped in since the check cannot lead out of it
+        let opened = match self.handle.open(inside) {
+            Ok(opened) => opened.into_std(),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return MeshReference::Outside,
+            Err(_) => return MeshReference::Missing,
+        };
+        let Ok(meta) = opened.metadata() else { return MeshReference::Missing };
+        if !meta.is_file() {
+            return MeshReference::Missing;
+        }
+        crate::read_whole(opened, meta.len(), &file).map_or(MeshReference::Missing, MeshReference::Read)
+    }
+}
+
+/// [`MeshFolder::read`] on `dir`, for tests
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn read_inside(dir: &std::path::Path, rel: &str) -> MeshReference {
+    read_mesh_reference(dir, rel)
 }
 
 /// `asset` as a path below the mesh's folder (`/`-separated, `.` and `..` resolved), or None when
@@ -168,24 +248,24 @@ mod tests {
             std::fs::create_dir_all(&outside).unwrap();
             std::fs::write(outside.join("key.txt"), b"private").unwrap();
             std::fs::write(dir.join("tex/a.png"), b"inside").unwrap();
-            assert_eq!(read_inside(&dir, "tex/a.png").as_deref(), Some(&b"inside"[..]), "ordinary files below the folder are read");
-            assert_eq!(read_inside(&dir, "tex/missing.png"), None);
+            assert_eq!(read_inside(&dir, "tex/a.png").into_bytes().as_deref(), Some(&b"inside"[..]), "ordinary files below the folder are read");
+            assert_eq!(read_inside(&dir, "tex/missing.png"), MeshReference::Missing);
             assert!(link_dir(&dir.join("out"), &outside), "this system would not make a link");
-            assert_eq!(read_inside(&dir, "out/key.txt"), None, "through a link to another folder");
+            assert_eq!(read_inside(&dir, "out/key.txt"), MeshReference::Outside, "through a link to another folder");
 
             assert!(link_dir(&dir.join("shortcut"), &dir.join("tex")), "this system would not make a link");
-            assert_eq!(read_inside(&dir, "shortcut/a.png").as_deref(), Some(&b"inside"[..]), "through a link to a folder inside");
+            assert_eq!(read_inside(&dir, "shortcut/a.png").into_bytes().as_deref(), Some(&b"inside"[..]), "through a link to a folder inside");
 
             // Windows file links can require privileges
             #[cfg(unix)]
             {
                 std::os::unix::fs::symlink(outside.join("key.txt"), dir.join("tex/key.png")).unwrap();
-                assert_eq!(read_inside(&dir, "tex/key.png"), None, "through a link to an outside file");
+                assert_eq!(read_inside(&dir, "tex/key.png"), MeshReference::Outside, "through a link to an outside file");
             }
 
             // Resolve the mesh folder and the linked target before comparing them
             assert!(link_dir(&base.join("alias"), &dir), "this system would not make a link");
-            assert_eq!(read_inside(&base.join("alias"), "tex/a.png").as_deref(), Some(&b"inside"[..]), "folder given through a link");
+            assert_eq!(read_inside(&base.join("alias"), "tex/a.png").into_bytes().as_deref(), Some(&b"inside"[..]), "folder given through a link");
 
             // Check the bytes embedded in the exported mesh
             std::fs::write(
@@ -199,7 +279,7 @@ mod tests {
             assert!(!text.contains(&b64(b"private")), "outside bytes were inlined");
             assert!(text.contains(&b64(b"inside")), "the inside file is inlined");
             assert_eq!(mesh.warnings.len(), 1, "{:?}", mesh.warnings);
-            assert!(mesh.warnings[0].contains("out/key.txt"), "{:?}", mesh.warnings);
+            assert!(mesh.warnings[0].contains("out/key.txt is outside the mesh's folder"), "{:?}", mesh.warnings);
         });
         let _ = std::fs::remove_dir_all(&base);
         if let Err(e) = result {

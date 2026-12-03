@@ -257,8 +257,6 @@ pub(crate) fn open_resource_file(cmd: &str, path: &std::path::Path) -> Result<st
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_resource_file(cmd: &str, path: &std::path::Path, max_bytes: u64) -> Result<Vec<u8>> {
-    use std::io::Read;
-
     let display = path.display();
     let read_error = |error| bad(cmd, format!("cannot read {display}: {error}"));
     let too_large = || bad(cmd, format!("{display} is too large (limit {max_bytes} bytes)"));
@@ -268,17 +266,8 @@ pub(crate) fn read_resource_file(cmd: &str, path: &std::path::Path, max_bytes: u
         return Err(too_large());
     }
 
-    let mut bytes = Vec::new();
-    let capacity = usize::try_from(metadata.len()).map_err(|_| too_large())?;
-    bytes.try_reserve_exact(capacity).map_err(|error| bad(cmd, format!("cannot allocate {display}: {error}")))?;
-
-    // A growing file must not trigger allocations beyond the checked size
-    file.by_ref().take(metadata.len()).read_to_end(&mut bytes).map_err(read_error)?;
-    if file.read(&mut [0u8]).map_err(read_error)? != 0 {
-        return Err(bad(cmd, format!("{display} changed while it was read: try again once it is saved")));
-    }
-
-    Ok(bytes)
+    // A file that grows or shrinks while it is read is an error, not part of it
+    texturecraft_formats::read_whole(&mut file, metadata.len(), path).map_err(|error| bad(cmd, error.to_string()))
 }
 
 #[cfg(target_arch = "wasm32")]

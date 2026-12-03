@@ -31,6 +31,8 @@ pub use cooked_map::CookedMap;
 pub use cooked_material::CookedMaterial;
 pub use image_input::ImageInput;
 pub use link_job::LinkJob;
+#[cfg(not(target_arch = "wasm32"))]
+pub use link_job::{COOK_DEADLINE, stop_running_cooks};
 pub use link_memory_budget::LinkMemoryBudget;
 pub use material_interface::MaterialInterface;
 

@@ -245,6 +245,8 @@ impl eframe::App for Shell {
     }
 
     fn on_exit(&mut self) {
+        // No MaterialCraft cook outlives the app: their processes are ended and reaped here
+        texturecraft_engine::link_cmds::stop_running_cooks();
         if let Some(hook) = self.exit_hook.take() {
             hook();
         }

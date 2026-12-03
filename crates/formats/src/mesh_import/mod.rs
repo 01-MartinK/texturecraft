@@ -30,9 +30,9 @@ use texturecraft_geom::{BaseColor, Mesh, SubMesh, UvGBuffer};
 
 use crate::{FormatError, Result};
 
+pub use external::{MeshFile, MeshReference, self_contained_mesh, self_contained_mesh_confined};
 #[cfg(not(target_arch = "wasm32"))]
-pub use external::read_mesh_file;
-pub use external::{MeshFile, self_contained_mesh};
+pub use external::{read_mesh_file, read_mesh_reference};
 pub use mesh_uv_source::MeshUvSource;
 
 /// Vertices one mesh can number: its indices are u32

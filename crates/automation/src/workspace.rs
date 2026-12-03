@@ -11,6 +11,7 @@ use std::sync::Arc;
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use serde_json::Value;
+use texturecraft_engine::formats::MeshReference;
 
 use crate::{AutomationError, bad};
 
@@ -36,6 +37,25 @@ impl AuthorizedWorkspace {
             return Err(bad(format!("not a regular file: `{path}`")));
         }
         read_file(file, meta.len(), path)
+    }
+
+    /// File `rel` a mesh in folder `dir` (below the read root, `.` for the root itself) references:
+    /// the folder is opened first and the file resolved beneath it, so a link that leaves the
+    /// mesh's folder is Outside, even when it stays inside the read root.
+    pub fn read_reference(&self, dir: &str, rel: &str) -> MeshReference {
+        let Some(root) = self.read.as_ref() else { return MeshReference::Missing };
+        let folder = if dir == "." { root.try_clone().ok() } else { relative_path(dir).ok().and_then(|dir| root.open_dir(dir).ok()) };
+        let Some(folder) = folder else { return MeshReference::Missing };
+        let Ok(rel) = relative_path(rel) else { return MeshReference::Outside };
+        let file = match folder.open(&rel) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return MeshReference::Outside,
+            Err(_) => return MeshReference::Missing,
+        };
+        match file.metadata() {
+            Ok(meta) if meta.is_file() => read_file(file, meta.len(), &rel.display().to_string()).map_or(MeshReference::Missing, MeshReference::Read),
+            _ => MeshReference::Missing,
+        }
     }
 
     /// Create or replace one file below the write root: a temporary file beside the target,
@@ -155,12 +175,11 @@ fn names_host_path(params: &Value) -> bool {
 
 /// All of `file`'s `len` bytes; memory the system cannot give is an error, not an abort
 pub(crate) fn read_file(file: impl Read, len: u64, path: &str) -> Result<Vec<u8>, AutomationError> {
-    let mut bytes = Vec::new();
-    let capacity = usize::try_from(len).map_err(|_| bad(format!("`{path}` is {len} bytes, more than this system can address")))?;
-    bytes.try_reserve_exact(capacity).map_err(|_| AutomationError::Io(format!("not enough memory to read `{path}` ({len} bytes)")))?;
-    // A file growing during the read keeps to the reserved size
-    file.take(len).read_to_end(&mut bytes).map_err(|e| AutomationError::Io(format!("cannot read {path}: {e}")))?;
-    Ok(bytes)
+    // A file that grows or shrinks during the read is an error, never part of it
+    texturecraft_engine::formats::read_whole(file, len, Path::new(path)).map_err(|e| match e {
+        texturecraft_engine::formats::FormatError::Io(e) => AutomationError::Io(format!("cannot read {path}: {e}")),
+        e => bad(e.to_string()),
+    })
 }
 
 #[cfg(test)]
@@ -176,6 +195,14 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         let ws = AuthorizedWorkspace::new(Some(&inside), Some(&inside)).unwrap();
         (inside, outside, ws)
+    }
+
+    /// A file that grows while it is read is an error, not the part read so far
+    #[test]
+    fn a_file_that_grows_while_it_is_read_is_an_error() {
+        let error = read_file(&b"pixels and more"[..], 6, "map.png").unwrap_err();
+
+        assert!(error.to_string().contains("changed while it was read"), "{error}");
     }
 
     #[test]
