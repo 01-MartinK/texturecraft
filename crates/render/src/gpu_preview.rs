@@ -40,7 +40,8 @@ pub struct PreviewCompositor {
 
 impl PreviewCompositor {
     /// The display maps `kinds` of `inputs` (row-major at the set's size, packed as
-    /// `texturecraft_compose::tile_bytes` packs them), composited on the GPU
+    /// `texturecraft_compose::tile_bytes` packs them), composited on the GPU. New pipelines
+    /// compile before the composite returns (previews wait for them, the viewport does not).
     pub fn display_maps(
         &mut self,
         device: &wgpu::Device,
@@ -80,7 +81,11 @@ impl PreviewCompositor {
                     .ok_or_else(|| PreviewFailure::Device(crate::gpu_memory::device_error("preview readback", "the map could not be read")))?;
 
                 // A map the material does not write is one neutral texel
-                Ok(if (w, h) == (1, 1) { bytes.repeat((width * height) as usize) } else { bytes })
+                match (w, h) {
+                    (1, 1) => Ok(bytes.repeat((width * height) as usize)),
+                    size if size == (width, height) => Ok(bytes),
+                    _ => Err(refused("the GPU display map is not the texture set's size")),
+                }
             })
             .collect()
     }

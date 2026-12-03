@@ -2777,6 +2777,59 @@ pub(crate) mod tests {
         assert_eq!(link.compositor_status().0, "Layers: GPU", "a stale completion cannot reject the updated material");
     }
 
+    /// Every library filter's shelf preview composites on the GPU as on the CPU, at a size of
+    /// partial tiles; a refused filter composites on the CPU
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn filter_previews_composite_on_the_gpu_as_on_the_cpu() {
+        use texturecraft_engine::composite_device::{CompositeDevice, CompositeJob};
+        use texturecraft_engine::gpu_failure::GpuFailure;
+        use texturecraft_render::gpu_preview::{PreviewCompositor, PreviewFailure, PreviewInputs};
+
+        /// The preview compositor on the test GPU, counting the previews it composited
+        struct HeadlessPreviews(Mutex<(Headless, PreviewCompositor)>, AtomicUsize);
+
+        impl CompositeDevice for HeadlessPreviews {
+            fn display_maps(&self, job: &CompositeJob, kinds: &[DisplayKind]) -> Result<Vec<Vec<u8>>, GpuFailure> {
+                let CompositeJob { project, ts, pixels, mesh, gbuf, baked, images } = *job;
+                let (gpu, compositor) = &mut *self.0.lock().unwrap();
+                let inputs = PreviewInputs { project, ts, pixels, mesh, gbuf, baked, images };
+                let maps = compositor.display_maps(&gpu.device, &gpu.queue, &inputs, kinds).map_err(|failure| match failure {
+                    PreviewFailure::Refused(reason) => GpuFailure::Refused(reason),
+                    PreviewFailure::Device(error) => GpuFailure::Device(error),
+                })?;
+                self.1.fetch_add(1, Ordering::Relaxed);
+                Ok(maps)
+            }
+        }
+
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let device = HeadlessPreviews(Mutex::new((gpu, PreviewCompositor::default())), AtomicUsize::new(0));
+        let size = 72;
+        for library_filter in texturecraft_engine::filter_lib::FILTERS {
+            let id = library_filter.id;
+            let on_gpu = texturecraft_engine::preview::filter(id, size, Some(&device)).unwrap().unwrap();
+            let on_cpu = texturecraft_engine::preview::filter(id, size, None).unwrap().unwrap();
+            let differing = on_gpu
+                .iter()
+                .zip(&on_cpu)
+                .filter(|(gpu, cpu)| match (gpu, cpu) {
+                    (Some(gpu), Some(cpu)) => {
+                        let base = gpu.base.iter().zip(&cpu.base).any(|(g, c)| (g - c).abs() > 0.02);
+                        base || (gpu.metallic - cpu.metallic).abs() > 0.01
+                            || (gpu.roughness - cpu.roughness).abs() > 0.01
+                            || (gpu.height - cpu.height).abs() > 0.01
+                    }
+                    (gpu, cpu) => gpu.is_some() != cpu.is_some(),
+                })
+                .count();
+            assert!(differing * 100 <= on_cpu.len(), "{id}: {differing} of {} pixels differ", on_cpu.len());
+        }
+        let composited = device.1.load(Ordering::Relaxed);
+        eprintln!("{composited} of {} filter previews composited on the GPU", texturecraft_engine::filter_lib::FILTERS.len());
+        assert!(composited > 0);
+    }
+
     /// A GPU brush start that runs out of memory frees the cached inputs and tries once more; a
     /// second failure fails the stroke instead of painting it on the CPU
     #[cfg(not(target_arch = "wasm32"))]

@@ -31,6 +31,8 @@ pub trait CompositeDevice: Send + Sync {
 
 /// The material values at `texels` composited by `device`: None without a device or when it
 /// refuses the material (the caller composites on the CPU); its error when it reports one.
+/// Values come from the 8-bit display maps; roughness is the displayed one (1 − glossiness on
+/// specular/glossiness sets).
 pub(crate) fn samples(device: Option<&dyn CompositeDevice>, job: &CompositeJob, texels: &[(u32, u32)]) -> Result<Option<Vec<Sample>>, String> {
     let Some(device) = device else { return Ok(None) };
     let maps = match device.display_maps(job, &[DisplayKind::BaseColor, DisplayKind::Orm, DisplayKind::Height]) {
@@ -38,8 +40,12 @@ pub(crate) fn samples(device: Option<&dyn CompositeDevice>, job: &CompositeJob, 
         Err(GpuFailure::Refused(_)) => return Ok(None),
         Err(GpuFailure::Device(error)) => return Err(error),
     };
-    let [base, orm, height] = maps.as_slice() else { return Err("the GPU returned the wrong display maps".into()) };
     let width = job.gbuf.width as usize;
+    let texels_in_set = width * job.gbuf.height as usize;
+    let [base, orm, height] = maps.as_slice() else { return Err("the GPU returned the wrong display maps".into()) };
+    if base.len() != texels_in_set * 4 || orm.len() != texels_in_set * 4 || height.len() != texels_in_set * 8 {
+        return Err("the GPU returned display maps of the wrong size".into());
+    }
     let byte = |map: &[u8], texel: usize, k: usize| map.get(texel * 4 + k).map_or(0.0, |&value| f32::from(value) / 255.0);
     let samples = texels
         .iter()

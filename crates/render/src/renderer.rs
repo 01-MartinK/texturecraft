@@ -1667,6 +1667,7 @@ impl Renderer {
         // A device error keeps the compositor and its cached inputs: a retry may free them
         self.compositor = Some(compositor);
         self.brush = Some(brush);
+        // Tests: the simulated failure drops the stroke that did start
         #[cfg(any(test, feature = "test-support"))]
         if let Some(left) = self.failing_gpu_attempts.checked_sub(1) {
             self.failing_gpu_attempts = left;
