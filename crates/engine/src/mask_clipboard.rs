@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use crate::commands::{CommandSpec, has_layer, layer_param};
+use crate::commands::{CommandSpec, bad, has_layer, layer_param};
 use crate::copied_mask::CopiedMask;
 use crate::layer_ops::fit;
 use crate::mask_cmds::anchor_source;
@@ -59,10 +59,13 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let copied = s.mask_clipboard.clone().ok_or_else(|| EngineError::Other("no mask is copied".into()))?;
     let layer = layer_param(s, CMD, p)?;
 
-    // Each anchor point the mask reads must be below its new layer
+    // Each anchor point the mask reads must be below its new layer, and each image it reads loaded
     for effect in &copied.mask.effects {
         for (anchor, channel) in effect.kind.anchors_read() {
             anchor_source(s, CMD, layer, anchor, channel)?;
+        }
+        if let Some(missing) = effect.images_read().find(|name| !s.images.contains_key(*name)) {
+            return Err(bad(CMD, format!("no image resource `{missing}` (the copied mask reads it; import it first)")));
         }
     }
 

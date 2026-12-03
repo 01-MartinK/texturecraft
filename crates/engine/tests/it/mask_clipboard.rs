@@ -46,3 +46,20 @@ fn a_pasted_mask_replaces_the_mask_of_a_layer_in_another_set_with_its_paint_and_
     let mask = s.doc.project.layer(target).unwrap().mask.clone().unwrap();
     assert_eq!((mask.background, mask.effects.len()), (MaskBackground::White, 0), "one undo puts the white mask back");
 }
+
+#[test]
+fn a_mask_reading_an_image_the_session_lacks_is_refused_without_a_change() {
+    let mut s = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 256).unwrap();
+    let source = layer(&mut s);
+    execute(&mut s, "mask.add.bitmap", &json!({"layer": source.0, "alpha": "scratches"})).unwrap();
+    execute(&mut s, "mask.copy", &json!({"layer": source.0})).unwrap();
+    let target = layer(&mut s);
+
+    // As in another project, where the copied mask's image was never imported
+    let alpha = texturecraft_engine::paint::alphas::find("scratches").unwrap();
+    s.images.remove(&texturecraft_engine::fill_alpha::resource_name(alpha));
+    let pasted = execute(&mut s, "mask.paste", &json!({"layer": target.0}));
+
+    assert!(pasted.is_err_and(|error| error.to_string().contains("import it first")));
+    assert!(s.doc.project.layer(target).unwrap().mask.is_none());
+}

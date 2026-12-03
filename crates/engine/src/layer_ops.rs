@@ -218,6 +218,7 @@ fn to_all_sets(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     let id = layer_param(s, "layer.flatten", p)?;
+    s.update();
     let plan = plan_flatten(s, id)?;
     let (flat, decoded_images) = s.edit(plan.label(), |s| apply_flatten(s, plan))?;
 
@@ -237,18 +238,30 @@ fn flatten_instances(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Other("the layer has no instances".into()));
     }
 
-    // All worked out on the unchanged document: flattening one instance keeps the look of the others
-    let plans = instances.into_iter().map(|instance| plan_flatten(s, instance)).collect::<Result<Vec<_>>>()?;
-    let (flattened, decoded_images) = s.edit("Flatten all instances", |s| {
-        let (mut flattened, mut decoded_images) = (Vec::new(), Vec::new());
-        for plan in plans {
+    // One instance at a time: a flattened instance keeps its look, so the next one reads the same
+    s.update();
+    let mut added_images = Vec::new();
+    let flattened = s.edit("Flatten all instances", |s| {
+        let mut flattened = Vec::new();
+        for instance in instances {
+            let plan = plan_flatten(s, instance)?;
             let (flat, decoded) = apply_flatten(s, plan)?;
             flattened.push(flat.0);
-            decoded_images.extend(decoded);
+
+            // A folder flattened later bakes the layers below it, this one's new fill included
+            added_images.extend(decoded.iter().map(|(name, _)| name.clone()));
+            s.images.extend(decoded);
         }
-        Ok((flattened, decoded_images))
-    })?;
-    s.images.extend(decoded_images);
+        Ok(flattened)
+    });
+
+    // The decoded images stay cached only after the edit succeeds
+    if flattened.is_err() {
+        for name in &added_images {
+            s.images.remove(name);
+        }
+    }
+    let flattened = flattened?;
 
     Ok(json!({ "layers": flattened }))
 }
@@ -266,8 +279,8 @@ pub fn instances_of(project: &Project, source: LayerId) -> Vec<LayerId> {
 /// Image resources a flatten added, decoded, by resource name
 type DecodedImages = Vec<(String, std::sync::Arc<texturecraft_compose::ImageRes>)>;
 
-/// What flattening layer `id` makes, worked out without changing the document
-fn plan_flatten(s: &mut Session, id: LayerId) -> Result<FlattenPlan> {
+/// What flattening layer `id` makes, worked out without changing the document, from caches [`Session::update`] made ready
+fn plan_flatten(s: &Session, id: LayerId) -> Result<FlattenPlan> {
     let (ts, _, _) = s.doc.project.locate(id).ok_or_else(|| EngineError::Other("layer not in a stack".into()))?;
     let layer = s.doc.project.layer(id)?.clone();
 
@@ -277,7 +290,6 @@ fn plan_flatten(s: &mut Session, id: LayerId) -> Result<FlattenPlan> {
         return plan_folder(s, ts, layer, content);
     }
 
-    s.update();
     let size = s.caches.get(ts).ok_or_else(|| EngineError::Other("texture set not ready".into()))?.size;
     let tiles = s.flatten(ts, id).ok_or_else(|| EngineError::Other("nothing to flatten".into()))?;
     Ok(FlattenPlan::Layer { ts, layer: Box::new(layer), channels: content.channels, size, tiles })
@@ -316,7 +328,7 @@ fn apply_flatten(s: &mut Session, plan: FlattenPlan) -> Result<(LayerId, Decoded
 }
 
 /// What flattening `folder` (drawing `drawn`: itself, or an instance's source) of texture set `ts` makes: one image per channel it lays down and its mask, for a new fill layer above it
-fn plan_folder(s: &mut Session, ts: usize, folder: Layer, drawn: Layer) -> Result<FlattenPlan> {
+fn plan_folder(s: &Session, ts: usize, folder: Layer, drawn: Layer) -> Result<FlattenPlan> {
     // A single fill image would repeat on each UV tile
     if s.doc.project.texture_set(ts)?.uv_tiles.len() > 1 {
         return Err(EngineError::Other("flattening a folder of a texture set with several UV tiles is not supported yet".into()));
@@ -327,7 +339,6 @@ fn plan_folder(s: &mut Session, ts: usize, folder: Layer, drawn: Layer) -> Resul
         return Err(EngineError::Other("a layer outside the folder reads one of its anchor points: flattening would change it".into()));
     }
 
-    s.update();
     let size = s.caches.get(ts).ok_or_else(|| EngineError::Other("texture set not ready".into()))?.size;
     let tiles: Vec<(u32, u32)> = s.caches.get(ts).map(|cache| cache.covered_tiles.iter().copied().collect()).unwrap_or_default();
     let flattened = s
