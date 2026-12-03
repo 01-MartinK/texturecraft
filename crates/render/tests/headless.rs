@@ -472,7 +472,7 @@ fn bake_neutral_material_shades_the_low_poly_in_its_settings() {
 fn bake_neutral_material_reads_the_bent_normal_in_the_tangent_frame() {
     let Some((mut h, frame)) = setup() else { return };
     let upload_bent = |h: &mut Headless, texel: [u8; 4]| {
-        let size = texturecraft_render::aux_size((256, 256));
+        let size = texturecraft_render::aux_size((256, 256), 0);
         let rgba = texel.repeat((size * size) as usize);
         for ts in 0..2 {
             h.renderer.upload_aux(&h.device, &h.queue, ts, size, &rgba);

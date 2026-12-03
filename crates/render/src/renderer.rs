@@ -404,26 +404,19 @@ fn display_dims(size: (u32, u32), shift: u32) -> (u32, u32) {
     ((size.0 >> shift).max(1), (size.1 >> shift).max(1))
 }
 
-/// Side of the square aux (mesh map / mask / quick mask) texture of a set of `size` texels; it
-/// stretches over the set like its other textures.
-pub fn aux_size(size: (u32, u32)) -> u32 {
-    size.0.max(size.1).clamp(1, MAX_AUX_SIDE)
+/// Side of the square aux (mesh map / mask / quick mask) texture of a set of `size` texels shown
+/// at 1/2^`shift` of its size (the display shift, `Renderer::set_display_shift`); it stretches
+/// over the set like its other textures.
+pub fn aux_size(size: (u32, u32), shift: u32) -> u32 {
+    (size.0.max(size.1) >> shift).max(1)
 }
 
-/// The longest side of an aux texture.
-const MAX_AUX_SIDE: u32 = 2048;
-
-/// Width and height of the mask view's aux texture for a set of `size` texels: the set halved
-/// until its longer side fits [`aux_size`]'s limit, so a set of UV tiles shows each tile as the
+/// Width and height of the mask view's aux texture for a set of `size` texels shown at
+/// 1/2^`shift` of its size, keeping the set's shape: a set of UV tiles shows each tile as the
 /// square its block is. Output texel (x, y) shows the set's texel (x · width / mask width, y ·
 /// height / mask height), as `texturecraft_compose::mask_image_sized` samples it.
-pub fn mask_view_extent(size: (u32, u32)) -> (u32, u32) {
-    display_dims(size, mask_view_shift(size))
-}
-
-/// How many times [`mask_view_extent`] halves a set of `size` texels.
-fn mask_view_shift(size: (u32, u32)) -> u32 {
-    size.0.max(size.1).max(1).div_ceil(MAX_AUX_SIDE).next_power_of_two().trailing_zeros()
+pub fn mask_view_extent(size: (u32, u32), shift: u32) -> (u32, u32) {
+    display_dims(size, shift)
 }
 
 impl Tex {
@@ -1886,8 +1879,8 @@ impl Renderer {
         let set = self.sets.get(ts).ok_or("texture set does not exist")?;
         let slot = DisplayKind::ALL.len();
         let old = set.tex.get(slot).ok_or("The GPU aux texture is missing.")?;
-        let shift = mask_view_shift(set.size);
-        let (width, height) = mask_view_extent(set.size);
+        let shift = set.shift;
+        let (width, height) = mask_view_extent(set.size, shift);
 
         // The GPU reads every 2^shift-th texel: the CPU's nearest texel only when both sides divide
         if (width << shift, height << shift) != set.size {
@@ -2199,7 +2192,7 @@ impl Renderer {
             return Err("The Quick Mask coverage does not match the texture set.".into());
         }
 
-        let size = aux_size(set.size);
+        let size = aux_size(set.size, set.shift);
         let slot = DisplayKind::ALL.len();
         let old = set.tex.get(slot).ok_or("The GPU aux texture is missing.")?;
         let reused = (old.texture.width(), old.texture.height()) == (size, size);
@@ -2236,11 +2229,11 @@ impl Renderer {
     /// mask view's [`mask_view_extent`].
     pub fn upload_aux_sized(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, texture_set: usize, extent: (u32, u32), rgba: &[u8]) {
         let Some(set) = self.sets.get_mut(texture_set) else { return };
-        let square = aux_size(set.size);
+        let square = aux_size(set.size, set.shift);
         let aux_index = set.tex.len().saturating_sub(1);
         let Some(texture) = set.tex.last() else { return };
         let (width, height) = extent;
-        let known = extent == (square, square) || extent == mask_view_extent(set.size);
+        let known = extent == (square, square) || extent == mask_view_extent(set.size, set.shift);
         if !known || rgba.len() < (width as usize) * (height as usize) * 4 {
             return;
         }
@@ -3288,23 +3281,14 @@ mod tests {
         assert!(!compositor.last_use.contains_key(&1), "the other set's cached inputs were freed");
     }
 
-    /// The mask view halves a set until its longer side fits 2048 texels, keeping its shape: a
-    /// classic square set as before, a grid of UV tiles one square per block.
+    /// Aux textures keep a large set's full size and follow only the display shift: the mask
+    /// view samples every 2^shift-th texel, as the CPU does, and keeps the set's shape.
     #[test]
-    fn the_mask_view_halves_a_set_until_it_fits() {
-        let cases = [
-            ((1024, 1024), (1024, 1024)),
-            ((4096, 4096), (2048, 2048)),
-            ((128, 64), (128, 64)),
-            ((3072, 1024), (1536, 512)),
-            ((6144, 4096), (1536, 1024)),
-            ((3000, 3000), (1500, 1500)),
-        ];
-
-        for (size, extent) in cases {
-            assert_eq!(mask_view_extent(size), extent, "{size:?}");
-            let shift = mask_view_shift(size);
+    fn aux_textures_follow_the_display_shift_only() {
+        for (size, shift) in [((8192, 8192), 0), ((6144, 4096), 0), ((3072, 1024), 1), ((16384, 8192), 2)] {
+            let extent = mask_view_extent(size, shift);
             assert_eq!((extent.0 << shift, extent.1 << shift), size, "{size:?}: every 2^shift-th texel, as the CPU samples it");
+            assert_eq!(aux_size(size, shift), extent.0.max(extent.1), "{size:?}: the square aux spans the longer side");
         }
     }
 

@@ -903,7 +903,7 @@ impl GpuLink {
                         let extent = session
                             .caches
                             .get(texture_set)
-                            .map_or((MASK_VIEW_FALLBACK_RESOLUTION, MASK_VIEW_FALLBACK_RESOLUTION), |cache| texturecraft_render::mask_view_extent(cache.size));
+                            .map_or((MASK_VIEW_FALLBACK_RESOLUTION, MASK_VIEW_FALLBACK_RESOLUTION), |cache| texturecraft_render::mask_view_extent(cache.size, self.shift));
                         let rgba = session.mask_view_rgba(id, extent).unwrap_or_else(|| MASK_VIEW_BLANK.repeat((extent.0 * extent.1) as usize));
                         out.aux.push((texture_set, extent, rgba));
                         self.aux.insert(texture_set, key);
@@ -914,7 +914,7 @@ impl GpuLink {
                 let shown = session.doc.project.locate(id).map(|(texture_set, _, _)| texture_set);
                 for texture_set in (0..session.caches.len()).filter(|set| Some(*set) != shown) {
                     let Some(cache) = session.caches.get(texture_set) else { continue };
-                    let resolution = texturecraft_render::aux_size(cache.size);
+                    let resolution = texturecraft_render::aux_size(cache.size, self.shift);
                     let key = ("maskblank".to_owned(), u64::from(resolution));
                     if self.aux.get(&texture_set) != Some(&key) {
                         out.aux.push((texture_set, (resolution, resolution), MASK_VIEW_BLANK.repeat((resolution * resolution) as usize)));
@@ -939,7 +939,7 @@ impl GpuLink {
                         continue;
                     }
 
-                    let resolution = texturecraft_render::aux_size(cache.size);
+                    let resolution = texturecraft_render::aux_size(cache.size, self.shift);
                     let (sets, _) = out.image_aux.entry(resolution).or_insert_with(|| {
                         let rgba = session.image_view_rgba(resolution).unwrap_or_else(|| MASK_VIEW_BLANK.repeat((resolution * resolution) as usize));
                         (Vec::new(), rgba)
@@ -973,7 +973,7 @@ impl GpuLink {
                         ));
                         out.quick_mask_failed = Some(self.quick_mask_failed.clone());
                     } else {
-                        let resolution = texturecraft_render::aux_size(cache.size);
+                        let resolution = texturecraft_render::aux_size(cache.size, self.shift);
                         if let Some(rgba) = session.quick_mask_rgba(texture_set, resolution) {
                             out.aux.push((texture_set, (resolution, resolution), rgba));
                         }
@@ -1006,7 +1006,7 @@ impl GpuLink {
             }
 
             let Some(cache) = session.caches.get(texture_set) else { continue };
-            let resolution = texturecraft_render::aux_size(cache.size);
+            let resolution = texturecraft_render::aux_size(cache.size, self.shift);
             let rgba = if preview.is_some() && have.is_none() {
                 texturecraft_render::mesh_maps::neutral_rgba(map, resolution)
             } else {
@@ -1025,7 +1025,7 @@ impl GpuLink {
         };
 
         let cache = session.caches.get(texture_set)?;
-        let resolution = texturecraft_render::aux_size(cache.size);
+        let resolution = texturecraft_render::aux_size(cache.size, self.shift);
         let key = (format!("idMask{}:{resolution}", effect.0), Arc::as_ptr(image) as u64);
         let same_image = self.aux_id_mask.as_ref().is_some_and(|previous| std::ptr::eq(previous.as_ptr(), Arc::as_ptr(image)));
         if (!same_image || self.aux.get(&texture_set) != Some(&key))
