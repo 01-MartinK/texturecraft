@@ -1,6 +1,12 @@
 use super::{BrushInput, GpuBrushStroke, Renderer, Stamp, TileImage, UvStamp, brush_device, wgpu};
 
-pub(super) struct DeviceStroke(pub(super) GpuBrushStroke);
+/// Frees the compositor's cached GPU inputs before a readback's one retry after running out of GPU memory
+pub(super) type ReleaseInputs = Box<dyn Fn() + Send + Sync>;
+
+pub(super) struct DeviceStroke {
+    stroke: GpuBrushStroke,
+    release: Option<ReleaseInputs>,
+}
 
 impl DeviceStroke {
     pub(super) fn start(
@@ -8,31 +14,46 @@ impl DeviceStroke {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         surface: brush_device::BrushSurface,
+        release: Option<ReleaseInputs>,
     ) -> Result<Box<dyn brush_device::DeviceStroke>, String> {
         let brush_device::BrushSurface { mesh, bvh, uv, material, depth, settings, alpha_image, stencil, limit } = surface;
         let stroke = renderer.start_gpu_brush(device, queue, BrushInput { mesh, bvh, uv, material, depth, settings, alpha_image, stencil, limit })?;
-        Ok(Box::new(Self(stroke)))
+        Ok(Box::new(Self { stroke, release }))
+    }
+
+    /// `read`, once more after freeing the compositor's cached inputs when the GPU ran out of memory
+    fn read<T>(&self, read: impl Fn(&GpuBrushStroke) -> Result<T, String>) -> Result<T, String> {
+        match read(&self.stroke) {
+            Err(error) if texturecraft_render::gpu_memory::is_out_of_memory(&error) && self.release.is_some() => {
+                log::warn!("GPU brush readback ran out of memory, freeing cached GPU inputs and retrying: {error}");
+                if let Some(release) = &self.release {
+                    release();
+                }
+                read(&self.stroke)
+            }
+            result => result,
+        }
     }
 }
 
 impl brush_device::DeviceStroke for DeviceStroke {
     fn append_world(&mut self, stamps: &[Stamp]) -> Result<brush_device::BrushTiles, String> {
-        self.0.append_world(stamps)
+        self.stroke.append_world(stamps)
     }
 
     fn append_uv(&mut self, stamps: &[UvStamp]) -> Result<brush_device::BrushTiles, String> {
-        self.0.append_uv(stamps)
+        self.stroke.append_uv(stamps)
     }
 
     fn read_alpha(&self, tiles: &brush_device::BrushTiles) -> Result<TileImage, String> {
-        self.0.read_alpha(tiles)
+        self.read(|stroke| stroke.read_alpha(tiles))
     }
 
     fn read_projection(&self, tiles: &brush_device::BrushTiles) -> Result<brush_device::ProjectedTiles, String> {
-        self.0.read_projection(tiles)
+        self.read(|stroke| stroke.read_projection(tiles))
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
-        &self.0
+        &self.stroke
     }
 }

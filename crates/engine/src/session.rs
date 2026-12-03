@@ -516,7 +516,9 @@ pub(crate) struct ActiveStroke {
     /// The commit's destination tiles, copied as the stroke reaches them.
     pub staging: texturecraft_paint::Staging,
     pub device: Option<Box<dyn crate::brush_device::DeviceStroke>>,
-    pub device_uv_stamps: Vec<texturecraft_paint::UvStamp>,
+    /// The GPU brush's error: the stroke paints nothing more and its commit fails with it
+    /// (the CPU does not redo GPU work).
+    pub device_error: Option<String>,
     pub(crate) replay: Option<crate::stroke_replay::PaintPlacement>,
 }
 

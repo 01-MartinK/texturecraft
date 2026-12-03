@@ -18,7 +18,7 @@ use crate::session::{
     ActiveStroke, CloneFrom, DisplayStrokeEnd, QUICK_MASK_STROKE_LABEL, ReleasedDab, Session, StackTarget, Tool, history_label, next_mesh_id, stroke_template,
 };
 use crate::stroke_replay::{PaintPlacement, RecordedPaint, StrokeReplays, WorldPaint, record_sample, record_uv_dabs};
-use crate::uv_stroke_state::{UV_STAMP_BATCH, UvStrokeState};
+use crate::uv_stroke_state::UvStrokeState;
 use crate::uv_symmetry::UvMirror;
 use crate::{EngineError, Result};
 
@@ -433,7 +433,7 @@ impl Session {
             label,
             staging: Staging::default(),
             device,
-            device_uv_stamps: Vec::new(),
+            device_error: None,
             replay,
         });
         Ok(())
@@ -544,7 +544,6 @@ impl Session {
                 }
             }
             if let Some(device) = &mut active.device {
-                active.device_uv_stamps.extend(batch.iter().copied());
                 match device.append_uv(batch) {
                     Ok(tiles) => {
                         active.display_tiles.extend(&tiles);
@@ -552,14 +551,10 @@ impl Session {
                     }
                     Err(error) => {
                         active.device = None;
-                        active.display_tiles.append(&mut active.canvas.dirty);
-                        self.log.performance(format!("GPU brush switched to CPU: {error}"));
-                        for stamps in std::mem::take(&mut active.device_uv_stamps).chunks(UV_STAMP_BATCH) {
-                            texturecraft_paint::rasterize_uv(&mut active.canvas, &cache.gbuf, shape, stamps);
-                        }
+                        active.device_error = Some(format!("GPU brush failed: {error}"));
                     }
                 }
-            } else {
+            } else if active.device_error.is_none() {
                 texturecraft_paint::rasterize_uv(&mut active.canvas, &cache.gbuf, shape, batch);
             }
         });
@@ -602,11 +597,12 @@ impl Session {
 
                 Err(error) => {
                     st.device = None;
-                    st.display_tiles.append(&mut st.canvas.dirty);
-                    self.log.performance(format!("GPU brush switched to CPU: {error}"));
-                    rasterize(&mut st.canvas, &rctx, &st.stroke.stamps);
+                    st.device_error = Some(format!("GPU brush failed: {error}"));
+                    return hit;
                 }
             }
+        } else if st.device_error.is_some() {
+            return hit;
         } else {
             rasterize(&mut st.canvas, &rctx, &stamps);
         }
@@ -691,33 +687,10 @@ impl Session {
                 true
             }
             Err(error) => {
-                stroke.display_tiles.append(&mut stroke.canvas.dirty);
-                self.log.performance(format!("GPU stroke readback failed, replaying stroke on CPU: {error}"));
-                let cache = self.caches.get(stroke.ts)?;
-                let settings = &stroke.stroke.settings;
-                let shape = Shape::new(settings.alpha, stroke.image_alpha.as_deref(), stroke.library_alpha.as_deref(), settings.alpha_params);
-                if stroke.uv.is_some() {
-                    for stamps in stroke.device_uv_stamps.chunks(UV_STAMP_BATCH) {
-                        texturecraft_paint::rasterize_uv(&mut stroke.canvas, &cache.gbuf, shape, stamps);
-                    }
-                } else {
-                    let context = RasterCtx {
-                        mesh: &self.mesh,
-                        bvh: &stroke.bvh,
-                        gbuf: &cache.gbuf,
-                        material: self.doc.project.texture_sets.get(stroke.ts).map_or(0, |set| set.material),
-                        depth: stroke.depth.as_deref(),
-                        eye: stroke.camera.eye(),
-                        backface_culling: stroke.stroke.settings.backface_culling,
-                        angle_fade: stroke.stroke.settings.angle_fade,
-                        shape,
-                    };
-                    rasterize(&mut stroke.canvas, &context, &stroke.stroke.stamps);
-                }
+                stroke.device_error = Some(format!("GPU stroke readback failed: {error}"));
                 false
             }
         };
-        stroke.device_uv_stamps.clear();
         stroke.display_tiles.extend(&stroke.canvas.dirty);
         stroke.canvas.recent.extend(&stroke.canvas.dirty);
         if let Some(reason) = preview_fallback {
@@ -818,6 +791,10 @@ impl Session {
     /// Commit the active stroke (one undo step).
     pub fn end_stroke(&mut self) -> Result<()> {
         let device = self.take_device_stroke(None);
+        if let Some(error) = self.stroke.as_ref().and_then(|stroke| stroke.device_error.clone()) {
+            return Err(self.fail_stroke(error));
+        }
+
         let brush_tile = self.tile_demand(None).brush;
         let Some(mut stroke) = self.stroke.take() else { return Ok(()) };
 
@@ -855,23 +832,24 @@ impl Session {
         };
         if let Some(device) = device.as_deref().filter(|_| stroke.stencil.is_some()) {
             let tiles: Vec<_> = stroke.canvas.dirty.iter().copied().collect();
-            let mut gpu_readback = Some(device);
             for batch in tiles.chunks(PROJECTION_READBACK_BATCH) {
                 let tiles: BrushTiles = batch.iter().copied().collect();
-                let projection = gpu_readback.and_then(|device| match device.read_projection(&tiles) {
-                    Ok(samples) if tiles.iter().all(|tile| samples.get(tile).is_some_and(|data| data.len() == TILE_AREA)) => Some(samples),
-                    Ok(_) => {
-                        self.log.performance("GPU stencil readback missed tiles, sampling remaining tiles on CPU");
-                        gpu_readback = None;
-                        None
-                    }
+                let projection = match device.read_projection(&tiles) {
+                    Ok(samples) if tiles.iter().all(|tile| samples.get(tile).is_some_and(|data| data.len() == TILE_AREA)) => Ok(samples),
+                    Ok(_) => Err("The GPU stencil readback missed tiles.".to_string()),
+                    Err(error) => Err(error),
+                }
+                .map_err(|error| format!("GPU stencil readback failed: {error}"));
+                match projection {
+                    Ok(projection) => commit(&tiles, Some(&projection)),
                     Err(error) => {
-                        self.log.performance(format!("GPU stencil readback failed, sampling remaining tiles on CPU: {error}"));
-                        gpu_readback = None;
-                        None
+                        // The stroke's earlier batches are in the document: the cancel restores it
+                        drop(commit);
+                        stroke.staging = staging;
+                        self.stroke = Some(stroke);
+                        return Err(self.fail_stroke(error));
                     }
-                });
-                commit(&tiles, projection.as_ref());
+                }
             }
         } else {
             commit(&stroke.canvas.dirty, None);
@@ -951,6 +929,14 @@ impl Session {
     }
 
     /// Abandon the active stroke (Esc).
+    /// Cancel the active stroke after a GPU brush error, which the commit returns: the CPU does not
+    /// redo the GPU's work.
+    fn fail_stroke(&mut self, error: String) -> EngineError {
+        self.log.error("brush", format!("The stroke was not applied: {error}"));
+        self.cancel_stroke();
+        EngineError::Other(format!("The stroke was not applied: {error}"))
+    }
+
     pub fn cancel_stroke(&mut self) {
         if let Some(st) = self.stroke.take() {
             let fed = self.fed_revisions(&st).into_iter().map(|(set, revision)| (set, revision, revision)).collect();

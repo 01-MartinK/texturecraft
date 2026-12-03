@@ -235,8 +235,11 @@ type Geometry = (String, Arc<Mesh>, Arc<Bvh>);
 pub struct RenderView {
     job: Option<Job>,
     gpu: Option<GpuView>,
-    /// Why the GPU tracer failed on the scene of this key (the CPU renders it instead).
+    /// Why the GPU tracer cannot take the scene of this key (a limit: the CPU renders it instead).
     gpu_error: Option<(String, String)>,
+    /// The error the GPU reported while tracing the scene of this key: shown, and nothing renders
+    /// until the scene changes (the CPU does not redo GPU work).
+    gpu_failure: Option<(String, String)>,
     texture: Option<TextureHandle>,
     motion: Motion,
     shown: Option<(u32, u32, Vec<u8>)>,
@@ -530,6 +533,12 @@ fn show_gpu(app: &mut TextureCraftApp, ui: &Ui, rect: Rect) -> bool {
         return false;
     }
 
+    if app.render.gpu_failure.as_ref().is_some_and(|(k, _)| *k == scene_key) {
+        let shown = app.render.gpu.as_ref().filter(|view| view.has_image).map(|view| view.held.unwrap_or(view.texture));
+        paint(ui, rect, shown);
+        return true;
+    }
+
     if app.session.doc.project.display.displacement && !prepare_cpu_materials(&mut app.session, true) {
         let shown = app.render.gpu.as_ref().filter(|view| view.has_image).map(|view| view.held.unwrap_or(view.texture));
         paint(ui, rect, shown);
@@ -539,6 +548,7 @@ fn show_gpu(app: &mut TextureCraftApp, ui: &Ui, rect: Rect) -> bool {
 
     let scene_key = gpu_scene_key(&app.session);
     app.render.gpu_error = None;
+    app.render.gpu_failure = None;
     if app.render.job.take().is_some() {
         app.render.texture = None;
         app.render.shown = None;
@@ -633,7 +643,16 @@ fn show_gpu(app: &mut TextureCraftApp, ui: &Ui, rect: Rect) -> bool {
     };
 
     if let Some(error) = error {
-        log::warn!("GPU path tracing failed, rendering on the CPU: {error}");
+        if texturecraft_render::gpu_memory::is_device_error(&error) {
+            log::error!("GPU path tracing failed: {error}");
+            app.toast(trf("The GPU couldn't render this scene: {error}", &[("error", &error)]), true);
+            app.render.gpu_failure = Some((scene_key, error));
+            paint(ui, rect, show_image(view.has_image, samples).then_some(view.held.unwrap_or(view.texture)));
+            app.render.gpu = Some(view);
+            return true;
+        }
+
+        log::warn!("GPU path tracing cannot take this scene, rendering on the CPU: {error}");
         app.render.gpu_error = Some((scene_key, error));
         app.render.gpu = Some(view);
         return false;
@@ -811,8 +830,20 @@ impl CallbackTrait for TraceCallback {
             None => GpuTracer::new(device).map(|tracer| TraceState { tracer, scene: None, key: String::new(), resolved: None, last_sync: f64::MIN }),
         };
         let result = state.and_then(|mut st| {
-            let r = match resources.get::<crate::gpu::GpuState>() {
-                Some(gpu) => self.run(&mut st, device, queue, encoder, &gpu.renderer),
+            let r = match resources.get_mut::<crate::gpu::GpuState>() {
+                Some(gpu) => match self.run(&mut st, device, queue, encoder, &gpu.renderer) {
+                    // Out of GPU memory: free the compositor's cached inputs and the traced scene, then try once more
+                    Err(error) if texturecraft_render::gpu_memory::is_out_of_memory(&error) => {
+                        log::warn!("GPU path tracing ran out of memory, freeing cached GPU inputs and retrying: {error}");
+                        gpu.renderer.release_all_composite_inputs();
+                        st.tracer.release();
+                        (st.scene, st.resolved) = (None, None);
+                        st.key.clear();
+                        st.last_sync = f64::MIN;
+                        self.run(&mut st, device, queue, encoder, &gpu.renderer)
+                    }
+                    result => result,
+                },
                 None => Err("the viewport renderer is missing".into()),
             };
             let samples = st.tracer.samples();
@@ -874,6 +905,9 @@ fn overlay(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, on_gpu: bool) {
         );
         if let Some((_, e)) = app.render.gpu_error.as_ref().filter(|_| !on_gpu && !app.ui.render.cpu) {
             line.on_hover_text(trf("The GPU couldn't render this scene: {error}", &[("error", e)]));
+        }
+        if let Some((_, e)) = app.render.gpu_failure.as_ref().filter(|_| on_gpu) {
+            ui.label(RichText::new(trf("The GPU couldn't render this scene: {error}", &[("error", e)])).size(11.0).color(tk.danger));
         }
         ui.add(egui::ProgressBar::new(app.render.samples as f32 / max as f32).desired_height(4.0));
         ui.horizontal(|ui| {

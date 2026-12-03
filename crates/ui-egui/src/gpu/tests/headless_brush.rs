@@ -5,6 +5,6 @@ pub(super) struct HeadlessBrush(pub(super) Mutex<Headless>);
 impl brush_device::BrushDevice for HeadlessBrush {
     fn start(&self, surface: brush_device::BrushSurface) -> Result<Box<dyn brush_device::DeviceStroke>, String> {
         let Headless { renderer, device, queue, .. } = &mut *self.0.lock().unwrap();
-        DeviceStroke::start(renderer, device, queue, surface)
+        DeviceStroke::start(renderer, device, queue, surface, None)
     }
 }

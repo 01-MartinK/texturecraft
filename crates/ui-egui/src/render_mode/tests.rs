@@ -154,6 +154,25 @@ fn settling_after_the_first_gpu_frame_keeps_its_image() {
     assert_eq!(view.held, Some(previous_texture));
 }
 
+/// An error the GPU reports while tracing is shown and the scene stays off the CPU tracer, until it changes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_gpu_trace_error_is_shown_without_a_cpu_render() {
+    let Some(mut app) = gpu_app() else { return };
+
+    let context = egui::Context::default();
+    draw_gpu(&mut app, &context, 0.0).drop_without_applying_deltas();
+    let error = "The GPU reported an error in GPU path tracing: a test";
+    app.render.gpu.as_ref().unwrap().status.lock().unwrap().error = Some(error.into());
+
+    for frame in 1..=2 {
+        draw_gpu(&mut app, &context, f64::from(frame) * 0.01).drop_without_applying_deltas();
+        assert!(app.render.job.is_none(), "frame {frame}: no CPU render");
+        assert_eq!(app.render.gpu_failure.as_ref().map(|(_, shown)| shown.as_str()), Some(error));
+    }
+    assert!(app.toasts.iter().any(|toast| toast.text.contains(error)));
+}
+
 /// A finished low-sample render must wake again to release its retained preview.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

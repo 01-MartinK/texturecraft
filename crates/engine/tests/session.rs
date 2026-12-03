@@ -975,6 +975,90 @@ fn the_eraser_erases_only_through_the_stencils_gray() {
     assert_ne!(base_color_at(&session, WHITE_DAB_X), right_painted, "white stencil lets the eraser through");
 }
 
+/// A GPU brush covering every tile, whose stroke readback or stencil readback fails
+struct FailingReadback {
+    alpha: bool,
+}
+
+struct FailingReadbackStroke {
+    alpha: bool,
+    size: (u32, u32),
+}
+
+impl texturecraft_engine::brush_device::BrushDevice for FailingReadback {
+    fn start(&self, surface: texturecraft_engine::brush_device::BrushSurface) -> Result<Box<dyn texturecraft_engine::brush_device::DeviceStroke>, String> {
+        Ok(Box::new(FailingReadbackStroke { alpha: self.alpha, size: (surface.uv.width, surface.uv.height) }))
+    }
+}
+
+impl FailingReadbackStroke {
+    fn tiles(&self) -> texturecraft_engine::brush_device::BrushTiles {
+        use texturecraft_engine::texel::TILE;
+        (0..self.size.1 / TILE).flat_map(|y| (0..self.size.0 / TILE).map(move |x| (x, y))).collect()
+    }
+}
+
+impl texturecraft_engine::brush_device::DeviceStroke for FailingReadbackStroke {
+    fn append_world(&mut self, _: &[texturecraft_engine::paint::Stamp]) -> Result<texturecraft_engine::brush_device::BrushTiles, String> {
+        Ok(self.tiles())
+    }
+
+    fn append_uv(&mut self, _: &[texturecraft_engine::paint::UvStamp]) -> Result<texturecraft_engine::brush_device::BrushTiles, String> {
+        Ok(self.tiles())
+    }
+
+    fn read_alpha(&self, tiles: &texturecraft_engine::brush_device::BrushTiles) -> Result<texturecraft_engine::texel::TileImage, String> {
+        use texturecraft_engine::texel::{TILE_AREA, TileImage};
+        if self.alpha {
+            return Err("The GPU reported an error in a test".into());
+        }
+
+        let mut alpha = TileImage::new(self.size.0, self.size.1, 1);
+        for &(x, y) in tiles {
+            alpha.set_tile(x, y, Some(std::sync::Arc::new(vec![u16::MAX; TILE_AREA])));
+        }
+        Ok(alpha)
+    }
+
+    fn read_projection(&self, _: &texturecraft_engine::brush_device::BrushTiles) -> Result<texturecraft_engine::brush_device::ProjectedTiles, String> {
+        Err("The GPU reported an error in a test".into())
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// A failed GPU stroke or stencil readback fails the stroke: the CPU does not repaint it
+#[test]
+fn a_failed_gpu_brush_readback_is_returned_not_painted_on_the_cpu() {
+    for (tool, alpha) in [("tool.paint", true), ("tool.projection", false)] {
+        let mut session = session_at(TEXTURE_SIZE);
+        let name = half_black_stencil(&mut session);
+        execute(&mut session, tool, &Value::Null).unwrap();
+        if !alpha {
+            execute(&mut session, "tool.stencil", &json!({"image": name, "scale": 1.0, "tile": true})).unwrap();
+        }
+        execute(&mut session, "tool.material", &json!({"channel": "baseColor", "color": [1.0, 0.0, 0.0]})).unwrap();
+        session.brush_device = Some(texturecraft_engine::brush_device::BrushBackend {
+            device: std::sync::Arc::new(FailingReadback { alpha }),
+            surface: std::sync::Arc::downgrade(&session.caches[0].gbuf),
+        });
+        let before = session.doc.clone();
+        let history = session.history_labels();
+
+        session.begin_stroke(Vec2::new(WHITE_DAB_X, DAB_Y), session.viewport, 1.0).unwrap();
+        session.continue_stroke(Vec2::new(WHITE_DAB_X + 10.0, DAB_Y), 1.0);
+        assert!(session.device_stroke().is_some(), "{tool}: the stroke runs on the device");
+        let error = session.end_stroke().unwrap_err().to_string();
+
+        assert!(error.contains("The GPU reported an error in a test"), "{tool}: {error}");
+        assert!(same_document(&session.doc, &before), "{tool}: the document keeps no paint");
+        assert_eq!(session.history_labels(), history, "{tool}");
+        assert!(!session.stroke_active());
+    }
+}
+
 #[test]
 fn a_mask_stroke_shows_through_the_stencil_while_painting_as_it_commits() {
     let mut session = session_at(TEXTURE_SIZE);
