@@ -1,5 +1,6 @@
 use super::{Arc, BrushSettings, Bvh, EyeDepth, ImageRes, Mesh, Stencil, TileImage, UvGBuffer};
 
+#[derive(Clone)]
 pub struct BrushSurface {
     pub mesh: Arc<Mesh>,
     pub bvh: Arc<Bvh>,

@@ -398,9 +398,15 @@ impl Session {
             };
             match backend.device.start(surface) {
                 Ok(device) => Some(device),
-                Err(error) => {
-                    self.log.performance(format!("GPU brush could not start: {error}"));
+                Err(crate::gpu_failure::GpuFailure::Refused(reason)) => {
+                    self.log.performance(format!("GPU brush could not start: {reason}"));
                     None
+                }
+
+                // A device error fails the stroke: the CPU does not paint it instead
+                Err(crate::gpu_failure::GpuFailure::Device(error)) => {
+                    self.doc = before;
+                    return Err(self.fail_stroke(format!("GPU brush could not start: {error}")));
                 }
             }
         } else {

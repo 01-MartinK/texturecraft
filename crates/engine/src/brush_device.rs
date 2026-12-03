@@ -25,7 +25,8 @@ pub use brush_surface::BrushSurface;
 pub use device_stroke_preview::DeviceStrokePreview;
 
 pub trait BrushDevice: Send + Sync {
-    fn start(&self, surface: BrushSurface) -> std::result::Result<Box<dyn DeviceStroke>, String>;
+    /// A stroke on the device. A refusal paints the stroke on the CPU; a device error fails it.
+    fn start(&self, surface: BrushSurface) -> std::result::Result<Box<dyn DeviceStroke>, crate::gpu_failure::GpuFailure>;
 }
 
 pub trait DeviceStroke: Send + Sync {

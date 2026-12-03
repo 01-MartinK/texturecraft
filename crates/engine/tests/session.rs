@@ -986,7 +986,10 @@ struct FailingReadbackStroke {
 }
 
 impl texturecraft_engine::brush_device::BrushDevice for FailingReadback {
-    fn start(&self, surface: texturecraft_engine::brush_device::BrushSurface) -> Result<Box<dyn texturecraft_engine::brush_device::DeviceStroke>, String> {
+    fn start(
+        &self,
+        surface: texturecraft_engine::brush_device::BrushSurface,
+    ) -> Result<Box<dyn texturecraft_engine::brush_device::DeviceStroke>, texturecraft_engine::gpu_failure::GpuFailure> {
         Ok(Box::new(FailingReadbackStroke { alpha: self.alpha, size: (surface.uv.width, surface.uv.height) }))
     }
 }
@@ -1026,6 +1029,54 @@ impl texturecraft_engine::brush_device::DeviceStroke for FailingReadbackStroke {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+/// A GPU brush that does not start, with `failure`
+struct NotStarting(texturecraft_engine::gpu_failure::GpuFailure);
+
+impl texturecraft_engine::brush_device::BrushDevice for NotStarting {
+    fn start(
+        &self,
+        _: texturecraft_engine::brush_device::BrushSurface,
+    ) -> Result<Box<dyn texturecraft_engine::brush_device::DeviceStroke>, texturecraft_engine::gpu_failure::GpuFailure> {
+        Err(self.0.clone())
+    }
+}
+
+/// A device error at the GPU brush start fails the stroke; only a refusal paints on the CPU
+#[test]
+fn a_gpu_brush_start_error_fails_the_stroke_and_a_refusal_paints_on_the_cpu() {
+    use texturecraft_engine::gpu_failure::GpuFailure;
+
+    for failure in [GpuFailure::Device("The GPU reported an error in a test".into()), GpuFailure::Refused("adapter limits in a test".into())] {
+        let mut session = session_at(TEXTURE_SIZE);
+        execute(&mut session, "tool.paint", &Value::Null).unwrap();
+        execute(&mut session, "tool.material", &json!({"channel": "baseColor", "color": [1.0, 0.0, 0.0]})).unwrap();
+        session.brush_device = Some(texturecraft_engine::brush_device::BrushBackend {
+            device: std::sync::Arc::new(NotStarting(failure.clone())),
+            surface: std::sync::Arc::downgrade(&session.caches[0].gbuf),
+        });
+        let before = session.doc.clone();
+        let history = session.history_labels();
+
+        let started = session.begin_stroke(Vec2::new(WHITE_DAB_X, DAB_Y), session.viewport, 1.0);
+
+        match failure {
+            GpuFailure::Device(_) => {
+                let error = started.unwrap_err().to_string();
+                assert!(error.contains("The GPU reported an error in a test"), "{error}");
+                assert!(!session.stroke_active(), "no CPU stroke stands in for the GPU");
+                assert!(same_document(&session.doc, &before));
+                assert_eq!(session.history_labels(), history);
+            }
+            GpuFailure::Refused(_) => {
+                started.unwrap();
+                assert!(session.device_stroke().is_none());
+                session.end_stroke().unwrap();
+                assert!(!same_document(&session.doc, &before), "a refused GPU brush paints on the CPU");
+            }
+        }
     }
 }
 

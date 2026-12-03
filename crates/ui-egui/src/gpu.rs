@@ -2759,6 +2759,34 @@ pub(crate) mod tests {
         assert_eq!(link.compositor_status().0, "Layers: GPU", "a stale completion cannot reject the updated material");
     }
 
+    /// A GPU brush start that runs out of memory frees the cached inputs and tries once more; a
+    /// second failure fails the stroke instead of painting it on the CPU
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_gpu_brush_start_retries_once_then_fails_the_stroke() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let brush = Arc::new(HeadlessBrush(Mutex::new(gpu)));
+        let mut s = Session::new_project("GPU brush", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut s, "tool.material", &json!({"channel": "baseColor", "color": [1.0, 0.0, 0.0]})).unwrap();
+        let mut link = link();
+        link.gpu_composite_enabled = true;
+        link.brush_device = Some(brush.clone());
+        link.sync(&mut s, None, None, 0, 0.0);
+        s.brush_device = link.brush_device(&s);
+        let layer = s.selected_layer().unwrap();
+
+        brush.0.lock().unwrap().renderer.fail_next_gpu_attempts(1);
+        s.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
+        assert!(s.device_stroke().is_some(), "the retry starts the stroke on the GPU");
+        s.cancel_stroke();
+
+        brush.0.lock().unwrap().renderer.fail_next_gpu_attempts(2);
+        let error = s.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap_err().to_string();
+        assert!(error.contains("The stroke was not applied") && error.contains("simulated"), "{error}");
+        assert!(!s.stroke_active(), "no CPU stroke stands in for the GPU");
+        assert!(s.doc.pixels.layer(layer, Channel::BaseColor).is_none());
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn gpu_brush_previews_empty_layer_and_survives_switch_to_cpu() {

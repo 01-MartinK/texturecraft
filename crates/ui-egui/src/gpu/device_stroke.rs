@@ -1,4 +1,5 @@
 use super::{BrushInput, GpuBrushStroke, Renderer, Stamp, TileImage, UvStamp, brush_device, wgpu};
+use texturecraft_engine::gpu_failure::GpuFailure;
 
 /// Frees the compositor's cached GPU inputs before a readback's one retry after running out of GPU memory
 pub(super) type ReleaseInputs = Box<dyn Fn() + Send + Sync>;
@@ -15,10 +16,26 @@ impl DeviceStroke {
         queue: &wgpu::Queue,
         surface: brush_device::BrushSurface,
         release: Option<ReleaseInputs>,
-    ) -> Result<Box<dyn brush_device::DeviceStroke>, String> {
-        let brush_device::BrushSurface { mesh, bvh, uv, material, depth, settings, alpha_image, stencil, limit } = surface;
-        let stroke = renderer.start_gpu_brush(device, queue, BrushInput { mesh, bvh, uv, material, depth, settings, alpha_image, stencil, limit })?;
-        Ok(Box::new(Self { stroke, release }))
+    ) -> Result<Box<dyn brush_device::DeviceStroke>, GpuFailure> {
+        let begin = |renderer: &mut Renderer, surface: brush_device::BrushSurface| {
+            let brush_device::BrushSurface { mesh, bvh, uv, material, depth, settings, alpha_image, stencil, limit } = surface;
+            renderer.start_gpu_brush(device, queue, BrushInput { mesh, bvh, uv, material, depth, settings, alpha_image, stencil, limit })
+        };
+
+        // One more try after freeing the compositor's cached inputs when the GPU ran out of memory
+        let stroke = match begin(renderer, surface.clone()) {
+            Err(error) if texturecraft_render::gpu_memory::is_out_of_memory(&error) => {
+                log::warn!("GPU brush start ran out of memory, freeing cached GPU inputs and retrying: {error}");
+                renderer.release_all_composite_inputs();
+                begin(renderer, surface)
+            }
+            result => result,
+        };
+        match stroke {
+            Ok(stroke) => Ok(Box::new(Self { stroke, release })),
+            Err(error) if texturecraft_render::gpu_memory::is_device_error(&error) => Err(GpuFailure::Device(error)),
+            Err(reason) => Err(GpuFailure::Refused(reason)),
+        }
     }
 
     /// `read`, once more after freeing the compositor's cached inputs when the GPU ran out of memory

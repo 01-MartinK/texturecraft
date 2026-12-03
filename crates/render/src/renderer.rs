@@ -692,7 +692,7 @@ pub struct Renderer {
     compositor: Option<GpuCompositor>,
     /// How much GPU memory the compositor's cached inputs may hold (`set_memory_budget`)
     memory_budget: crate::gpu_memory::GpuMemoryBudget,
-    /// Tests: this many next composite, mask preview or aux view attempts run out of GPU memory
+    /// Tests: this many next composite, mask preview, aux view or brush start attempts run out of GPU memory
     #[cfg(any(test, feature = "test-support"))]
     failing_gpu_attempts: u32,
     /// The compositor compiles new pipelines on worker threads (`set_asynchronous_compile`)
@@ -1658,15 +1658,21 @@ impl Renderer {
         }
 
         let compile = (self.asynchronous_compile, self.shared_test_pipelines);
-        let (compositor, brush, stroke) = crate::gpu_trace::scoped(device, "GPU brush startup", || {
-            let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
-            let mut brush = self.brush.take().unwrap_or_else(|| crate::gpu_brush::BrushPipeline::new(device));
-            let stroke = compositor.uv_surface(device, queue, &input.mesh, &input.uv).and_then(|surface| brush.begin(device, queue, input, surface));
-            (compositor, brush, stroke)
-        })?;
+        let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
+        let mut brush = self.brush.take().unwrap_or_else(|| crate::gpu_brush::BrushPipeline::new(device));
+        let stroke = crate::gpu_trace::scoped(device, "GPU brush startup", || {
+            compositor.uv_surface(device, queue, &input.mesh, &input.uv).and_then(|surface| brush.begin(device, queue, input, surface))
+        });
+
+        // A device error keeps the compositor and its cached inputs: a retry may free them
         self.compositor = Some(compositor);
         self.brush = Some(brush);
-        stroke
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(left) = self.failing_gpu_attempts.checked_sub(1) {
+            self.failing_gpu_attempts = left;
+            return Err(crate::gpu_memory::out_of_memory_error("a test brush start", "simulated"));
+        }
+        stroke?
     }
 
     /// Drop the inputs a texture set no longer needs for GPU compositing.
@@ -2381,8 +2387,8 @@ impl Renderer {
         Ok(())
     }
 
-    /// Tests: make the next `attempts` composites, mask previews or aux views run out of GPU
-    /// memory (two outlast the one retry)
+    /// Tests: make the next `attempts` composites, mask previews, aux views or GPU brush starts
+    /// run out of GPU memory (two outlast the one retry)
     #[cfg(any(test, feature = "test-support"))]
     pub fn fail_next_gpu_attempts(&mut self, attempts: u32) {
         self.failing_gpu_attempts = attempts;
