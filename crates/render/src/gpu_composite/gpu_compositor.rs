@@ -173,7 +173,7 @@ impl GpuCompositor {
             coverage: Vec::new(),
             surfaces: Vec::new(),
             baked: BTreeMap::new(),
-            memory_budget: crate::gpu_memory::AUTO_CACHE_BUDGET_BYTES,
+            memory_budget: crate::gpu_memory::GpuMemoryBudget::default().bytes(),
             last_use: BTreeMap::new(),
             use_count: 0,
             id_bakes: BTreeMap::new(),
@@ -1495,29 +1495,43 @@ mod tests {
     use texturecraft_core::TextureSet;
     use texturecraft_geom::primitives;
 
-    /// Over the memory budget, composing one set evicts the least recently composited set's
-    /// inputs instead of refusing the GPU, and keeps its own
-    #[test]
-    fn over_budget_evicts_the_least_recently_used_set() {
-        let Some(gpu) = Headless::for_required_tests() else { return };
-        const SIDE: u32 = 64;
-        let baked = BakedMaps { resolution: SIDE, maps: BTreeMap::from([(BakedMap::AmbientOcclusion, Arc::new(vec![0.5; (SIDE * SIDE) as usize]))]) };
+    /// Inputs of two texture sets on the GPU, set 0 composited before set 1, under `budget`
+    fn two_cached_sets(gpu: &Headless, side: u32, budget: crate::gpu_memory::GpuMemoryBudget) -> GpuCompositor {
+        let baked = BakedMaps { resolution: side, maps: BTreeMap::from([(BakedMap::AmbientOcclusion, Arc::new(vec![0.5; (side * side) as usize]))]) };
         let mut project = Project::new("Memory budget", "builtin:plane");
-        project.texture_sets.push(TextureSet::new("Plane", 0, SIDE));
+        project.texture_sets.push(TextureSet::new("Plane", 0, side));
         let mesh = Arc::new(primitives::plane(1.0, 1));
-        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, SIDE, SIDE));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, side, side));
         let mut program = CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
         program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
         let mut compositor = GpuCompositor::new(&gpu.device);
-
-        // Room for one set's baked atlas (16 bytes per texel), not two
-        compositor.memory_budget = u64::from(SIDE) * u64::from(SIDE) * 16;
+        compositor.memory_budget = budget.bytes();
         for ts in [0, 1] {
             compositor.baked_input(&gpu.device, &gpu.queue, ts, program.baked.as_ref()).unwrap();
+            if ts == 0 {
+                // Set 0 counts as holding more than any fixed automatic budget would allow
+                compositor.baked.get_mut(&0).unwrap().bytes = 64 << 30;
+            }
             compositor.make_room(ts);
         }
+        compositor
+    }
 
+    /// A megabyte setting evicts the least recently composited set's inputs once all cached
+    /// inputs exceed it, and keeps the inputs of the set just composited
+    #[test]
+    fn a_chosen_budget_evicts_the_least_recently_used_set() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let compositor = two_cached_sets(&gpu, 256, crate::gpu_memory::GpuMemoryBudget::from_megabytes(1));
         assert!(!compositor.baked.contains_key(&0), "the older set's inputs are evicted");
         assert!(compositor.baked.contains_key(&1), "the set just composited keeps its inputs");
+    }
+
+    /// Auto evicts nothing by size: only the GPU's refusal of an allocation frees cached inputs
+    #[test]
+    fn auto_keeps_cached_inputs_until_the_gpu_refuses() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let compositor = two_cached_sets(&gpu, 64, crate::gpu_memory::GpuMemoryBudget::default());
+        assert!(compositor.baked.contains_key(&0) && compositor.baked.contains_key(&1), "both sets keep their inputs");
     }
 }

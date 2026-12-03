@@ -157,7 +157,7 @@ pub struct Prefs {
     pub viewport_texture: u8,
     /// Prefer GPU layer compositing in the material viewport where available.
     pub gpu_compositing: bool,
-    /// Megabytes of GPU memory cached layer inputs may hold (0: automatic, from the system).
+    /// Megabytes of GPU memory cached layer inputs may hold (0: Auto, no limit until the GPU refuses an allocation).
     pub gpu_memory_budget_mb: u32,
     /// Show a coarse view of the whole material before its detailed CPU tiles arrive.
     pub material_start_preview: bool,

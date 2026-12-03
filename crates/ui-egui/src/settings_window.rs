@@ -420,7 +420,7 @@ fn general(
     row(ui, tr("GPU memory budget"), |ui, label| {
         let mut automatic = prefs.gpu_memory_budget_mb == 0;
         ui.checkbox(&mut automatic, tr("Auto")).labelled_by(label).on_hover_text(tr(
-            "How much GPU memory cached layer inputs (baked maps, images, Micro Details) may hold before the least recently used texture sets give theirs up. Auto uses 3 GB; the system's own GPU memory limit always applies.",
+            "How much GPU memory cached layer inputs (baked maps, images, Micro Details) may hold. Auto keeps them until the GPU runs short of memory, then frees those of the least recently used texture sets. A number in megabytes frees them earlier, once they hold that much.",
         ));
         prefs.gpu_memory_budget_mb = match (automatic, prefs.gpu_memory_budget_mb) {
             (true, _) => 0,
