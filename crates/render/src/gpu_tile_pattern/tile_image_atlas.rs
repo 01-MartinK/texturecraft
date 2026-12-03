@@ -1,6 +1,6 @@
 use super::{
-    Arc, AtlasMips, ColorPart, IMAGE_ROWS, ImageRegion, ImageRes, MAX_PENDING_UPLOAD_BYTES, RawPlane, RgbaEncoding,
-    RgbaLevel, RgbaRegion, Weak, arrange_images, atlas_texture, levels_of,
+    Arc, AtlasMips, ColorPart, IMAGE_ROWS, ImageRegion, ImageRes, MAX_PENDING_UPLOAD_BYTES, RawPlane, RgbaEncoding, RgbaLevel, RgbaRegion, Weak,
+    arrange_images, atlas_texture, levels_of,
 };
 
 pub(crate) struct TileImageAtlas {

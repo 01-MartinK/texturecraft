@@ -1789,7 +1789,7 @@ impl Renderer {
         let mut submitted = None;
         let mut in_place = [false; DisplayKind::ALL.len()];
         let compile = (self.asynchronous_compile, self.shared_test_pipelines);
-        let budget = self.memory_budget.bytes(device.adapter_info().backend);
+        let budget = self.memory_budget.bytes();
         let mut retried = false;
         let textures = loop {
             let set = self.sets.get(ts).ok_or("texture set does not exist")?;
@@ -1797,56 +1797,60 @@ impl Renderer {
             compositor.memory_budget = budget;
             compositor.make_room(ts);
             let result = crate::gpu_trace::scoped(device, "viewport GPU composite", || {
-            let mut maps: Vec<_> = DisplayKind::ALL
-                .iter()
-                .zip(&self.default_texels)
-                .zip(&set.tex)
-                .map(|((&kind, neutral), old)| {
-                    let composed = program.writes_display(kind);
-                    let extent = if composed { size } else { (1, 1) };
+                let mut maps: Vec<_> = DisplayKind::ALL
+                    .iter()
+                    .zip(&self.default_texels)
+                    .zip(&set.tex)
+                    .map(|((&kind, neutral), old)| {
+                        let composed = program.writes_display(kind);
+                        let extent = if composed { size } else { (1, 1) };
 
-                    // A 1×1 inactive map can still hold a painted texel
-                    if extent == (old.texture.width(), old.texture.height()) && (composed || size != (1, 1)) {
-                        in_place[kind as usize] = composed;
-                        old.clone()
-                    } else if composed && region.is_none() {
-                        Tex::new(device, "tc_composite", extent.0, extent.1, display_format(kind), mip_count(extent.0.max(extent.1)))
-                    } else {
-                        neutral_tex(device, queue, extent, display_format(kind), mip_count(extent.0.max(extent.1)), neutral)
-                    }
-                })
-                .collect();
-            let targets: &[Tex; DisplayKind::ALL.len()] = maps.as_slice().try_into().map_err(|_| "The GPU display textures are missing.")?;
-            compositor.compose(
-                (device, queue),
-                program,
-                (ts, set.size, set.shift, region),
-                &targets.each_ref().map(|target| &target.texture),
-                &mut submitted,
-            )?;
-            maps.extend(set.tex.last().cloned());
-            compositor.make_room(ts);
-            Ok::<_, String>(maps)
-        });
+                        // A 1×1 inactive map can still hold a painted texel
+                        if extent == (old.texture.width(), old.texture.height()) && (composed || size != (1, 1)) {
+                            in_place[kind as usize] = composed;
+                            old.clone()
+                        } else if composed && region.is_none() {
+                            Tex::new(device, "tc_composite", extent.0, extent.1, display_format(kind), mip_count(extent.0.max(extent.1)))
+                        } else {
+                            neutral_tex(device, queue, extent, display_format(kind), mip_count(extent.0.max(extent.1)), neutral)
+                        }
+                    })
+                    .collect();
+                let targets: &[Tex; DisplayKind::ALL.len()] = maps.as_slice().try_into().map_err(|_| "The GPU display textures are missing.")?;
+                compositor.compose(
+                    (device, queue),
+                    program,
+                    (ts, set.size, set.shift, region),
+                    &targets.each_ref().map(|target| &target.texture),
+                    &mut submitted,
+                )?;
+                maps.extend(set.tex.last().cloned());
+                compositor.make_room(ts);
+                Ok::<_, String>(maps)
+            });
             #[cfg(test)]
             let result = match std::mem::take(&mut self.fail_next_composite_for_memory) {
                 true => Err(crate::gpu_memory::out_of_memory_error("a test composite", "simulated")),
                 false => result,
             };
+            let out_of_memory = matches!(&result, Err(error) | Ok(Err(error)) if crate::gpu_memory::is_out_of_memory(error));
+
+            // Free every cached input of every set, keeping the compiled pipelines, and try once more
+            if out_of_memory && !retried {
+                let slots = in_place.into_iter().enumerate().filter_map(|(slot, reused)| reused.then_some(slot));
+                self.invalidate_gpu_writes(ts, submitted.take(), slots);
+                compositor.release_all_inputs();
+                self.compositor = Some(compositor);
+                retried = true;
+                in_place = [false; DisplayKind::ALL.len()];
+                continue;
+            }
+
             match Self::keep_compositor_unless_gpu_failed(&mut self.compositor, compositor, result) {
                 Ok(textures) => break textures,
                 Err(error) => {
                     let slots = in_place.into_iter().enumerate().filter_map(|(slot, reused)| reused.then_some(slot));
                     self.invalidate_gpu_writes(ts, submitted.take(), slots);
-
-                    // Free every cached input of every set and try once more before giving up
-                    if crate::gpu_memory::is_out_of_memory(&error) && !retried {
-                        retried = true;
-                        self.compositor = None;
-                        in_place = [false; DisplayKind::ALL.len()];
-                        continue;
-                    }
-
                     return Err(error);
                 }
             }
@@ -3273,13 +3277,15 @@ mod tests {
         let layer = texturecraft_core::Layer::new(id, "Fill", texturecraft_core::LayerKind::Fill(fill), &[texturecraft_core::Channel::BaseColor]);
         project.insert_layer(0, layer, None, false).unwrap();
         let program = crate::gpu_composite::CompositeProgram::try_compile_region(&project, &Default::default(), 0, None).unwrap();
-        h.renderer.set_texture_sets(&h.device, &h.queue, &[((64, 64), 0)], 1);
+        h.renderer.set_texture_sets(&h.device, &h.queue, &[((64, 64), 0), ((64, 64), 0)], 1);
+        h.renderer.composite_on_gpu(&h.device, &h.queue, 1, &program).unwrap();
 
         h.renderer.fail_next_composite_for_memory = true;
         let result = h.renderer.composite_on_gpu(&h.device, &h.queue, 0, &program);
 
-        assert_eq!(result, Ok(()));
-        assert!(h.renderer.compositor.is_some(), "the retry composited with a new compositor");
+        assert_eq!(result, Ok(()), "the retry composites on the GPU");
+        let compositor = h.renderer.compositor.as_ref().unwrap();
+        assert!(!compositor.last_use.contains_key(&1), "the other set's cached inputs were freed");
     }
 
     /// The mask view halves a set until its longer side fits 2048 texels, keeping its shape: a

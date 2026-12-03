@@ -420,7 +420,7 @@ fn general(
     row(ui, tr("GPU memory budget"), |ui, label| {
         let mut automatic = prefs.gpu_memory_budget_mb == 0;
         ui.checkbox(&mut automatic, tr("Auto")).labelled_by(label).on_hover_text(tr(
-            "Auto keeps cached layer inputs within the memory the system gives TextureCraft's GPU. Turn off to set your own limit in megabytes.",
+            "How much GPU memory cached layer inputs (baked maps, images, Micro Details) may hold before the least recently used texture sets give theirs up. Auto uses 3 GB; the system's own GPU memory limit always applies.",
         ));
         prefs.gpu_memory_budget_mb = match (automatic, prefs.gpu_memory_budget_mb) {
             (true, _) => 0,

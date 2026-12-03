@@ -2,9 +2,10 @@
 //!
 //! The operating system's budget applies where wgpu reads it (Vulkan with `VK_EXT_memory_budget`,
 //! D3D12): wgpu refuses an allocation past [`OS_BUDGET_PERCENT`] of it with an out-of-memory error,
-//! after which the compositor frees its caches and tries once more. Elsewhere, and whenever the
-//! user sets a budget, the compositor evicts the least recently used texture sets' inputs to stay
-//! within [`GpuMemoryBudget::bytes`].
+//! after which the compositor frees its caches and tries once more. Reading that budget's size
+//! directly needs `unsafe` access to the backend, which the workspace forbids, so the compositor
+//! evicts the least recently used texture sets' inputs past [`GpuMemoryBudget::bytes`]: the
+//! user's setting, else [`AUTO_CACHE_BUDGET_BYTES`].
 
 mod gpu_memory_budget;
 
@@ -14,9 +15,9 @@ pub use gpu_memory_budget::GpuMemoryBudget;
 /// allocations, leaving the rest to the system and other apps
 pub const OS_BUDGET_PERCENT: u8 = 90;
 
-/// The budget where neither the user nor the operating system gives one (Metal, OpenGL, browsers):
-/// what a 4 GiB card or a small unified-memory machine leaves for cached inputs
-pub const FALLBACK_BUDGET_BYTES: u64 = 3 << 30;
+/// The cached inputs' budget in Auto: what a 4 GiB card or a small unified-memory machine leaves
+/// for them beside the display textures
+pub const AUTO_CACHE_BUDGET_BYTES: u64 = 3 << 30;
 
 /// How an error caused by a lack of GPU memory starts
 const OUT_OF_MEMORY: &str = "Not enough GPU memory";

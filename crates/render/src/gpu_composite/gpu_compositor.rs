@@ -6,11 +6,11 @@ use super::{
     Arc, BAKE_ROW_MAPS, BTreeMap, BakeCache, BakedInputs, COLOR_SELECTION_OPCODE, CompositePaintWindow, CompositePipelines, CompositeProgram, CompositeRegion,
     Cow, CurvatureCache, CurvatureGpu, CurvatureInput, CurvatureLevels, CurvatureResources, DECAL_PROJECTION, DeviceExt, DisplayKind, ENVIRONMENT_WORDS,
     FIELD_WORDS, GPU_PIPELINES_PENDING, GpuStencil, IMAGE_SOURCE_OPCODE, INPUT2, IdBake, IdBakeCache, IndexedParallelIterator, IntoParallelIterator,
-    IntoParallelRefIterator, LOOKUP_WORDS, LateEnvironment, MAX_ID_UPLOAD_BYTES, MAX_PAINT_WORDS,
-    MAX_TILE_WORK_PER_SUBMISSION, Mesh, NeighbourhoodFilter, NeighbourhoodGpu, NeighbourhoodRegion, Operation, ParallelIterator, ParallelSlice, ROWS,
-    SEPARATE_MAPS, SurfaceCache, TILE_GENERATOR_OPCODE, TileImageAtlas, UvGBuffer, Vec3, WORKGROUP, Weak, WholeSetPass, Zeroable, channel_slot,
-    check_texel_work, chunk_paint, composite_band_size, coverage_word, encode_baked_normal, field_bounds, input_texture, packages, paint_windows, pipelines,
-    pre_pass_budget, pre_pass_paint_words, scratch_limit, udim, validate_triangle_grid, write_input, write_separate_bakes,
+    IntoParallelRefIterator, LOOKUP_WORDS, LateEnvironment, MAX_ID_UPLOAD_BYTES, MAX_PAINT_WORDS, MAX_TILE_WORK_PER_SUBMISSION, Mesh, NeighbourhoodFilter,
+    NeighbourhoodGpu, NeighbourhoodRegion, Operation, ParallelIterator, ParallelSlice, ROWS, SEPARATE_MAPS, SurfaceCache, TILE_GENERATOR_OPCODE,
+    TileImageAtlas, UvGBuffer, Vec3, WORKGROUP, Weak, WholeSetPass, Zeroable, channel_slot, check_texel_work, chunk_paint, composite_band_size, coverage_word,
+    encode_baked_normal, field_bounds, input_texture, packages, paint_windows, pipelines, pre_pass_budget, pre_pass_paint_words, scratch_limit, udim,
+    validate_triangle_grid, write_input, write_separate_bakes,
 };
 
 pub(crate) struct GpuCompositor {
@@ -28,10 +28,10 @@ pub(crate) struct GpuCompositor {
     pub(super) surfaces: Vec<SurfaceCache>,
     pub(super) baked: BTreeMap<usize, BakeCache>,
     /// Bytes the texture sets' cached inputs may hold before the least recently used are evicted
-    /// (`GpuMemoryBudget::bytes`; None: the system's budget applies through wgpu)
-    pub(crate) memory_budget: Option<u64>,
+    /// (`GpuMemoryBudget::bytes`)
+    pub(crate) memory_budget: u64,
     /// When each texture set's inputs were last composited, for least-recently-used eviction
-    pub(super) last_use: BTreeMap<usize, u64>,
+    pub(crate) last_use: BTreeMap<usize, u64>,
     pub(super) use_count: u64,
     pub(super) id_bakes: BTreeMap<usize, IdBakeCache>,
     pub(super) curvature: Option<CurvatureResources>,
@@ -173,7 +173,7 @@ impl GpuCompositor {
             coverage: Vec::new(),
             surfaces: Vec::new(),
             baked: BTreeMap::new(),
-            memory_budget: None,
+            memory_budget: crate::gpu_memory::AUTO_CACHE_BUDGET_BYTES,
             last_use: BTreeMap::new(),
             use_count: 0,
             id_bakes: BTreeMap::new(),
@@ -308,13 +308,33 @@ impl GpuCompositor {
         Ok((view, vertices))
     }
 
-    /// Bytes texture set `ts`'s cached inputs hold
+    /// Bytes texture set `ts`'s cached inputs hold, its micro height captures' (`usize::MAX - ts`) included
     fn cached_bytes(&self, ts: usize) -> u64 {
-        let baked = self.baked.get(&ts).map_or(0, |cache| cache.bytes);
-        let id_bake = self.id_bakes.get(&ts).map_or(0, |cache| cache.bytes);
-        let atlas = self.tile_images.get(&ts).map_or(0, |atlas| atlas.bytes);
-        let micro = self.micro.as_ref().map_or(0, |micro| micro.cached_bytes(ts));
-        baked + id_bake + atlas + micro
+        let key_bytes = |key: usize| {
+            let baked = self.baked.get(&key).map_or(0, |cache| cache.bytes);
+            let id_bake = self.id_bakes.get(&key).map_or(0, |cache| cache.bytes);
+            let atlas = self.tile_images.get(&key).map_or(0, |atlas| atlas.bytes);
+            let micro = self.micro.as_ref().map_or(0, |micro| micro.cached_bytes(key));
+            baked + id_bake + atlas + micro
+        };
+        key_bytes(ts) + key_bytes(usize::MAX - ts)
+    }
+
+    /// Free every texture set's cached inputs and working buffers after the GPU ran out of memory,
+    /// keeping the compiled pipelines
+    pub(crate) fn release_all_inputs(&mut self) {
+        self.clear_baked_inputs();
+        self.tile_images.clear();
+        self.underlays.clear();
+        if let Some(fields) = &mut self.generator_fields {
+            fields.retain_texture_sets(0);
+        }
+
+        self.surfaces.clear();
+        self.coverage.clear();
+        self.scratch = None;
+        self.paint_upload = None;
+        self.last_use.clear();
     }
 
     /// Mark texture set `ts` as just composited, then evict the inputs of the least recently
@@ -322,8 +342,7 @@ impl GpuCompositor {
     pub(crate) fn make_room(&mut self, ts: usize) {
         self.use_count += 1;
         self.last_use.insert(ts, self.use_count);
-        let Some(budget) = self.memory_budget else { return };
-
+        let budget = self.memory_budget;
         let mut held: u64 = self.last_use.keys().map(|&set| self.cached_bytes(set)).sum();
         while held > budget {
             let oldest = self.last_use.iter().filter(|&(&set, _)| set != ts).min_by_key(|&(_, &used)| used).map(|(&set, _)| set);
@@ -331,6 +350,7 @@ impl GpuCompositor {
 
             held = held.saturating_sub(self.cached_bytes(oldest));
             self.release_inputs(oldest);
+            self.release_inputs(usize::MAX - oldest);
             self.last_use.remove(&oldest);
         }
     }
@@ -1491,7 +1511,7 @@ mod tests {
         let mut compositor = GpuCompositor::new(&gpu.device);
 
         // Room for one set's baked atlas (16 bytes per texel), not two
-        compositor.memory_budget = Some(u64::from(SIDE) * u64::from(SIDE) * 16);
+        compositor.memory_budget = u64::from(SIDE) * u64::from(SIDE) * 16;
         for ts in [0, 1] {
             compositor.baked_input(&gpu.device, &gpu.queue, ts, program.baked.as_ref()).unwrap();
             compositor.make_room(ts);
