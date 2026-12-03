@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use serde_json::{Value, json};
 use texturecraft_formats::export::{MAX_PRESET_NAME, sanitize_library_stem};
-use texturecraft_formats::{ExportPreset, NEW_BUILTIN_PRESET_NAMES, builtin_preset, builtin_preset_catalog, preset_from_json};
+use texturecraft_formats::{ExportPreset, builtin_preset, builtin_preset_catalog, preset_from_json};
 
 use crate::commands::{CommandSpec, always, bad, strp};
 use crate::{Result, Session, cmd};
@@ -95,7 +95,7 @@ impl UserPresets {
     #[cfg(not(target_arch = "wasm32"))]
     fn restore(&mut self, preset: ExportPreset, taken: &mut TakenNames) -> std::result::Result<(), String> {
         preset.validate().map_err(|error| error.to_string())?;
-        let reserved = builtin_preset(&preset.name).is_some_and(|builtin| !NEW_BUILTIN_PRESET_NAMES.contains(&builtin.name.as_str()));
+        let reserved = builtin_preset(&preset.name).is_some_and(|builtin| !texturecraft_formats::NEW_BUILTIN_PRESET_NAMES.contains(&builtin.name.as_str()));
         let (name, key) = (preset.name.trim().to_ascii_lowercase(), file_key(&preset.name));
         if reserved || taken.names.contains(&name) || taken.keys.contains(&key) {
             return Err(format!("preset \"{}\" exists already or its name is reserved", preset.name));
