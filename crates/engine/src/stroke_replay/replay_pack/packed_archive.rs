@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use texturecraft_paint::BrushSettings;
 
@@ -10,7 +12,7 @@ pub(crate) struct PackedArchive {
     pub(crate) version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) world_mesh: Option<u64>,
-    pub(crate) brushes: Vec<BrushSettings>,
-    pub(crate) views: Vec<StrokeView>,
+    pub(crate) brushes: Vec<Arc<BrushSettings>>,
+    pub(crate) views: Vec<Arc<StrokeView>>,
     pub(crate) targets: Vec<ArchivedTarget<PackedPaint>>,
 }

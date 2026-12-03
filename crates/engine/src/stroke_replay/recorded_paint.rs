@@ -1,7 +1,10 @@
 use super::{PaintPlacement, ReplayScene, ReplayVisibility};
 use crate::{EngineError, Result, uv_stroke_state::UvStrokeState};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::atomic::Ordering::Relaxed};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, atomic::Ordering::Relaxed},
+};
 use texturecraft_bake::Progress;
 use texturecraft_compose::{MaskGray, PaintTarget, PixelStore};
 use texturecraft_core::Channel;
@@ -10,7 +13,7 @@ use texturecraft_paint::{BrushSettings, CommitSource, RasterCtx, Shape, Staging,
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct RecordedPaint {
-    pub(crate) settings: BrushSettings,
+    pub(crate) settings: Arc<BrushSettings>,
     #[serde(flatten)]
     pub(crate) placement: PaintPlacement,
     pub(crate) values: BTreeMap<Channel, [f32; 3]>,
@@ -23,7 +26,7 @@ impl RecordedPaint {
         self.placement.valid()
             && self.settings.alpha_image.is_none()
             && !self.settings.symmetry.any()
-            && self.settings == self.settings.sanitized()
+            && *self.settings == self.settings.sanitized()
             && (0.0..=1.0).contains(&self.mask_value)
             && self.values.values().flatten().all(|component| component.is_finite())
     }
@@ -71,10 +74,12 @@ impl RecordedPaint {
             }
             PaintPlacement::World { world } => {
                 if visibility.as_ref().is_none_or(|cached| cached.view != world.view) {
-                    let previous = visibility.as_ref().map(|cached| (&cached.view, &cached.bvh));
-                    let (bvh, depth) = world.view.visibility(scene.mesh, scene.bvh, previous);
+                    // Release the old depth buffer before rendering the new view
+                    let previous = visibility.take().map(|cached| (cached.view, cached.bvh));
+                    let (bvh, depth) = world.view.visibility(scene.mesh, scene.bvh, previous.as_ref().map(|(view, bvh)| (view.as_ref(), bvh)));
                     *visibility = Some(ReplayVisibility { view: world.view.clone(), bvh, depth });
                 }
+
                 let cached = visibility.as_ref().ok_or_else(|| EngineError::Other("World paint visibility could not be recreated".into()))?;
                 let context = RasterCtx {
                     mesh: scene.mesh,

@@ -55,7 +55,6 @@ pub(crate) fn record_sample(placement: &mut Option<PaintPlacement>, uv: Vec2, pr
 }
 
 /// Freeze the inputs the rasterizer received, including the chosen angle and per-dab seed.
-/// Keep pointer samples as a fallback for older readers.
 pub(crate) fn record_uv_dabs(placement: &mut Option<PaintPlacement>, batch: &[UvStamp]) {
     let Some(PaintPlacement::Uv { dabs, .. }) = placement.as_mut() else { return };
     let Some(recorded) = dabs else { return };
@@ -134,11 +133,17 @@ mod tests {
     }
 
     #[test]
-    fn recorded_strokes_survive_save_and_reopen() {
+    fn long_uv_strokes_survive_save_and_reopen() {
+        const PREVIOUS_SAMPLE_LIMIT: usize = 16_384;
         let mut session = Session::new_project("Saved replay", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
         execute(&mut session, "layer.add.paint", &json!({})).unwrap();
         execute(&mut session, "tool.material", &json!({"channel": "baseColor", "solo": true, "color": [1.0, 0.0, 0.0]})).unwrap();
+
+        // Stationary samples exercise recording without rasterizing a long path
         session.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
+        for _ in 0..PREVIOUS_SAMPLE_LIMIT {
+            session.continue_stroke_uv(Vec2::splat(0.5), 1.0);
+        }
         session.end_stroke().unwrap();
 
         let saved = session.project_file();
@@ -146,10 +151,13 @@ mod tests {
         let reopened = Session::from_project_file(crate::formats::load_project_bytes(&bytes).unwrap()).unwrap();
 
         assert!(saved.stroke_replay.is_some(), "the save carries the recorded stroke");
-        assert!(reopened.project_file().stroke_replay.is_some(), "the reopened project still records it");
+        let target = texturecraft_compose::PaintTarget::Layer(session.selected_layer().unwrap());
+        let operation = &reopened.doc.stroke_replays.0.targets[&target].operations[0];
+        let super::PaintPlacement::Uv { samples, .. } = &operation.placement else { panic!("expected a UV stroke") };
+        assert!(samples.len() > PREVIOUS_SAMPLE_LIMIT, "the complete sample history survives reopening");
     }
 
-    /// UV and world strokes come back unchanged from the packed archive and from the older JSON one, and a cut-short archive is ignored
+    /// Packed and legacy archives restore strokes. Invalid packed payloads leave the raster available.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn the_packed_archive_restores_the_recorded_strokes() {
@@ -196,11 +204,16 @@ mod tests {
         assert!(!ignored);
         assert_eq!(recorded(&from_json), recorded(&packed));
 
-        let cut = bytes[..bytes.len() - 5].to_vec();
-        let (cut, ignored) =
-            super::StrokeReplays::load(&StrokeReplayData::snapshot(move || Ok(cut.clone())), &session.doc.project, &session.doc.pixels, &session.mesh);
-        assert!(ignored);
-        assert!(cut.0.targets.is_empty());
+        let truncated = bytes[..bytes.len() - 5].to_vec();
+        let mut with_trailing_byte = bytes;
+        with_trailing_byte.push(0);
+
+        for invalid in [truncated, with_trailing_byte] {
+            let (replay, ignored) =
+                super::StrokeReplays::load(&StrokeReplayData::snapshot(move || Ok(invalid.clone())), &session.doc.project, &session.doc.pixels, &session.mesh);
+            assert!(ignored);
+            assert!(replay.0.targets.is_empty());
+        }
 
         // Normals on every side of the octahedron fold come back
         for normal in [Vec3::X, Vec3::NEG_Y, Vec3::NEG_Z, Vec3::new(-0.3, 0.5, -0.8).normalize(), Vec3::new(0.6, -0.2, -0.77).normalize()] {
@@ -293,7 +306,7 @@ mod tests {
         assert!(session.project_file().stroke_replay.is_none());
     }
 
-    /// Recorded strokes are drawn again at 4K, not resampled
+    /// The 4K target exceeds the former replay budget for these strokes.
     #[test]
     fn broad_strokes_replay_at_4k() {
         let mut session = Session::new_project("Resize 4K", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
@@ -310,6 +323,7 @@ mod tests {
         let resampled = session.doc.pixels.layers[&painted].resampled(4096, 4096, &empty);
 
         execute(&mut session, "textureSet.resolution", &json!({"resolution": 4096})).unwrap();
+
         assert!(session.doc.pixels.layers[&painted] != resampled, "the stroke is painted again at 4K, not resampled");
     }
 

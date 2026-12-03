@@ -329,8 +329,7 @@ impl Session {
         let cache_time = Instant::now();
         let (stroke_replays, ignored_replays) = project_file
             .stroke_replay
-            .as_ref()
-            .map(|data| crate::stroke_replay::StrokeReplays::load(data, &session.doc.project, &session.doc.pixels, &session.mesh))
+            .map(|data| crate::stroke_replay::StrokeReplays::load(&data, &session.doc.project, &session.doc.pixels, &session.mesh))
             .unwrap_or_default();
         session.doc.stroke_replays = stroke_replays;
         session.sync_images();

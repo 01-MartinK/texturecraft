@@ -263,6 +263,7 @@ impl ResizeTask {
         } else if !replay.is_empty() {
             return Err(crate::EngineError::Other("The new texture layout cannot replay these paint strokes".into()));
         }
+
         if cancelled() {
             return Err(crate::EngineError::Other("Texture set resize was cancelled".into()));
         }

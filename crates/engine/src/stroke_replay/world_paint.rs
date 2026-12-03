@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use texturecraft_paint::Stamp;
 
@@ -5,7 +7,7 @@ use crate::stroke_view::StrokeView;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct WorldPaint {
-    pub(crate) view: StrokeView,
+    pub(crate) view: Arc<StrokeView>,
     pub(crate) dabs: Vec<Stamp>,
     pub(crate) material: usize,
 }

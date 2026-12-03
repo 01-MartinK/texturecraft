@@ -1,36 +1,44 @@
-use super::{DabValues, VALUE_BYTES, dab_shared::DabShared, floats::Floats, items, per_dab::PerDab, seed_values::SeedValues, seeds::Seeds};
+use super::{DabValues, VALUE_BYTES, dab_shared::DabShared, floats::Floats, per_dab::PerDab, reader::Reader, seed_values::SeedValues, seeds::Seeds};
 
 /// A stroke's flow, hardness, depth and seed, read for each dab.
-pub(crate) struct SharedValues {
-    flow: Floats,
-    hardness: Floats,
-    depth: Floats,
-    seeds: SeedValues,
+pub(crate) struct SharedValues<'a> {
+    flow: Floats<'a>,
+    hardness: Floats<'a>,
+    depth: Floats<'a>,
+    seeds: SeedValues<'a>,
 }
 
-impl SharedValues {
-    pub(crate) fn read(shared: &DabShared, count: u64, blob: &[u8]) -> Option<Self> {
-        let floats = |values: PerDab| match values {
+impl<'a> SharedValues<'a> {
+    pub(crate) fn read(shared: &DabShared, count: u64, blob: &mut Reader<'a>) -> Option<Self> {
+        let mut floats = |values: PerDab| match values {
             PerDab::Same(value) => Some(Floats::Same(value)),
-            PerDab::Each(span) => (span.count == count).then(|| items(blob, span, VALUE_BYTES, |reader| reader.f32())).flatten().map(Floats::Each),
+            PerDab::Each(span) if span.count == count => blob.span(span, VALUE_BYTES).map(Floats::Each),
+            PerDab::Each(_) => None,
         };
+        let (flow, hardness, depth) = (floats(shared.flow)?, floats(shared.hardness)?, floats(shared.depth)?);
         let seeds = match shared.seeds {
             Seeds::Counting(first) => SeedValues::Counting(first),
-            Seeds::Each(span) => SeedValues::Each((span.count == count).then(|| items(blob, span, VALUE_BYTES, |reader| reader.u32())).flatten()?),
+            Seeds::Each(span) if span.count == count => SeedValues::Each(blob.span(span, VALUE_BYTES)?),
+            Seeds::Each(_) => return None,
         };
-        Some(Self { flow: floats(shared.flow)?, hardness: floats(shared.hardness)?, depth: floats(shared.depth)?, seeds })
+
+        Some(Self { flow, hardness, depth, seeds })
     }
 
-    /// The counts were checked against the dab count in `read`.
-    pub(crate) fn at(&self, index: usize) -> DabValues {
-        let float = |values: &Floats| match values {
-            Floats::Same(value) => *value,
-            Floats::Each(values) => values.get(index).copied().unwrap_or_default(),
+    pub(crate) fn next(&mut self) -> Option<DabValues> {
+        let float = |values: &mut Floats<'_>| match values {
+            Floats::Same(value) => Some(*value),
+            Floats::Each(values) => values.f32(),
         };
-        let seed = match &self.seeds {
-            SeedValues::Counting(first) => first.wrapping_add(index as u32),
-            SeedValues::Each(seeds) => seeds.get(index).copied().unwrap_or_default(),
+        let seed = match &mut self.seeds {
+            SeedValues::Counting(next) => {
+                let seed = *next;
+                *next = next.wrapping_add(1);
+                seed
+            }
+            SeedValues::Each(seeds) => seeds.u32()?,
         };
-        (float(&self.flow), float(&self.hardness), float(&self.depth), seed)
+
+        Some((float(&mut self.flow)?, float(&mut self.hardness)?, float(&mut self.depth)?, seed))
     }
 }

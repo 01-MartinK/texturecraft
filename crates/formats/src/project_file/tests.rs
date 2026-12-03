@@ -86,6 +86,23 @@ fn round_trip_is_identical_and_deterministic() {
 }
 
 #[test]
+fn large_stroke_replay_is_saved_with_the_raster() {
+    let mut project = sample().pf;
+    const REPLAY_BYTES: usize = (32 << 20) + 1;
+    project.stroke_replay = Some(StrokeReplayData::snapshot(|| Ok(vec![1; REPLAY_BYTES])));
+
+    let saved = save_project_bytes(&project).unwrap();
+    let reopened = load_project_bytes(&saved).unwrap();
+
+    assert_same(&project, &reopened);
+    assert!(reopened.warnings.is_empty());
+    let restored = reopened.stroke_replay.unwrap();
+    let bytes = restored.bytes().unwrap();
+    assert_eq!(bytes.len(), REPLAY_BYTES);
+    assert!(bytes.iter().all(|&byte| byte == 1));
+}
+
+#[test]
 fn shared_project_schema_round_trips_the_app_document() {
     let project = sample().pf.project;
     let original = serde_json::to_value(&project).unwrap();

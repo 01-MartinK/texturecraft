@@ -15,7 +15,7 @@ struct Outcome {
 pub(crate) struct AutosaveNotice {
     sender: Sender<Outcome>,
     receiver: Receiver<Outcome>,
-    /// The last warning or failure shown, cleared by a complete autosave.
+    /// The last failure shown, cleared by a complete autosave.
     shown: Option<String>,
 }
 
@@ -52,13 +52,10 @@ impl AutosaveNotice {
     }
 }
 
-/// Take in finished autosaves. Repeated warnings or failures are announced once.
+/// Take in finished autosaves. Repeated failures are announced once.
 pub(crate) fn poll(app: &mut TextureCraftApp) {
     while let Ok(Outcome { path, result }) = app.autosave_notice.receiver.try_recv() {
-        let (message, failed) = match result {
-            Ok(()) => (None, false),
-            Err(error) => (Some(trf("Autosave to {path} failed: {error}", &[("path", &path.display()), ("error", &error)])), true),
-        };
+        let message = result.err().map(|error| trf("Autosave to {path} failed: {error}", &[("path", &path.display()), ("error", &error)]));
         if message == app.autosave_notice.shown {
             continue;
         }
@@ -68,13 +65,8 @@ pub(crate) fn poll(app: &mut TextureCraftApp) {
         }
 
         if let Some(message) = &message {
-            if failed {
-                app.session.log.error("Autosave", message.clone());
-                app.toast_sticky(message.clone());
-            } else {
-                app.session.log.warn("Autosave", message.clone());
-                app.toast(message.clone(), false);
-            }
+            app.session.log.error("Autosave", message.clone());
+            app.toast_sticky(message.clone());
 
             // The user's focus is elsewhere, so a screen reader hears the notice only as a live region
             app.announce_latest_toast();

@@ -9,6 +9,10 @@ use crate::{EngineError, Result};
 
 use super::{RecordedPaint, ReplayScene, StrokeReplays};
 
+/// Progress interval reserved for paint replay, in ten-thousandths of the resize.
+const REPLAY_PROGRESS_START: u32 = 3_000;
+const REPLAY_PROGRESS_LENGTH: u32 = 6_000;
+
 #[derive(Default)]
 pub(crate) struct ResizeReplays {
     pub(super) replay: Vec<(PaintTarget, Arc<Vec<Arc<RecordedPaint>>>)>,
@@ -43,7 +47,7 @@ impl ResizeReplays {
         progress: &Progress,
     ) -> Result<usize> {
         let total_operations: usize = self.replay.iter().map(|(_, operations)| operations.len()).sum();
-        let mut completed = 0;
+        let mut completed = 0usize;
         let mut visibility = None;
         for (target, operations) in self.replay {
             for operation in operations.iter() {
@@ -53,10 +57,13 @@ impl ResizeReplays {
 
                 operation.replay(target, pixels, gbuf, scene, &mut visibility, progress)?;
                 completed += 1;
-                progress.done.store(3_000 + ((completed * 6_000) / total_operations) as u32, Relaxed);
+                let replay_progress = (completed as u64 * u64::from(REPLAY_PROGRESS_LENGTH) / total_operations as u64) as u32;
+                progress.done.store(REPLAY_PROGRESS_START + replay_progress, Relaxed);
             }
+
             replays.finish_replay(target, pixels);
         }
+
         Ok(completed)
     }
 }

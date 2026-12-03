@@ -5,7 +5,7 @@
 //! normal as one `u16` (both well under a texel at 8K). Its bitangent is `normal × tangent`, as the brush makes it.
 //! Flow, hardness, depth and seed are stored once per stroke when every dab shares them (seeds counting up), else per dab.
 //!
-//! Layout: `TCSR`, the JSON length as `u64`, the JSON (`PackedArchive`), then the packed numbers.
+//! Layout: `TCSR`, the JSON length as `u64`, the JSON (`PackedArchive`), then contiguous lists in operation order.
 
 mod dab_shared;
 mod floats;
@@ -21,11 +21,12 @@ mod shared_values;
 mod span;
 
 use std::f32::consts::TAU;
+use std::sync::Arc;
 
 use texturecraft_geom::glam::{Vec2, Vec3};
 use texturecraft_paint::{BrushSettings, Stamp};
 
-use super::{ArchivedTarget, PaintPlacement, RecordedPaint, RecordedUvDab, ReplayArchive, WorldPaint};
+use super::{ARCHIVE_VERSION, ArchivedTarget, PaintPlacement, RecordedPaint, RecordedUvDab, ReplayArchive, WorldPaint};
 use crate::stroke_view::StrokeView;
 use packed_archive::PackedArchive;
 use packed_paint::PackedPaint;
@@ -33,7 +34,6 @@ use packed_placement::PackedPlacement;
 pub(crate) use packer::Packer;
 use reader::Reader;
 use shared_values::SharedValues;
-use span::Span;
 
 const MAGIC: &[u8; 4] = b"TCSR";
 /// Bytes of one `f32` or `u32`.
@@ -63,29 +63,35 @@ pub(super) fn unpack(bytes: &[u8]) -> Option<ReplayArchive<RecordedPaint>> {
     let (length, rest) = rest.split_first_chunk::<8>()?;
     let (json, blob) = rest.split_at_checked(usize::try_from(u64::from_le_bytes(*length)).ok()?)?;
     let archive: PackedArchive = serde_json::from_slice(json).ok()?;
+    if archive.version != ARCHIVE_VERSION {
+        return None;
+    }
+
+    let mut blob = Reader::new(blob);
     let targets = archive
         .targets
         .into_iter()
         .map(|target| {
             let operations =
-                target.operations.into_iter().map(|paint| unpack_paint(paint, &archive.brushes, &archive.views, blob)).collect::<Option<Vec<_>>>()?;
+                target.operations.into_iter().map(|paint| unpack_paint(paint, &archive.brushes, &archive.views, &mut blob)).collect::<Option<Vec<_>>>()?;
             Some(ArchivedTarget { target: target.target, raster: target.raster, operations })
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(ReplayArchive { version: archive.version, world_mesh: archive.world_mesh, targets })
+
+    blob.is_empty().then_some(ReplayArchive { version: archive.version, world_mesh: archive.world_mesh, targets })
 }
 
-fn unpack_paint(paint: PackedPaint, brushes: &[BrushSettings], views: &[StrokeView], blob: &[u8]) -> Option<RecordedPaint> {
+fn unpack_paint(paint: PackedPaint, brushes: &[Arc<BrushSettings>], views: &[Arc<StrokeView>], blob: &mut Reader<'_>) -> Option<RecordedPaint> {
+    let settings = brushes.get(paint.brush)?.clone();
     let placement = match paint.placement {
         PackedPlacement::Uv { samples, dabs } => PaintPlacement::Uv {
-            samples: items(blob, samples, SAMPLE_BYTES, |reader| Some([reader.f32()?, reader.f32()?, reader.f32()?]))?,
+            samples: blob.span(samples, SAMPLE_BYTES)?.items(SAMPLE_BYTES, |reader| Some([reader.f32()?, reader.f32()?, reader.f32()?]))?,
             dabs: match dabs {
                 Some((span, shared)) => {
-                    let shared = SharedValues::read(&shared, span.count, blob)?;
-                    let mut index = 0;
-                    Some(items(blob, span, UV_DAB_BYTES, |reader| {
-                        let (flow, hardness, _, seed) = shared.at(index);
-                        index += 1;
+                    let dabs = blob.span(span, UV_DAB_BYTES)?;
+                    let mut shared = SharedValues::read(&shared, span.count, blob)?;
+                    Some(dabs.items(UV_DAB_BYTES, |reader| {
+                        let (flow, hardness, _, seed) = shared.next()?;
                         Some(RecordedUvDab([reader.f32()?, reader.f32()?, reader.f32()?, reader.f32()?, flow, hardness], seed))
                     })?)
                 }
@@ -93,25 +99,15 @@ fn unpack_paint(paint: PackedPaint, brushes: &[BrushSettings], views: &[StrokeVi
             },
         },
         PackedPlacement::World { view, dabs, shared, material } => {
-            let shared = SharedValues::read(&shared, dabs.count, blob)?;
-            let mut index = 0;
-            let dabs = items(blob, dabs, WORLD_DAB_BYTES, |reader| {
-                let values = shared.at(index);
-                index += 1;
-                reader.world_dab(values)
-            })?;
-            PaintPlacement::World { world: WorldPaint { view: views.get(view)?.clone(), dabs, material } }
+            let view = views.get(view)?.clone();
+            let reader = blob.span(dabs, WORLD_DAB_BYTES)?;
+            let mut shared = SharedValues::read(&shared, dabs.count, blob)?;
+            let dabs = reader.items(WORLD_DAB_BYTES, |reader| reader.world_dab(shared.next()?))?;
+            PaintPlacement::World { world: WorldPaint { view, dabs, material } }
         }
     };
-    let settings = brushes.get(paint.brush)?.clone();
-    Some(RecordedPaint { settings, placement, values: paint.values, mask_value: paint.mask_value, erase: paint.erase })
-}
 
-/// `span.count` items read in turn from `span.at`. The list cannot be longer than the bytes left.
-fn items<T>(blob: &[u8], span: Span, least_bytes: usize, mut read: impl FnMut(&mut Reader<'_>) -> Option<T>) -> Option<Vec<T>> {
-    let mut reader = Reader { rest: blob.get(usize::try_from(span.at).ok()?..)? };
-    let count = usize::try_from(span.count).ok().filter(|count| *count <= reader.rest.len() / least_bytes)?;
-    (0..count).map(|_| read(&mut reader)).collect()
+    Some(RecordedPaint { settings, placement, values: paint.values, mask_value: paint.mask_value, erase: paint.erase })
 }
 
 fn put_f32(blob: &mut Vec<u8>, value: f32) {

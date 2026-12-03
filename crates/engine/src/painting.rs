@@ -2,6 +2,7 @@
 //! and the material picker. The UI, CLI and agents all go through these.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use texturecraft_compose::{MaskGray, PaintTarget};
 use texturecraft_core::{Channel, Effect, EffectKind, LayerId, LayerKind, Mask, MaskBackground, Source};
@@ -360,10 +361,9 @@ impl Session {
         } else if uv_mode {
             Some(PaintPlacement::Uv { samples: Vec::new(), dabs: Some(Vec::new()) })
         } else {
-            self.stroke_visibility
-                .as_ref()
-                .zip(self.doc.project.texture_sets.get(ts))
-                .map(|(scene, set)| PaintPlacement::World { world: WorldPaint { view: scene.view.clone(), dabs: Vec::new(), material: set.material } })
+            self.stroke_visibility.as_ref().zip(self.doc.project.texture_sets.get(ts)).map(|(scene, set)| PaintPlacement::World {
+                world: WorldPaint { view: Arc::new(scene.view.clone()), dabs: Vec::new(), material: set.material },
+            })
         };
 
         // A projection can omit the stencil in the 2D view
@@ -880,7 +880,7 @@ impl Session {
             if let PaintPlacement::World { world } = &mut placement {
                 world.dabs = std::mem::take(&mut stroke.stroke.stamps);
             }
-            RecordedPaint { settings: stroke.stroke.settings.clone(), placement, values: stroke.values.clone(), mask_value, erase: stroke.erase }
+            RecordedPaint { settings: Arc::new(stroke.stroke.settings.clone()), placement, values: stroke.values.clone(), mask_value, erase: stroke.erase }
         });
         let material = self.doc.project.texture_sets.get(stroke.ts).map_or(0, |set| set.material);
         if self.doc.stroke_replays.commit(target, operation, &stroke.before.pixels, &self.doc.pixels, &self.mesh, material) {

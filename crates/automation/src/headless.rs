@@ -124,7 +124,7 @@ impl Headless {
         match &self.fs {
             Filesystem::Denied => Err(bad("file access is not granted: start the server with --write-root <dir>")),
             Filesystem::TrustedLocal => {
-                // Atomic: a crash or full disk never leaves a half-written project.
+                // Replace the project only after the temporary file has been written
                 let tmp = format!("{path}.tmp");
                 let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
                 if res.is_err() {

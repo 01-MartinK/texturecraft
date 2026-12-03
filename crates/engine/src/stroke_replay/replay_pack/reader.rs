@@ -1,14 +1,41 @@
 use texturecraft_geom::glam::Vec3;
 use texturecraft_paint::Stamp;
 
-use super::{DabValues, octahedron_decode, tangent_from_turn};
+use super::{DabValues, octahedron_decode, span::Span, tangent_from_turn};
 
 /// Reads packed numbers in turn.
 pub(crate) struct Reader<'a> {
-    pub(crate) rest: &'a [u8],
+    rest: &'a [u8],
+    offset: u64,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    pub(crate) fn new(blob: &'a [u8]) -> Self {
+        Self { rest: blob, offset: 0 }
+    }
+
+    pub(crate) fn span(&mut self, span: Span, item_bytes: usize) -> Option<Self> {
+        // The writer appends lists in operation order, so each byte belongs to one list
+        if span.at != self.offset {
+            return None;
+        }
+
+        let length = usize::try_from(span.count).ok()?.checked_mul(item_bytes)?;
+        let (bytes, rest) = self.rest.split_at_checked(length)?;
+        self.rest = rest;
+        self.offset += length as u64;
+        Some(Self::new(bytes))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rest.is_empty()
+    }
+
+    pub(crate) fn items<T>(mut self, item_bytes: usize, mut read: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        let count = self.rest.len() / item_bytes;
+        (0..count).map(|_| read(&mut self)).collect()
+    }
+
     fn bytes<const N: usize>(&mut self) -> Option<[u8; N]> {
         let (bytes, rest) = self.rest.split_first_chunk::<N>()?;
         self.rest = rest;

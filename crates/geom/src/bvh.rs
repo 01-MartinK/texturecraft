@@ -409,40 +409,29 @@ impl Bvh {
     }
 
     /// Search triangles overlapping the box. Returns false if the callback stops the search.
-    pub fn query_box_until(&self, lo: Vec3, hi: Vec3, f: impl FnMut(u32) -> bool) -> bool {
-        self.search_box(lo, hi, || true, f)
-    }
-
-    fn search_box(&self, lo: Vec3, hi: Vec3, mut visit: impl FnMut() -> bool, mut f: impl FnMut(u32) -> bool) -> bool {
+    pub fn query_box_until(&self, lo: Vec3, hi: Vec3, mut visit_triangle: impl FnMut(u32) -> bool) -> bool {
         let mut stack = vec![0u32];
-        while let Some(i) = stack.pop() {
-            if !visit() {
-                return false;
-            }
-
-            let Some(n) = self.nodes.get(i as usize) else { continue };
-            if self.tris.is_empty() || n.hi.cmplt(lo.into()).any() || n.lo.cmpgt(hi.into()).any() {
+        while let Some(index) = stack.pop() {
+            let Some(node) = self.nodes.get(index as usize) else { continue };
+            if self.tris.is_empty() || node.hi.cmplt(lo.into()).any() || node.lo.cmpgt(hi.into()).any() {
                 continue;
             }
 
-            if n.count > 0 {
-                for k in n.first as usize..(n.first + n.count) as usize {
-                    if !visit() {
-                        return false;
-                    }
-
-                    let (Some(t), Some(o)) = (self.tris.get(k), self.order.get(k)) else { continue };
-                    let tlo = t[0].min(t[1]).min(t[2]);
-                    let thi = t[0].max(t[1]).max(t[2]);
-                    if !(thi.cmplt(lo).any() || tlo.cmpgt(hi).any()) && !f(*o) {
+            if node.count > 0 {
+                for leaf_index in node.first as usize..(node.first + node.count) as usize {
+                    let (Some(triangle), Some(triangle_id)) = (self.tris.get(leaf_index), self.order.get(leaf_index)) else { continue };
+                    let triangle_low = triangle[0].min(triangle[1]).min(triangle[2]);
+                    let triangle_high = triangle[0].max(triangle[1]).max(triangle[2]);
+                    if !(triangle_high.cmplt(lo).any() || triangle_low.cmpgt(hi).any()) && !visit_triangle(*triangle_id) {
                         return false;
                     }
                 }
             } else {
-                stack.push(n.first);
-                stack.push(n.first + 1);
+                stack.push(node.first);
+                stack.push(node.first + 1);
             }
         }
+
         true
     }
 }

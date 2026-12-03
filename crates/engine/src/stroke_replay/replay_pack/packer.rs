@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use texturecraft_paint::BrushSettings;
 
 use super::{
@@ -10,8 +12,8 @@ use crate::stroke_view::StrokeView;
 /// Collects the brushes, views and packed numbers of every operation of one archive.
 #[derive(Default)]
 pub(crate) struct Packer {
-    brushes: Vec<BrushSettings>,
-    views: Vec<StrokeView>,
+    brushes: Vec<Arc<BrushSettings>>,
+    views: Vec<Arc<StrokeView>>,
     blob: Vec<u8>,
 }
 
@@ -72,11 +74,11 @@ impl Packer {
     pub(crate) fn finish(self, version: u32, world_mesh: Option<u64>, targets: Vec<ArchivedTarget<PackedPaint>>) -> Result<Vec<u8>, serde_json::Error> {
         let archive = PackedArchive { version, world_mesh, brushes: self.brushes, views: self.views, targets };
         let json = serde_json::to_vec(&archive)?;
-        let mut out = Vec::with_capacity(MAGIC.len() + 8 + json.len() + self.blob.len());
-        out.extend(MAGIC);
-        out.extend((json.len() as u64).to_le_bytes());
-        out.extend(json);
-        out.extend(self.blob);
+        let json_length = (json.len() as u64).to_le_bytes();
+        let mut out = self.blob;
+
+        // Prepend the header in the existing buffer so a second full payload is unnecessary
+        out.splice(..0, MAGIC.iter().copied().chain(json_length).chain(json));
         Ok(out)
     }
 }
