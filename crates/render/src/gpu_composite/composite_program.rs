@@ -105,9 +105,9 @@ impl CompositeProgram {
         self.capture.is_some()
     }
 
-    /// The operation where the first draw of layer `id` starts (flatten programs only)
+    /// The operation where the first draw of layer `id` starts (flatten programs only); none when it draws nothing at the end of the program
     pub fn draw_start(&self, id: LayerId) -> Option<u32> {
-        self.draws.iter().find(|(draw, _)| *draw == id).map(|(_, start)| *start)
+        self.draws.iter().find(|(draw, _)| *draw == id).map(|(_, start)| *start).filter(|&start| start < self.layer_count)
     }
 
     /// Work per output texel that sizes bands and submissions: Tile Generator placements per

@@ -73,12 +73,13 @@ instead of the display maps, in bands of rows: a layer's content times its mask 
 the stack below it, composited as usual, when it reads anchor points or the stack or lights its own
 material), or one channel's composited value over the layers drawn before a folder, or over black or
 white (every slot started again where the folder draws when a layer in it reads anchor points or the
-stack). The probes draw copies of what they change (the folders holding the target, a folder or an
-instance target), so other instances keep drawing the layers as they are. The CPU flattens only when
+stack). The probes draw copies of what they change (the folders holding the target and the target's
+content; a paint layer's copy shares its tiles), so other instances keep drawing the layers as they are. The CPU flattens only when
 GPU compositing is off, the adapter cannot composite, or on the web (the result is read back with a
 blocking wait). Otherwise a case the GPU cannot flatten stops the flatten with its reason: a folder
 with a layer lighting its own material, a folder mask reading anchor points or the stack or with a
-geometry or height part, and anything the GPU compositor does not compile. Out of GPU memory, a
+geometry or height part, a layer or folder reading the stack under a folder whose mask publishes an
+anchor point, and anything the GPU compositor does not compile. Out of GPU memory, a
 capture frees its texture and the compositor's buffers and tries once more. The smudge and clone
 brushes' composite pickup, layer thumbnails and export stay on the CPU.
 

@@ -227,19 +227,21 @@ fn a_layer_reading_an_anchor_point_flattens_on_the_gpu_as_on_the_cpu() {
     assert_layer_matches(&mut gpu, (&project, &pixels), reader, "layer reading an anchor point");
 }
 
-/// A paint layer lighting its own material (PBR Validate reads its metal) flattens over the stack below it, as on the CPU
+/// A dark fill lighting its own material (PBR Validate: a metal only with its own metal at Multiply half opacity
+/// over the fill below) flattens over the stack below it, as on the CPU
 #[test]
 fn a_layer_lighting_its_material_flattens_on_the_gpu_as_on_the_cpu() {
     let Some(mut gpu) = headless() else { return };
     let mut project = project();
-    let mut pixels = PixelStore::default();
     let metal = Layer::new(project.alloc_id(), "Metal", LayerKind::Fill(fill(Channel::Metallic, [1.0; 3])), &[Channel::Metallic]);
     let metal = project.insert_layer(0, metal, None, false).unwrap();
-    let layer = paint_layer(&mut project, &mut pixels, Some((metal, false)));
-    let validate = Effect::new(project.alloc_id(), EffectKind::Filter(Filter::PbrValidate(PbrValidate::LIBRARY)));
-    project.layers.get_mut(&layer).unwrap().content_effects.push(validate);
+    let sources = BTreeMap::from([(Channel::BaseColor, Source::Uniform([0.05; 3])), (Channel::Metallic, Source::Uniform([0.3; 3]))]);
+    let mut lit = Layer::new(project.alloc_id(), "Lit", LayerKind::Fill(Fill { sources, ..Fill::default() }), &[Channel::BaseColor, Channel::Metallic]);
+    lit.channels.insert(Channel::Metallic, ChannelBlend { mode: BlendMode::Multiply, opacity: 0.5 });
+    lit.content_effects.push(Effect::new(project.alloc_id(), EffectKind::Filter(Filter::PbrValidate(PbrValidate::LIBRARY))));
+    let layer = project.insert_layer(0, lit, Some(metal), false).unwrap();
 
-    assert_layer_matches(&mut gpu, (&project, &pixels), layer, "layer lighting its material");
+    assert_layer_matches(&mut gpu, (&project, &PixelStore::default()), layer, "layer lighting its material");
 }
 
 /// A masked folder of a fill at partial opacity over paint flattens on the GPU as on the CPU,
@@ -256,8 +258,9 @@ fn a_masked_folder_flattens_on_the_gpu_as_on_the_cpu() {
     assert_folder_matches(&mut gpu, (&project, &pixels), folder, "masked folder");
 }
 
-/// A folder whose Multiply fill reads an anchor point on paint below the folder flattens over that
-/// paint with the anchor point in reach, as on the CPU
+/// A folder whose Multiply fills read an anchor point on paint below the folder and one on the
+/// paint inside it flattens over that paint with both in reach, the inner one over black and white
+/// too, as on the CPU
 #[test]
 fn a_folder_reading_an_anchor_point_below_it_flattens_on_the_gpu_as_on_the_cpu() {
     let Some(mut gpu) = headless() else { return };
@@ -271,7 +274,13 @@ fn a_folder_reading_an_anchor_point_below_it_flattens_on_the_gpu_as_on_the_cpu()
     let mut reader = Layer::new(project.alloc_id(), "Reader", LayerKind::Fill(Fill { sources, ..Fill::default() }), &[Channel::BaseColor]);
     reader.channels.insert(Channel::BaseColor, ChannelBlend { mode: BlendMode::Multiply, opacity: 0.5 });
     let first = project.layers[&folder].children()[0];
-    project.insert_layer(0, reader, Some(first), false).unwrap();
+    let reader = project.insert_layer(0, reader, Some(first), false).unwrap();
+    let inner = project.alloc_id();
+    project.layers.get_mut(&first).unwrap().content_effects.push(Effect::new(inner, EffectKind::Anchor));
+    let sources = BTreeMap::from([(Channel::BaseColor, Source::Anchor { anchor: inner, channel: Channel::BaseColor, ramp: Vec::new() })]);
+    let mut inside = Layer::new(project.alloc_id(), "Inside", LayerKind::Fill(Fill { sources, ..Fill::default() }), &[Channel::BaseColor]);
+    inside.channels.insert(Channel::BaseColor, ChannelBlend { mode: BlendMode::Multiply, opacity: 0.5 });
+    project.insert_layer(0, inside, Some(reader), false).unwrap();
     ramp_mask(&mut project, &mut pixels, folder);
 
     assert_folder_matches(&mut gpu, (&project, &pixels), folder, "folder reading an anchor point");

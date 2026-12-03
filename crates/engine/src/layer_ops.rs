@@ -543,6 +543,9 @@ impl Session {
     /// The GPU flattens when a flatten device is set, and its failure is an error; the CPU flattens without a usable GPU.
     pub(crate) fn flatten(&self, ts: usize, id: LayerId) -> Result<Option<Vec<texturecraft_compose::eval::FlatTile>>> {
         let Some(cache) = self.caches.get(ts) else { return Ok(None) };
+        if self.doc.project.content_layer(id).is_none_or(Layer::is_group) {
+            return Ok(None);
+        }
         let tiles: Vec<(u32, u32)> = cache.covered_tiles.iter().copied().collect();
         match self.on_flatten_device(ts, &tiles, |device, request| device.flatten_layer(request, id)) {
             Some(Ok(flat)) => return Ok(Some(flat)),

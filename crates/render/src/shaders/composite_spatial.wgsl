@@ -185,6 +185,11 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
         var group_masks: array<f32, 17>;
         var depth = 0u;
         for (var i = first; i < end; i++) {
+            // A folder flatten over the stack below starts again where the folder draws (gpu_flatten.rs)
+            let flatten_start = params.packages[3];
+            if flatten_start.z >= 2u && i + 2u == flatten_start.z {
+                result = vec3(bitcast<f32>(flatten_start.w));
+            }
             let input = i == input_step;
             var source = layers[select(i, params.field_layout.z - 1u, input)];
             if capture && !input {
