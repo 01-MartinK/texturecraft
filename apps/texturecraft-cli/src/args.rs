@@ -38,7 +38,7 @@ pub(crate) struct PrefsArgs {
     pub(crate) no_prefs: bool,
     /// Folder of brushes, project templates and export templates (Settings > Files > Data folder)
     #[arg(long, global = true, value_name = "DIR")]
-    pub(crate) data_folder: Option<PathBuf>,
+    pub(crate) data_folder: Option<String>,
     /// Worker threads (0: one per logical CPU)
     #[arg(long, global = true, value_name = "N")]
     pub(crate) threads: Option<u32>,
@@ -77,7 +77,9 @@ impl PrefsArgs {
         let mut prefs = if self.no_prefs { texturecraft_automation::DesktopPrefs::default() } else { texturecraft_automation::DesktopPrefs::load() };
         // A relative folder is taken from the working directory, as the user typed it
         if let Some(folder) = &self.data_folder {
-            prefs.data_folder = std::path::absolute(folder).unwrap_or_else(|_| folder.clone()).display().to_string();
+            // The folder is valid Unicode (clap refuses others); an absolute form that is not, from
+            // the working directory, keeps the folder as typed rather than naming another one
+            prefs.data_folder = std::path::absolute(folder).ok().and_then(|path| path.into_os_string().into_string().ok()).unwrap_or_else(|| folder.clone());
         }
         prefs.work_threads = self.threads.unwrap_or(prefs.work_threads);
         prefs.reserved_cores = self.reserved_cores.unwrap_or(prefs.reserved_cores);
@@ -495,11 +497,21 @@ mod tests {
 
     #[test]
     fn flags_win_over_the_saved_settings_and_no_prefs_starts_from_the_defaults() {
-        let args = ["--no-prefs", "--undo-steps", "0", "--data-folder", "/studio/data", "commands"].map(OsString::from);
+        let folder = std::env::temp_dir().join("studio-data");
+        let args = [OsString::from("--no-prefs"), "--undo-steps".into(), "0".into(), "--data-folder".into(), folder.clone().into(), "commands".into()];
 
         let prefs = parse(&args).unwrap().prefs.prefs();
 
-        assert_eq!((prefs.undo_history_steps, prefs.data_folder.as_str()), (0, "/studio/data"));
+        assert_eq!((prefs.undo_history_steps, prefs.data_folder.as_str()), (0, folder.to_str().unwrap()));
         assert_eq!(prefs.save_ram_percent, texturecraft_automation::DesktopPrefs::default().save_ram_percent);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_data_folder_that_is_not_unicode_is_refused_not_renamed() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let args = [OsString::from("--data-folder"), OsString::from_vec(b"/data-\xff".to_vec()), "commands".into()];
+
+        assert!(parse(&args).is_err(), "a lossy copy would name another folder");
     }
 }

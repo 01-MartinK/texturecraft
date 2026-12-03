@@ -161,16 +161,46 @@ fn paint(session: &mut Session, parameters: &Value, target: BakePaintTarget) -> 
 
 #[cfg(not(target_arch = "wasm32"))]
 fn load_image(path: &str) -> Result<BakePaintMap> {
-    let bytes = crate::resource_cmds::read_resource_file("bake.paint", std::path::Path::new(path), u64::MAX)?;
-    let image = texturecraft_formats::decode_image(&bytes).map_err(|error| bad("bake.paint", error.to_string()))?;
-    Ok(BakePaintMap {
-        width: image.width,
-        height: image.height,
-        values: image.rgba.iter().map(|pixel| ((pixel[0] + pixel[1] + pixel[2]) / 3.0).clamp(0.0, 1.0)).collect(),
-    })
+    load_image_within(path, texturecraft_formats::configured_ram_budget())
+}
+
+/// The image at `path` as a paint map while the file and its decoded pixels fit in `budget` bytes
+/// (Max RAM for file work), checked from the image header before any pixel is decoded
+#[cfg(not(target_arch = "wasm32"))]
+fn load_image_within(path: &str, budget: u64) -> Result<BakePaintMap> {
+    /// Bytes of one decoded texel (RGBA floats)
+    const DECODED_TEXEL_BYTES: u64 = 16;
+
+    let bytes = crate::resource_cmds::read_resource_file("bake.paint", std::path::Path::new(path), budget)?;
+    let max_texels = budget.saturating_sub(bytes.len() as u64) / DECODED_TEXEL_BYTES;
+    let image = texturecraft_formats::decode_image_within(&bytes, max_texels).map_err(|error| bad("bake.paint", error.to_string()))?;
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(image.rgba.len())
+        .map_err(|_| bad("bake.paint", format!("not enough memory for a {} x {} paint map", image.width, image.height)))?;
+    values.extend(image.rgba.iter().map(|pixel| ((pixel[0] + pixel[1] + pixel[2]) / 3.0).clamp(0.0, 1.0)));
+    Ok(BakePaintMap { width: image.width, height: image.height, values })
 }
 
 #[cfg(target_arch = "wasm32")]
 fn load_image(_: &str) -> Result<BakePaintMap> {
     Err(bad("bake.paint", "file paths are unavailable in the browser"))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    #[test]
+    fn a_paint_map_image_decodes_within_max_ram_for_file_work() {
+        let png = texturecraft_formats::gray16_png(4, 4, [0.5; 16].into_iter()).unwrap();
+        let path = std::env::temp_dir().join(format!("texturecraft-paint-map-within-{}.png", std::process::id()));
+        std::fs::write(&path, &png).unwrap();
+        let fits = png.len() as u64 + 16 * 16;
+
+        let refused = super::load_image_within(path.to_str().unwrap(), fits - 1);
+        let loaded = super::load_image_within(path.to_str().unwrap(), fits);
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(refused.is_err(), "16 texels do not fit in one byte less");
+        assert_eq!(loaded.unwrap().values.len(), 16);
+    }
 }

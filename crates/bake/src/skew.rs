@@ -121,4 +121,20 @@ mod tests {
         assert!(map.sample(Vec2::splat(0.5)) > 0.0, "the diagonal is painted");
         assert_eq!(map.sample(Vec2::new(0.9, 0.1)), 0.0, "texels off the stroke keep their value");
     }
+
+    #[test]
+    fn strokes_from_the_edge_of_f32_paint_their_crossing_promptly() {
+        // Their length overflows f32 (and once made the dab loop run to u64::MAX)
+        for (from, to) in [(Vec2::new(0.5, 0.5), Vec2::new(1e38, 0.5)), (Vec2::new(-1e38, 0.5), Vec2::new(1e38, 0.5))] {
+            let mut map = BakePaintMap::constant(0.0).resized(16, 16).unwrap();
+            let started = std::time::Instant::now();
+
+            map.paint(&[from, to], 0.05, 1.0, 0.5, 1.0).unwrap();
+
+            assert!(started.elapsed().as_secs() < 5, "{from} -> {to} returns promptly");
+            assert!(map.sample(Vec2::new(0.95, 0.5)) > 0.5, "{from} -> {to} paints where it crosses the map");
+            assert!(map.values.iter().all(|v| v.is_finite()));
+            assert_eq!(map.sample(Vec2::new(0.5, 0.05)), 0.0, "texels off the stroke keep their value");
+        }
+    }
 }

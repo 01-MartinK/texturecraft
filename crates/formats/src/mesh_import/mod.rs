@@ -479,7 +479,7 @@ fn geometry(raw: RawMesh) -> Result<(Mesh, Vec<String>, Option<Vec<Vec2>>)> {
     groups.sort_by_key(|g| g.0);
     for (material, name, tris) in groups {
         let start = u32::try_from(mesh.indices.len()).map_err(|_| FormatError::TooLarge("index count".into()))?;
-        let count = (tris.len() / 3 * 3) as u32;
+        let count = u32::try_from(tris.len() / 3 * 3).map_err(|_| FormatError::TooLarge("index count".into()))?;
         mesh.indices.extend_from_slice(tris.get(..count as usize).unwrap_or_default());
         mesh.submeshes.push(SubMesh { name, material, start, count });
     }
@@ -579,17 +579,22 @@ fn apply_corner_uvs(mesh: &mut Mesh, layout: &[Vec2]) -> Result<()> {
         let end = start + submesh.count as usize;
         let material = submesh.material as u32;
         for (&vertex, &uv) in mesh.indices[start..end].iter().zip(&layout[start..end]) {
-            let index = *remapped_vertices.entry((vertex, material, uv.to_array().map(f32::to_bits))).or_insert_with(|| {
-                let source = vertex as usize;
-                positions.push(mesh.positions[source]);
-                normals.push(mesh.normals[source]);
-                if let Some(color) = mesh.colors.get(source) {
-                    colors.push(*color);
-                }
+            let index = match remapped_vertices.entry((vertex, material, uv.to_array().map(f32::to_bits))) {
+                Entry::Occupied(entry) => *entry.get(),
+                Entry::Vacant(entry) => {
+                    // Splitting vertices by UV can take the count past what a u32 index addresses
+                    let index = u32::try_from(positions.len()).map_err(|_| FormatError::TooLarge("vertex count".into()))?;
+                    let source = vertex as usize;
+                    positions.push(mesh.positions[source]);
+                    normals.push(mesh.normals[source]);
+                    if let Some(color) = mesh.colors.get(source) {
+                        colors.push(*color);
+                    }
 
-                uvs.push(uv);
-                (positions.len() - 1) as u32
-            });
+                    uvs.push(uv);
+                    *entry.insert(index)
+                }
+            };
             indices.push(index);
         }
     }

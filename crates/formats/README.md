@@ -37,7 +37,8 @@ FBX and COLLADA polygons are fan-triangulated with one vertex per unique corner.
 normals (OBJ/PLY/FBX/COLLADA) are smooth over welded positions. Missing UVs run
 `texturecraft_geom::unwrap::auto_unwrap` (charts within 60° of their seed normal, principal-axis
 rotation, shelf packing per material with one texel density). Tangents are MikkTSpace. File size
-and triangle count are bounded only by memory and the 32-bit vertex and triangle indices; meshes
+and triangle count are bounded only by memory and the 32-bit vertex and triangle indices (USD
+also by the USD reader's 2 GiB of decoded data); meshes
 whose triangles are all degenerate are refused (MikkTSpace crashes on them).
 
 ### Mesh export (`mesh_export`)

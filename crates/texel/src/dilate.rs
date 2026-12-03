@@ -28,7 +28,27 @@ impl DilationMap {
 
     pub fn in_rectangular_blocks(covered: &[bool], width: u32, height: u32, max_dist: Option<u32>, block: (u32, u32)) -> DilationMap {
         let n = (width as usize).saturating_mul(height as usize);
-        let mut src = vec![NONE; n];
+        Self::fill(covered, width, height, max_dist, block, vec![NONE; n])
+    }
+
+    /// [`DilationMap::in_rectangular_blocks`] that reports a map too large for memory instead of aborting
+    pub fn try_in_rectangular_blocks(
+        covered: &[bool],
+        width: u32,
+        height: u32,
+        max_dist: Option<u32>,
+        block: (u32, u32),
+    ) -> Result<DilationMap, std::collections::TryReserveError> {
+        let n = (width as usize).saturating_mul(height as usize);
+        let mut src = Vec::new();
+        src.try_reserve_exact(n)?;
+        src.resize(n, NONE);
+        Ok(Self::fill(covered, width, height, max_dist, block, src))
+    }
+
+    /// Pad into `src`, which holds `width × height` texels set to [`NONE`]
+    fn fill(covered: &[bool], width: u32, height: u32, max_dist: Option<u32>, block: (u32, u32), mut src: Vec<u32>) -> DilationMap {
+        let n = src.len();
         let bsz = (if block.0 == 0 { u32::MAX } else { block.0 }, if block.1 == 0 { u32::MAX } else { block.1 });
         let is_covered = |i: usize| covered.get(i).copied().unwrap_or(false);
         // Breadth first, one distance at a time; only island borders seed it (interior texels
@@ -218,5 +238,8 @@ mod rectangular_test {
                 assert_eq!(padding.source(x, y).is_some(), x < 4 && y < 3);
             }
         }
+        let fallible = DilationMap::try_in_rectangular_blocks(&covered, 8, 6, None, (4, 3)).unwrap();
+        assert_eq!(fallible, padding);
+        assert!(DilationMap::try_in_rectangular_blocks(&[], u32::MAX, u32::MAX, None, (0, 0)).is_err(), "a map too large for memory is an error, not an abort");
     }
 }

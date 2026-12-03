@@ -257,7 +257,8 @@ fn bake_prepared(
         let (sample_start_y, strip_sample_height) = (strip_start * samples_per_axis, rows * samples_per_axis);
         strip_mesh.uvs =
             request.mesh.uvs.iter().map(|uv| Vec2::new(uv.x, (uv.y * sample_height as f32 - sample_start_y as f32) / strip_sample_height as f32)).collect();
-        let mut gbuffer = UvGBuffer::new(&strip_mesh, request.material, sample_width as u32, strip_sample_height as u32);
+        let mut gbuffer = UvGBuffer::try_new(&strip_mesh, request.material, sample_width as u32, strip_sample_height as u32)
+            .map_err(|error| BakeError::OutOfMemory(error.to_string()))?;
         for &(column, row) in excluded_tiles {
             let start_x = column as usize * tile_size.0 * samples_per_axis;
             let start_y = row as usize * tile_size.1 * samples_per_axis;
@@ -329,11 +330,13 @@ fn bake_prepared(
         if strip_start + rows < height || (settings.common.dilation == 0 && !settings.common.apply_diffusion) {
             bake_strip()?;
         } else {
-            let padding =
-                || DilationMap::in_rectangular_blocks(&covered, width as u32, height as u32, Some(settings.common.dilation), (tile_width, tile_height));
+            let padding = || {
+                DilationMap::try_in_rectangular_blocks(&covered, width as u32, height as u32, Some(settings.common.dilation), (tile_width, tile_height))
+                    .map_err(|_| BakeError::OutOfMemory(format!("Not enough memory to pad a {width} x {height} map")))
+            };
             let (padding, baked) = rayon::join(padding, bake_strip);
             baked?;
-            padding_map = Some(padding);
+            padding_map = Some(padding?);
         }
     }
 

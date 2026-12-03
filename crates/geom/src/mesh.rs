@@ -191,7 +191,7 @@ impl Mesh {
 
     /// Triangle index range belonging to material `m` (all submeshes of that material).
     pub fn triangles_of(&self, m: usize) -> impl Iterator<Item = usize> + '_ {
-        self.submeshes.iter().filter(move |s| s.material == m).flat_map(|s| (s.start / 3) as usize..((s.start + s.count) / 3) as usize)
+        self.submeshes.iter().filter(move |s| s.material == m).flat_map(|s| s.start as usize / 3..(s.start as usize + s.count as usize) / 3)
     }
 
     /// Check that attribute arrays agree and every index is in range.

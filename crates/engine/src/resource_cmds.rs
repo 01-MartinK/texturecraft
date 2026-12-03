@@ -210,15 +210,28 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let path = strp(p, "path").ok_or_else(|| bad("resource.import", "`path` is required"))?;
     let prefix = strp(p, "prefix").unwrap_or("");
 
-    let source = crate::resource_update_cmds::file_source(path);
-    let bytes = read_image_file("resource.import", path, u64::MAX)?;
+    let name = import_file_within(s, path, prefix, texturecraft_formats::configured_ram_budget())?;
+    Ok(json!({ "name": name }))
+}
 
-    let name = s.edit("Import resource", |session| {
-        let name = session.add_image_resource_prefixed(prefix, path, bytes, u64::MAX)?;
+/// Bytes of one decoded texel (RGBA floats)
+#[cfg(not(target_arch = "wasm32"))]
+const DECODED_TEXEL_BYTES: u64 = 16;
+
+/// Import the image at `path` while the file and its decoded pixels fit in `budget` bytes
+/// (Max RAM for file work): the read stops at the budget, and the image header is checked
+/// against what the file leaves before any pixel is decoded
+#[cfg(not(target_arch = "wasm32"))]
+fn import_file_within(s: &mut Session, path: &str, prefix: &str, budget: u64) -> Result<String> {
+    let source = crate::resource_update_cmds::file_source(path);
+    let bytes = read_image_file("resource.import", path, budget)?;
+    let max_texels = budget.saturating_sub(bytes.len() as u64) / DECODED_TEXEL_BYTES;
+
+    s.edit("Import resource", |session| {
+        let name = session.add_image_resource_prefixed(prefix, path, bytes, max_texels)?;
         session.doc.project.resource_sources.insert(name.clone(), source);
         Ok(name)
-    })?;
-    Ok(json!({ "name": name }))
+    })
 }
 
 /// Read a regular image file within the caller's remaining byte budget
@@ -489,6 +502,24 @@ fn add_image_fill(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_imported_file_decodes_within_max_ram_for_file_work() {
+        let mut session = crate::sample_session(128, 32).unwrap();
+        let png = texturecraft_formats::gray16_png(4, 4, [0.5; 16].into_iter()).unwrap();
+        let path = std::env::temp_dir().join(format!("texturecraft-import-within-{}.png", std::process::id()));
+        std::fs::write(&path, &png).unwrap();
+        let path_text = path.to_str().unwrap();
+        let fits = png.len() as u64 + 16 * DECODED_TEXEL_BYTES;
+        let before = session.images.len();
+
+        let refused = import_file_within(&mut session, path_text, "", fits - 1);
+        let imported = import_file_within(&mut session, path_text, "", fits);
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(refused.is_err() && session.images.len() == before + 1, "16 texels do not fit in one byte less: {refused:?}");
+        assert!(session.images.contains_key(&imported.unwrap()));
+    }
 
     #[test]
     fn export_writes_the_imported_bytes() {

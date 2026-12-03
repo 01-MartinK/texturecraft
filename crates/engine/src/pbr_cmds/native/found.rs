@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use super::Origin;
-use crate::pbr_cmds::{FileList, import_memory_budget};
+use crate::pbr_cmds::FileList;
 
 pub(in crate::pbr_cmds) struct Found {
     pub(super) source: Origin,
@@ -23,14 +23,14 @@ impl Found {
 
     /// Reads one file of the list within the import's memory budget. Archive entries are read
     /// through that limit too, since their declared size can lie.
-    pub(in crate::pbr_cmds) fn load(&self, name: &str) -> std::result::Result<Vec<u8>, String> {
+    pub(in crate::pbr_cmds) fn load(&self, name: &str, max_bytes: u64) -> std::result::Result<Vec<u8>, String> {
         match &self.source {
-            Origin::Folder { root } => read_regular(&root.join(name), import_memory_budget()),
+            Origin::Folder { root } => read_regular(&root.join(name), max_bytes),
             Origin::Files(paths) => {
                 let path = paths.iter().find(|p| p.file_name().is_some_and(|n| n.to_string_lossy() == name)).ok_or("no such file")?;
-                read_regular(path, import_memory_budget())
+                read_regular(path, max_bytes)
             }
-            Origin::Zip(zip) => zip.borrow_mut().read(name, import_memory_budget()).map_err(|e| e.to_string()),
+            Origin::Zip(zip) => zip.borrow_mut().read(name, max_bytes).map_err(|e| e.to_string()),
         }
     }
 }

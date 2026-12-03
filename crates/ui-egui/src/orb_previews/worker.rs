@@ -14,9 +14,9 @@ impl Worker {
         let (jobs, job_rx) = std::sync::mpsc::channel::<(OrbJob, Context)>();
         let (result_tx, results) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("texturecraft-material-orbs".into()).spawn(move || {
-            // Its own pool keeps orbs from queuing ahead of painting and compositing, within the worker threads and the cores kept for the UI
-            let threads = texturecraft_engine::formats::file_work::file_work_threads();
-            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("texturecraft-orb-{i}")).build();
+            // Its own pool keeps orbs from queuing ahead of painting and compositing, within the worker threads and the cores
+            // kept for the UI; it follows a change of that setting at the next orb
+            let pool = texturecraft_engine::formats::file_work::FileWorkPool::new("texturecraft-orb");
             let mut waiting: Vec<OrbJob> = Vec::new();
             let mut repaint: Option<Context> = None;
             loop {
@@ -48,9 +48,9 @@ impl Worker {
                 }
 
                 let mut job = waiting.remove(next);
-                let image = match &pool {
-                    Ok(pool) => pool.install(|| job.picture()),
-                    Err(_) => job.picture(),
+                let image = match pool.get() {
+                    Some(pool) => pool.install(|| job.picture()),
+                    None => job.picture(),
                 };
                 let full = !job.quick;
                 if result_tx.send(OrbResult::Picture { key: job.key, request: job.request, full, image }).is_err() {

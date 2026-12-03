@@ -27,7 +27,8 @@ impl AuthorizedWorkspace {
         Ok(Self { read: open_root(read_root, "read")?, write: open_root(write_root, "write")? })
     }
 
-    /// Read one regular file below the read root.
+    /// Read one regular file below the read root, whole: the file is what the caller opens (a mesh,
+    /// a project, an image), so no share of RAM bounds it; memory the system cannot give is an error.
     pub fn read(&self, path: &str) -> Result<Vec<u8>, AutomationError> {
         let rel = relative_path(path)?;
         let root = self.read.as_ref().ok_or_else(|| denied("read"))?;

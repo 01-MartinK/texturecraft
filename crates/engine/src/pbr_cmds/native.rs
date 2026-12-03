@@ -39,6 +39,7 @@ pub(super) fn find(cmd: &str, p: &Value) -> Result<Found> {
     if let Some(selected) = p.get("files").and_then(Value::as_array) {
         let mut paths = Vec::new();
         let mut list = FileList::new();
+        let mut seen = std::collections::HashSet::new();
         for v in selected {
             let Some(s) = v.as_str() else { return Err(bad(cmd, "`files` must be a list of paths")) };
             let path = PathBuf::from(s);
@@ -50,7 +51,7 @@ pub(super) fn find(cmd: &str, p: &Value) -> Result<Found> {
             let leaf = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
 
             // Names are leaf names; the same leaf twice keeps the first
-            if list.iter().any(|(n, _)| *n == leaf) {
+            if !seen.insert(leaf.clone()) {
                 continue;
             }
 

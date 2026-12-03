@@ -70,8 +70,8 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// One file offered to the importer: its name (folders joined by `/`) and size.
 pub type FileList = Vec<(String, u64)>;
-/// Reads a file of the list by name.
-pub type Loader<'a> = &'a dyn Fn(&str) -> std::result::Result<Vec<u8>, String>;
+/// Reads a file of the list by name, failing when it holds more than the given bytes (the import's memory left)
+pub type Loader<'a> = &'a dyn Fn(&str, u64) -> std::result::Result<Vec<u8>, String>;
 /// The file on disk a file of the list is read from (None: an archive entry or bytes in memory),
 /// asked right before reading it.
 type Locator<'a> = &'a dyn Fn(&str) -> Option<texturecraft_core::ResourceSource>;
@@ -238,10 +238,13 @@ impl Session {
                         if let Some(source) = locate(&file) {
                             file_sources.insert(file.clone(), source);
                         }
-                        load(&file).and_then(|bytes| {
+                        // A read gets only the memory earlier files left; its bytes stay until the import ends
+                        load(&file, memory_budget.saturating_sub(retained_bytes)).and_then(|bytes| {
+                            let with_file = retained_bytes.saturating_add(bytes.len() as u64);
+                            let allowed_texels = allowed_source_texels(memory_budget, with_file, output_count);
                             let image = texturecraft_formats::decode_image_within(&bytes, allowed_texels).map_err(|e| e.to_string())?;
                             let texels = u64::from(image.width) * u64::from(image.height);
-                            retained_bytes = retained_bytes.saturating_add(texels.saturating_mul(RGBA_FLOAT_BYTES_PER_TEXEL * (1 + output_count as u64)));
+                            retained_bytes = with_file.saturating_add(texels.saturating_mul(RGBA_FLOAT_BYTES_PER_TEXEL * (1 + output_count as u64)));
                             Ok((Arc::new(bytes), image))
                         })
                     };
@@ -343,7 +346,7 @@ impl Session {
         let by_name = std::cell::RefCell::new(files.into_iter().collect::<BTreeMap<_, _>>());
 
         // The importer caches each source, so ownership transfers on its only load
-        let load = |name: &str| by_name.borrow_mut().remove(name).ok_or_else(|| "no such file".to_string());
+        let load = |name: &str, _: u64| by_name.borrow_mut().remove(name).ok_or_else(|| "no such file".to_string());
         self.import_pbr(&list, &load, options)
     }
 }
@@ -432,7 +435,7 @@ fn import_folder(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.import_pbr_located(
         &found.files,
-        &|name| found.load(name),
+        &|name, max_bytes| found.load(name, max_bytes),
         &|name| found.disk_path(name).map(|path| crate::resource_update_cmds::file_source(&path)),
         &options,
     )
@@ -475,9 +478,10 @@ mod tests {
         let bytes = texturecraft_formats::gray16_png(2, 2, [0.5; 4].into_iter()).unwrap();
         let files = vec![("tile_albedo.png".to_string(), bytes.len() as u64)];
         let mut session = Session::new_project("test", crate::geom::primitives::builtin("plane").unwrap(), "builtin:plane", None, 128).unwrap();
-        let load = |_: &str| Ok(bytes.clone());
+        let load = |_: &str, _: u64| Ok(bytes.clone());
 
-        let result = session.import_pbr_with_budget(&files, &load, &|_| None, &PbrOptions::default(), 64);
+        // The file's own bytes stay until the import ends, so they count first
+        let result = session.import_pbr_with_budget(&files, &load, &|_| None, &PbrOptions::default(), bytes.len() as u64 + 64);
 
         assert!(result.unwrap_err().to_string().contains("more than 1 texels"));
         assert!(session.doc.resources.is_empty());
@@ -485,9 +489,27 @@ mod tests {
         assert_eq!(allowed_source_texels(256, 0, 1), 4);
         assert_eq!(allowed_source_texels(256, 64, 3), 2);
 
-        let never_load = |_: &str| -> std::result::Result<Vec<u8>, String> { panic!("no source should load after the budget is spent") };
+        let never_load = |_: &str, _: u64| -> std::result::Result<Vec<u8>, String> { panic!("no source should load after the budget is spent") };
         let result = session.import_pbr_with_budget(&files, &never_load, &|_| None, &PbrOptions::default(), 0);
 
         assert!(result.unwrap_err().to_string().contains("not enough memory"));
+    }
+
+    #[test]
+    fn each_read_gets_only_the_memory_earlier_files_left() {
+        let bytes = texturecraft_formats::gray16_png(2, 2, [0.5; 4].into_iter()).unwrap();
+        let files = vec![("tile_albedo.png".to_string(), bytes.len() as u64), ("tile_roughness.png".to_string(), bytes.len() as u64)];
+        let mut session = Session::new_project("test", crate::geom::primitives::builtin("plane").unwrap(), "builtin:plane", None, 128).unwrap();
+        let limits = std::cell::RefCell::new(Vec::new());
+        let load = |_: &str, max_bytes: u64| {
+            limits.borrow_mut().push(max_bytes);
+            Ok(bytes.clone())
+        };
+
+        session.import_pbr_with_budget(&files, &load, &|_| None, &PbrOptions::default(), 1 << 20).unwrap();
+
+        // The first file keeps its encoded bytes and 4 texels of RGBA floats for itself and its one output
+        let first_retained = bytes.len() as u64 + 4 * RGBA_FLOAT_BYTES_PER_TEXEL * 2;
+        assert_eq!(*limits.borrow(), [1 << 20, (1 << 20) - first_retained]);
     }
 }

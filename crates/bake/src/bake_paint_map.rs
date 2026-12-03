@@ -1,5 +1,5 @@
 use crate::BakeError;
-use texturecraft_geom::glam::Vec2;
+use texturecraft_geom::glam::{DVec2, Vec2};
 
 /// Hardest brush edge: a fully hard edge would divide by zero in the falloff
 const MAX_HARDNESS: f32 = 0.999;
@@ -7,6 +7,9 @@ const MAX_HARDNESS: f32 = 0.999;
 const DAB_SPACING_PER_RADIUS: f32 = 0.25;
 /// Smallest dab spacing in UV units
 const MIN_DAB_SPACING: f32 = 1e-5;
+/// Largest dab count whose indices f32 still tells apart (2^24): longer segments are dabbed from
+/// their part within reach of the map
+const EXACT_DAB_INDEX: f32 = 16_777_216.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BakePaintMap {
@@ -62,11 +65,35 @@ impl BakePaintMap {
                     let dabs = ((*p - *prev).length() / step).ceil().max(1.0);
 
                     // Only dabs that can reach the map are visited, so a stroke far off it costs nothing
-                    let Some((enter, leave)) = segment_within_reach(*prev, *p, radius) else { continue };
-                    let first = (f64::from(enter) * f64::from(dabs)).ceil().max(1.0) as u64;
-                    let last = (f64::from(leave) * f64::from(dabs)).floor().min(f64::from(dabs)) as u64;
-                    for k in first..=last {
-                        self.dab(*prev + (*p - *prev) * (k as f32 / dabs), radius, value, hardness, strength);
+                    let (from, delta) = (prev.as_dvec2(), p.as_dvec2() - prev.as_dvec2());
+                    let Some((enter, leave)) = segment_within_reach(from, delta, f64::from(radius)) else { continue };
+                    if dabs <= EXACT_DAB_INDEX {
+                        let first = (enter * f64::from(dabs)).ceil().max(1.0) as u64;
+                        let last = (leave * f64::from(dabs)).floor().min(f64::from(dabs)) as u64;
+                        for k in first..=last {
+                            self.dab(*prev + (*p - *prev) * (k as f32 / dabs), radius, value, hardness, strength);
+                        }
+                        continue;
+                    }
+
+                    // A segment so long (or so far out that its length overflows f32) that dab indices
+                    // lose precision: dab the part within reach afresh at the same spacing. Its ends come
+                    // from the axis the segment runs along most, which keeps an axis-aligned stroke exact
+                    // where fractions of its length would round away; every centre stays on the reach square
+                    let (low, high) = (-f64::from(radius), 1.0 + f64::from(radius));
+                    let to = p.as_dvec2();
+                    let along_x = delta.x.abs() >= delta.y.abs();
+                    let (from_along, from_across, to_along) = if along_x { (from.x, from.y, to.x) } else { (from.y, from.x, to.y) };
+                    let slope = if along_x { delta.y / delta.x } else { delta.x / delta.y };
+                    let (first, last) = (from_along.min(to_along).max(low), from_along.max(to_along).min(high));
+                    let at = |along: f64| {
+                        let across = (from_across + (along - from_along) * slope).clamp(low, high);
+                        if along_x { DVec2::new(along, across) } else { DVec2::new(across, along) }
+                    };
+                    let (start, end) = (at(first), at(last.max(first)));
+                    let count = ((end - start).length() / f64::from(step)).ceil().max(1.0) as u64;
+                    for k in 0..=count {
+                        self.dab((start + (end - start) * (k as f64 / count as f64)).as_vec2(), radius, value, hardness, strength);
                     }
                 }
                 None => self.dab(*p, radius, value, hardness, strength),
@@ -120,10 +147,10 @@ impl BakePaintMap {
 }
 
 /// The part of the segment `from`..`to` (as fractions 0..=1 of its length) whose dabs of `radius` can touch the 0..1 UV square; None when none can
-fn segment_within_reach(from: Vec2, to: Vec2, radius: f32) -> Option<(f32, f32)> {
+/// (`from` and `delta` in f64: the span of two finite f32 points cannot overflow it)
+fn segment_within_reach(from: DVec2, delta: DVec2, radius: f64) -> Option<(f64, f64)> {
     let (low, high) = (-radius, 1.0 + radius);
-    let delta = to - from;
-    let (mut enter, mut leave) = (0.0f32, 1.0f32);
+    let (mut enter, mut leave) = (0.0f64, 1.0f64);
     for (start, change) in [(from.x, delta.x), (from.y, delta.y)] {
         if change == 0.0 {
             if !(low..=high).contains(&start) {

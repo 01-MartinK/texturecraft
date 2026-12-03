@@ -147,10 +147,12 @@ fn decode_image_with_limits(bytes: &[u8], max_texels: u64, limits: image::Limits
 
     let image = crate::guard("image", || reader.decode().map_err(|error| FormatError::Malformed { kind: "image", msg: error.to_string() }))?;
 
-    // The float copy below cannot fail gracefully, so make sure its memory can be had first
-    let mut float_copy: Vec<[f32; 4]> = Vec::new();
-    float_copy.try_reserve_exact(texels).map_err(|_| FormatError::TooLarge(format!("Not enough memory for a {width} x {height} image")))?;
-    drop(float_copy);
+    // The float copy below cannot fail gracefully, so make sure its memory can be had first (an
+    // image already in RGBA floats is not copied)
+    if !matches!(image, image::DynamicImage::ImageRgba32F(_)) {
+        let mut float_copy: Vec<[f32; 4]> = Vec::new();
+        float_copy.try_reserve_exact(texels).map_err(|_| FormatError::TooLarge(format!("Not enough memory for a {width} x {height} image")))?;
+    }
     let srgb = !matches!(image, image::DynamicImage::ImageRgb32F(_) | image::DynamicImage::ImageRgba32F(_));
     let float_image = image.into_rgba32f();
     let (width, height) = float_image.dimensions();
@@ -195,18 +197,14 @@ pub fn gray16_png(width: u32, height: u32, values: impl Iterator<Item = f32>) ->
 pub fn gray16_resource(width: u32, height: u32, values: impl Iterator<Item = f32>) -> Result<(Vec<u8>, DecodedImage)> {
     let image = gray16_image(width, height, values)?;
     let png = encode_resource_png(&image)?;
-    let rgba = image
-        .data()
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|bytes| {
-            // Match image's integer-to-float expansion so reload is bit-identical
-            const GRAY16_TO_FLOAT: f32 = 1.0 / u16::MAX as f32;
-            let value = f32::from(u16::from_ne_bytes(*bytes)) * GRAY16_TO_FLOAT;
-            [value, value, value, 1.0]
-        })
-        .collect();
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(image.data().len() / 2).map_err(|error| FormatError::TooLarge(error.to_string()))?;
+    rgba.extend(image.data().as_chunks::<2>().0.iter().map(|bytes| {
+        // Match image's integer-to-float expansion so reload is bit-identical
+        const GRAY16_TO_FLOAT: f32 = 1.0 / u16::MAX as f32;
+        let value = f32::from(u16::from_ne_bytes(*bytes)) * GRAY16_TO_FLOAT;
+        [value, value, value, 1.0]
+    }));
 
     Ok((png, DecodedImage { width, height, rgba, srgb: true }))
 }
@@ -221,7 +219,9 @@ pub fn rgba16_resource(width: u32, height: u32, samples: &[u16]) -> Result<(Vec<
     let png = encode_resource_png(&image)?;
 
     // Divide as the PNG decoder does for RGBA, so reload is bit-identical
-    let rgba = samples.as_chunks::<4>().0.iter().map(|pixel| pixel.map(|sample| f32::from(sample) / f32::from(u16::MAX))).collect();
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(samples.len() / 4).map_err(|error| FormatError::TooLarge(error.to_string()))?;
+    rgba.extend(samples.as_chunks::<4>().0.iter().map(|pixel| pixel.map(|sample| f32::from(sample) / f32::from(u16::MAX))));
     Ok((png, DecodedImage { width, height, rgba, srgb: true }))
 }
 
@@ -238,13 +238,12 @@ fn gray16_image(width: u32, height: u32, values: impl Iterator<Item = f32>) -> R
 
     let expected = usize::try_from(texels).map_err(|_| FormatError::TooLarge(format!("image is {width}x{height}")))?;
     // Build the shared image's native-endian buffer directly to avoid a second copy of the samples.
-    let data = values
-        .take(expected + 1)
-        .flat_map(|value| {
-            let sample = if value.is_finite() { (value.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16 } else { 0 };
-            sample.to_ne_bytes()
-        })
-        .collect();
+    let mut data = Vec::new();
+    data.try_reserve_exact(expected.saturating_mul(2)).map_err(|error| FormatError::TooLarge(error.to_string()))?;
+    data.extend(values.take(expected + 1).flat_map(|value| {
+        let sample = if value.is_finite() { (value.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16 } else { 0 };
+        sample.to_ne_bytes()
+    }));
     Image::from_raw(width, height, ChannelLayout::Gray, SampleType::U16, data)
         .map_err(|_| FormatError::Invalid(format!("pixel count does not match {width}x{height}")))
 }
