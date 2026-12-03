@@ -16,6 +16,7 @@ use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 use std::io::Cursor;
 
 use craft_image_codecs::{ChannelLayout, EncodeOptions, Format as CodecFormat, Image as CodecImage, SampleType};
+use icu_normalizer::DecomposingNormalizerBorrowed;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use texturecraft_compose::{BakedMaps, Composite, SeamPaddingInput};
@@ -53,7 +54,7 @@ const PSD_RGBA_PLANES: usize = 4;
 /// Preset limits (user presets are untrusted JSON); maps leave room for one per channel plus packed maps
 const MAX_MAPS: usize = 128;
 const MAX_TEMPLATE: usize = 256;
-const MAX_STEM: usize = 200;
+pub(crate) const MAX_STEM: usize = 200;
 /// Longest preset name.
 pub const MAX_PRESET_NAME: usize = 64;
 
@@ -628,38 +629,118 @@ pub fn channel_label(map: &MapSpec) -> &'static str {
         .unwrap_or("constant")
 }
 
-/// Keep `[A-Za-z0-9_.-]`, replace everything else with `_`; never empty or a reserved device name.
+/// A file name stem for exported files: ASCII keeps `[A-Za-z0-9_.-]` and other alphabets keep their characters, except
+/// controls, spaces and the characters that reorder text; the rest becomes `_`. At most [`MAX_STEM`] bytes, never empty
+/// or a reserved device name.
 pub fn sanitize_file_stem(s: &str) -> String {
     sanitize_stem_with_limit(s, MAX_STEM)
 }
 
+/// Look past the byte budget by up to one UTF-8 scalar's maximum width to detect shortening.
+pub(crate) fn sanitized_stem_with_lookahead(name: &str, max_bytes: usize) -> String {
+    sanitize_stem_with_limit(name, max_bytes + char::MAX.len_utf8())
+}
+
+/// [`sanitize_file_stem`] keeping ASCII only: the files of the user's saved presets, brushes and templates are found
+/// again by their names, so those names stay as earlier versions wrote them.
+pub fn sanitize_library_stem(s: &str) -> String {
+    sanitize_stem(s, MAX_STEM, is_ascii_name_char)
+}
+
+/// [`sanitize_file_stem`] cut to at most `limit` bytes
 fn sanitize_stem_with_limit(s: &str, limit: usize) -> String {
-    let mut out: String = s.chars().take(limit).map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' }).collect();
+    sanitize_stem(s, limit, |c| if c.is_ascii() { is_ascii_name_char(c) } else { !(c.is_control() || c.is_whitespace() || is_direction_control(c)) })
+}
+
+/// The form of a file name that compares equal for names Windows or macOS may treat as one file.
+pub fn file_name_key(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
+
+    // Decompose canonical spellings so they share a key
+    // Lowercase each character separately to avoid context-dependent sigma
+    let nfd = DecomposingNormalizerBorrowed::new_nfd();
+    let lower: String = nfd.normalize(name).chars().flat_map(char::to_lowercase).map(|c| if c == 'ς' { 'σ' } else { c }).collect();
+    nfd.normalize(&lower).into_owned()
+}
+
+/// Whether Windows or macOS may treat the two names as one file
+fn same_file_name(first: &str, second: &str) -> bool {
+    file_name_key(first) == file_name_key(second)
+}
+
+/// `name` cut between characters to at most `max_bytes`
+pub(crate) fn cut_to(name: &mut String, max_bytes: usize) {
+    let mut end = max_bytes.min(name.len());
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name.truncate(end);
+}
+
+/// The sanitized path `stem` with a numeric suffix within the file stem's byte limit.
+fn numbered_stem(stem: &str, suffix: &str) -> String {
+    let name_start = stem.rfind('/').map_or(0, |slash| slash + 1);
+    let mut numbered = stem.to_string();
+    cut_to(&mut numbered, name_start + MAX_STEM.saturating_sub(suffix.len()));
+    numbered.push_str(suffix);
+    numbered
+}
+
+fn is_ascii_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')
+}
+
+/// Marks that change the order text is shown in, which can disguise a file's name or extension.
+fn is_direction_control(c: char) -> bool {
+    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn sanitize_stem(s: &str, limit: usize, keep: impl Fn(char) -> bool) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        let c = if keep(c) { c } else { '_' };
+
+        // File systems limit a name in bytes, and a character of another alphabet takes several
+        if out.len() + c.len_utf8() > limit {
+            break;
+        }
+
+        out.push(c);
+    }
+
     if out.trim_matches('.').is_empty() {
         out = "texture".into();
     }
+
     let device = out.split('.').next().unwrap_or_default().to_ascii_uppercase();
-    let reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (device.len() == 4 && (device.starts_with("COM") || device.starts_with("LPT")) && device.ends_with(|c: char| c.is_ascii_digit()));
-    if reserved {
+    let port = device.strip_prefix("COM").or_else(|| device.strip_prefix("LPT"));
+
+    // Windows also reserves the ports numbered with superscript digits
+    let numbered_port = port.is_some_and(|number| {
+        let mut digits = number.chars();
+        digits.next().is_some_and(|digit| digit.is_ascii_digit() || matches!(digit, '¹' | '²' | '³')) && digits.next().is_none()
+    });
+    if matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered_port {
         out.insert(0, '_');
     }
 
-    out.truncate(limit);
+    cut_to(&mut out, limit);
     out
 }
 
 /// Leave room for the set's name, a set index if shortened, and the eventual tile suffix.
-fn psd_stem(mesh_name: &str, set_name: &str, set_index: usize, max_len: usize) -> String {
-    let full = sanitize_stem_with_limit(&format!("{mesh_name}_{set_name}"), max_len + 1);
-    if full.len() <= max_len {
+fn psd_stem(mesh_name: &str, set_name: &str, set_index: usize, max_bytes: usize) -> String {
+    let full = sanitized_stem_with_lookahead(&format!("{mesh_name}_{set_name}"), max_bytes);
+    if full.len() <= max_bytes {
         return full;
     }
 
     let set_index = set_index.to_string();
-    let set_budget = max_len / 2 - set_index.len() - 2;
+    let set_budget = max_bytes / 2 - set_index.len() - 2;
     let set = sanitize_stem_with_limit(set_name, set_budget);
-    let mesh = sanitize_stem_with_limit(mesh_name, max_len - set.len() - set_index.len() - 2);
+    let mesh = sanitize_stem_with_limit(mesh_name, max_bytes - set.len() - set_index.len() - 2);
     format!("{mesh}_{set}_{set_index}")
 }
 
@@ -670,11 +751,11 @@ fn untiled_psd_stem(project: &Project, mesh_name: &str, set_index: usize, set: &
         let tile = psd_tile_suffix(candidate);
         project.texture_sets.iter().enumerate().filter(|(index, _)| *index != set_index).any(|(index, other)| {
             if atlas || other.uv_tiles.is_empty() {
-                candidate.eq_ignore_ascii_case(&psd_stem(mesh_name, &other.name, index, MAX_STEM))
+                same_file_name(candidate, &psd_stem(mesh_name, &other.name, index, MAX_STEM))
             } else {
                 tile.is_some_and(|(base, number)| {
                     other.uv_tiles.contains(&number)
-                        && base.eq_ignore_ascii_case(&psd_stem(mesh_name, &other.name, index, MAX_STEM - (candidate.len() - base.len())))
+                        && same_file_name(base, &psd_stem(mesh_name, &other.name, index, MAX_STEM - (candidate.len() - base.len())))
                 })
             }
         })
@@ -695,7 +776,7 @@ fn tiled_psd_stem(project: &Project, mesh_name: &str, set_index: usize, set: &Te
     let other_sets = || project.texture_sets.iter().enumerate().filter(|(index, _)| *index != set_index);
     let collides = other_sets().any(|(index, other)| {
         !other.uv_tiles.is_empty()
-            && stem.eq_ignore_ascii_case(&psd_stem(mesh_name, &other.name, index, limit))
+            && same_file_name(&stem, &psd_stem(mesh_name, &other.name, index, limit))
             && other.uv_tiles.iter().any(|tile| set.uv_tiles.contains(tile))
     });
     if !collides {
@@ -707,9 +788,9 @@ fn tiled_psd_stem(project: &Project, mesh_name: &str, set_index: usize, set: &Te
         other_sets().any(|(index, other)| {
             if other.uv_tiles.is_empty() {
                 let untiled = psd_stem(mesh_name, &other.name, index, MAX_STEM);
-                psd_tile_suffix(&untiled).is_some_and(|(base, tile)| candidate.eq_ignore_ascii_case(base) && set.uv_tiles.contains(&tile))
+                psd_tile_suffix(&untiled).is_some_and(|(base, tile)| same_file_name(candidate, base) && set.uv_tiles.contains(&tile))
             } else {
-                candidate.eq_ignore_ascii_case(&psd_stem(mesh_name, &other.name, index, limit))
+                same_file_name(candidate, &psd_stem(mesh_name, &other.name, index, limit))
             }
         })
     })
@@ -719,7 +800,9 @@ fn disambiguated_psd_stem(stem: &str, set_index: usize, limit: usize, taken: imp
     let mut attempt = 0usize;
     loop {
         let suffix = if attempt == 0 { format!("_{set_index}") } else { format!("-{attempt}_{set_index}") };
-        let name = format!("{}{suffix}", &stem[..stem.len().min(limit - suffix.len())]);
+        let mut name = stem.to_string();
+        cut_to(&mut name, limit - suffix.len());
+        name.push_str(&suffix);
         if !taken(&name) {
             return name;
         }
@@ -883,7 +966,7 @@ fn plan_outputs(project: &Project, ts: usize, mesh_name: &str, opts: &ExportOpti
                 continue;
             }
 
-            let (name, renamed) = unique_name(&mut used, &stem, ext, &mut warnings);
+            let (name, uncut_suffix) = unique_name(&mut used, &stem, ext, &mut warnings);
             if !enabled {
                 continue;
             }
@@ -891,12 +974,11 @@ fn plan_outputs(project: &Project, ts: usize, mesh_name: &str, opts: &ExportOpti
             claim_path(&mut active_files, &mut active_dirs, &name)?;
             warnings.extend(packs_colour(&name));
 
-            // Use a UDIM name only when substituting its tile recovers the output name
-            // Truncation or literal placeholder text can make that substitution ambiguous
-            let udim_name = udim_template
-                .as_deref()
-                .filter(|t| t.contains("UDIMTOKEN") && t.replace("UDIMTOKEN", &tile_number) == stem)
-                .map(|t| format!("{t}{renamed}.{ext}").replace("UDIMTOKEN", "<UDIM>"));
+            // Keep the UDIM pattern only if substitution still recovers the file name
+            let udim_name = uncut_suffix.zip(udim_template.as_deref()).and_then(|(suffix, template)| {
+                (template.contains("UDIMTOKEN") && template.replace("UDIMTOKEN", &tile_number) == stem)
+                    .then(|| format!("{template}{suffix}.{ext}").replace("UDIMTOKEN", "<UDIM>"))
+            });
             out.push(PlannedFile { name, map: map_index, format, bit_depth, dither, tile, udim_name, warnings, layers: Vec::new() });
         }
     }
@@ -937,7 +1019,7 @@ fn plan_outputs(project: &Project, ts: usize, mesh_name: &str, opts: &ExportOpti
         } else {
             (untiled_psd_stem(project, mesh_name, ts, set, opts.atlas), None)
         };
-        let (name, renamed) = unique_name(&mut used, &stem, ext, &mut warnings);
+        let (name, uncut_suffix) = unique_name(&mut used, &stem, ext, &mut warnings);
         if let Some(reason) = &psd_too_large {
             psd_failures.push((name, FormatError::Invalid(reason.clone())));
             continue;
@@ -949,7 +1031,7 @@ fn plan_outputs(project: &Project, ts: usize, mesh_name: &str, opts: &ExportOpti
         }
 
         claim_path(&mut active_files, &mut active_dirs, &name)?;
-        let udim_name = udim_stem.map(|stem| format!("{stem}{renamed}.{ext}"));
+        let udim_name = udim_stem.zip(uncut_suffix).map(|(stem, suffix)| format!("{stem}{suffix}.{ext}"));
         let dither = bit_depth == 8 && dither_requested;
         out.push(PlannedFile { name, map: first_map, format: FileFormat::Psd, bit_depth, dither, tile, udim_name, warnings, layers });
     }
@@ -974,34 +1056,35 @@ pub fn is_set_warning(warning: &str) -> bool {
     warning.split_once(".psd\" ").is_some_and(|(name, rest)| name.starts_with('"') && rest.starts_with(PSD_NOT_WRITTEN))
 }
 
-/// `stem.ext`, or `stem_2.ext`… when an earlier file has the name ignoring case (as Windows and macOS file systems do): the name and the suffix added
-fn unique_name(used: &mut BTreeSet<String>, stem: &str, ext: &str, warnings: &mut Vec<String>) -> (String, String) {
+/// Allocate a distinct name and return its suffix if numbering preserved the whole stem.
+fn unique_name(used: &mut BTreeSet<String>, stem: &str, ext: &str, warnings: &mut Vec<String>) -> (String, Option<String>) {
     let mut name = format!("{stem}.{ext}");
-    let mut renamed = String::new();
+    let mut uncut_suffix = Some(String::new());
     let mut suffix_number = 2;
 
-    while used.contains(&name.to_ascii_lowercase()) {
-        renamed = format!("_{suffix_number}");
-        name = format!("{stem}{renamed}.{ext}");
+    while !used.insert(file_name_key(&name)) {
+        let suffix = format!("_{suffix_number}");
+        let numbered = numbered_stem(stem, &suffix);
+        name = format!("{numbered}.{ext}");
+        uncut_suffix = (numbered.len() == stem.len() + suffix.len()).then_some(suffix);
         suffix_number += 1;
     }
 
-    if !renamed.is_empty() {
+    if suffix_number > 2 {
         warnings.push(format!("\"{stem}.{ext}\" is produced by more than one map; this one was renamed to \"{name}\""));
     }
 
-    used.insert(name.to_ascii_lowercase());
-    (name, renamed)
+    (name, uncut_suffix)
 }
 
-/// Record exported file `name` and its folders, refusing a name that is already a folder or a folder that is already a file, ignoring case
+/// Record a distinct exported file and check for conflicts with its folders.
 fn claim_path(files: &mut BTreeSet<String>, dirs: &mut BTreeSet<String>, name: &str) -> Result<()> {
-    let lower = name.to_ascii_lowercase();
-    if dirs.contains(&lower) {
+    let key = file_name_key(name);
+    if dirs.contains(&key) {
         return Err(FormatError::Invalid(format!("\"{name}\" cannot be both an exported file and a folder")));
     }
 
-    let mut prefix = lower.as_str();
+    let mut prefix = key.as_str();
     while let Some((folder, _)) = prefix.rsplit_once('/') {
         if files.contains(folder) {
             return Err(FormatError::Invalid(format!("\"{name}\" cannot use \"{folder}\" as a folder because another output exports that file")));
@@ -1010,11 +1093,15 @@ fn claim_path(files: &mut BTreeSet<String>, dirs: &mut BTreeSet<String>, name: &
         dirs.insert(folder.to_owned());
         prefix = folder;
     }
-    files.insert(lower);
+
+    if !files.insert(key) {
+        return Err(FormatError::Invalid(format!("\"{name}\" has the same name as another exported file")));
+    }
+
     Ok(())
 }
 
-/// Reject file and folder conflicts across a selection's retained output paths, ignoring case.
+/// Reject equivalent files and conflicting folders across a selection's retained output paths.
 pub fn validate_export_paths<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<()> {
     let mut files = BTreeSet::new();
     let mut folders = BTreeSet::new();
@@ -1877,7 +1964,7 @@ fn keep_first_names<T>(files: impl IntoIterator<Item = T>, name: impl Fn(&T) -> 
     let mut kept = Vec::with_capacity(files.size_hint().0);
     for mut file in files {
         let filename = name(&file).to_owned();
-        match first.entry(filename.to_ascii_lowercase()) {
+        match first.entry(file_name_key(&filename)) {
             Entry::Occupied(previous) => {
                 // The later file's set warnings stay with the export
                 let moved: Vec<_> = warnings(&mut file).extract_if(.., |warning| is_set_warning(warning)).collect();
@@ -1916,19 +2003,7 @@ pub fn write_files(files: &[ExportedFile], dir: &std::path::Path) -> Result<Vec<
             return Err(FormatError::Invalid(format!("\"{}\" is not a file name or a relative path", f.name)));
         }
 
-        let lower = f.name.to_ascii_lowercase();
-        if seen_dirs.contains(&lower) {
-            return Err(FormatError::Invalid(format!("\"{}\" cannot be both an exported file and a folder", f.name)));
-        }
-        let mut prefix = lower.as_str();
-        while let Some((folder, _)) = prefix.rsplit_once('/') {
-            if seen_files.contains(folder) {
-                return Err(FormatError::Invalid(format!("\"{}\" cannot use \"{folder}\" as a folder because another exported file has that name", f.name)));
-            }
-            seen_dirs.insert(folder.to_owned());
-            prefix = folder;
-        }
-        seen_files.insert(lower);
+        claim_path(&mut seen_files, &mut seen_dirs, &f.name)?;
         rel_targets.push((std::path::Path::new(&f.name), f.bytes.as_slice()));
     }
 
