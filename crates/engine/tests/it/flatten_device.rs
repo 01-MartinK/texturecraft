@@ -9,16 +9,22 @@ use texturecraft_engine::compose::eval::{FlatTile, FlattenedFolder};
 use texturecraft_engine::core::{Channel, LayerId};
 use texturecraft_engine::flatten_device::{DeviceError, FlattenDevice, FlattenRequest};
 use texturecraft_engine::geom::primitives;
+use texturecraft_engine::texel::TILE_AREA;
 use texturecraft_engine::{Session, execute};
 
-/// Lays nothing down, has no usable GPU, or fails; finds every folder out of range
+/// Lays down one roughness tile of its own, has no usable GPU, or fails; finds every folder out of range
 struct Device {
     error: Option<DeviceError>,
 }
 
+/// The roughness tile the device lays down: a ramp no flatten of the test's fill gives
+fn device_tile() -> Vec<u16> {
+    (0..TILE_AREA * 2).map(|at| at as u16).collect()
+}
+
 impl FlattenDevice for Device {
     fn flatten_layer(&self, _: &FlattenRequest<'_>, _: LayerId) -> Result<Vec<FlatTile>, DeviceError> {
-        self.error.clone().map_or(Ok(Vec::new()), Err)
+        self.error.clone().map_or(Ok(vec![(Channel::Roughness, (0, 0), device_tile())]), Err)
     }
 
     fn flatten_folder(&self, _: &FlattenRequest<'_>, _: LayerId) -> Result<Result<FlattenedFolder, FlattenFolderError>, DeviceError> {
@@ -40,8 +46,9 @@ fn layer_flatten_takes_the_devices_tiles_and_the_cpus_only_without_a_usable_gpu(
 
         execute(&mut s, "layer.flatten", &json!({"layer": layer.0})).unwrap();
 
-        let painted = s.doc.pixels.layer(layer, Channel::Roughness).is_some();
-        assert_eq!(painted, cpu, "the CPU flattened: {cpu}");
+        let tile = s.doc.pixels.layer(layer, Channel::Roughness).and_then(|image| image.tile(0, 0));
+        assert_eq!(tile == Some(&device_tile()[..]), !cpu, "the device's tile is stored unless the CPU flattened");
+        assert!(tile.is_some(), "the layer is painted");
     }
 }
 

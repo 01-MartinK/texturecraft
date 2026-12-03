@@ -567,6 +567,9 @@ fn folders_with_geometry_and_height_parts_flatten_on_the_gpu_as_on_the_cpu() {
         project.layers.get_mut(&folder).unwrap().geometry_mask = Some(vec!["Other part".into()]);
 
         let label = if masked { "masked folder with geometry and height parts" } else { "folder with only a geometry part" };
+        let (_, mask) = flatten_folder(&scene.cpu(&project, &pixels), folder, &scene.tiles).unwrap();
+        let shown: Vec<u16> = mask.iter().flat_map(|(_, data)| data.as_chunks::<2>().0.iter().filter(|texel| texel[1] > 0).map(|texel| texel[0])).collect();
+        assert!(shown.contains(&0) && shown.iter().any(|&value| value > 0), "{label}: the part limits the mask");
         assert_folder_matches_on(&scene, &mut gpu, (&project, &pixels), folder, label);
     }
 }

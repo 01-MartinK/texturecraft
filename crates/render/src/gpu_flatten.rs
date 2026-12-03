@@ -163,7 +163,7 @@ pub fn flatten_folder(
 
 /// The probe of `folder`'s mask (drawing `content`'s `channels`) over the stack `shown` below it:
 /// the mask with its geometry and height parts where the folder's group opens. A folder with only
-/// a geometry part gets a white mask, so its group opens and its parts limit it.
+/// a geometry part (no enabled mask) gets a white mask, so its group opens and its parts limit it.
 fn folder_mask(inputs: &FlattenInputs<'_>, folder: LayerId, content: (LayerId, &[Channel]), shown: &[LayerId]) -> Result<CompositeProgram, String> {
     let alone = alone_project(inputs.project, inputs.ts, folder, shown, content, true)?;
     let mut program = compile(inputs, &alone)?;
@@ -230,7 +230,7 @@ struct Alone {
 /// publishing their anchor points but hiding nothing, every channel at Normal full opacity, and
 /// listing only what the probe keeps. A shown `target` draws visible and `channels` of the layer it
 /// draws (`content`) blend Normal at full opacity; a folder draws whole too, or with `masked` with
-/// its mask (a white one when it has none). The target and the folders holding it are forced
+/// its mask (a white one when it has no enabled mask). The target and the folders holding it are forced
 /// visible, as the CPU's flatten forces them.
 fn alone_project(
     project: &Project,

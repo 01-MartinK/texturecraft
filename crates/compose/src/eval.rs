@@ -5671,7 +5671,8 @@ pub type FlatTile = (Channel, (u32, u32), Vec<u16>);
 
 /// Flatten one paint or fill layer: its content (with content effects) times its mask, as
 /// premultiplied (value, coverage) tiles per enabled channel, ready to become a plain paint
-/// layer. Groups are not supported (None).
+/// layer. The layer and the folders holding it count as shown, so a layer in a hidden folder
+/// reads the stack below it as it draws with the folder shown. Groups are not supported (None).
 pub fn flatten_layer(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Option<Vec<FlatTile>> {
     let set = inputs.project.texture_set(inputs.ts).ok()?;
     if inputs.project.content_layer(id)?.is_group() {

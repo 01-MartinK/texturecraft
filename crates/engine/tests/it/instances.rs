@@ -172,6 +172,9 @@ fn flatten_all_instances_flattens_each_instance_in_one_undo_step_and_keeps_the_s
     let src = id(execute(&mut s, "layer.add.fill", &json!({"roughness": 0.8})).unwrap(), "layer");
     let here = id(execute(&mut s, "layer.instance", &json!({"layer": src.0, "ts": 0})).unwrap(), "layer");
     let there = id(execute(&mut s, "layer.instance", &json!({"layer": here.0, "ts": 1})).unwrap(), "layer");
+    // An instance drawn through `here` (as a document may hold one) draws the source, not `here`'s masked result
+    s.doc.project.layer_mut(there).unwrap().kind = LayerKind::Instance { source: here };
+    execute(&mut s, "mask.add.black", &json!({"layer": here.0})).unwrap();
     let looks = (rough(&mut s, 0), rough(&mut s, 1));
     let steps = s.history_labels().len();
 
@@ -189,9 +192,24 @@ fn flatten_all_instances_flattens_each_instance_in_one_undo_step_and_keeps_the_s
     assert_eq!(s.history_labels().len(), steps + 1, "one undo step");
 
     execute(&mut s, "edit.undo", &Value::Null).unwrap();
-    for instance in [here, there] {
-        assert_eq!(s.doc.project.layer(instance).unwrap().instance_source(), Some(src), "one undo brings back {instance:?}");
+    for (instance, source) in [(here, src), (there, here)] {
+        assert_eq!(s.doc.project.layer(instance).unwrap().instance_source(), Some(source), "one undo brings back {instance:?}");
     }
+}
+
+/// A second Flatten all instances of a folder finds nothing left: the first run's hidden instances
+/// under their flattened fills are not flattened again
+#[test]
+fn flatten_all_instances_of_a_folder_does_not_flatten_them_twice() {
+    let mut s = session();
+    let folder = id(execute(&mut s, "layer.add.group", &Value::Null).unwrap(), "layer");
+    execute(&mut s, "layer.add.fill", &json!({"roughness": 0.3})).unwrap();
+    execute(&mut s, "layer.instance", &json!({"layer": folder.0, "ts": 1})).unwrap();
+    execute(&mut s, "layer.flattenInstances", &json!({"layer": folder.0})).unwrap();
+    let flattened = s.doc.project.clone();
+
+    assert!(execute(&mut s, "layer.flattenInstances", &json!({"layer": folder.0})).is_err());
+    assert_eq!(s.doc.project, flattened, "nothing flattens twice");
 }
 
 #[test]
