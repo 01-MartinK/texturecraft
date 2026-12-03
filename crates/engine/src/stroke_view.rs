@@ -73,8 +73,4 @@ impl StrokeView {
             (bvh, EyeDepth::render_filtered(mesh, &self.camera, width, height, include))
         }
     }
-
-    pub(crate) fn hidden_count(&self) -> usize {
-        self.hidden_materials.len()
-    }
 }

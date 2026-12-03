@@ -16,15 +16,6 @@ fn stamp_step(settings: &BrushSettings, radius: f32) -> f32 {
     (settings.spacing * 2.0 * radius).max(MIN_UV_STAMP_STEP)
 }
 
-/// An upper bound for this sample, allowing the first dab to start anywhere within one step.
-pub(crate) fn dab_upper_bound(settings: &BrushSettings, previous: Option<Vec2>, uv: Vec2, radius: f32) -> u64 {
-    previous.map_or(1, |previous| {
-        // Sampling adds up to 150,000 f32 steps. Allow for rounding during those additions
-        let steps = (((uv - previous).length() / stamp_step(settings, radius)) * 1.02).ceil() as u64;
-        steps.saturating_add(1).min(MAX_UV_STAMPS_PER_SAMPLE as u64)
-    })
-}
-
 /// A 2D view stroke's progress: its last point, the distance carried to the next stamp and the stamps so far.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct UvStrokeState {
