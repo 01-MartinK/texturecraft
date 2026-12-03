@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use texturecraft_engine::core::PROJECT_EXT;
-use texturecraft_engine::formats::export::sanitize_file_stem;
+use texturecraft_engine::formats::export::sanitize_library_stem;
 
 use crate::{TextureCraftApp, user_dir};
 
@@ -72,7 +72,8 @@ impl TextureCraftApp {
 }
 
 fn file_name(stem: &str, suffix: u64) -> String {
-    let stem: String = sanitize_file_stem(stem).chars().take(MAX_STEM_CHARS).collect();
+    // Keep the previous spelling so autosave replaces the same copy across releases
+    let stem: String = sanitize_library_stem(stem).chars().take(MAX_STEM_CHARS).collect();
     format!("{stem}-{COPY_MARK}-{suffix:0SUFFIX_DIGITS$x}.{PROJECT_EXT}")
 }
 
