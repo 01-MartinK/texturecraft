@@ -1,11 +1,12 @@
-//! Projector depth grids for the GPU compositor's depth culling (P1): the CPU evaluator's own
-//! grids (`texturecraft_compose::projector_depth`), uploaded as exact-f32 planes of the image
-//! atlas so the shader culls with the same numbers.
+//! Projector depth grids for the GPU compositor's depth culling (P1): the CPU evaluator's grids
+//! (`texturecraft_compose::projector_depth`) from the same setup, rasterized on the GPU into
+//! exact-f32 planes of the image atlas so the shader culls with the same numbers. The GPU
+//! rasterizes every cell, so a mesh of many large triangles keeps the full grid.
 
 use std::sync::{Arc, Mutex, Weak};
 
 use texturecraft_compose::pattern::mesh_frame;
-use texturecraft_compose::projector_depth::ProjectorDepth;
+use texturecraft_compose::projector_depth::{GRID_SIDE, GridSetup, ProjectorDepth};
 use texturecraft_compose::projector_view::ProjectorView;
 use texturecraft_core::{FillSymmetry, Projection};
 use texturecraft_geom::Mesh;
@@ -31,9 +32,12 @@ type CachedViews = Vec<(ViewKey, Option<FillGrids>)>;
 /// The last mesh's grids, so a recompiled program keeps its atlas planes
 static CACHE: Mutex<(Weak<Mesh>, CachedViews)> = Mutex::new((Weak::new(), Vec::new()));
 
+#[path = "gpu_depth_grid/gpu_raster.rs"]
+mod gpu_raster;
 #[path = "gpu_depth_grid/depth_grid.rs"]
 mod grid;
 
+pub(crate) use gpu_raster::{GpuProjectorDepth, GridJob};
 pub(crate) use grid::DepthGrid;
 
 /// The directory entry of a copy without a grid: it culls nothing.
@@ -92,9 +96,9 @@ pub(crate) fn depth_grids(mesh: &Arc<Mesh>, requests: &[(Projection, Option<Fill
 
 fn build(mesh: &Mesh, (view, copies): ViewKey) -> Option<FillGrids> {
     let Some((symmetry, center, radius)) = copies else {
-        return ProjectorDepth::build(view, mesh).map(|depth| Arc::from([Some(DepthGrid::of(&depth))]));
+        return GridSetup::new(view, mesh, None, GRID_SIDE).map(|setup| Arc::from([Some(DepthGrid::of(&setup, mesh))]));
     };
 
-    let maps = ProjectorDepth::build_copies(view, mesh, &symmetry, center, radius);
-    maps.iter().any(Option::is_some).then(|| maps.iter().map(|map| map.as_ref().map(DepthGrid::of)).collect())
+    let setups = ProjectorDepth::copy_setups(view, mesh, &symmetry, center, radius);
+    setups.iter().any(Option::is_some).then(|| setups.iter().map(|setup| setup.as_ref().map(|setup| DepthGrid::of(setup, mesh))).collect())
 }

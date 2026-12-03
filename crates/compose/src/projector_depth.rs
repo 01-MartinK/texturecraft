@@ -28,14 +28,16 @@ pub struct ProjectorDepth {
 }
 
 /// The smallest grid cell across and up, so a flat view still divides
-const MIN_CELL_SIZE: f32 = 1e-6;
+pub const MIN_CELL_SIZE: f32 = 1e-6;
 
 /// A cell centre this close outside a triangle's edge (as a share of its area) still counts as inside, so shared edges leave no gaps
-const EDGE_TOLERANCE: f32 = 1e-6;
+pub const EDGE_TOLERANCE: f32 = 1e-6;
 
 mod depth_grid;
+mod grid_setup;
 
 pub use depth_grid::DepthGrid;
+pub use grid_setup::GridSetup;
 
 impl ProjectorDepth {
     /// The grid as `cover` reads it.
@@ -58,9 +60,17 @@ impl ProjectorDepth {
     pub fn build_copies(view: ProjectorView, mesh: &Mesh, symmetry: &FillSymmetry, center: Vec3, radius: f32) -> Vec<Option<ProjectorDepth>> {
         let copies = FillCopies::new(symmetry, center, center, radius);
         let count = symmetry.copies() as usize;
-        let grid_side = (GRID_SIDE * GRID_SIDE / count).isqrt();
+        let grid_side = copy_grid_side(count);
         let cell_budget = CELL_BUDGET / count;
         (0..count).map(|index| Self::build_for_copy(view, mesh, Some(copies.copy(index as u32)), grid_side, cell_budget)).collect()
+    }
+
+    /// What [`Self::build_copies`] rasterizes per copy, at its grid side and without its cell budget
+    /// (the GPU rasterizes every cell: no coarser grid)
+    pub fn copy_setups(view: ProjectorView, mesh: &Mesh, symmetry: &FillSymmetry, center: Vec3, radius: f32) -> Vec<Option<GridSetup>> {
+        let copies = FillCopies::new(symmetry, center, center, radius);
+        let count = symmetry.copies() as usize;
+        (0..count).map(|index| GridSetup::new(view, mesh, Some(copies.copy(index as u32)), copy_grid_side(count))).collect()
     }
 
     /// Build the depth map of a borrowed mesh, if the projection uses depth culling.
@@ -76,29 +86,16 @@ impl ProjectorDepth {
 
     /// [`Self::build`] for one copy of a fill (`copy` places the mesh), on a grid of at most `grid_side` cells across within `cell_budget` cell visits.
     pub fn build_for_copy(view: ProjectorView, mesh: &Mesh, copy: Option<FillCopy>, mut grid_side: usize, cell_budget: usize) -> Option<Self> {
-        let projected: Vec<_> = mesh.positions.iter().map(|&point| view.local(copy.map_or(point, |copy| copy.point(point)))).collect();
-        let (min, max) = projected
-            .iter()
-            .flatten()
-            .fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(lo, hi), view_point| (lo.min(view_point.truncate()), hi.max(view_point.truncate())));
-        if min.x > max.x || min.y > max.y {
-            return None;
-        }
+        let mut setup = GridSetup::new(view, mesh, copy, grid_side)?;
 
         // The one-cell fallback can always afford one visit per triangle
         let cell_budget = cell_budget.max(mesh.triangle_count());
-        let nearness_unit = view.unit();
         while grid_side > 0 {
-            let cell = ((max - min) / grid_side as f32).max(Vec2::splat(MIN_CELL_SIZE));
+            setup.resize(grid_side);
             let front = vec![[f32::NEG_INFINITY, 0.0, 0.0]; grid_side * grid_side];
-            let mut depth = ProjectorDepth { view, origin: min, grid_side, cell, nearness_unit, front };
+            let mut depth = ProjectorDepth { view, origin: setup.origin, grid_side, cell: setup.cell, nearness_unit: setup.nearness_unit, front };
             let mut remaining = cell_budget;
-            let mut triangles = mesh.indices.as_chunks::<3>().0.iter().filter_map(|indices| {
-                let [a, b, c] = indices.map(|index| projected.get(index as usize).copied().flatten());
-                Some([a?, b?, c?])
-            });
-
-            if triangles.all(|triangle| depth.raster(triangle, &mut remaining)) {
+            if setup.triangles(mesh).all(|triangle| depth.raster(triangle, &mut remaining)) {
                 return Some(depth);
             }
 
@@ -196,23 +193,28 @@ fn edge(a: Vec2, b: Vec2, q: Vec2) -> f32 {
 /// Cells across and up the grid
 pub const GRID_SIDE: usize = 512;
 
+/// Cells across and up each copy's grid when `count` symmetry copies share one grid's storage
+pub fn copy_grid_side(count: usize) -> usize {
+    (GRID_SIDE * GRID_SIDE / count.max(1)).isqrt()
+}
+
 /// A triangle flatter than this on screen is seen edge on
-const MIN_SCREEN_AREA: f32 = 1e-12;
+pub const MIN_SCREEN_AREA: f32 = 1e-12;
 
 /// Cell visits available at each resolution before large overlapping triangles require a coarser grid.
 pub const CELL_BUDGET: usize = 256 * GRID_SIDE * GRID_SIDE;
 
 /// Steepest surface slope kept, in nearness per view unit
-const MAX_SLOPE: f32 = 1e4;
+pub const MAX_SLOPE: f32 = 1e4;
 
 /// How far behind the nearest surface a point may sit and keep everything, in mesh radii
-const BIAS: f32 = 0.002;
+pub const BIAS: f32 = 0.002;
 
 /// Most the slope adds to the bias, in mesh radii
-const MAX_SLOPE_BIAS: f32 = 0.05;
+pub const MAX_SLOPE_BIAS: f32 = 0.05;
 
 /// How far behind the nearest surface culling fades out at hardness 0, in mesh radii
-const FADE: f32 = 0.1;
+pub const FADE: f32 = 0.1;
 
 #[cfg(test)]
 mod tests {

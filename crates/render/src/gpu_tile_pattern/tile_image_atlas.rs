@@ -70,13 +70,15 @@ impl TileImageAtlas {
     }
 
     /// Upload `gray` (one plane each), `color` (one to four planes each by encoding, plus the
-    /// chosen halved levels) and `raw` (one exact-f32 plane each) into one array texture.
+    /// chosen halved levels) and `raw` (one exact-f32 plane each, `depth` rasterizing the planes
+    /// the GPU writes) into one array texture.
     pub(crate) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         gray: &[&Arc<ImageRes>],
         color: &[(&Arc<ImageRes>, AtlasMips)],
         raw: &[RawPlane],
+        depth: Option<&crate::gpu_image_source::GpuProjectorDepth>,
     ) -> Result<Self, String> {
         let limits = device.limits();
         let size = |image: &Arc<ImageRes>| [image.width.max(1), image.height.max(1)];
@@ -151,7 +153,13 @@ impl TileImageAtlas {
         }
         let mut raw_layout = Vec::new();
         for (plane, region) in raw.iter().zip(remaining) {
-            upload(region, &|index| plane.texels.get(index).copied().unwrap_or_default().to_bits())?;
+            match &plane.raster {
+                Some(job) => {
+                    let depth = depth.ok_or("The GPU projector depth passes are missing.")?;
+                    depth.raster_into((device, queue), job, &texture, region.origin)?;
+                }
+                None => upload(region, &|index| plane.texels.get(index).copied().unwrap_or_default().to_bits())?,
+            }
             raw_layout.push((Arc::downgrade(&plane.texels), *region));
         }
         let view = texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });

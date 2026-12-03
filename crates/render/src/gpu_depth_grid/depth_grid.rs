@@ -1,4 +1,7 @@
-use super::{Arc, ENTRY_WORDS, ProjectorDepth, RawPlane, Vec2};
+use texturecraft_compose::projector_depth::{BIAS, FADE, GridSetup, MAX_SLOPE_BIAS};
+use texturecraft_geom::Mesh;
+
+use super::{Arc, ENTRY_WORDS, GridJob, RawPlane, Vec2};
 
 /// One projector depth grid as the shader reads it: its plane (per cell, row by row from the
 /// lower corner: the nearest surface's nearness and its slope across and up) and the numbers
@@ -16,19 +19,18 @@ pub(crate) struct DepthGrid {
 }
 
 impl DepthGrid {
-    pub(super) fn of(depth: &ProjectorDepth) -> Self {
-        let grid = depth.grid();
-        let side = grid.grid_side as u32;
-        let texels: Vec<f32> = grid.front.iter().flatten().copied().collect();
+    /// The grid of `setup` over `mesh`, its plane rasterized on the GPU when the atlas takes it in
+    pub(super) fn of(setup: &GridSetup, mesh: &Mesh) -> Self {
+        let side = setup.grid_side as u32;
         Self {
-            plane: RawPlane { size: [side * 3, side], texels: Arc::new(texels) },
-            origin: grid.origin,
-            cell: grid.cell,
+            plane: RawPlane { size: [side * 3, side], texels: Arc::new(Vec::new()), raster: Some(Arc::new(GridJob::new(setup, mesh))) },
+            origin: setup.origin,
+            cell: setup.cell,
             side,
-            unit: grid.nearness_unit,
-            bias: grid.bias,
-            max_slope_bias: grid.max_slope_bias,
-            fade: grid.fade,
+            unit: setup.nearness_unit,
+            bias: BIAS,
+            max_slope_bias: MAX_SLOPE_BIAS,
+            fade: FADE,
         }
     }
 

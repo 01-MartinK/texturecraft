@@ -49,6 +49,8 @@ pub(crate) struct GpuCompositor {
     pub(super) default_brush_stencil: GpuStencil,
     pub(super) default_tile_images: wgpu::TextureView,
     pub(super) tile_images: BTreeMap<usize, TileImageAtlas>,
+    /// The projector depth raster's passes, compiled when a program first culls by depth
+    pub(super) projector_depth: Option<crate::gpu_image_source::GpuProjectorDepth>,
     pub(super) paint_upload: Option<wgpu::Buffer>,
     pub(super) underlay_binding: bool,
     pub(super) underlays: BTreeMap<usize, (Weak<MaterialUnderlay>, wgpu::Buffer)>,
@@ -190,6 +192,7 @@ impl GpuCompositor {
             default_brush_stencil: GpuStencil::empty(device),
             default_tile_images: TileImageAtlas::empty_view(device),
             tile_images: BTreeMap::new(),
+            projector_depth: None,
             paint_upload: None,
             underlay_binding,
             underlays: BTreeMap::new(),
@@ -694,7 +697,10 @@ impl GpuCompositor {
 
         if self.tile_images.get(&ts).is_none_or(|atlas| !atlas.matches(&gray, &color, raw)) {
             self.tile_images.remove(&ts);
-            let atlas = TileImageAtlas::new(device, queue, &gray, &color, raw)?;
+            if self.projector_depth.is_none() && raw.iter().any(|plane| plane.raster.is_some()) {
+                self.projector_depth = Some(crate::gpu_image_source::GpuProjectorDepth::new(device)?);
+            }
+            let atlas = TileImageAtlas::new(device, queue, &gray, &color, raw, self.projector_depth.as_ref())?;
             self.tile_images.insert(ts, atlas);
         }
         Ok(self.tile_images.get(&ts))

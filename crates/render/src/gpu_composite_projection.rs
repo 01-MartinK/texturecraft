@@ -34,9 +34,9 @@
 //!     (`ImageRes::mip_chain`, or `linear_mip_chain` for an sRGB colour read); the atlas uploads
 //!     the levels and `append_rgba` sets flag bit 9 and appends the level origins.
 //!   - Depth culling: `MaterialImages::set_surface(mesh)` runs in `set_surface_inputs` before
-//!     the atlas is built; build the grids there with `ProjectorDepth::build`/`build_copies` and
-//!     `grid()` (compose), return them from `raw_planes()` as exact-f32 `RawPlane`s, and read
-//!     their origins with `TileImageAtlas::append_raw`.
+//!     the atlas is built; it sets the grids up there with `GridSetup` / `copy_setups`
+//!     (compose), returns them from `raw_planes()` as `RawPlane`s the atlas rasterizes on the GPU
+//!     (`GpuProjectorDepth`), and reads their origins with `TileImageAtlas::append_raw`.
 //!   - P1 owns `gpu_tile_pattern.rs`'s atlas (`TileImageAtlas`, `AtlasMips`, `RawPlane`) from P0b on.
 //! - Band-wide values go in [`band_uniform`] (`params.packages[0]` in WGSL).
 //! - Keep [`uses_shader`] true for every program that needs the full WGSL file.
@@ -1241,7 +1241,7 @@ mod tests {
     }
 
     /// Depth culling, the default of new planar and warp fills, hides surfaces behind the one
-    /// nearest the projector through the CPU's own grid, read from the atlas's float planes:
+    /// nearest the projector through the CPU's grid rasterized on the GPU, read from the atlas's float planes:
     /// planar axes, hard and soft, turned, placed frames, warps and symmetry copies' own grids
     #[test]
     fn depth_culling_matches_the_cpu() {
