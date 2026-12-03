@@ -65,15 +65,17 @@ dirty tiles are recomposited
 (a stroke dirties the tiles it touches), then padded, converted to display formats and uploaded to
 the GPU.
 
-Flatten layer, Flatten folder and Flatten all instances work out their pixels on the GPU while
-GPU compositing is on: `engine::flatten_device` is the hook, which the desktop app (its viewport
-device) and the CLI and MCP server (`automation::headless_flattener`, a device of its own) set.
-`render::gpu_flatten` runs the compositor's capture programs, which write four f32 per texel
-instead of the display maps: a layer's content times its mask over nothing, or one channel's
-composited value over the stack below or over black or white for a top-level folder. The CPU
-flattens when the GPU is off or missing, on the web, and for what the capture leaves out: a layer
-or folder reading anchor points or the stack below it, a nested folder, a folder mask with a
-geometry or height part, and anything the GPU compositor does not compile.
+Flatten layer, Flatten folder, Flatten all instances and Clone from layer work out their pixels on
+the GPU while GPU compositing is on: `engine::flatten_device` is the hook, which the desktop app (its
+viewport device) and the CLI and MCP server (`automation::headless_flattener`, a device of its own)
+set. `render::gpu_flatten` runs the compositor's capture programs, which write four f32 per texel
+instead of the display maps, in bands of rows: a layer's content times its mask over nothing, or one
+channel's composited value over the layers drawn before a folder, or over black or white. The CPU
+flattens when the GPU is off or missing, on the web, and for what the capture leaves out: a layer or
+folder reading anchor points or the stack below it, or lighting its own material (Environment
+Lighting, Baked Lighting Stylized highlights, PBR Validate), a folder mask with a geometry or height
+part, an instance of a folder drawn in its own texture set, and anything the GPU compositor does not
+compile. The smudge and clone brushes' composite pickup, layer thumbnails and export stay on the CPU.
 
 The CPU compositor is the reference for everything users see and export. Export
 (`formats::export`) reads the same composite, adds height-to-normal (Sobel) combined with the

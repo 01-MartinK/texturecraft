@@ -1363,6 +1363,7 @@ pub(crate) mod tests {
             composite_refusal: None,
             #[cfg(not(target_arch = "wasm32"))]
             brush_device: None,
+            #[cfg(not(target_arch = "wasm32"))]
             flatten_device: None,
             prefer_gpu_layers: true,
             material_start_preview: true,

@@ -241,14 +241,22 @@ impl CompositeProgram {
         brush: Option<LiveBrush>,
     ) -> Result<Self, &'static str> {
         let mut remaining = generator_p2::MAX_CAPTURE_PROGRAMS;
-        Self::compile_with_capture_budget(project, pixels, ts, first_layer, region, brush, &mut remaining)
+        Self::compile_with_capture_budget(project, pixels, ts, (first_layer, false), region, brush, &mut remaining)
     }
 
+    /// [`Self::try_compile_region`] for a flatten capture ([`Self::set_capture`]): every fill
+    /// draws, also one at its channel's default with nothing under it, as the CPU's flatten lays it down
+    pub fn try_compile_flatten(project: &Project, pixels: &PixelStore, ts: usize) -> Result<Self, &'static str> {
+        let mut remaining = generator_p2::MAX_CAPTURE_PROGRAMS;
+        Self::compile_with_capture_budget(project, pixels, ts, (0, true), None, None, &mut remaining)
+    }
+
+    /// `first_layer` and whether every fill draws (`flatten`)
     pub(super) fn compile_with_capture_budget(
         project: &Project,
         pixels: &PixelStore,
         ts: usize,
-        first_layer: usize,
+        (first_layer, flatten): (usize, bool),
         region: Option<CompositeRegion>,
         brush: Option<LiveBrush>,
         remaining: &mut usize,
@@ -518,7 +526,8 @@ impl CompositeProgram {
                 let slot = channel_slot(channel);
 
                 // Neutral fills can reset a channel only after its first contribution
-                if !non_default[slot as usize]
+                if !flatten
+                    && !non_default[slot as usize]
                     && painted.is_none()
                     && brush_value.is_none()
                     && content_count == 0

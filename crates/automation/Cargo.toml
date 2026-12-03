@@ -13,6 +13,7 @@ texturecraft-engine = { workspace = true }
 texturecraft-render = { workspace = true }
 texturecraft-formats = { workspace = true }
 serde = { workspace = true }
+log = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 image = { workspace = true }

@@ -1,6 +1,6 @@
 //! CLI and MCP flattens run on a GPU device of their own, made at the first flatten.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use texturecraft_engine::compose::FlattenFolderError;
 use texturecraft_engine::compose::eval::{FlatTile, FlattenedFolder};
@@ -18,7 +18,7 @@ pub struct HeadlessFlattener {
 impl HeadlessFlattener {
     fn run<R>(&self, request: &FlattenRequest<'_>, flatten: impl FnOnce(&mut Headless, &FlattenInputs<'_>) -> Result<R, String>) -> Result<R, String> {
         let mut gpu = self.gpu.lock().unwrap_or_else(PoisonError::into_inner);
-        let gpu = gpu.get_or_insert_with(Headless::new).as_mut().map_err(|error| error.clone())?;
+        let gpu = gpu.get_or_insert_with(device).as_mut().map_err(|error| error.clone())?;
         let inputs = FlattenInputs {
             project: request.project,
             pixels: request.pixels,
@@ -31,6 +31,13 @@ impl HeadlessFlattener {
         };
         flatten(gpu, &inputs)
     }
+}
+
+/// The flattener's device: an error the flatten's own scopes miss is logged, not raised
+fn device() -> Result<Headless, String> {
+    let gpu = Headless::new()?;
+    gpu.device.on_uncaptured_error(Arc::new(|error: texturecraft_render::wgpu::Error| log::warn!("GPU flatten error: {error}")));
+    Ok(gpu)
 }
 
 impl FlattenDevice for HeadlessFlattener {

@@ -249,7 +249,7 @@ fn flatten_instances(s: &mut Session, p: &Value) -> Result<Value> {
             flattened.push(flat.0);
 
             // A folder flattened later bakes the layers below it, this one's new fill included
-            added_images.extend(decoded.iter().map(|(name, _)| name.clone()));
+            added_images.extend(decoded.iter().filter(|(name, _)| !s.images.contains_key(name)).map(|(name, _)| name.clone()));
             s.images.extend(decoded);
         }
         Ok(flattened)
@@ -341,7 +341,18 @@ fn plan_folder(s: &Session, ts: usize, folder: Layer, drawn: Layer) -> Result<Fl
 
     let size = s.caches.get(ts).ok_or_else(|| EngineError::Other("texture set not ready".into()))?.size;
     let tiles: Vec<(u32, u32)> = s.caches.get(ts).map(|cache| cache.covered_tiles.iter().copied().collect()).unwrap_or_default();
-    let on_gpu = s.on_flatten_device(ts, &tiles, |device, request| device.flatten_folder(request, folder.id)).and_then(|flattened| flattened.ok());
+    // The GPU's answer stands only when it flattened: the CPU decides refusals and errors
+    let on_gpu = s.on_flatten_device(ts, &tiles, |device, request| device.flatten_folder(request, folder.id)).and_then(|flattened| match flattened {
+        Ok(Ok(flattened)) => Some(Ok(flattened)),
+        Ok(Err(error)) => {
+            log::info!("folder {} flattens on the CPU: the GPU found {error:?}", folder.id.0);
+            None
+        }
+        Err(reason) => {
+            log::info!("folder {} flattens on the CPU: {reason}", folder.id.0);
+            None
+        }
+    });
     let flattened = match on_gpu {
         Some(flattened) => flattened,
         None => s
@@ -523,8 +534,10 @@ impl Session {
     /// The GPU flattens when a flatten device is set and takes the layer; the CPU otherwise.
     pub(crate) fn flatten(&self, ts: usize, id: LayerId) -> Option<Vec<texturecraft_compose::eval::FlatTile>> {
         let tiles: Vec<(u32, u32)> = self.caches.get(ts)?.covered_tiles.iter().copied().collect();
-        if let Some(Ok(flat)) = self.on_flatten_device(ts, &tiles, |device, request| device.flatten_layer(request, id)) {
-            return Some(flat);
+        match self.on_flatten_device(ts, &tiles, |device, request| device.flatten_layer(request, id)) {
+            Some(Ok(flat)) => return Some(flat),
+            Some(Err(reason)) => log::info!("layer {} flattens on the CPU: {reason}", id.0),
+            None => {}
         }
 
         self.with_inputs(ts, |inp| texturecraft_compose::flatten_layer(inp, id, &tiles))

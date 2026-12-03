@@ -2966,7 +2966,7 @@ fn plan_node<'a>(
 }
 
 /// Whether a base colour effect reads the layer's other channels as its material: Baked Lighting Stylized's highlights, Environment Lighting, PBR Validate's metal
-pub(crate) fn lights_material(kind: &EffectKind) -> bool {
+pub fn lights_material(kind: &EffectKind) -> bool {
     match kind {
         EffectKind::Filter(filter @ Filter::BakedLighting { .. }) => filter.stylized_lighting().is_some_and(|(stylized, _)| stylized.output.specular()),
         EffectKind::Filter(Filter::EnvironmentLighting { .. } | Filter::PbrValidate(_)) => true,
