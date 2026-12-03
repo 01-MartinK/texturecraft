@@ -3,7 +3,7 @@
 
 use texturecraft_geom::glam::{Vec2, Vec3, Vec4};
 
-use super::{RawMesh, check_triangles, check_vertices};
+use super::{RawMesh, check_vertices};
 use crate::{Result, malformed};
 
 const KIND: &str = "PLY";
@@ -124,7 +124,6 @@ pub(crate) fn read(bytes: &[u8]) -> Result<RawMesh> {
                             }
                         }
                         if face_list == Some(k) && poly.len() >= 3 {
-                            check_triangles(raw.triangle_count(), poly.len() - 2)?;
                             raw.polygon("Default", "", &poly);
                         }
                     }

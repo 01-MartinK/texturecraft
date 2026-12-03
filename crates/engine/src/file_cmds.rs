@@ -25,6 +25,10 @@ use crate::{EngineError, Result, cmd};
 /// export.preview's picture width when the params name none
 const DEFAULT_PREVIEW_SIDE_PIXELS: u32 = 128;
 
+/// Export dilation in pixels: the default and the widest a command may ask for
+const DEFAULT_DILATION_PIXELS: u32 = 16;
+const MAX_DILATION_PIXELS: u64 = 256;
+
 type BakePaintMaps = BTreeMap<(usize, texturecraft_core::BakePaintTarget), Arc<texturecraft_bake::BakePaintMap>>;
 
 /// Recorded strokes the archive saves, with the mesh their world strokes were painted on
@@ -547,7 +551,7 @@ pub fn export_options(session: &Session, params: &Value, cmd: &str) -> Result<Ex
         options.bit_depth_override = Some(depth.min(32) as u8);
     }
     options.dither = params.get("dithering").and_then(Value::as_bool).unwrap_or(false);
-    let dilation_pixels = u64p(params, "dilation").map(|v| v.min(256) as u32).unwrap_or(16);
+    let dilation_pixels = u64p(params, "dilation").map(|v| v.min(MAX_DILATION_PIXELS) as u32).unwrap_or(DEFAULT_DILATION_PIXELS);
     if let Some(pad) = strp(params, "padding") {
         options.padding = match pad {
             "none" => Padding::None,
@@ -924,6 +928,12 @@ impl Session {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn export_textures(session: &mut Session, params: &Value) -> Result<Value> {
+    // Rendering and encoding the maps leave the cores kept for the UI free
+    texturecraft_formats::file_work::run_file_work(|| export_texture_files(session, params))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn export_texture_files(session: &mut Session, params: &Value) -> Result<Value> {
     let dir = std::path::Path::new(native::path_param(params, "dir", "file.exportTextures")?);
     let options = export_options(session, params, "file.exportTextures")?;
     let sets = sets_param(session, params, "file.exportTextures")?;

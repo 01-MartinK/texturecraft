@@ -14,8 +14,6 @@ use crate::commands::{CommandSpec, always, bad, strp};
 use crate::session::check_resolution;
 use crate::{Result, Session, cmd};
 
-/// Most user templates kept (and read from the library folder).
-const MAX_USER_TEMPLATES: usize = 256;
 /// Longest template name.
 const MAX_NAME: usize = 128;
 /// Largest template file read.
@@ -242,7 +240,7 @@ impl Session {
         let builtins = builtin_templates();
         let mut library = UserTemplates { list: Vec::new(), dir: Some(dir) };
         let mut template_files = std::collections::BTreeMap::new();
-        for path in files.into_iter().take(MAX_USER_TEMPLATES) {
+        for path in files {
             let read = || -> std::result::Result<ProjectTemplate, String> {
                 let len = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
                 if len > MAX_FILE_BYTES {
@@ -329,10 +327,6 @@ fn save(session: &mut Session, params: &Value) -> Result<Value> {
         session.templates.list.iter().enumerate().find(|(index, other)| Some(*index) != existing && template_keys_overlap(&template.name, &label, other, false))
     {
         return Err(bad(CMD, format!("template \"{}\" conflicts with the name or display label of \"{}\"", template.name, other.name)));
-    }
-
-    if existing.is_none() && session.templates.list.len() >= MAX_USER_TEMPLATES {
-        return Err(bad(CMD, format!("at most {MAX_USER_TEMPLATES} user templates")));
     }
 
     let path = write(session, &template, strp(params, "path")).map_err(|error| bad(CMD, error))?;

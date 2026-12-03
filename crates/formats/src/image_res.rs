@@ -2,7 +2,10 @@
 
 use craft_image_codecs::{ChannelLayout, CodecError, DecodeOptions, EncodeOptions, Format, Image, Limits, PngCompression, SampleType};
 
-use crate::{FormatError, MAX_IMAGE_SIZE, MAX_RESOURCE_TEXELS, Result};
+use crate::{FormatError, MAX_IMAGE_SIZE, Result};
+
+/// Bytes of one decoded texel: RGBA as 32-bit floats
+const RGBA_FLOAT_BYTES: u64 = std::mem::size_of::<[f32; 4]>() as u64;
 
 /// A decoded image: RGBA as 0..1 floats in the file's own encoding (8/16-bit files stay
 /// sRGB-encoded; `srgb` says so), row-major, top row first.
@@ -15,19 +18,29 @@ pub struct DecodedImage {
     pub srgb: bool,
 }
 
-/// Decode PNG, JPEG, TGA, TIFF, BMP, WEBP, EXR or HDR bytes.
+/// Decode PNG, JPEG, TGA, TIFF, BMP, WEBP, EXR or HDR bytes. Only [`MAX_IMAGE_SIZE`] per edge
+/// and the memory the decoded pixels need bound the image.
 pub fn decode_image(bytes: &[u8]) -> Result<DecodedImage> {
-    decode_image_within(bytes, MAX_RESOURCE_TEXELS)
+    decode_image_within(bytes, u64::MAX)
 }
 
 /// [`decode_image`] for an image of at most `max_texels` (width × height), checked from the
 /// header, before any pixel is decoded or allocated.
 pub fn decode_image_within(bytes: &[u8], max_texels: u64) -> Result<DecodedImage> {
-    let limits = image::Limits::default();
     if craft_image_codecs::detect(bytes) == Some(Format::Png) {
-        return decode_png(bytes, Limits::new(MAX_IMAGE_SIZE, MAX_IMAGE_SIZE, max_texels, limits.max_alloc.unwrap_or(u64::MAX)));
+        return decode_png(bytes, Limits::new(MAX_IMAGE_SIZE, MAX_IMAGE_SIZE, max_texels, u64::MAX));
     }
-    decode_image_with_limits(bytes, max_texels, limits)
+    decode_image_with_limits(bytes, max_texels, image::Limits::no_limits())
+}
+
+/// Error unless a `width` × `height` image of RGBA floats can be addressed in memory
+fn check_addressable(width: u32, height: u32) -> Result<usize> {
+    let texels = u64::from(width) * u64::from(height);
+    texels
+        .checked_mul(RGBA_FLOAT_BYTES)
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .and_then(|_| usize::try_from(texels).ok())
+        .ok_or_else(|| FormatError::TooLarge(format!("Not enough memory for a {width} x {height} image")))
 }
 
 fn decode_png(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
@@ -38,6 +51,7 @@ fn decode_png(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
         if u64::from(width) * u64::from(height) > limits.max_pixels {
             return Err(FormatError::TooLarge(format!("image is {width}x{height}, more than {} texels", limits.max_pixels)));
         }
+        check_addressable(width, height)?;
     }
     let options = DecodeOptions { limits, keep_orientation: true };
     let png = crate::guard("image", || {
@@ -79,7 +93,7 @@ fn decode_png(bytes: &[u8], limits: Limits) -> Result<DecodedImage> {
 /// Decode a cook output under both its declared dimensions and decoder allocation budget.
 pub fn decode_cooked_image(bytes: &[u8], size: [u32; 2], max_decoder_bytes: u64) -> Result<DecodedImage> {
     let [width, height] = size;
-    let texels = (u64::from(width) * u64::from(height)).min(MAX_RESOURCE_TEXELS);
+    let texels = u64::from(width) * u64::from(height);
     if craft_image_codecs::detect(bytes) == Some(Format::Png) {
         let limits = Limits::new(width.min(MAX_IMAGE_SIZE), height.min(MAX_IMAGE_SIZE), texels, max_decoder_bytes);
         return decode_png(bytes, limits);
@@ -111,8 +125,14 @@ fn decode_image_with_limits(bytes: &[u8], max_texels: u64, limits: image::Limits
     if u64::from(width) * u64::from(height) > max_texels {
         return Err(FormatError::TooLarge(format!("image is {width}x{height}, more than {max_texels} texels")));
     }
+    let texels = check_addressable(width, height)?;
 
     let image = crate::guard("image", || reader.decode().map_err(|error| FormatError::Malformed { kind: "image", msg: error.to_string() }))?;
+
+    // The float copy below cannot fail gracefully, so make sure its memory can be had first
+    let mut float_copy: Vec<[f32; 4]> = Vec::new();
+    float_copy.try_reserve_exact(texels).map_err(|_| FormatError::TooLarge(format!("Not enough memory for a {width} x {height} image")))?;
+    drop(float_copy);
     let srgb = !matches!(image, image::DynamicImage::ImageRgb32F(_) | image::DynamicImage::ImageRgba32F(_));
     let float_image = image.into_rgba32f();
     let (width, height) = float_image.dimensions();
@@ -175,9 +195,8 @@ pub fn gray16_resource(width: u32, height: u32, values: impl Iterator<Item = f32
 
 /// A 16-bit RGBA PNG of `samples` (red, green, blue and alpha per pixel, `width × height`, top row first) and its decoded pixels, as reloading it gives them: one channel of a flattened folder
 pub fn rgba16_resource(width: u32, height: u32, samples: &[u16]) -> Result<(Vec<u8>, DecodedImage)> {
-    let texels = u64::from(width) * u64::from(height);
-    if width == 0 || height == 0 || width > MAX_IMAGE_SIZE || height > MAX_IMAGE_SIZE || texels > MAX_RESOURCE_TEXELS {
-        return Err(FormatError::TooLarge(format!("image is {width}x{height} (limit {MAX_RESOURCE_TEXELS} texels)")));
+    if width == 0 || height == 0 || width > MAX_IMAGE_SIZE || height > MAX_IMAGE_SIZE {
+        return Err(FormatError::TooLarge(format!("image is {width}x{height} (limit {MAX_IMAGE_SIZE})")));
     }
 
     let image = Image::from_u16(width, height, ChannelLayout::Rgba, samples).map_err(|error| FormatError::Invalid(error.to_string()))?;
@@ -195,8 +214,8 @@ fn encode_resource_png(image: &Image) -> Result<Vec<u8>> {
 
 fn gray16_image(width: u32, height: u32, values: impl Iterator<Item = f32>) -> Result<Image> {
     let texels = u64::from(width) * u64::from(height);
-    if width == 0 || height == 0 || width > MAX_IMAGE_SIZE || height > MAX_IMAGE_SIZE || texels > MAX_RESOURCE_TEXELS {
-        return Err(FormatError::TooLarge(format!("image is {width}x{height} (limit {MAX_RESOURCE_TEXELS} texels)")));
+    if width == 0 || height == 0 || width > MAX_IMAGE_SIZE || height > MAX_IMAGE_SIZE {
+        return Err(FormatError::TooLarge(format!("image is {width}x{height} (limit {MAX_IMAGE_SIZE})")));
     }
 
     let expected = usize::try_from(texels).map_err(|_| FormatError::TooLarge(format!("image is {width}x{height}")))?;
@@ -427,14 +446,15 @@ mod tests {
     }
 
     #[test]
-    fn the_default_decoder_refuses_more_than_the_resource_texel_budget_from_the_header() {
-        // The edge limit permits 16384² but the default resource budget does not
+    fn the_default_decoder_takes_images_beyond_the_old_resource_texel_budget() {
+        // 16384 × 4097 is above the 8192² texels an image resource once allowed
         let mut header = [0u8; 18];
         header[2] = 2;
         header[12..14].copy_from_slice(&16_384u16.to_le_bytes());
-        header[14..16].copy_from_slice(&16_384u16.to_le_bytes());
+        header[14..16].copy_from_slice(&4_097u16.to_le_bytes());
         header[16] = 24;
 
-        assert!(matches!(decode_image(&header), Err(FormatError::TooLarge(_))));
+        // The size is accepted, so only the missing pixels fail
+        assert!(matches!(decode_image(&header), Err(FormatError::Malformed { .. })));
     }
 }

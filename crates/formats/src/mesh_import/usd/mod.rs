@@ -23,7 +23,7 @@ use craft_usd::scene::{Layer, MAX_DEPTH, PrimSpec, Prop, SceneError, Specifier, 
 use texturecraft_geom::glam::{DMat4, DQuat, DVec3, DVec4, Mat3, Mat4, Vec2, Vec3, Vec4};
 
 use super::external::below;
-use super::{Corner, MAX_MESH_FILE_BYTES, MAX_TEXTURE_BYTES, MAX_ZIP_ENTRIES, PolygonSink, RawBaseColor, RawCamera, RawMesh, lens_fov, zip_entry};
+use super::{Corner, MAX_ZIP_ENTRIES, PolygonSink, RawBaseColor, RawCamera, RawMesh, lens_fov, zip_entry};
 use crate::{FormatError, Result, malformed};
 
 pub(crate) const KIND: &str = "USD";
@@ -59,16 +59,15 @@ struct Package<'a> {
 }
 
 impl Package<'_> {
-    /// Entry `name`'s bytes, at most `cap` (None when missing, larger or unreadable).
-    fn read(&mut self, name: &str, cap: u64) -> Option<Vec<u8>> {
-        zip_entry(&mut self.zip, name, cap)
+    /// Entry `name`'s bytes (None when missing or unreadable).
+    fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+        zip_entry(&mut self.zip, name)
     }
 }
 
 /// Where a stage's texture files come from.
 trait Assets {
-    /// The file asset path `asset` names (relative to the layer's folder), at most
-    /// [`MAX_TEXTURE_BYTES`].
+    /// The file asset path `asset` names (relative to the layer's folder).
     fn asset(&mut self, asset: &str) -> Option<Vec<u8>>;
 }
 
@@ -76,9 +75,7 @@ impl Assets for Package<'_> {
     fn asset(&mut self, asset: &str) -> Option<Vec<u8>> {
         let rel = asset.trim_start_matches("./").trim_start_matches('/');
         let path = if self.dir.is_empty() { rel.to_string() } else { format!("{}/{rel}", self.dir) };
-        self.read(&path, MAX_TEXTURE_BYTES)
-            .or_else(|| self.read(rel, MAX_TEXTURE_BYTES))
-            .or_else(|| self.read(&below(&format!("{}/{asset}", self.dir))?, MAX_TEXTURE_BYTES))
+        self.read(&path).or_else(|| self.read(rel)).or_else(|| self.read(&below(&format!("{}/{asset}", self.dir))?))
     }
 }
 
@@ -94,7 +91,7 @@ impl Assets for Loose<'_> {
         if let Some((_, data)) = self.files.iter().find(|(n, _)| Some(n) == name.as_ref()) {
             return Some(data.clone());
         }
-        let data = (self.found)(asset).filter(|d| d.len() as u64 <= MAX_TEXTURE_BYTES)?;
+        let data = (self.found)(asset)?;
         self.files.push((name?, data.clone()));
         Some(data)
     }
@@ -113,10 +110,6 @@ pub(crate) fn package(file_name: &str, bytes: &[u8], found: &mut dyn FnMut(&str)
         if loose.files.is_empty() {
             return Ok(None);
         }
-        let total = loose.files.iter().fold(bytes.len() as u64, |t, (_, d)| t.saturating_add(d.len() as u64));
-        if total > MAX_MESH_FILE_BYTES {
-            return Err(FormatError::TooLarge("the USD layer and its textures exceed 2 GiB".into()));
-        }
         let leaf = std::path::Path::new(file_name).file_name().and_then(|n| n.to_str()).unwrap_or("layer.usd");
         crate::mesh_export::usd::usdz(leaf, bytes, &loose.files).map(Some)
     })
@@ -132,7 +125,7 @@ fn read_usdz(bytes: &[u8]) -> Result<(Layer, Package<'_>)> {
     let name = name.ok_or_else(|| malformed(KIND, "the usdz package contains no USD layer"))?.into_owned();
     let dir = name.rsplit_once('/').map_or("", |(d, _)| d).to_string();
     let mut package = Package { zip, dir };
-    let data = package.read(&name, MAX_MESH_FILE_BYTES).ok_or_else(|| FormatError::TooLarge("the usdz layer is unreadable or larger than 2 GiB".into()))?;
+    let data = package.read(&name).ok_or_else(|| malformed(KIND, "the usdz layer is unreadable"))?;
     Ok((read_layer(&data)?, package))
 }
 

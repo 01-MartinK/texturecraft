@@ -157,13 +157,8 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
             return Err("it is not a regular file".into());
         }
 
-        let len = meta.len();
-        if len > crate::resource_cmds::MAX_BYTES as u64 {
-            return Err(format!("the file is over {} MB", crate::resource_cmds::MAX_BYTES >> 20));
-        }
-
         let source = full.to_str().map(crate::resource_update_cmds::file_source);
-        let bytes = std::fs::read(&full).map_err(|e| e.to_string())?;
+        let bytes = crate::resource_cmds::read_resource_file(cmd, &full, u64::MAX).map_err(|e| e.to_string())?;
         Ok((bytes, source))
     };
     s.import_material_with_sources(material, strp(p, "name"), &load)

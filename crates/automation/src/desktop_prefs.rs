@@ -1,0 +1,158 @@
+//! The desktop app's saved settings (`ui.json`), read by the CLI, MCP and JSON-lines servers so a
+//! project that opens, bakes or exports in the app does the same there
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+/// The folder a Stable package wrapper keeps the app's settings in, as the desktop app reads it
+const DATA_DIR_ENV: &str = "TEXTURECRAFT_DATA_DIR";
+
+/// The name the desktop app keeps its settings under
+const APP_NAME: &str = "TextureCraft";
+
+/// The settings that decide what file work, caches, undo and renders may use, with the app's defaults
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct DesktopPrefs {
+    /// Settings › Files › Data folder: brushes, templates and export templates (empty or relative: `Documents/TextureCraft`)
+    pub data_folder: String,
+    /// Cores file work leaves free
+    pub reserved_cores: u32,
+    /// Largest decompressed project accepted on open, in GiB
+    pub project_open_limit_gib: u32,
+    /// Share of free RAM file work may use, in percent
+    pub save_ram_percent: u8,
+    /// Worker threads (0: one per logical CPU)
+    pub work_threads: u32,
+    /// Bakes cast their rays on the GPU when one is available
+    pub gpu_raytracing: bool,
+    /// Undo steps kept (0: every step)
+    pub undo_history_steps: u32,
+    /// MiB the rebuildable caches may hold together
+    pub cache_budget_mib: u32,
+    /// The plain background of renders at Environment Opacity 0: top and bottom, linear RGB
+    pub background: [[f32; 3]; 2],
+    /// Settings › Preview options › Local cache directory: an absolute folder holds the large
+    /// temporary files in its `work` folder (else they stay in the system's temporary folder)
+    pub local_cache_directory: String,
+}
+
+impl Default for DesktopPrefs {
+    fn default() -> Self {
+        DesktopPrefs {
+            data_folder: String::new(),
+            reserved_cores: texturecraft_engine::formats::DEFAULT_RESERVED_CORES as u32,
+            project_open_limit_gib: texturecraft_engine::formats::DEFAULT_PROJECT_OPEN_LIMIT_GIB,
+            save_ram_percent: texturecraft_engine::formats::DEFAULT_RAM_PERCENT,
+            work_threads: 0,
+            gpu_raytracing: true,
+            undo_history_steps: texturecraft_engine::history_limit::DEFAULT_HISTORY_STEPS,
+            cache_budget_mib: texturecraft_engine::compose::cache_budget::DEFAULT_CACHE_BUDGET_MIB,
+            background: texturecraft_render::DEFAULT_BACKGROUND,
+            local_cache_directory: String::new(),
+        }
+    }
+}
+
+impl DesktopPrefs {
+    /// The desktop app's saved settings; the defaults when there are none or they cannot be read
+    pub fn load() -> DesktopPrefs {
+        settings_folder().and_then(|folder| std::fs::read(folder.join("ui.json")).ok()).and_then(|bytes| Self::from_ui_json(&bytes)).unwrap_or_default()
+    }
+
+    /// The settings in a desktop `ui.json`; None when it is not one
+    pub fn from_ui_json(bytes: &[u8]) -> Option<DesktopPrefs> {
+        let state: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        serde_json::from_value(state.get("prefs")?.clone()).ok()
+    }
+
+    /// Apply the limits to this process before its first command
+    pub fn apply_resource_limits(&self) {
+        texturecraft_engine::formats::set_project_open_limit_gib(self.project_open_limit_gib);
+        texturecraft_engine::formats::set_save_resources(self.reserved_cores as usize, self.save_ram_percent);
+        texturecraft_engine::bake::set_gpu_raytracing(self.gpu_raytracing);
+        texturecraft_engine::history_limit::set_history_steps(self.undo_history_steps);
+        texturecraft_engine::compose::cache_budget::set_cache_budget_mib(self.cache_budget_mib);
+
+        let cache = Path::new(self.local_cache_directory.trim());
+        if cache.is_absolute() {
+            texturecraft_engine::work_folder::set_work_folder(cache.join("work"));
+        }
+    }
+
+    /// Size the shared worker pool to `work_threads` (0 keeps one thread per logical CPU). Only
+    /// the first call of a process can do this, before any parallel work: true when it did.
+    pub fn apply_work_threads(&self) -> bool {
+        if self.work_threads == 0 {
+            return false;
+        }
+
+        let available_threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let work_threads = (self.work_threads as usize).min(available_threads);
+        rayon::ThreadPoolBuilder::new().num_threads(work_threads).build_global().is_ok()
+    }
+
+    /// The data folder: the chosen one when it is absolute, else `Documents/TextureCraft` in the home folder
+    pub fn data_dir(&self) -> PathBuf {
+        let chosen = Path::new(self.data_folder.trim());
+        if chosen.is_absolute() {
+            return chosen.to_path_buf();
+        }
+
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into());
+        Path::new(&home).join("Documents").join(APP_NAME)
+    }
+}
+
+/// The desktop app's settings folder: a Stable wrapper's `TEXTURECRAFT_DATA_DIR`, else the
+/// per-user folder the app keeps `ui.json` in (as `eframe::storage_dir` names it)
+pub fn settings_folder() -> Option<PathBuf> {
+    if let Some(wrapper_dir) = std::env::var_os(DATA_DIR_ENV).filter(|dir| !dir.is_empty()) {
+        return Some(PathBuf::from(wrapper_dir));
+    }
+
+    per_user_folder()
+}
+
+#[cfg(target_os = "windows")]
+fn per_user_folder() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|roaming| PathBuf::from(roaming).join(APP_NAME).join("data"))
+}
+
+#[cfg(target_os = "macos")]
+fn per_user_folder() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library").join("Application Support").join(APP_NAME))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn per_user_folder() -> Option<PathBuf> {
+    let data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|path| path.is_absolute());
+    data_home.or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share"))).map(|data| data.join(APP_NAME.to_lowercase()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_app_settings_are_read_and_missing_ones_keep_the_app_defaults() {
+        let ui_json = br#"{"shelf_tab": 2, "prefs": {"project_open_limit_gib": 32, "undo_history_steps": 0, "gpu_raytracing": false, "language": "de"}}"#;
+
+        let prefs = DesktopPrefs::from_ui_json(ui_json).unwrap();
+
+        assert_eq!((prefs.project_open_limit_gib, prefs.undo_history_steps, prefs.gpu_raytracing), (32, 0, false));
+        assert_eq!(prefs.save_ram_percent, DesktopPrefs::default().save_ram_percent);
+        assert!(DesktopPrefs::from_ui_json(b"not json").is_none());
+    }
+
+    #[test]
+    fn a_relative_data_folder_is_the_documents_folder() {
+        let relative = DesktopPrefs { data_folder: "brushes".into(), ..DesktopPrefs::default() };
+        let chosen = std::env::temp_dir().join("tc-data");
+        let absolute = DesktopPrefs { data_folder: chosen.display().to_string(), ..DesktopPrefs::default() };
+
+        assert!(relative.data_dir().ends_with(Path::new("Documents").join(APP_NAME)));
+        assert_eq!(absolute.data_dir(), chosen);
+    }
+}

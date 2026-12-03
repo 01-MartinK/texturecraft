@@ -5,7 +5,6 @@
 use base64::Engine as _;
 use serde_json::Value;
 
-use super::MAX_MESH_FILE_BYTES;
 use crate::{FormatError, Result, malformed};
 
 /// A mesh file ready to import from its bytes.
@@ -52,18 +51,18 @@ pub fn self_contained_mesh(name: &str, bytes: Vec<u8>, read: &mut dyn FnMut(&str
 }
 
 /// Read mesh file `path` with the files it references from its folder (see
-/// [`self_contained_mesh`]), each at most [`MAX_MESH_FILE_BYTES`]. A referenced file is used only
+/// [`self_contained_mesh`]). A referenced file is used only
 /// when, after symbolic links and junctions are followed, it is still inside the mesh's folder;
 /// one that leads outside counts as not found (a warning, like a missing file), while links that
 /// stay inside the folder work. Hard links cannot be told apart by path: see [`read_inside`].
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_mesh_file(path: &std::path::Path) -> Result<MeshFile> {
-    let bytes = crate::read_capped(path, MAX_MESH_FILE_BYTES)?;
+    let bytes = crate::read_capped(path, u64::MAX)?;
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new(""));
     self_contained_mesh(&path.to_string_lossy(), bytes, &mut |rel| read_inside(dir, rel))
 }
 
-/// `rel` (already checked by [`below`]) read from below `dir`, or None when it is missing, too big,
+/// `rel` (already checked by [`below`]) read from below `dir`, or None when it is missing, unreadable,
 /// or, once symbolic links and junctions are followed, is not inside `dir`: `below` only looks at
 /// the text of the path, so a link in the folder could otherwise lead to any file.
 ///
@@ -80,7 +79,7 @@ fn read_inside(dir: &std::path::Path, rel: &str) -> Option<Vec<u8>> {
         return None;
     }
 
-    crate::read_capped(&file, MAX_MESH_FILE_BYTES).ok()
+    crate::read_capped(&file, u64::MAX).ok()
 }
 
 /// `asset` as a path below the mesh's folder (`/`-separated, `.` and `..` resolved), or None when
@@ -106,7 +105,6 @@ pub(crate) fn below(asset: &str) -> Option<String> {
 /// A `.gltf` with its external buffers and images as base64 data URIs (unchanged when it has none).
 fn inline_gltf(bytes: Vec<u8>, found: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Result<Vec<u8>> {
     let mut doc: Value = serde_json::from_slice(&bytes).map_err(|e| malformed("glTF", e))?;
-    let mut total = 0u64;
     let mut changed = false;
     for key in ["buffers", "images"] {
         let Some(items) = doc.get_mut(key).and_then(Value::as_array_mut) else { continue };
@@ -117,11 +115,6 @@ fn inline_gltf(bytes: Vec<u8>, found: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -
             }
             let path = super::gltf::percent_decode(uri).ok_or_else(|| malformed("glTF", format!("URI \"{uri}\" is not valid UTF-8")))?;
             let Some(data) = found(&path) else { continue };
-            // Base64 grows the data by a third; the result must stay importable.
-            total = total.saturating_add(data.len() as u64);
-            if total.saturating_mul(4) / 3 > MAX_MESH_FILE_BYTES {
-                return Err(FormatError::TooLarge("the glTF and the files it references exceed 2 GiB".into()));
-            }
             let mime = match item.get("mimeType").and_then(Value::as_str) {
                 Some(m) => m.to_string(),
                 None if key == "buffers" => "application/octet-stream".into(),

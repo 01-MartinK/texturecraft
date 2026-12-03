@@ -852,6 +852,11 @@ fn settings(session: &mut Session, params: &Value) -> Result<Value> {
 }
 
 fn bake_run(session: &mut Session, params: &Value) -> Result<Value> {
+    // The bake leaves the cores kept for the UI free
+    texturecraft_formats::file_work::run_file_work(|| bake_sets(session, params))
+}
+
+fn bake_sets(session: &mut Session, params: &Value) -> Result<Value> {
     let next: Vec<_> = updated_settings(session, params, "bake.run")?
         .into_iter()
         .filter(|(index, _)| session.doc.project.texture_sets.get(*index).is_some_and(|texture_set| texture_set.has_enabled_bake_tiles()))

@@ -84,8 +84,6 @@ fn clear(session: &mut Session, parameters: &Value, target: BakePaintTarget) -> 
     Ok(super::meshes_json(session))
 }
 
-/// Most UV points one `bake.paint` call takes
-const MAX_STROKE_POINTS: usize = 100_000;
 /// Brush radius in UV units: the default, and the smallest that still paints
 const DEFAULT_RADIUS: f32 = 0.03;
 const MIN_RADIUS: f32 = 0.00001;
@@ -100,8 +98,8 @@ fn paint(session: &mut Session, parameters: &Value, target: BakePaintTarget) -> 
     let points = parameters
         .get("points")
         .and_then(Value::as_array)
-        .filter(|points| !points.is_empty() && points.len() <= MAX_STROKE_POINTS)
-        .ok_or_else(|| bad("bake.paint", format!("points must contain 1 to {MAX_STROKE_POINTS} UV coordinates")))?;
+        .filter(|points| !points.is_empty())
+        .ok_or_else(|| bad("bake.paint", "points must contain at least one UV coordinate"))?;
 
     let points = points
         .iter()
@@ -163,12 +161,8 @@ fn paint(session: &mut Session, parameters: &Value, target: BakePaintTarget) -> 
 
 #[cfg(not(target_arch = "wasm32"))]
 fn load_image(path: &str) -> Result<BakePaintMap> {
-    let length = std::fs::metadata(path).map_err(|error| bad("bake.paint", error.to_string()))?.len();
-    if length > 256 << 20 {
-        return Err(bad("bake.paint", "image exceeds 256 MiB"));
-    }
-    let bytes = std::fs::read(path).map_err(|error| bad("bake.paint", error.to_string()))?;
-    let image = texturecraft_formats::decode_image_within(&bytes, texturecraft_bake::MAX_TEXELS).map_err(|error| bad("bake.paint", error.to_string()))?;
+    let bytes = crate::resource_cmds::read_resource_file("bake.paint", std::path::Path::new(path), u64::MAX)?;
+    let image = texturecraft_formats::decode_image(&bytes).map_err(|error| bad("bake.paint", error.to_string()))?;
     Ok(BakePaintMap {
         width: image.width,
         height: image.height,

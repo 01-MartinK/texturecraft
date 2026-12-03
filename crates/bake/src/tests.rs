@@ -464,7 +464,7 @@ fn hostile_tile_dimensions_are_rejected() {
     let bvh = Bvh::new(&mesh);
     let settings = settings(16, &[BakedMap::Position]);
 
-    for tiles in [(1 << 31, 1 << 31), (u32::MAX, u32::MAX), (MAX_TEXELS as u32, 1), (0, 1), (1, 0)] {
+    for tiles in [(1 << 31, 1 << 31), (u32::MAX, u32::MAX), (1 << 29, 1), (0, 1), (1, 0)] {
         let request = BakeRequest {
             low_base_color: &[],
             mesh: &mesh,
@@ -481,6 +481,29 @@ fn hostile_tile_dimensions_are_rejected() {
         assert!(matches!(validate(&request), Err(BakeError::Invalid(_))), "{tiles:?}");
         assert!(matches!(bake(&request, &Progress::new()), Err(BakeError::Invalid(_))), "{tiles:?}");
     }
+}
+
+#[test]
+fn tile_grids_are_not_capped_by_a_total_texel_count() {
+    let mesh = quad();
+    let bvh = Bvh::new(&mesh);
+    let settings = settings(16, &[BakedMap::Position]);
+
+    // 4096 × 4096 tiles of 16 texels: 2^32 texels, above the 2^27 a bake once allowed
+    let request = BakeRequest {
+        low_base_color: &[],
+        mesh: &mesh,
+        bvh: &bvh,
+        material: 0,
+        settings: &settings,
+        high: None,
+        cage: None,
+        skew: None,
+        cage_paint: None,
+        tiles: (1 << 12, 1 << 12),
+    };
+
+    assert!(validate(&request).is_ok());
 }
 
 #[test]

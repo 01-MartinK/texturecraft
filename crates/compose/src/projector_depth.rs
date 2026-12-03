@@ -38,6 +38,11 @@ mod depth_grid;
 pub use depth_grid::DepthGrid;
 
 impl ProjectorDepth {
+    /// The bytes its grid holds
+    pub(crate) fn bytes(&self) -> usize {
+        self.front.len().saturating_mul(size_of::<[f32; 3]>())
+    }
+
     /// The grid as `cover` reads it.
     pub fn grid(&self) -> DepthGrid<'_> {
         DepthGrid {

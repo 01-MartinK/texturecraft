@@ -22,9 +22,12 @@ pub struct EnvImage {
 pub use texturecraft_compose::environment_sky::{dir_of, radiance, sh_basis, uv_of};
 pub use texturecraft_core::project::ENVIRONMENTS;
 
+/// Narrowest and widest built-in environment rendered
+const BUILT_IN_WIDTH_RANGE: std::ops::RangeInclusive<u32> = 16..=4096;
+
 /// Render a built-in environment (unknown names give the default studio).
 pub fn environment(name: &str, width: u32) -> EnvImage {
-    let w = width.clamp(16, 4096);
+    let w = width.clamp(*BUILT_IN_WIDTH_RANGE.start(), *BUILT_IN_WIDTH_RANGE.end());
     let h = w / 2;
     let mut data = vec![[0.0f32; 3]; (w * h) as usize];
     data.par_chunks_mut(w as usize).enumerate().for_each(|(y, row)| {
@@ -95,8 +98,8 @@ impl EnvImage {
         }
 
         // The mip chain needs at least 4×2 texels at its last level
-        if img.width < 128 || img.height < 64 {
-            let (w, h) = (img.width.max(128), img.height.max(64));
+        if img.width < MIN_IMPORT_WIDTH || img.height < MIN_IMPORT_HEIGHT {
+            let (w, h) = (img.width.max(MIN_IMPORT_WIDTH), img.height.max(MIN_IMPORT_HEIGHT));
             let data = (0..w * h).map(|i| img.sample(dir_of(((i % w) as f32 + 0.5) / w as f32, ((i / w) as f32 + 0.5) / h as f32)).to_array()).collect();
             img = EnvImage { width: w, height: h, data };
         }
@@ -106,6 +109,19 @@ impl EnvImage {
 
 /// Widest imported environment kept (2K equirect: about 5.6 texels per degree).
 pub const MAX_IMPORT_WIDTH: u32 = 2048;
+/// Smallest imported environment: its prefiltered mip chain still ends at 4×2 texels
+const MIN_IMPORT_WIDTH: u32 = 128;
+const MIN_IMPORT_HEIGHT: u32 = 64;
+
+/// Most prefiltered levels made, the sharp image included
+const MAX_PREFILTER_LEVELS: u32 = 8;
+/// Radiance above this is clamped before prefiltering, so single bright texels do not sparkle in rough reflections
+const FIREFLY_RADIANCE: f32 = 64.0;
+/// Most box-filtered levels the prefilter samples from, and the narrowest one
+const MAX_PYRAMID_LEVELS: usize = 10;
+const MIN_PYRAMID_WIDTH: u32 = 8;
+/// GGX importance samples per prefiltered texel
+const PREFILTER_SAMPLES: u32 = 128;
 
 fn hammersley(i: u32, n: u32) -> Vec2 {
     Vec2::new(i as f32 / n as f32, i.reverse_bits() as f32 * 2.328_306_4e-10)
@@ -113,11 +129,11 @@ fn hammersley(i: u32, n: u32) -> Vec2 {
 
 /// GGX-prefiltered mip chain: level `l` of `levels` is filtered for roughness `l / (levels-1)`.
 pub fn prefilter(env: &EnvImage, levels: u32) -> Vec<EnvImage> {
-    let levels = levels.clamp(1, 8);
+    let levels = levels.clamp(1, MAX_PREFILTER_LEVELS);
     // Clamp fireflies, then build a box pyramid to sample from (filtered importance sampling).
-    let clamped = EnvImage { data: env.data.iter().map(|c| c.map(|v| v.min(64.0))).collect(), ..env.clone() };
+    let clamped = EnvImage { data: env.data.iter().map(|c| c.map(|v| v.min(FIREFLY_RADIANCE))).collect(), ..env.clone() };
     let mut pyramid = vec![clamped];
-    while pyramid.len() < 10 && pyramid.last().is_some_and(|p| p.width > 8) {
+    while pyramid.len() < MAX_PYRAMID_LEVELS && pyramid.last().is_some_and(|p| p.width > MIN_PYRAMID_WIDTH) {
         if let Some(next) = pyramid.last().map(EnvImage::half) {
             pyramid.push(next);
         }
@@ -128,7 +144,7 @@ pub fn prefilter(env: &EnvImage, levels: u32) -> Vec<EnvImage> {
         size = ((size.0 / 2).max(4), (size.1 / 2).max(2));
         let rough = l as f32 / (levels - 1) as f32;
         let a = (rough * rough).max(1e-3);
-        let samples = 128u32;
+        let samples = PREFILTER_SAMPLES;
         let (w, h) = size;
         let sa_texel = 4.0 * PI / (env.width as f32 * env.height as f32);
         // With n = v, every sample's half vector, n·l and source level depend only on its index:

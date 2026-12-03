@@ -47,21 +47,10 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// Largest accepted resource file.
-pub(crate) const MAX_BYTES: usize = 512 << 20;
 pub(crate) const EXR_SIGNATURE: &[u8] = &[0x76, 0x2f, 0x31, 0x01];
 
 pub(crate) fn decoded(d: texturecraft_formats::DecodedImage) -> Arc<ImageRes> {
     Arc::new(ImageRes::new(d.width, d.height, d.rgba, d.srgb))
-}
-
-/// Refuse resource files over [`MAX_BYTES`]
-fn within_byte_limit(file_name: &str, bytes: &[u8]) -> Result<()> {
-    if bytes.len() > MAX_BYTES {
-        return Err(EngineError::Other(format!("{file_name} is larger than {} MB", MAX_BYTES >> 20)));
-    }
-
-    Ok(())
 }
 
 /// Disambiguate a sanitized resource name without losing its archive key on save.
@@ -96,7 +85,7 @@ impl Session {
 
     /// Like [`Self::import_resource_bytes`], with `prefix` put in front of the resource's name
     pub fn import_resource_bytes_prefixed(&mut self, prefix: &str, file_name: &str, bytes: Vec<u8>) -> Result<String> {
-        self.edit("Import resource", |session| session.add_image_resource_prefixed(prefix, file_name, bytes, texturecraft_formats::MAX_RESOURCE_TEXELS))
+        self.edit("Import resource", |session| session.add_image_resource_prefixed(prefix, file_name, bytes, u64::MAX))
     }
 
     /// Add an image within a decoded texel budget, inside the caller's edit
@@ -106,13 +95,10 @@ impl Session {
 
     /// Store encoded pixels in the document during an edit; the caller can cache the decoded pixels after commit
     pub(crate) fn add_image_resource_bytes(&mut self, file_name: &str, bytes: Vec<u8>) -> Result<String> {
-        within_byte_limit(file_name, &bytes)?;
         Ok(self.insert_image_resource_bytes("", file_name, bytes))
     }
 
     fn add_image_resource_prefixed(&mut self, prefix: &str, file_name: &str, bytes: Vec<u8>, max_texels: u64) -> Result<String> {
-        within_byte_limit(file_name, &bytes)?;
-
         let image = texturecraft_formats::decode_image_within(&bytes, max_texels).map_err(|error| EngineError::Other(format!("{file_name}: {error}")))?;
         let name = self.insert_image_resource_bytes(prefix, file_name, bytes);
         self.images.insert(name.clone(), decoded(image));
@@ -165,8 +151,8 @@ impl Session {
             // EXR may need a full float decode buffer even when encoded project bytes are small
             let image = match linked_images.get(name.as_str()) {
                 Some(&size) if size > 0 && bytes.starts_with(EXR_SIGNATURE) => {
-                    let texels = (u64::from(size) * u64::from(size)).min(texturecraft_formats::MAX_RESOURCE_TEXELS);
-                    let decoder_bytes = texels * std::mem::size_of::<[f32; 4]>() as u64;
+                    let texels = u64::from(size) * u64::from(size);
+                    let decoder_bytes = texels.saturating_mul(std::mem::size_of::<[f32; 4]>() as u64);
                     texturecraft_formats::decode_cooked_image(bytes, [size; 2], decoder_bytes).or_else(|_| texturecraft_formats::decode_image(bytes))
                 }
                 _ => texturecraft_formats::decode_image(bytes),
@@ -225,20 +211,20 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let prefix = strp(p, "prefix").unwrap_or("");
 
     let source = crate::resource_update_cmds::file_source(path);
-    let bytes = read_image_file("resource.import", path, MAX_BYTES as u64)?;
+    let bytes = read_image_file("resource.import", path, u64::MAX)?;
 
     let name = s.edit("Import resource", |session| {
-        let name = session.add_image_resource_prefixed(prefix, path, bytes, texturecraft_formats::MAX_RESOURCE_TEXELS)?;
+        let name = session.add_image_resource_prefixed(prefix, path, bytes, u64::MAX)?;
         session.doc.project.resource_sources.insert(name.clone(), source);
         Ok(name)
     })?;
     Ok(json!({ "name": name }))
 }
 
-/// Read a regular image file within both the per-file cap and the caller's remaining byte budget
+/// Read a regular image file within the caller's remaining byte budget
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_image_file(cmd: &str, path: &str, max_bytes: u64) -> Result<Vec<u8>> {
-    read_resource_file(cmd, std::path::Path::new(path), max_bytes.min(MAX_BYTES as u64))
+    read_resource_file(cmd, std::path::Path::new(path), max_bytes)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -289,7 +275,7 @@ pub(crate) fn read_resource_file(cmd: &str, path: &std::path::Path, max_bytes: u
     // A growing file must not trigger allocations beyond the checked size
     file.by_ref().take(metadata.len()).read_to_end(&mut bytes).map_err(read_error)?;
     if file.read(&mut [0u8]).map_err(read_error)? != 0 {
-        return Err(too_large());
+        return Err(bad(cmd, format!("{display} changed while it was read: try again once it is saved")));
     }
 
     Ok(bytes)

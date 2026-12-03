@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use texturecraft_core::{BakedMap, LayerId};
 
-use super::{AnchorHeights, CACHE_BYTES, anchor_entry::AnchorEntry};
+use super::{AnchorHeights, anchor_entry::AnchorEntry};
 use crate::below::StackKey;
 use crate::eval::Inputs;
 
@@ -50,15 +50,7 @@ impl AnchorHeightCache {
         entries.retain(|entry| !same_anchor(entry));
         entries.push(AnchorEntry { baked, texture_set: inputs.ts, anchor, stack: stack.clone(), heights: heights.clone() });
 
-        let mut bytes = 0usize;
-        let kept = entries
-            .iter()
-            .rev()
-            .take_while(|entry| {
-                bytes = bytes.saturating_add(entry.heights.bytes());
-                bytes <= CACHE_BYTES
-            })
-            .count();
+        let kept = crate::cache_budget::newest_within(&entries, crate::cache_budget::tile_cache_bytes(), 0, |entry| entry.heights.bytes());
         let excess = entries.len() - kept;
         entries.drain(..excess);
         heights

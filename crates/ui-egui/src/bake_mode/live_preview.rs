@@ -289,12 +289,12 @@ fn first_drag_size(map: BakedMap) -> BakeResolution {
     }
 }
 
-/// The preview bakes' own thread pool, a thread short of the cores, so the UI's parallel work never waits behind a preview; None where no pool can start
+/// The preview bakes' own thread pool, the worker threads less the cores kept for the UI, so the UI's parallel work never waits behind a preview; None where no pool can start
 #[cfg(not(target_arch = "wasm32"))]
 fn preview_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::thread::available_parallelism().map_or(1, |cores| cores.get().saturating_sub(1).max(1));
+        let threads = texturecraft_engine::formats::file_work::file_work_threads();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|index| format!("texturecraft-map-preview-{index}")).build();
         if let Err(error) = &pool {
             log::warn!("map previews share the global thread pool: {error}");

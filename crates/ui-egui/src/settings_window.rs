@@ -8,7 +8,7 @@ use crate::TextureCraftApp;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::file_dialogs::{Bound, FileDialog};
 use crate::i18n::{LANGUAGES, SYSTEM_LANGUAGE, n_, tr, trf};
-use crate::state::{CAMERA_SPEED_RANGE, LibraryLocation, MAX_RECENT_PROJECTS, Prefs};
+use crate::state::{CAMERA_SPEED_RANGE, LibraryLocation, Prefs};
 use crate::theme::{Tokens, caption};
 use crate::unavailable::NOT_AVAILABLE;
 use crate::widgets::icon_button;
@@ -31,6 +31,11 @@ pub const DEFAULT_LIBRARY_NOTE: &str = n_("Cannot remove the default library.");
 pub const GPU_RAYTRACING_UNAVAILABLE: &str = n_("GPU raytracing not available for your hardware.");
 /// The footer's text while two shortcuts share a key combination.
 pub const SHORTCUT_ERRORS: &str = n_("One or several errors have been found in Shortcuts settings");
+
+/// The cache budget's − and + buttons change it by this many MiB
+const CACHE_BUDGET_STEP_MIB: u32 = 256;
+/// MiB per point of dragging the cache budget
+const CACHE_BUDGET_DRAG_SPEED: f64 = 8.0;
 
 /// The width of the left column of a row and of a page's controls.
 const LABEL_WIDTH: f32 = 176.0;
@@ -501,14 +506,19 @@ fn general(
     });
 
     #[cfg(not(target_arch = "wasm32"))]
-    ui.small(tr("The local cache directory is saved for future use."));
+    ui.small(tr("Cooked material maps and packages for MaterialCraft go to its work folder."));
 
     row(ui, tr("Local cache budget (in MB)"), |ui, label| {
-        let mut budget = 4000_u32;
         ui.spacing_mut().item_spacing.x = 2.0;
-        not_available(ui.add_enabled(false, egui::Button::new("−").frame(false)));
-        not_available(ui.add_enabled(false, egui::Button::new("+").frame(false)));
-        not_available(ui.add_enabled(false, egui::DragValue::new(&mut budget))).labelled_by(label);
+        if ui.add(egui::Button::new("−").frame(false)).on_hover_text(tr("Smaller cache budget")).clicked() {
+            prefs.cache_budget_mib = prefs.cache_budget_mib.saturating_sub(CACHE_BUDGET_STEP_MIB);
+        }
+        if ui.add(egui::Button::new("+").frame(false)).on_hover_text(tr("Larger cache budget")).clicked() {
+            prefs.cache_budget_mib = prefs.cache_budget_mib.saturating_add(CACHE_BUDGET_STEP_MIB);
+        }
+        ui.add(egui::DragValue::new(&mut prefs.cache_budget_mib).range(0..=u32::MAX).speed(CACHE_BUDGET_DRAG_SPEED))
+            .labelled_by(label)
+            .on_hover_text(tr("Memory for maps TextureCraft can rebuild: generator fields, curvature and micro details, layers below the painted one, path tiles and thumbnails. Each cache holds a share of it. More keeps 4K and 8K sets from rebuilding them."));
     });
     row(ui, tr("Material preview shader"), |ui, _| {
         let text = format!("{}\n{}", tr("Select a preview shader"), tr("(default)"));
@@ -563,13 +573,15 @@ fn general(
             cores_in_total(ui, available_cores);
         });
         row(ui, tr("Cores kept for the UI"), |ui, label| {
-            ui.add(egui::Slider::new(&mut prefs.reserved_cores, 0..=available_cores).step_by(1.0)).labelled_by(label);
+            ui.add(egui::Slider::new(&mut prefs.reserved_cores, 0..=available_cores).step_by(1.0))
+                .labelled_by(label)
+                .on_hover_text(tr("Cores that saving, export, import, baking and previews leave free so the window stays responsive."));
             cores_in_total(ui, available_cores);
         });
-        row(ui, tr("Max RAM while saving"), |ui, label| {
+        row(ui, tr("Max RAM for file work"), |ui, label| {
             ui.add(egui::Slider::new(&mut prefs.save_ram_percent, 0..=100).step_by(1.0).suffix(" %"))
                 .labelled_by(label)
-                .on_hover_text(tr("0 % uses at least 1 %"));
+                .on_hover_text(tr("Share of free memory that saving and imports may use. 0 % uses at least 1 %"));
             let budget_bytes = texturecraft_engine::formats::save_ram_budget(available_ram_bytes, prefs.save_ram_percent);
             ui.label(format!("≈ {:.2} GiB", budget_bytes as f64 / (1_u64 << 30) as f64));
         });
@@ -579,8 +591,13 @@ fn general(
             .labelled_by(label)
             .on_hover_text(tr("Maximum decompressed project data. Increase this limit to open larger projects."));
     });
+    row(ui, tr("Undo history steps"), |ui, label| {
+        ui.add(egui::DragValue::new(&mut prefs.undo_history_steps).range(0..=u32::MAX))
+            .labelled_by(label)
+            .on_hover_text(tr("Undo steps each project keeps; the oldest are dropped beyond them. 0 keeps every step."));
+    });
     row(ui, tr("Recent projects limit"), |ui, label| {
-        ui.add(egui::DragValue::new(&mut prefs.recent_projects_limit).range(0..=MAX_RECENT_PROJECTS))
+        ui.add(egui::DragValue::new(&mut prefs.recent_projects_limit).range(0..=u16::MAX))
             .labelled_by(label)
             .on_hover_text(tr("Number of recent projects to remember. 0 disables recent-project history."));
     });
@@ -589,7 +606,7 @@ fn general(
     {
         section(ui, n_("AUTOSAVE"));
         row(ui, tr("Autosave every"), |ui, label| {
-            ui.add(egui::DragValue::new(&mut prefs.autosave_minutes).range(0..=120).suffix(format!(" {}", tr("min")))).labelled_by(label);
+            ui.add(egui::DragValue::new(&mut prefs.autosave_minutes).range(0..=u32::MAX).suffix(format!(" {}", tr("min")))).labelled_by(label);
         });
     }
 }

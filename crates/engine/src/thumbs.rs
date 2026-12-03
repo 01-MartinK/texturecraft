@@ -10,7 +10,7 @@
 //! * A **worker thread** evaluates one target at a time from a snapshot with
 //!   [`texturecraft_compose::thumb::render`]. On wasm32 (no threads) one job runs per
 //!   [`ThumbService::poll`] instead.
-//! * Results are kept in a small LRU **cache** ([`CACHE_ENTRIES`]). A result computed from an
+//! * Results are kept in a small LRU **cache** ([`cache_entries`]). A result computed from an
 //!   older snapshot than the current one is dropped, so a slow job can never overwrite a newer
 //!   thumbnail. An entry that is out of date keeps showing until its replacement arrives.
 //! * Only targets requested during the current frame are rendered: a row that scrolled away
@@ -26,8 +26,12 @@ use texturecraft_geom::{Mesh, UvGBuffer};
 
 use crate::Session;
 
-/// Thumbnails kept.
-pub const CACHE_ENTRIES: usize = 96;
+/// Thumbnails kept: as many as fit the cache budget's thumbnail share, at least one
+pub fn cache_entries() -> usize {
+    let thumbnail_bytes = (THUMB_TEXELS * THUMB_TEXELS) as usize * size_of::<[u8; 4]>();
+    (texturecraft_compose::cache_budget::thumbnail_bytes() / thumbnail_bytes).max(1)
+}
+
 /// Seconds between checks for a changed document while it keeps changing.
 pub const DEBOUNCE: f64 = 0.12;
 /// Jobs handed to the worker at once (the rest wait here, where they can still be dropped).
@@ -424,7 +428,8 @@ impl ThumbService {
     }
 
     fn trim(&mut self) {
-        while self.cache.len() > CACHE_ENTRIES {
+        let kept = cache_entries();
+        while self.cache.len() > kept {
             let Some(oldest) = self.cache.iter().filter(|(t, _)| !self.wanted.contains(t)).min_by_key(|(_, e)| e.used).map(|(t, _)| *t) else { break };
             self.cache.remove(&oldest);
         }

@@ -244,12 +244,9 @@ fn file_matches(path: &std::path::Path, stored: &[u8]) -> Result<bool> {
     const CMD: &str = "resource.status";
     const CHUNK_BYTES: usize = 32 * 1024;
     let read_error = |error| bad(CMD, format!("cannot read {}: {error}", path.display()));
-    let too_large = || bad(CMD, format!("{} is too large (limit {} bytes)", path.display(), crate::resource_cmds::MAX_BYTES));
+    let grew = || bad(CMD, format!("{} grew while it was compared", path.display()));
     let mut file = crate::resource_cmds::open_resource_file(CMD, path)?;
     let len = file.metadata().map_err(read_error)?.len();
-    if len > crate::resource_cmds::MAX_BYTES as u64 {
-        return Err(too_large());
-    }
 
     let mut chunk = [0; CHUNK_BYTES];
     let mut equal = len == stored.len() as u64;
@@ -264,7 +261,7 @@ fn file_matches(path: &std::path::Path, stored: &[u8]) -> Result<bool> {
     }
 
     if file.read(&mut [0]).map_err(read_error)? > 0 {
-        return Err(too_large());
+        return Err(grew());
     }
 
     Ok(equal)

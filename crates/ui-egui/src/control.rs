@@ -107,6 +107,8 @@ fn refresh_draft_preferences(draft: &mut Prefs, previous: &Prefs, current: &Pref
         project_open_limit_gib,
         save_ram_percent,
         work_threads,
+        undo_history_steps,
+        cache_budget_mib,
         rotation_speed,
         zoom_speed,
         zoom_inverse,

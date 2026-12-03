@@ -7,15 +7,14 @@ use crate::micro_detail::AnchorHeightCache;
 
 pub(crate) type ViewDepth = (FillDepthKey, Option<Arc<FillDepth>>);
 
-// Each fill's grids share about 3 MiB
-const MAX_CACHED_VIEWS: usize = 8;
-
 /// Reuse projector depth maps for one mesh across tile batches.
 #[derive(Default)]
 pub struct ProjectorDepthCache {
     mesh: Weak<Mesh>,
     maps: Mutex<Vec<ViewDepth>>,
     pub(crate) micro_heights: AnchorHeightCache,
+    /// The bytes held, or the cache budget's share when unset (the newest view stays whatever its size)
+    byte_limit: Option<usize>,
 }
 
 impl ProjectorDepthCache {
@@ -44,7 +43,18 @@ impl ProjectorDepthCache {
 
         let depth = FillDepth::build(mesh, key).map(Arc::new);
         maps.insert(0, (key, depth.clone()));
-        maps.truncate(MAX_CACHED_VIEWS);
+
+        // Newest first here, so the budget counts from the front
+        let limit = self.byte_limit.unwrap_or_else(crate::cache_budget::projector_depth_bytes);
+        let mut held = 0usize;
+        let fitting = maps
+            .iter()
+            .take_while(|(_, map)| {
+                held = held.saturating_add(map.as_ref().map_or(0, |map| map.bytes()));
+                held <= limit
+            })
+            .count();
+        maps.truncate(fitting.max(1));
 
         depth
     }
@@ -66,13 +76,15 @@ mod tests {
         let mut maps = Vec::new();
         let mut first_reader = None;
 
+        const VIEWS_IN_BUDGET: usize = 8;
         cache.bind(&mesh);
-        for angle_degrees in 0..MAX_CACHED_VIEWS + 4 {
+        for angle_degrees in 0..VIEWS_IN_BUDGET + 4 {
             let mut projector = Projector::depth_culled();
             projector.rotation[2] = angle_degrees as f32;
             let projection = Projection::Planar { scale: 1.0, axis: 1, offset: [0.0; 3], uv: UvTransform::default(), projector, placed: None };
             let view = ProjectorView::of(&projection, bounds).unwrap();
             let map = cache.get(&mesh, (view, None)).unwrap();
+            cache.byte_limit.get_or_insert(VIEWS_IN_BUDGET * map.bytes());
             let reused = cache.get(&mesh, (view, None)).unwrap();
 
             assert!(Arc::ptr_eq(&map, &reused));
@@ -82,9 +94,9 @@ mod tests {
             }
         }
 
-        assert_eq!(maps.iter().filter(|map| map.upgrade().is_some()).count(), MAX_CACHED_VIEWS + 1);
+        assert_eq!(maps.iter().filter(|map| map.upgrade().is_some()).count(), VIEWS_IN_BUDGET + 1);
         drop(first_reader);
-        assert_eq!(maps.iter().filter(|map| map.upgrade().is_some()).count(), MAX_CACHED_VIEWS);
+        assert_eq!(maps.iter().filter(|map| map.upgrade().is_some()).count(), VIEWS_IN_BUDGET);
 
         // Mutating a uniquely held Arc disassociates its weak references
         Arc::make_mut(&mut mesh).positions[0].y += 1.0;

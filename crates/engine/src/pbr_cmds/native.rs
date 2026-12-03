@@ -9,8 +9,8 @@ use origin::Origin;
 
 use super::*;
 
-/// Regular files below `dir`, with bounded directory traversal and no silent truncation.
-fn walk(root: &Path, dir: &Path, depth: usize, visited: &mut usize, files: &mut FileList) -> std::result::Result<(), String> {
+/// Regular files below `dir`, with bounded directory depth.
+fn walk(root: &Path, dir: &Path, depth: usize, files: &mut FileList) -> std::result::Result<(), String> {
     const MAX_DIRECTORY_DEPTH: usize = 4;
     if depth > MAX_DIRECTORY_DEPTH {
         return Err(format!("directory depth exceeds the limit of {MAX_DIRECTORY_DEPTH}"));
@@ -18,17 +18,12 @@ fn walk(root: &Path, dir: &Path, depth: usize, visited: &mut usize, files: &mut 
 
     let entries = std::fs::read_dir(dir).map_err(|error| error.to_string())?;
     for entry in entries {
-        *visited += 1;
-        if *visited > MAX_FILES {
-            return Err(format!("directory entry count exceeds the limit of {MAX_FILES}"));
-        }
-
         let path = entry.map_err(|error| error.to_string())?.path();
 
         // Links and special files must not become import candidates
         let metadata = std::fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
         if metadata.is_dir() {
-            walk(root, &path, depth + 1, visited, files)?;
+            walk(root, &path, depth + 1, files)?;
         } else if metadata.is_file()
             && let Ok(relative) = path.strip_prefix(root)
         {
@@ -44,10 +39,6 @@ pub(super) fn find(cmd: &str, p: &Value) -> Result<Found> {
     if let Some(selected) = p.get("files").and_then(Value::as_array) {
         let mut paths = Vec::new();
         let mut list = FileList::new();
-        if selected.len() > MAX_FILES {
-            return Err(bad(cmd, format!("selected file count exceeds the limit of {MAX_FILES}")));
-        }
-
         for v in selected {
             let Some(s) = v.as_str() else { return Err(bad(cmd, "`files` must be a list of paths")) };
             let path = PathBuf::from(s);
@@ -77,8 +68,7 @@ pub(super) fn find(cmd: &str, p: &Value) -> Result<Found> {
     if metadata.is_dir() {
         let root = Path::new(path).canonicalize().map_err(|e| bad(cmd, format!("cannot read {path}: {e}")))?;
         let mut files = FileList::new();
-        let mut visited_entries = 0;
-        walk(&root, &root, 0, &mut visited_entries, &mut files).map_err(|error| bad(cmd, format!("cannot scan {path}: {error}")))?;
+        walk(&root, &root, 0, &mut files).map_err(|error| bad(cmd, format!("cannot scan {path}: {error}")))?;
         let group = pick_group(cmd, &files)?;
         let files: FileList = files.into_iter().filter(|(n, _)| n.strip_prefix(group.as_str()).is_some_and(|rest| !rest.contains('/'))).collect();
         let name = if group.is_empty() { dir_name(path) } else { dir_name(group.trim_end_matches('/')) }
@@ -89,13 +79,9 @@ pub(super) fn find(cmd: &str, p: &Value) -> Result<Found> {
     }
 
     if metadata.is_file() && path.to_ascii_lowercase().ends_with(".zip") {
-        if metadata.len() > MAX_FILE_BYTES * 2 {
-            return Err(bad(cmd, format!("{path} is too large")));
-        }
-
-        let bytes = found::read_regular(Path::new(path), MAX_FILE_BYTES * 2).map_err(|error| bad(cmd, format!("cannot read {path}: {error}")))?;
+        let bytes = found::read_regular(Path::new(path), import_memory_budget()).map_err(|error| bad(cmd, format!("cannot read {path}: {error}")))?;
         let mut zip = texturecraft_formats::zip_read::ZipFiles::open(bytes).map_err(|e| bad(cmd, format!("{path} is not a readable zip: {e}")))?;
-        let files = zip.list(MAX_FILES);
+        let files = zip.list(usize::MAX);
         let group = pick_group(cmd, &files)?;
         let files: FileList = files.into_iter().filter(|(n, _)| n.strip_prefix(group.as_str()).is_some_and(|rest| !rest.contains('/'))).collect();
         let name = if group.is_empty() { stem(path) } else { dir_name(group.trim_end_matches('/')) };

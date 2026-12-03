@@ -2,17 +2,16 @@
 
 use texturecraft_geom::glam::{Vec3, Vec4};
 
-use super::{MAX_VERTICES, RawMesh, check_triangles};
+use super::RawMesh;
 use crate::{FormatError, Result};
 
 const KIND: &str = "STL";
 
 pub(crate) fn read(bytes: &[u8]) -> Result<RawMesh> {
-    let scene = craft_mesh::stl::read(bytes, &stl_limits()).map_err(|e| FormatError::Invalid(e.to_string()))?;
+    let scene = craft_mesh::stl::read(bytes, &super::mesh_reader_limits()).map_err(|e| FormatError::Invalid(e.to_string()))?;
     let mut raw = RawMesh::default();
     raw.warnings = scene.warnings;
 
-    let mut tri_count = 0;
     let mut vertex_colors = Vec::new();
     let has_colors = !scene.materials.is_empty();
     for mesh in scene.meshes {
@@ -29,8 +28,6 @@ pub(crate) fn read(bytes: &[u8]) -> Result<RawMesh> {
         }
         triangles.sort_by_key(|(first_position, _, _)| *first_position);
         for (_, tri, color) in triangles {
-            check_triangles(tri_count, 1)?;
-            tri_count += 1;
             let mut points = [Vec3::ZERO; 3];
             for (i, corner) in tri.into_iter().enumerate() {
                 let p = mesh.positions.get(corner.position as usize).ok_or_else(|| FormatError::Invalid(format!("{KIND}: position index out of range")))?;
@@ -58,9 +55,4 @@ pub(crate) fn read(bytes: &[u8]) -> Result<RawMesh> {
     let vertex_count = raw.positions.len() as u32;
     raw.group("Default", "").extend(0..vertex_count);
     Ok(raw)
-}
-
-/// STL stores three positions per facet; retain the app's established triangle capacity.
-fn stl_limits() -> craft_mesh::Limits {
-    craft_mesh::Limits { max_vertices: MAX_VERTICES, ..craft_mesh::Limits::default() }
 }

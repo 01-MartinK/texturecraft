@@ -104,6 +104,9 @@ fn previous_field(start: u32, count: u32) -> u32 {
     return 0u;
 }
 
+// Folder levels a stack can open: texturecraft_core::project::MAX_DEPTH + 1 (a render test keeps them equal)
+const FOLDER_LEVELS: u32 = 17u;
+
 // The prepare flags encode wrapping and input kind
 const INPUT_LAYER: u32 = 2u;
 const INPUT_COLOR: u32 = 4u;
@@ -181,8 +184,8 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
         let channel = params.anchor.x;
         let color_channel = channel == 0u || (channel >= 7u && channel <= 11u);
         var result = params.anchor_default.rgb;
-        var parents: array<vec3<f32>, 17>;
-        var group_masks: array<f32, 17>;
+        var parents: array<vec3<f32>, FOLDER_LEVELS>;
+        var group_masks: array<f32, FOLDER_LEVELS>;
         var depth = 0u;
         for (var i = first; i < end; i++) {
             let input = i == input_step;

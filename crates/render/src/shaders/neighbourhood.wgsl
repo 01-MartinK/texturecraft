@@ -278,7 +278,8 @@ fn warp_offset(point: vec2<f32>, seed: u32, radius: f32) -> f32 {
 
 fn gathered(point: vec2<f32>, original: vec4<f32>) -> vec4<f32> {
     let radius = f32(params.mode.x);
-    let n = i32(clamp(params.mode.x, 1u, 24u));
+    // One sample per texel of reach, as on the CPU (eval.rs gather)
+    let n = i32(max(params.mode.x, 1u));
     let step = radius / f32(n);
     let seed = params.mode.z;
 

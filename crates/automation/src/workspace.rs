@@ -14,9 +14,6 @@ use serde_json::Value;
 
 use crate::{AutomationError, bad};
 
-/// Largest file read through automation (the mesh importer's own limit).
-pub const MAX_READ_BYTES: u64 = texturecraft_engine::formats::mesh_import::MAX_MESH_FILE_BYTES;
-
 /// Separate read and write directory capabilities. A missing authority fails closed.
 #[derive(Clone, Default)]
 pub struct AuthorizedWorkspace {
@@ -38,12 +35,7 @@ impl AuthorizedWorkspace {
         if !meta.is_file() {
             return Err(bad(format!("not a regular file: `{path}`")));
         }
-        if meta.len() > MAX_READ_BYTES {
-            return Err(bad(format!("`{path}` is {} bytes (limit {MAX_READ_BYTES})", meta.len())));
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_READ_BYTES).read_to_end(&mut bytes).map_err(|e| file_error("read", path, e))?;
-        Ok(bytes)
+        read_file(file, meta.len(), path)
     }
 
     /// Create or replace one file below the write root: a temporary file beside the target,
@@ -159,6 +151,16 @@ pub fn authorize_command(id: &str, params: &Value) -> Result<(), AutomationError
 /// Whether `params` names a host path or folder at its own top level
 fn names_host_path(params: &Value) -> bool {
     HOST_PATH_KEYS.iter().any(|key| params.get(key).is_some_and(|value| !value.is_null()))
+}
+
+/// All of `file`'s `len` bytes; memory the system cannot give is an error, not an abort
+pub(crate) fn read_file(file: impl Read, len: u64, path: &str) -> Result<Vec<u8>, AutomationError> {
+    let mut bytes = Vec::new();
+    let capacity = usize::try_from(len).map_err(|_| bad(format!("`{path}` is {len} bytes, more than this system can address")))?;
+    bytes.try_reserve_exact(capacity).map_err(|_| AutomationError::Io(format!("not enough memory to read `{path}` ({len} bytes)")))?;
+    // A file growing during the read keeps to the reserved size
+    file.take(len).read_to_end(&mut bytes).map_err(|e| AutomationError::Io(format!("cannot read {path}: {e}")))?;
+    Ok(bytes)
 }
 
 #[cfg(test)]

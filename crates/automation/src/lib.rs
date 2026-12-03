@@ -16,6 +16,7 @@
 
 pub mod bridge;
 pub mod budgets;
+pub mod desktop_prefs;
 pub mod headless;
 pub mod render;
 pub mod rpc;
@@ -24,6 +25,7 @@ pub mod server;
 pub mod workspace;
 
 pub use bridge::BridgeClient;
+pub use desktop_prefs::DesktopPrefs;
 pub use headless::{Filesystem, Headless, RenderOptions};
 pub use server::{Backend, TexturecraftMcp};
 pub use workspace::AuthorizedWorkspace;

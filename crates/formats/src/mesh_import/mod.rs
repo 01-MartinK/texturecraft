@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 
 use texturecraft_geom::glam::{Mat4, Vec2, Vec3, Vec4};
 use texturecraft_geom::unwrap::{all_triangles_degenerate, auto_unwrap};
-use texturecraft_geom::{BaseColor, MAX_TRIANGLES, Mesh, SubMesh, UvGBuffer};
+use texturecraft_geom::{BaseColor, Mesh, SubMesh, UvGBuffer};
 
 use crate::{FormatError, Result};
 
@@ -35,10 +35,8 @@ pub use external::read_mesh_file;
 pub use external::{MeshFile, self_contained_mesh};
 pub use mesh_uv_source::MeshUvSource;
 
-/// Mesh files larger than this are refused before reading.
-pub const MAX_MESH_FILE_BYTES: u64 = 2 << 30;
-/// Vertices accepted from a file.
-pub const MAX_VERTICES: usize = 3 * MAX_TRIANGLES;
+/// Vertices one mesh can number: its indices are u32
+pub const MAX_VERTICES: usize = u32::MAX as usize;
 /// Layout parameters of the automatic unwrap (padding in texels at this resolution).
 const UNWRAP_RESOLUTION: u32 = 1024;
 const UNWRAP_PADDING: f32 = 4.0;
@@ -58,20 +56,31 @@ pub struct ImportedMesh {
 
 /// Most entries of a zip package (usdz, an FBX with its textures).
 pub(crate) const MAX_ZIP_ENTRIES: usize = 100_000;
-/// Largest texture file read from a package or beside a mesh.
-pub(crate) const MAX_TEXTURE_BYTES: u64 = 1 << 28;
 
-/// Entry `name` of a zip package, at most `cap` bytes (None when missing, larger or unreadable).
-pub(crate) fn zip_entry(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str, cap: u64) -> Option<Vec<u8>> {
-    use std::io::Read as _;
-    let f = zip.by_name(name).ok()?;
-    let mut data = Vec::new();
-    f.take(cap + 1).read_to_end(&mut data).ok()?;
-    (data.len() as u64 <= cap).then_some(data)
+/// Reader limits that leave a mesh's size to memory: only the u32 vertex numbering bounds it.
+/// Each format keeps its own hierarchy depth and visit limits, which stop cyclic node graphs.
+pub(crate) fn mesh_reader_limits() -> craft_mesh::Limits {
+    craft_mesh::Limits {
+        max_vertices: MAX_VERTICES,
+        max_triangles: usize::MAX,
+        max_face_corners: MAX_VERTICES,
+        max_meshes: usize::MAX,
+        max_parts: usize::MAX,
+        max_materials: usize::MAX,
+        max_data_bytes: usize::MAX,
+        max_extras: usize::MAX,
+        ..craft_mesh::Limits::default()
+    }
 }
 
-/// Cameras read from a file (at most [`MAX_CAMERAS`]).
-pub(crate) const MAX_CAMERAS: usize = 64;
+/// Entry `name` of a zip package (None when missing or unreadable).
+pub(crate) fn zip_entry(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut f = zip.by_name(name).ok()?;
+    let mut data = Vec::new();
+    f.read_to_end(&mut data).ok()?;
+    Some(data)
+}
 
 /// A camera as a file places it: world position, view direction, vertical field of view
 /// (degrees, perspective) or half view height (orthographic).
@@ -165,6 +174,7 @@ impl RawMesh {
         &mut self.groups[i].2
     }
 
+    #[cfg(test)]
     pub fn triangle_count(&self) -> usize {
         self.groups.iter().map(|(_, _, g)| g.len() / 3).sum()
     }
@@ -209,7 +219,6 @@ pub(crate) struct PolygonSink {
     missing_colors: bool,
     ids: HashMap<[u32; 12], u32>,
     polygon: Vec<u32>,
-    triangles: usize,
 }
 
 impl PolygonSink {
@@ -217,8 +226,6 @@ impl PolygonSink {
         if corners.len() < 3 {
             return Ok(());
         }
-        check_triangles(self.triangles, corners.len() - 2)?;
-        self.triangles += corners.len() - 2;
         self.polygon.clear();
         for c in corners {
             self.missing_normals |= c.n.is_none();
@@ -272,14 +279,6 @@ impl PolygonSink {
         self.raw.colors = if self.missing_colors { None } else { self.colors.take() };
         self.raw
     }
-}
-
-/// Error unless `n` more triangles keep the total within [`MAX_TRIANGLES`].
-pub(crate) fn check_triangles(have: usize, more: usize) -> Result<()> {
-    if have.saturating_add(more) > MAX_TRIANGLES {
-        return Err(FormatError::TooLarge(format!("mesh has more than {MAX_TRIANGLES} triangles")));
-    }
-    Ok(())
 }
 
 pub(crate) fn check_vertices(n: usize) -> Result<()> {
@@ -459,7 +458,6 @@ fn read(file_name: &str, bytes: &[u8]) -> Result<RawMesh> {
 fn geometry(raw: RawMesh) -> Result<(Mesh, Vec<String>, Option<Vec<Vec2>>)> {
     let RawMesh { positions, normals, uvs, colors, groups, warnings, diagonals, .. } = raw;
     check_vertices(positions.len())?;
-    check_triangles(0, groups.iter().map(|(_, _, g)| g.len() / 3).sum())?;
 
     let mut mesh = Mesh { positions, ..Mesh::default() };
     let mut material_ids: HashMap<String, usize> = HashMap::new();
@@ -523,8 +521,7 @@ pub(crate) fn finish(raw: RawMesh, rebuild_uvs: bool) -> Result<ImportedMesh> {
 }
 
 fn finish_with_layout(mut raw: RawMesh, uv_source: MeshUvSource<'_>) -> Result<ImportedMesh> {
-    let mut raw_cameras = std::mem::take(&mut raw.cameras);
-    raw_cameras.truncate(MAX_CAMERAS);
+    let raw_cameras = std::mem::take(&mut raw.cameras);
     let (mesh, warnings, uvs_generated) = complete_mesh(raw, uv_source)?;
 
     let report = report(&mesh, uvs_generated, warnings);

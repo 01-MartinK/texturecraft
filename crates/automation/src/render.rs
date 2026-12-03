@@ -33,6 +33,11 @@ impl Gpu {
         &self.h.adapter_name
     }
 
+    /// The widest texture side the device takes, in pixels: the largest render it can draw
+    pub fn max_texture_side(&self) -> u32 {
+        self.h.device.limits().max_texture_dimension_2d
+    }
+
     /// Bring the GPU up to date with the session (mesh, texture sets, environment, dirty tiles).
     fn sync(&mut self, session: &mut Session) {
         session.update();
@@ -119,8 +124,15 @@ impl Gpu {
         }
     }
 
-    /// Render `s` with `kind` at `size` through `camera`; RGBA8 (sRGB) pixels.
-    pub fn render(&mut self, s: &mut Session, kind: ViewKind, size: [u32; 2], camera: texturecraft_engine::geom::OrbitCamera) -> Option<(u32, u32, Vec<u8>)> {
+    /// Render `s` with `kind` at `size` through `camera` on `background`; RGBA8 (sRGB) pixels.
+    pub fn render(
+        &mut self,
+        s: &mut Session,
+        kind: ViewKind,
+        size: [u32; 2],
+        camera: texturecraft_engine::geom::OrbitCamera,
+        background: [[f32; 3]; 2],
+    ) -> Option<(u32, u32, Vec<u8>)> {
         self.sync(s);
         if s.view == ViewMode::Image {
             self.upload_view_image(s, kind);
@@ -131,7 +143,7 @@ impl Gpu {
             size,
             kind,
             camera,
-            shade: shade(s),
+            shade: Shade { background, ..shade(s) },
             visible: s.doc.project.texture_sets.iter().map(|t| t.visible).collect(),
             overlay: Vec::new(),
         };
@@ -147,9 +159,10 @@ impl Gpu {
         camera: texturecraft_engine::geom::OrbitCamera,
         samples: u32,
         settings: &TraceSettings,
+        background: [[f32; 3]; 2],
     ) -> Result<(u32, u32, Vec<u8>), String> {
         self.sync(s);
-        let (scene, display) = trace_inputs(s);
+        let (scene, display) = trace_inputs(s, background);
         let h = &self.h;
         let tracer = match &mut self.tracer {
             Some(t) => t,
@@ -159,8 +172,8 @@ impl Gpu {
     }
 }
 
-/// The session's 3D view as the path tracers see it, and how Rendering mode shows it (denoised).
-fn trace_inputs(s: &mut Session) -> (TraceScene, TraceDisplay) {
+/// The session's 3D view as the path tracers see it, and how Rendering mode shows it (denoised, on `background`).
+fn trace_inputs(s: &mut Session, background: [[f32; 3]; 2]) -> (TraceScene, TraceDisplay) {
     s.update();
     let sets: Vec<TraceSet> = s
         .doc
@@ -181,7 +194,7 @@ fn trace_inputs(s: &mut Session) -> (TraceScene, TraceDisplay) {
     let env_image = d.environment_resource().and_then(|n| s.images.get(n));
     let (mesh, bvh) = trace_geometry(&s.mesh, &s.bvh, &sets, d);
     let scene = TraceScene::for_display(mesh, bvh, sets, d, env_image.map(|i| i.as_ref()));
-    (scene, TraceDisplay { denoise: true, ..TraceDisplay::from_display(d) })
+    (scene, TraceDisplay { denoise: true, background, ..TraceDisplay::from_display(d) })
 }
 
 /// A progressive CPU path trace of the session's 3D view (the app's Rendering mode), finished
@@ -192,8 +205,9 @@ pub fn path_trace(
     camera: texturecraft_engine::geom::OrbitCamera,
     samples: u32,
     settings: &TraceSettings,
+    background: [[f32; 3]; 2],
 ) -> (u32, u32, Vec<u8>) {
-    let (scene, display) = trace_inputs(s);
+    let (scene, display) = trace_inputs(s, background);
     let mut tracer = Tracer::new(size[0], size[1]);
     for _ in 0..samples {
         tracer.pass(&scene, &camera, settings);
@@ -260,9 +274,9 @@ mod tests {
         };
 
         let cam = s.camera;
-        let (_, _, base) = gpu.render(&mut s, ViewKind::Scene, [160, 120], cam).unwrap();
+        let (_, _, base) = gpu.render(&mut s, ViewKind::Scene, [160, 120], cam, texturecraft_render::DEFAULT_BACKGROUND).unwrap();
         execute(&mut s, "display.set", &json!({"environment": format!("resource:{name}"), "specGloss": true, "parallax": true})).unwrap();
-        let (_, _, lit) = gpu.render(&mut s, ViewKind::Scene, [160, 120], cam).unwrap();
+        let (_, _, lit) = gpu.render(&mut s, ViewKind::Scene, [160, 120], cam, texturecraft_render::DEFAULT_BACKGROUND).unwrap();
         assert_ne!(base, lit, "the HDR environment changes the render");
         let warm = |px: &[u8]| px.chunks(4).map(|p| p[0] as f32 - p[2] as f32).sum::<f32>();
         assert!(warm(&lit) > warm(&base), "the orange sky warms the image");
@@ -280,7 +294,8 @@ mod tests {
         };
 
         let camera = session.camera;
-        let draw = |gpu: &mut Gpu, session: &mut Session| gpu.render(session, ViewKind::Scene, [96, 64], camera).unwrap().2;
+        let draw =
+            |gpu: &mut Gpu, session: &mut Session| gpu.render(session, ViewKind::Scene, [96, 64], camera, texturecraft_render::DEFAULT_BACKGROUND).unwrap().2;
         let builtin = draw(&mut gpu, &mut session);
         execute(&mut session, "display.set", &json!({"environment": format!("resource:{name}")})).unwrap();
         let lit = draw(&mut gpu, &mut session);
@@ -311,14 +326,14 @@ mod tests {
             return;
         };
 
-        let (_, _, first) = gpu.render(&mut session, uv(0), [128, 128], camera).unwrap();
+        let (_, _, first) = gpu.render(&mut session, uv(0), [128, 128], camera, texturecraft_render::DEFAULT_BACKGROUND).unwrap();
 
         assert_eq!(gpu.h.renderer.aux_size(0), Some(128));
         assert_eq!(gpu.h.renderer.aux_size(1), Some(1), "the other set keeps its placeholder");
 
         assert!(first.as_chunks::<4>().0.iter().any(|pixel| pixel[0] > 200 && pixel[1] < 20));
 
-        let (_, _, second) = gpu.render(&mut session, uv(1), [128, 128], camera).unwrap();
+        let (_, _, second) = gpu.render(&mut session, uv(1), [128, 128], camera, texturecraft_render::DEFAULT_BACKGROUND).unwrap();
 
         assert!(second.as_chunks::<4>().0.iter().any(|pixel| pixel[0] > 200 && pixel[1] < 20));
         assert_eq!(gpu.h.renderer.aux_size(1), Some(128));
@@ -336,14 +351,14 @@ mod tests {
         };
 
         let (cam, settings, size) = (s.camera, TraceSettings { bounces: 4 }, [64, 48]);
-        let g = match gpu.path_trace(&mut s, size, cam, 384, &settings) {
+        let g = match gpu.path_trace(&mut s, size, cam, 384, &settings, texturecraft_render::DEFAULT_BACKGROUND) {
             Ok((_, _, px)) => px,
             Err(e) => {
                 eprintln!("skipping: {e}");
                 return;
             }
         };
-        let (_, _, c) = path_trace(&mut s, size, cam, 384, &settings);
+        let (_, _, c) = path_trace(&mut s, size, cam, 384, &settings, texturecraft_render::DEFAULT_BACKGROUND);
 
         // Block averages absorb the expected variation between individual traced samples
         let lum = |img: &[u8], x: usize, y: usize| {
@@ -374,13 +389,15 @@ mod tests {
         let cam = s.camera;
 
         // A 2:1 atlas fills a 2:1 view's middle 92%: tile 1001 left of center, 1002 right
-        let (w, _, px) = gpu.render(&mut s, ViewKind::Uv { ts: 0, zoom: 1.0, pan: [0.0, 0.0], rotation: 0.0 }, [200, 100], cam).unwrap();
+        let (w, _, px) = gpu
+            .render(&mut s, ViewKind::Uv { ts: 0, zoom: 1.0, pan: [0.0, 0.0], rotation: 0.0 }, [200, 100], cam, texturecraft_render::DEFAULT_BACKGROUND)
+            .unwrap();
         let at = |x: u32, y: u32| px.get(((y * w + x) * 4) as usize..((y * w + x) * 4 + 3) as usize).unwrap().to_vec();
         let red = |p: &[u8]| i32::from(p[0]) - i32::from(p[1]) > 60;
         let (left, right) = (at(77, 50), at(123, 50));
         assert!(red(&right), "tile 1002 shows the stroke: {right:?}");
         assert!(!red(&left), "tile 1001 does not: {left:?}");
-        let (_, _, scene) = gpu.render(&mut s, ViewKind::Scene, [160, 120], cam).unwrap();
+        let (_, _, scene) = gpu.render(&mut s, ViewKind::Scene, [160, 120], cam, texturecraft_render::DEFAULT_BACKGROUND).unwrap();
         assert!(scene.chunks(4).any(red), "the 3D view samples the atlas");
     }
 }

@@ -2,7 +2,6 @@ use std::sync::{Arc, Mutex};
 
 use super::cache_key::CacheKey;
 use super::cached_bytes::CachedBytes;
-use super::{CACHE_BYTES, CACHE_ENTRIES};
 
 /// Built maps by what they were built from, most recently used last
 pub(super) struct MicroCache<T> {
@@ -34,16 +33,7 @@ impl<T: CachedBytes> MicroCache<T> {
         let mut entries = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         entries.retain(|(cached, _)| *cached != key);
         entries.push((key, built.clone()));
-        let mut bytes = 0usize;
-        let keep = entries
-            .iter()
-            .rev()
-            .take_while(|(_, built)| {
-                bytes = bytes.saturating_add(built.bytes());
-                bytes <= CACHE_BYTES
-            })
-            .count()
-            .clamp(1, CACHE_ENTRIES);
+        let keep = crate::cache_budget::newest_within(&entries, crate::cache_budget::tile_cache_bytes(), 1, |(_, built)| built.bytes());
         let excess = entries.len().saturating_sub(keep);
         entries.drain(..excess);
         built

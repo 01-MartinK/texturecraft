@@ -25,11 +25,6 @@ use crate::stroke_view::{StrokeView, visible_bvh};
 use crate::tool_cmds::{points_param, set_tool, viewport_of};
 use crate::{Document, EngineError, Result, Session, cmd};
 
-/// Control points kept at most.
-pub const MAX_PATH_POINTS: usize = 4096;
-/// Bytes of tiles the path cache's snapshots may hold (plus the edited path's); the oldest go
-/// first.
-const CACHE_BYTES: usize = 256 << 20;
 /// The undo step that adds a new path
 pub(crate) const NEW_PATH_LABEL: &str = "Path";
 /// Curve sampling step in viewport pixels (3D view) and texture units (2D view).
@@ -80,11 +75,9 @@ impl PathState {
             self.corners.clear();
             self.uv = uv;
         }
-        if self.points.len() < MAX_PATH_POINTS {
-            self.points.push(point);
-            if !self.corners.is_empty() {
-                self.corners.resize(self.points.len(), false);
-            }
+        self.points.push(point);
+        if !self.corners.is_empty() {
+            self.corners.resize(self.points.len(), false);
         }
     }
 
@@ -111,7 +104,7 @@ impl PathState {
 
     /// Insert a control point before point `at` (on the segment ending there) and select it; None when it can't
     pub fn insert(&mut self, at: usize, point: Vec3) -> Option<usize> {
-        if at > self.points.len() || self.points.len() >= MAX_PATH_POINTS {
+        if at > self.points.len() {
             return None;
         }
 
@@ -335,34 +328,22 @@ fn path(s: &mut Session, p: &Value) -> Result<Value> {
     let clear = boolp(p, "clear") == Some(true);
 
     let placed = match (points_param(CMD, p, "points")?, points_param(CMD, p, "uvPoints")?) {
-        (Some(pixels), _) => {
-            if pixels.len() > MAX_PATH_POINTS {
-                return Err(bad(CMD, format!("at most {MAX_PATH_POINTS} control points")));
-            }
-
-            Some((
-                pixels
-                    .iter()
-                    .enumerate()
-                    .map(|(i, pixel)| s.pick(*pixel, viewport).map(|hit| hit.pos).ok_or_else(|| bad(CMD, format!("point {i} misses the mesh"))))
-                    .collect::<Result<Vec<_>>>()?,
-                false,
-            ))
-        }
-        (None, Some(uvs)) => {
-            if uvs.len() > MAX_PATH_POINTS {
-                return Err(bad(CMD, format!("at most {MAX_PATH_POINTS} control points")));
-            }
-
-            Some((uvs.iter().map(|uv| uv.clamp(Vec2::ZERO, Vec2::ONE).extend(0.0)).collect(), true))
-        }
+        (Some(pixels), _) => Some((
+            pixels
+                .iter()
+                .enumerate()
+                .map(|(i, pixel)| s.pick(*pixel, viewport).map(|hit| hit.pos).ok_or_else(|| bad(CMD, format!("point {i} misses the mesh"))))
+                .collect::<Result<Vec<_>>>()?,
+            false,
+        )),
+        (None, Some(uvs)) => Some((uvs.iter().map(|uv| uv.clamp(Vec2::ZERO, Vec2::ONE).extend(0.0)).collect(), true)),
         (None, None) => None,
     };
     let point_count = placed.as_ref().map_or(if clear { 0 } else { s.tool.path.points.len() }, |(points, _)| points.len());
     let corners = match p.get("corners") {
         Some(value) => {
             let flags = value.as_array().ok_or_else(|| bad(CMD, "`corners` must be an array of booleans"))?;
-            if flags.len() > point_count || flags.len() > MAX_PATH_POINTS {
+            if flags.len() > point_count {
                 return Err(bad(CMD, "`corners` has more flags than control points"));
             }
 
@@ -504,9 +485,9 @@ pub(crate) fn rename_path_images(kind: &mut EffectKind, from: &str, to: &str) {
     }
 }
 
-/// The Path tool state showing a stored path (finite points only, at most [`MAX_PATH_POINTS`])
+/// The Path tool state showing a stored path (finite points only)
 fn state_of(shape: &PathShape) -> PathState {
-    let points = shape.points.iter().filter(|p| p.iter().all(|v| v.is_finite())).take(MAX_PATH_POINTS).map(|p| Vec3::from_array(*p)).collect();
+    let points = shape.points.iter().filter(|p| p.iter().all(|v| v.is_finite())).map(|p| Vec3::from_array(*p)).collect();
 
     // Points dropped as unreadable shift the later flags with them
     let corners = if shape.corners.is_empty() {
@@ -517,7 +498,6 @@ fn state_of(shape: &PathShape) -> PathState {
             .iter()
             .zip(shape.corners.iter().copied().chain(std::iter::repeat(false)))
             .filter(|(p, _)| p.iter().all(|v| v.is_finite()))
-            .take(MAX_PATH_POINTS)
             .map(|(_, c)| c)
             .collect()
     };
@@ -796,8 +776,8 @@ impl Session {
     pub fn path_checkpoint(&mut self) {
         if !self.path_steps.0.last().is_some_and(|s| s.same_curve(&self.tool.path)) {
             self.path_steps.0.push(self.tool.path.clone());
-            // Each snapshot can contain thousands of points; bound point history like document history
-            let excess = self.path_steps.0.len().saturating_sub(crate::session::MAX_HISTORY);
+            // Point history follows the undo history length like document history
+            let excess = crate::history_limit::excess_steps(self.path_steps.0.len());
             self.path_steps.0.drain(..excess);
             self.path_steps.1.clear();
         }
@@ -810,7 +790,7 @@ impl Session {
 
     /// Append and select a point, checkpointing the curve before it changes
     pub fn append_path_point(&mut self, point: Vec3, uv: bool) -> Option<usize> {
-        if !point.is_finite() || (self.tool.path.uv == uv && self.tool.path.points.len() >= MAX_PATH_POINTS) {
+        if !point.is_finite() {
             return None;
         }
 
@@ -827,7 +807,7 @@ impl Session {
 
     /// Insert and select a point as one undoable point edit
     pub fn insert_path_point(&mut self, index: usize, point: Vec3) -> Option<usize> {
-        if !point.is_finite() || index > self.tool.path.points.len() || self.tool.path.points.len() >= MAX_PATH_POINTS {
+        if !point.is_finite() || index > self.tool.path.points.len() {
             return None;
         }
 
@@ -1631,8 +1611,9 @@ mod tests {
             assert_eq!(pacer.held, n * (tile_bytes + table), "after {n} paths");
         }
         // Past the budget the estimate gives way to an exact scan.
-        pacer.appended(&mut snaps, 0, &empty, super::CACHE_BYTES / tile_bytes + 1);
-        assert!(pacer.held < super::CACHE_BYTES, "scanned: {}", pacer.held);
+        let budget = texturecraft_compose::cache_budget::tile_cache_bytes();
+        pacer.appended(&mut snaps, 0, &empty, budget / tile_bytes + 1);
+        assert!(pacer.held < budget, "scanned: {}", pacer.held);
     }
 
     #[test]
@@ -1790,9 +1771,11 @@ mod tests {
         assert!(path.points.is_empty());
         assert_eq!(path.selected, None);
 
-        path.points = vec![Vec3::ZERO; MAX_PATH_POINTS];
-        assert_eq!(path.insert(MAX_PATH_POINTS, Vec3::X), None);
-        assert_eq!(path.points.len(), MAX_PATH_POINTS);
+        // A long path takes more points, 4096 was the old cap
+        const LONG_PATH_POINTS: usize = 5000;
+        path.points = vec![Vec3::ZERO; LONG_PATH_POINTS];
+        assert_eq!(path.insert(LONG_PATH_POINTS, Vec3::X), Some(LONG_PATH_POINTS));
+        assert_eq!(path.points.len(), LONG_PATH_POINTS + 1);
     }
 
     #[test]
@@ -1843,21 +1826,23 @@ mod tests {
     fn point_checkpoints_skip_noops_and_bound_retained_points() {
         let mut session = Session::new_project("t", texturecraft_geom::primitives::plane(1.0, 1), "builtin:test", None, 128).unwrap();
         session.tool.tool = Tool::Path;
-        session.tool.path.points = vec![Vec3::ZERO; MAX_PATH_POINTS];
+        const POINTS: usize = 4096;
+        let kept = crate::history_limit::DEFAULT_HISTORY_STEPS as usize;
+        session.tool.path.points = vec![Vec3::ZERO; POINTS];
         session.path_checkpoint();
         assert!(!session.path_step_pending(true));
         assert!(!session.step_path(true).unwrap());
 
-        for index in 0..crate::session::MAX_HISTORY + 10 {
+        for index in 0..kept + 10 {
             session.path_checkpoint();
             session.tool.path.points[0].x = index as f32 + 1.0;
         }
 
-        assert_eq!(session.path_steps.0.len(), crate::session::MAX_HISTORY);
-        assert_eq!(session.path_steps.0.iter().map(|state| state.points.len()).sum::<usize>(), crate::session::MAX_HISTORY * MAX_PATH_POINTS);
+        assert_eq!(session.path_steps.0.len(), kept);
+        assert_eq!(session.path_steps.0.iter().map(|state| state.points.len()).sum::<usize>(), kept * POINTS);
         session.path_checkpoint();
         assert!(session.step_path(true).unwrap(), "a no-change checkpoint does not consume an undo");
-        assert_eq!(session.tool.path.points[0].x, (crate::session::MAX_HISTORY + 9) as f32);
+        assert_eq!(session.tool.path.points[0].x, (kept + 9) as f32);
     }
 
     #[test]

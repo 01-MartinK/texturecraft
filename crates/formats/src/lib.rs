@@ -26,6 +26,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod export;
+pub mod file_work;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod fonts;
 pub mod icc;
@@ -102,10 +103,6 @@ pub(crate) fn guard<T>(kind: &'static str, f: impl FnOnce() -> Result<T>) -> Res
 
 /// Largest image edge accepted or produced anywhere in this crate.
 pub const MAX_IMAGE_SIZE: u32 = 16_384;
-
-/// Most texels an imported image resource may decode to by default (8192 × 8192).
-/// Larger images are refused from their header before any pixels are decoded.
-pub const MAX_RESOURCE_TEXELS: u64 = 1 << 26;
 
 /// Read a whole file, refusing files over `cap` bytes.
 #[cfg(not(target_arch = "wasm32"))]

@@ -209,7 +209,7 @@ pub(crate) fn remap_image(
 }
 
 /// Baked maps of layout `old` resampled (nearest texel) into layout `new` at the same density
-/// per UV tile; None when that is beyond what bakes may hold.
+/// per UV tile; None when their size cannot be recorded or memory for them cannot be had.
 fn remap_baked(baked: &BakedMaps, old: &TextureSet, new: &TextureSet, map: &(dyn Fn([f32; 2]) -> Option<[f32; 2]> + Sync)) -> Option<BakedMaps> {
     let first_map = baked.maps.keys().next()?;
     let (width, height) = remapped_size((baked.resolution, baked.height(*first_map)), old, new)?;
@@ -217,7 +217,7 @@ fn remap_baked(baked: &BakedMaps, old: &TextureSet, new: &TextureSet, map: &(dyn
     for (kind, data) in &baked.maps {
         let (component_count, old_width, old_height) = (kind.components(), baked.resolution as usize, baked.height(*kind) as usize);
         let neutral = kind.neutral();
-        let mut texels = vec![0.0f32; width as usize * height as usize * component_count];
+        let mut texels = texturecraft_bake::texel_buffer(width, height, component_count, 0.0f32).ok()?;
         texels.par_chunks_mut(width as usize * component_count).enumerate().for_each(|(y, row)| {
             for (x, pixel) in row.chunks_mut(component_count).enumerate() {
                 let source = map([(x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32]).and_then(|uv| {
@@ -239,7 +239,7 @@ fn remapped_size((width, height): (u32, u32), old: &TextureSet, new: &TextureSet
     let ((old_columns, old_rows), (new_columns, new_rows)) = (grid(old), grid(new));
     let width = (width / old_columns.max(1)).max(1).checked_mul(new_columns)?;
     let height = (height / old_rows.max(1)).max(1).checked_mul(new_rows)?;
-    (u64::from(width) * u64::from(height) <= texturecraft_bake::MAX_TEXELS).then_some((width, height))
+    Some((width, height))
 }
 
 fn remap_bake_paint(
@@ -256,12 +256,12 @@ fn remap_bake_paint(
             continue;
         }
         let (width, height) = remapped_size((painted.width, painted.height), old, new)
-            .ok_or_else(|| bad("textureSet.uvTiles", "painted bake maps would exceed the supported size"))?;
+            .ok_or_else(|| bad("textureSet.uvTiles", "painted bake maps would be wider than their size can record"))?;
         let empty = match target {
             BakePaintTarget::Cage => 1.0,
             BakePaintTarget::Skew => 0.0,
         };
-        let mut values = vec![empty; width as usize * height as usize];
+        let mut values = texturecraft_bake::texel_buffer(width, height, 1, empty).map_err(|error| bad("textureSet.uvTiles", error.to_string()))?;
         values.par_chunks_mut(width as usize).enumerate().for_each(|(y, row)| {
             for (x, value) in row.iter_mut().enumerate() {
                 if let Some(uv) = map([(x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32]) {

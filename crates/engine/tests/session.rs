@@ -1638,7 +1638,7 @@ fn switching_materials_reuses_idle_bands_within_the_active_budget() {
     assert_eq!(s.caches[0].below.bytes(), bytes);
 
     // The dependent instance shares the budget with the active and parked sets
-    s.caches[1].below.budget = bytes + s.caches[1].below.bytes();
+    s.caches[1].below.budget = Some(bytes + s.caches[1].below.bytes());
     s.caches[2].invalidate_all();
     select(&mut s, 1);
     assert!(s.caches[2].below.bytes() > 0);
@@ -1708,7 +1708,7 @@ fn interleaved_sessions_render_depth_from_their_own_mesh() {
 #[test]
 fn a_full_history_still_counts_each_new_step() {
     let mut session = session();
-    for _ in 0..texturecraft_engine::session::MAX_HISTORY {
+    for _ in 0..texturecraft_engine::history_limit::DEFAULT_HISTORY_STEPS as usize {
         execute(&mut session, "tool.stroke", &json!({"points": [[180, 200], [220, 200]]})).unwrap();
     }
     let (labels, added) = (session.history_labels(), session.steps_added());

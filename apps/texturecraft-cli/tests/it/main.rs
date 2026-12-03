@@ -21,6 +21,11 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
 {
+    // The tests must not depend on the desktop settings of the machine running them; no arguments stays no arguments
+    let mut args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    if !args.is_empty() {
+        args.insert(0, OsString::from("--no-prefs"));
+    }
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = texturecraft_cli::run(args, &mut out, &mut err);
     Outcome { code, out: String::from_utf8_lossy(&out).into_owned(), err: String::from_utf8_lossy(&err).into_owned() }

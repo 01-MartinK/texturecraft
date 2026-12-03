@@ -300,6 +300,13 @@ impl TraceDisplay {
     }
 }
 
+/// Light bounces after the camera hit, by default and at most
+pub const DEFAULT_BOUNCES: u32 = 6;
+pub const MAX_BOUNCES: u32 = 32;
+
+/// Most samples per pixel a render may take
+pub const MAX_TRACE_SAMPLES: u32 = 16384;
+
 /// Light transport settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TraceSettings {
@@ -309,7 +316,7 @@ pub struct TraceSettings {
 
 impl Default for TraceSettings {
     fn default() -> Self {
-        TraceSettings { bounces: 6 }
+        TraceSettings { bounces: DEFAULT_BOUNCES }
     }
 }
 

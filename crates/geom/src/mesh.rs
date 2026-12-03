@@ -56,8 +56,6 @@ pub struct Mesh {
 const QUAD_FIRST_MARK: u8 = 0b100;
 const QUAD_SECOND_MARK: u8 = 0b001;
 
-/// Hard cap on mesh size accepted from files (triangles).
-pub const MAX_TRIANGLES: usize = 20_000_000;
 /// Largest UV coordinate a mesh may carry (UDIM tiles stop at 10 columns; this is far beyond any
 /// real layout). Texel lookups turn UVs into integers, which a UV like 1e30 would overflow.
 pub const MAX_UV: f32 = 1.0e6;
@@ -214,8 +212,10 @@ impl Mesh {
         if !self.indices.len().is_multiple_of(3) {
             return Err(GeomError::Invalid("index count is not a multiple of 3".into()));
         }
-        if self.triangle_count() > MAX_TRIANGLES {
-            return Err(GeomError::Invalid(format!("mesh has more than {MAX_TRIANGLES} triangles")));
+
+        // Triangle numbers are u32 with the largest marking "no triangle"
+        if self.triangle_count() >= crate::NO_TRI as usize {
+            return Err(GeomError::Invalid(format!("mesh has {} triangles, more than a triangle number can hold", self.triangle_count())));
         }
         if let Some(bad) = self.indices.iter().find(|i| **i as usize >= n) {
             return Err(GeomError::Invalid(format!("index {bad} out of range ({n} vertices)")));

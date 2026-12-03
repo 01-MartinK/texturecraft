@@ -66,7 +66,7 @@ fn every_subcommand_takes_the_version_and_there_is_no_version_subcommand() {
 fn no_arguments_is_a_usage_error_that_prints_the_help_on_stderr() {
     let got = invoke(Vec::<OsString>::new());
     assert_eq!((got.code, got.out.as_str()), (2, ""));
-    assert!(got.err.contains("Usage: texturecraft-cli <COMMAND>"), "{}", got.err);
+    assert!(got.err.contains("Usage: texturecraft-cli [OPTIONS] <COMMAND>"), "{}", got.err);
 }
 
 #[test]

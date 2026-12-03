@@ -105,13 +105,20 @@ mod tests {
         }
         map.paint(&[Vec2::new(1e6, -1e6)], 0.1, 1.0, 0.5, 1.0).unwrap();
         assert_eq!(map, before);
-        assert!(map.paint(&[Vec2::ZERO, Vec2::new(1e6, 1e6)], 1e-4, 1.0, 0.5, 1.0).is_err());
-        assert_eq!(map, before);
-        let mut big = BakePaintMap::constant(0.0).resized(4096, 4096).unwrap();
-        let untouched = big.clone();
-        assert!(big.paint(&[Vec2::splat(0.5); 8], 1.0, 1.0, 0.5, 1.0).is_err());
-        assert_eq!(big, untouched, "nothing was painted before the refusal");
-        assert!(big.paint(&[Vec2::splat(0.5)], 1.0, 1.0, 0.5, 1.0).is_ok(), "one such dab is within the budget");
-        assert!(BakePaintMap::constant(0.0).resized(0, 4).is_err() && BakePaintMap::constant(0.0).resized(100_000, 100_000).is_err());
+        map.paint(&[Vec2::new(1e6, -1e6), Vec2::new(2e6, 1e6)], 1e-4, 1.0, 0.5, 1.0).unwrap();
+        assert_eq!(map, before, "a stroke far off the map paints nothing");
+        assert!(BakePaintMap::constant(0.0).resized(0, 4).is_err());
+        assert!(BakePaintMap::constant(0.0).resized(u32::MAX, u32::MAX).is_err(), "a map too large for memory is an error");
+    }
+
+    #[test]
+    fn a_stroke_reaching_far_off_the_map_paints_its_part_on_the_map() {
+        let mut map = BakePaintMap::constant(0.0).resized(16, 16).unwrap();
+
+        // Once refused for its dab count: 1e10 dabs, all but a few thousand off the map
+        map.paint(&[Vec2::ZERO, Vec2::new(1e6, 1e6)], 1e-4, 1.0, 0.5, 1.0).unwrap();
+
+        assert!(map.sample(Vec2::splat(0.5)) > 0.0, "the diagonal is painted");
+        assert_eq!(map.sample(Vec2::new(0.9, 0.1)), 0.0, "texels off the stroke keep their value");
     }
 }

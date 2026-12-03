@@ -13,9 +13,6 @@ use crate::pattern::mesh_frame;
 use crate::projector_depth_cache::ViewDepth;
 use crate::projector_view::ProjectorView;
 
-/// Hold up to 30 MiB of depth maps through an evaluation; later views use the shared cache
-const MAX_EVALUATION_VIEWS: usize = 10;
-
 pub(super) struct EvaluationInputs<'a> {
     inputs: &'a Inputs<'a>,
     pub(super) projectors: &'a ProjectorDepthCache,
@@ -106,7 +103,9 @@ impl<'a> EvaluationInputs<'a> {
             return map.clone();
         }
 
-        if depth_maps.len() >= MAX_EVALUATION_VIEWS {
+        // Hold the projector depth share through an evaluation; later views use the shared cache
+        let held_bytes = depth_maps.iter().filter_map(|(_, map)| map.as_ref()).map(|map| map.bytes()).fold(0usize, usize::saturating_add);
+        if !depth_maps.is_empty() && held_bytes >= crate::cache_budget::projector_depth_bytes() {
             // Keep overflow work out of the evaluation lock
             drop(depth_maps);
             return self.projectors.get(self.mesh, key);

@@ -179,7 +179,8 @@ impl NeighbourhoodFilter {
             return gather::work_per_texel(self);
         }
 
-        let samples = u64::from(self.radius.min(24));
+        // One sample per texel of reach (neighbourhood.wgsl `gathered`)
+        let samples = u64::from(self.radius.max(1));
         match self.kind {
             Kind::DIRECTIONAL_BLUR => 1 + 4 * (2 * samples + 1),
             Kind::SLOPE_BLUR => 5 + 4 * (samples + 1),

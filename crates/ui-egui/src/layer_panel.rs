@@ -8,7 +8,7 @@ use egui::{Context, TextureHandle, TextureId, TextureOptions};
 use texturecraft_engine::Session;
 use texturecraft_engine::compose::ThumbTarget;
 use texturecraft_engine::core::LayerId;
-use texturecraft_engine::thumbs::{CACHE_ENTRIES, ThumbService};
+use texturecraft_engine::thumbs::{ThumbService, cache_entries};
 
 use crate::TextureCraftApp;
 
@@ -114,7 +114,7 @@ impl LayerPanel {
         if self.service.poll(session) {
             ctx.request_repaint_after(Duration::from_millis(POLL_INTERVAL_MS));
         }
-        if self.textures.len() > CACHE_ENTRIES * 2 {
+        if self.textures.len() > cache_entries() * 2 {
             let frame = self.frame;
             self.textures.retain(|_, (_, _, used)| *used + 1 >= frame);
         }
@@ -180,13 +180,13 @@ mod tests {
         // Outside pictures begin frames even when the Layers panel never does
         let missing = ThumbTarget::Content { layer: LayerId(u64::MAX), channel: Channel::BaseColor };
         panel.texture_outside(&context, &session, missing);
-        for index in 0..CACHE_ENTRIES * 2 + 1 {
+        for index in 0..cache_entries() * 2 + 1 {
             let target = ThumbTarget::Content { layer: LayerId(index as u64), channel: Channel::BaseColor };
             let image = egui::ColorImage::filled([64, 64], egui::Color32::WHITE);
             let texture = context.load_texture("layer-thumb", image, TextureOptions::LINEAR);
             panel.textures.insert(target, (1, texture, panel.frame));
         }
-        assert_eq!(context.tex_manager().read().num_allocated(), initial_textures + CACHE_ENTRIES * 2 + 1);
+        assert_eq!(context.tex_manager().read().num_allocated(), initial_textures + cache_entries() * 2 + 1);
         panel.end(&context, &session);
 
         for _ in 0..2 {
@@ -208,7 +208,7 @@ mod tests {
         panel.begin(&session, 0.0);
 
         // Simulate scrolling through more textures than the UI cache retains
-        for index in 0..CACHE_ENTRIES * 2 + 1 {
+        for index in 0..cache_entries() * 2 + 1 {
             let target = ThumbTarget::Content { layer: LayerId(index as u64), channel: Channel::BaseColor };
             let image = egui::ColorImage::filled([64, 64], egui::Color32::WHITE);
             let texture = context.load_texture("layer-thumb", image, TextureOptions::LINEAR);

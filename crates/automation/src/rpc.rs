@@ -26,6 +26,9 @@ use crate::security::{
 };
 use crate::{AutomationError, Headless, bad};
 
+/// How long a TCP connection may stay silent between requests before the server closes it (10 minutes)
+const MCP_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 pub const METHODS: &[&str] = &[
     "ping",
     "methods",
@@ -170,7 +173,7 @@ pub fn serve_lines(h: &Mutex<Headless>, mut r: impl BufRead, mut w: impl Write) 
 
 /// One TCP connection: the first request must be `auth {token}`, as on the app's channel.
 fn serve_connection(h: &Mutex<Headless>, stream: std::net::TcpStream, token: &str) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(600)))?;
+    stream.set_read_timeout(Some(MCP_IDLE_TIMEOUT))?;
     let mut r = std::io::BufReader::new(stream.try_clone()?);
     let mut w = stream;
     let mut line = String::new();

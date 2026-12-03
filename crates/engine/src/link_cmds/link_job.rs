@@ -192,7 +192,8 @@ impl LinkJob {
         budget.check(CookedMap::decoded_bytes(pixels))?;
 
         let cli = materialcraft_tool("materialcraft-cli", "MATERIALCRAFT_CLI");
-        let temp = tempfile::Builder::new().prefix("texturecraft-material-").tempdir().map_err(io)?;
+        // Cooked maps can take gigabytes: they go to the cache folder, not the system's temporary folder
+        let temp = tempfile::Builder::new().prefix("texturecraft-material-").tempdir_in(crate::work_folder::work_folder()).map_err(io)?;
         let dir = temp.path();
         let ext = match self.source_ext {
             "mcmat" | "sbs" | "mcraft" => self.source_ext,
@@ -270,11 +271,8 @@ impl LinkJob {
 
             let [width, height] = map.size;
             let texels = u64::from(width) * u64::from(height);
-            if width == 0 || height == 0 || width > self.size || height > self.size || texels > texturecraft_formats::MAX_RESOURCE_TEXELS {
-                return Err(io(format!(
-                    "{} map dimensions {width}x{height} exceed the requested {} px bake or the project resource limit",
-                    map.usage, self.size
-                )));
+            if width == 0 || height == 0 || width > self.size || height > self.size {
+                return Err(io(format!("{} map dimensions {width}x{height} exceed the requested {} px bake", map.usage, self.size)));
             }
 
             let file = out.join(path);
@@ -282,7 +280,7 @@ impl LinkJob {
             let temporary_bytes = metadata.len().saturating_add(CookedMap::decoder_peak_bytes(texels));
             budget.check(temporary_bytes)?;
             budget.check_available(metadata.len())?;
-            let bytes = read_bounded(&file, metadata.len().min(crate::resource_cmds::MAX_BYTES as u64))?;
+            let bytes = read_bounded(&file, metadata.len())?;
             let decoded = CookedMap::decode(channel, bytes, map.size, &mut budget)?;
             size = size.max(width).max(height);
             maps.push(decoded);

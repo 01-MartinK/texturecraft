@@ -1,4 +1,4 @@
-use super::{CACHE_BYTES, Snap, TileImage, evict};
+use super::{Snap, TileImage, evict};
 
 /// Runs [`evict`] only when the snapshots may have outgrown the budget. `evict` charges every
 /// kept snapshot, so calling it after each appended path made a repaint of n paths cost n
@@ -12,7 +12,7 @@ pub(super) struct EvictPacer {
 impl EvictPacer {
     /// Scan the snapshots kept from the previous repaint once, trimming them to the budget.
     pub(super) fn start(snaps: &mut [Option<Snap>], edited: usize) -> Self {
-        Self { held: evict(snaps, CACHE_BYTES, edited) }
+        Self { held: evict(snaps, texturecraft_compose::cache_budget::tile_cache_bytes(), edited) }
     }
 
     /// A snapshot was appended after a path that painted `tiles` tile positions of `state`'s images.
@@ -22,8 +22,9 @@ impl EvictPacer {
         // The new snapshot may also own a table per image (a write after the clone copies it)
         let table_bytes: usize = state.values().map(TileImage::table_bytes).sum();
         self.held = self.held.saturating_add(tiles.saturating_mul(tile_bytes)).saturating_add(table_bytes);
-        if self.held > CACHE_BYTES {
-            self.held = evict(snaps, CACHE_BYTES, edited);
+        let limit = texturecraft_compose::cache_budget::tile_cache_bytes();
+        if self.held > limit {
+            self.held = evict(snaps, limit, edited);
         }
     }
 }

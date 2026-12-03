@@ -1,10 +1,12 @@
-use crate::{BakeError, MAX_TEXELS};
+use crate::BakeError;
 use texturecraft_geom::glam::Vec2;
 
-pub const MAX_DABS: usize = 200_000;
-
-// Bound total work across all dabs before changing any pixels
-pub const MAX_PAINT_TEXELS: u64 = 1 << 26;
+/// Hardest brush edge: a fully hard edge would divide by zero in the falloff
+const MAX_HARDNESS: f32 = 0.999;
+/// Dab spacing along a stroke as a share of the brush radius, so dabs overlap into a line
+const DAB_SPACING_PER_RADIUS: f32 = 0.25;
+/// Smallest dab spacing in UV units
+const MIN_DAB_SPACING: f32 = 1e-5;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BakePaintMap {
@@ -22,7 +24,7 @@ impl BakePaintMap {
     pub fn validate(&self) -> Result<(), BakeError> {
         let invalid = |m: &str| Err(BakeError::Invalid(m.into()));
         let texels = u64::from(self.width) * u64::from(self.height);
-        if self.width == 0 || self.height == 0 || texels > MAX_TEXELS || self.values.len() as u64 != texels {
+        if self.width == 0 || self.height == 0 || self.values.len() as u64 != texels {
             return invalid("the bake paint map's size doesn't match its values");
         }
         if self.values.iter().any(|v| !v.is_finite()) {
@@ -32,15 +34,15 @@ impl BakePaintMap {
     }
 
     pub fn resized(&self, width: u32, height: u32) -> Result<BakePaintMap, BakeError> {
-        let texels = u64::from(width) * u64::from(height);
-        if width == 0 || height == 0 || texels > MAX_TEXELS {
-            return Err(BakeError::Invalid(format!("a {width} × {height} bake paint map is outside the supported size")));
+        if width == 0 || height == 0 {
+            return Err(BakeError::Invalid(format!("a {width} × {height} bake paint map has no texels")));
         }
-        let mut values = Vec::with_capacity(texels as usize);
-        for y in 0..height {
+
+        let mut values = crate::texel_buffer(width, height, 1, 0.0)?;
+        for (y, row) in values.chunks_mut(width as usize).enumerate() {
             let v = (y as f32 + 0.5) / height as f32;
-            for x in 0..width {
-                values.push(self.sample(Vec2::new((x as f32 + 0.5) / width as f32, v)));
+            for (x, value) in row.iter_mut().enumerate() {
+                *value = self.sample(Vec2::new((x as f32 + 0.5) / width as f32, v));
             }
         }
         Ok(BakePaintMap { width, height, values })
@@ -52,64 +54,52 @@ impl BakePaintMap {
             return Err(BakeError::Invalid("the bake brush needs finite numbers and a radius above 0".into()));
         }
         self.validate()?;
-        let (value, hardness, strength) = (value.clamp(0.0, 1.0), hardness.clamp(0.0, 0.999), strength.clamp(0.0, 1.0));
-        let step = (radius * 0.25).max(1e-5);
-        let mut dabs = Vec::new();
+        let (value, hardness, strength) = (value.clamp(0.0, 1.0), hardness.clamp(0.0, MAX_HARDNESS), strength.clamp(0.0, 1.0));
+        let step = (radius * DAB_SPACING_PER_RADIUS).max(MIN_DAB_SPACING);
         for (i, p) in points.iter().enumerate() {
             match i.checked_sub(1).and_then(|j| points.get(j)) {
                 Some(prev) => {
-                    let n = ((*p - *prev).length() / step).ceil().clamp(1.0, MAX_DABS as f32) as usize;
-                    dabs.extend((1..=n).map(|k| *prev + (*p - *prev) * (k as f32 / n as f32)));
-                }
-                None => dabs.push(*p),
-            }
-            if dabs.len() > MAX_DABS {
-                return Err(BakeError::Invalid(format!("a bake stroke is limited to {MAX_DABS} dabs; use a larger radius or fewer points")));
-            }
-        }
-        let (w, h) = (self.width as usize, self.height as usize);
-        let span = |c: Vec2| {
-            let x0 = (((c.x - radius) * w as f32).floor().max(0.0)) as usize;
-            let x1 = (((c.x + radius) * w as f32).ceil().min(w as f32)).max(0.0) as usize;
-            let y0 = (((c.y - radius) * h as f32).floor().max(0.0)) as usize;
-            let y1 = (((c.y + radius) * h as f32).ceil().min(h as f32)).max(0.0) as usize;
-            (x0, x1, y0, y1)
-        };
-        let work: u64 = dabs
-            .iter()
-            .map(|c| {
-                let (x0, x1, y0, y1) = span(*c);
-                x1.saturating_sub(x0) as u64 * y1.saturating_sub(y0) as u64
-            })
-            .fold(0, u64::saturating_add);
-        if work > MAX_PAINT_TEXELS {
-            return Err(BakeError::Invalid(format!(
-                "this stroke would visit {work} texels (limit {MAX_PAINT_TEXELS}); use a smaller radius, a smaller map or a shorter stroke"
-            )));
-        }
-        for c in dabs {
-            let (x0, x1, y0, y1) = span(c);
-            for y in y0..y1 {
-                let dv = (y as f32 + 0.5) / h as f32 - c.y;
-                for x in x0..x1 {
-                    let du = (x as f32 + 0.5) / w as f32 - c.x;
-                    let t = (du * du + dv * dv).sqrt() / radius;
-                    if t >= 1.0 {
-                        continue;
-                    }
-                    let fall = if t <= hardness {
-                        1.0
-                    } else {
-                        let k = (1.0 - t) / (1.0 - hardness);
-                        k * k * (3.0 - 2.0 * k)
-                    };
-                    if let Some(v) = self.values.get_mut(y * w + x) {
-                        *v += (value - *v) * fall * strength;
+                    let dabs = ((*p - *prev).length() / step).ceil().max(1.0);
+
+                    // Only dabs that can reach the map are visited, so a stroke far off it costs nothing
+                    let Some((enter, leave)) = segment_within_reach(*prev, *p, radius) else { continue };
+                    let first = (f64::from(enter) * f64::from(dabs)).ceil().max(1.0) as u64;
+                    let last = (f64::from(leave) * f64::from(dabs)).floor().min(f64::from(dabs)) as u64;
+                    for k in first..=last {
+                        self.dab(*prev + (*p - *prev) * (k as f32 / dabs), radius, value, hardness, strength);
                     }
                 }
+                None => self.dab(*p, radius, value, hardness, strength),
             }
         }
         Ok(())
+    }
+
+    fn dab(&mut self, c: Vec2, radius: f32, value: f32, hardness: f32, strength: f32) {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let x0 = (((c.x - radius) * w as f32).floor().max(0.0)) as usize;
+        let x1 = (((c.x + radius) * w as f32).ceil().min(w as f32)).max(0.0) as usize;
+        let y0 = (((c.y - radius) * h as f32).floor().max(0.0)) as usize;
+        let y1 = (((c.y + radius) * h as f32).ceil().min(h as f32)).max(0.0) as usize;
+        for y in y0..y1 {
+            let dv = (y as f32 + 0.5) / h as f32 - c.y;
+            for x in x0..x1 {
+                let du = (x as f32 + 0.5) / w as f32 - c.x;
+                let t = (du * du + dv * dv).sqrt() / radius;
+                if t >= 1.0 {
+                    continue;
+                }
+                let fall = if t <= hardness {
+                    1.0
+                } else {
+                    let k = (1.0 - t) / (1.0 - hardness);
+                    k * k * (3.0 - 2.0 * k)
+                };
+                if let Some(v) = self.values.get_mut(y * w + x) {
+                    *v += (value - *v) * fall * strength;
+                }
+            }
+        }
     }
 
     pub fn sample(&self, uv: Vec2) -> f32 {
@@ -127,4 +117,24 @@ impl BakePaintMap {
         let bottom = v(x0, y1) * (1.0 - fx) + v(x1, y1) * fx;
         (top * (1.0 - fy) + bottom * fy).clamp(0.0, 1.0)
     }
+}
+
+/// The part of the segment `from`..`to` (as fractions 0..=1 of its length) whose dabs of `radius` can touch the 0..1 UV square; None when none can
+fn segment_within_reach(from: Vec2, to: Vec2, radius: f32) -> Option<(f32, f32)> {
+    let (low, high) = (-radius, 1.0 + radius);
+    let delta = to - from;
+    let (mut enter, mut leave) = (0.0f32, 1.0f32);
+    for (start, change) in [(from.x, delta.x), (from.y, delta.y)] {
+        if change == 0.0 {
+            if !(low..=high).contains(&start) {
+                return None;
+            }
+            continue;
+        }
+
+        let (a, b) = ((low - start) / change, (high - start) / change);
+        enter = enter.max(a.min(b));
+        leave = leave.min(a.max(b));
+    }
+    (enter <= leave).then_some((enter, leave))
 }

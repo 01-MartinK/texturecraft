@@ -20,6 +20,60 @@ const INPUTS: &str = "An <INPUT> is a .tcraft project, a mesh file (.glb .gltf .
 pub(crate) struct Cli {
     #[command(subcommand)]
     pub(crate) command: Command,
+    #[command(flatten)]
+    pub(crate) prefs: PrefsArgs,
+}
+
+/// The desktop app's settings every command works with: read from its saved settings, unless
+/// --no-prefs, then each flag given wins
+#[derive(Args, Debug, Default)]
+pub(crate) struct PrefsArgs {
+    /// Ignore the desktop app's saved settings and start from the defaults
+    #[arg(long, global = true)]
+    pub(crate) no_prefs: bool,
+    /// Folder of brushes, project templates and export templates (Settings > Files > Data folder)
+    #[arg(long, global = true, value_name = "DIR")]
+    pub(crate) data_folder: Option<PathBuf>,
+    /// Worker threads (0: one per logical CPU)
+    #[arg(long, global = true, value_name = "N")]
+    pub(crate) threads: Option<u32>,
+    /// Cores saving, export, import and bakes leave free
+    #[arg(long, global = true, value_name = "N")]
+    pub(crate) reserved_cores: Option<u32>,
+    /// Share of free RAM saving, export and import may use, in percent
+    #[arg(long, global = true, value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub(crate) ram_percent: Option<u8>,
+    /// Largest decompressed project accepted on open, in GiB
+    #[arg(long, global = true, value_name = "GIB", value_parser = clap::value_parser!(u32).range(1..))]
+    pub(crate) open_limit_gib: Option<u32>,
+    /// MiB the rebuildable caches may hold together
+    #[arg(long, global = true, value_name = "MIB")]
+    pub(crate) cache_budget_mib: Option<u32>,
+    /// Undo steps kept (0: every step)
+    #[arg(long, global = true, value_name = "N")]
+    pub(crate) undo_steps: Option<u32>,
+    /// Cast bake rays on the GPU when one is available
+    #[arg(long, global = true, value_name = "BOOL")]
+    pub(crate) gpu_raytracing: Option<bool>,
+}
+
+impl PrefsArgs {
+    /// The saved settings (or the defaults with --no-prefs) with the flags applied
+    pub(crate) fn prefs(&self) -> texturecraft_automation::DesktopPrefs {
+        let mut prefs = if self.no_prefs { texturecraft_automation::DesktopPrefs::default() } else { texturecraft_automation::DesktopPrefs::load() };
+        // A relative folder is taken from the working directory, as the user typed it
+        if let Some(folder) = &self.data_folder {
+            prefs.data_folder = std::path::absolute(folder).unwrap_or_else(|_| folder.clone()).display().to_string();
+        }
+        prefs.work_threads = self.threads.unwrap_or(prefs.work_threads);
+        prefs.reserved_cores = self.reserved_cores.unwrap_or(prefs.reserved_cores);
+        prefs.save_ram_percent = self.ram_percent.unwrap_or(prefs.save_ram_percent);
+        prefs.project_open_limit_gib = self.open_limit_gib.unwrap_or(prefs.project_open_limit_gib);
+        prefs.cache_budget_mib = self.cache_budget_mib.unwrap_or(prefs.cache_budget_mib);
+        prefs.undo_history_steps = self.undo_steps.unwrap_or(prefs.undo_history_steps);
+        prefs.gpu_raytracing = self.gpu_raytracing.unwrap_or(prefs.gpu_raytracing);
+        prefs
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -419,4 +473,19 @@ pub(crate) fn parse(args: &[OsString]) -> Result<Cli, clap::Error> {
     }
     cli.command.check().map_err(|(sub, e)| e.into_clap(sub))?;
     Ok(cli)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_win_over_the_saved_settings_and_no_prefs_starts_from_the_defaults() {
+        let args = ["--no-prefs", "--undo-steps", "0", "--data-folder", "/studio/data", "commands"].map(OsString::from);
+
+        let prefs = parse(&args).unwrap().prefs.prefs();
+
+        assert_eq!((prefs.undo_history_steps, prefs.data_folder.as_str()), (0, "/studio/data"));
+        assert_eq!(prefs.save_ram_percent, texturecraft_automation::DesktopPrefs::default().save_ram_percent);
+    }
 }

@@ -9,10 +9,12 @@ use texturecraft_engine::geom::primitives;
 use texturecraft_engine::{Session, commands, file_cmds, inspect};
 use texturecraft_render::ViewKind;
 
-use crate::budgets::{MAX_LOCAL_RENDER_SIDE, MAX_PNG_SIDE, check_png, encode_png};
+use texturecraft_render::trace::{DEFAULT_BOUNCES, MAX_BOUNCES, MAX_TRACE_SAMPLES};
+
+use crate::budgets::{check_png, encode_png};
 use crate::render::Gpu;
-use crate::workspace::{MAX_READ_BYTES, authorize_command};
-use crate::{AuthorizedWorkspace, AutomationError, bad};
+use crate::workspace::{authorize_command, read_file};
+use crate::{AuthorizedWorkspace, AutomationError, DesktopPrefs, bad};
 
 /// Where file paths given to [`Headless`] may point.
 pub enum Filesystem {
@@ -37,7 +39,7 @@ pub struct RenderOptions {
     pub pitch: Option<f32>,
     /// Path trace with this many samples per pixel (Rendering mode) instead of the GPU view.
     pub samples: Option<u32>,
-    /// Light bounces for path tracing (default 6).
+    /// Light bounces for path tracing (default [`DEFAULT_BOUNCES`], at most [`MAX_BOUNCES`]).
     pub bounces: Option<u32>,
     /// Path trace on the CPU even when a GPU with compute shaders exists.
     pub cpu: bool,
@@ -51,14 +53,16 @@ pub struct Rendered {
     pub by: String,
 }
 
-/// Most samples per pixel a path-traced render may take.
-pub const MAX_TRACE_SAMPLES: u32 = 4096;
+/// The smallest render side, in pixels
+const MIN_RENDER_SIDE: u32 = 16;
 
 pub struct Headless {
     pub session: Session,
     fs: Filesystem,
     /// Created on the first render; `Err` once no adapter was found.
     gpu: Option<Result<Gpu, String>>,
+    /// The plain background of renders at Environment Opacity 0 (Settings > General > Background color)
+    pub background: [[f32; 3]; 2],
 }
 
 fn ext_of(path: &str) -> String {
@@ -70,10 +74,35 @@ fn join(dir: &str, name: &str) -> String {
 }
 
 impl Headless {
+    /// A session with the app's default settings
     pub fn new(session: Session, fs: Filesystem) -> Headless {
-        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into());
-        let brush_dir = std::path::Path::new(&home).join("Documents").join("TextureCraft").join("brushes");
-        Self::new_with_brush_dir(session, fs, brush_dir)
+        Self::with_prefs(session, fs, &DesktopPrefs::default())
+    }
+
+    /// A session working like the desktop app with `prefs`: a local user's brushes, project
+    /// templates and export templates come from its data folder, renders use its background
+    pub fn with_prefs(session: Session, fs: Filesystem, prefs: &DesktopPrefs) -> Headless {
+        let data_dir = prefs.data_dir();
+        let mut headless = Self::new_with_brush_dir(session, fs, data_dir.join("brushes"));
+        headless.background = prefs.background;
+
+        // Agents reach only their roots, so the user's folders stay with local use
+        if headless.trusted() {
+            let session = &mut headless.session;
+            if session.templates.dir.is_none() {
+                let skipped = session.load_templates(data_dir.join("templates"));
+                session
+                    .log
+                    .warnings(texturecraft_engine::log::LIBRARY_SOURCE, skipped.into_iter().map(|warning| format!("Project template skipped: {warning}")));
+            }
+            if session.export_presets.dir.is_none() {
+                let skipped = session.load_export_presets(data_dir.join("export-presets"));
+                session
+                    .log
+                    .warnings(texturecraft_engine::log::LIBRARY_SOURCE, skipped.into_iter().map(|warning| format!("Export template skipped: {warning}")));
+            }
+        }
+        headless
     }
 
     fn new_with_brush_dir(mut session: Session, fs: Filesystem, brush_dir: std::path::PathBuf) -> Headless {
@@ -89,7 +118,7 @@ impl Headless {
 
         // CLI and MCP bakes use GPU rays when available
         texturecraft_engine::bake::install_gpu_tracer(std::sync::Arc::new(texturecraft_render::gpu_bake::GpuBaker::new()));
-        Headless { session, fs, gpu: None }
+        Headless { session, fs, gpu: None, background: texturecraft_render::DEFAULT_BACKGROUND }
     }
 
     /// The session a fresh server starts with: the material ball at 1024.
@@ -110,11 +139,9 @@ impl Headless {
         match &self.fs {
             Filesystem::Denied => Err(bad("file access is not granted: start the server with --read-root <dir>")),
             Filesystem::TrustedLocal => {
-                let len = std::fs::metadata(path).map_err(|e| AutomationError::Io(format!("cannot read {path}: {e}")))?.len();
-                if len > MAX_READ_BYTES {
-                    return Err(bad(format!("{path} is {len} bytes (limit {MAX_READ_BYTES})")));
-                }
-                std::fs::read(path).map_err(|e| AutomationError::Io(format!("cannot read {path}: {e}")))
+                let file = std::fs::File::open(path).map_err(|e| AutomationError::Io(format!("cannot read {path}: {e}")))?;
+                let len = file.metadata().map_err(|e| AutomationError::Io(format!("cannot read {path}: {e}")))?.len();
+                read_file(file, len, path)
             }
             Filesystem::Workspace(w) => w.read(path),
         }
@@ -351,10 +378,10 @@ impl Headless {
             "2d" | "uv" => ViewKind::Uv { ts: session.ts(), zoom: 1.0, pan: [0.0, 0.0], rotation: 0.0 },
             other => return Err(bad(format!("unknown view `{other}` (3d, 2d or uv)"))),
         };
-        let max_side = if self.trusted() { MAX_LOCAL_RENDER_SIDE } else { MAX_PNG_SIDE };
+        // The GPU's own texture limit bounds GPU renders; the CPU path tracer takes any size
         let checked_side = |v: Option<u32>, d: f32| {
             let v = v.unwrap_or(d.round() as u32);
-            if (16..=max_side).contains(&v) { Ok(v) } else { Err(bad(format!("render size {v} must be 16 to {max_side} pixels"))) }
+            if v >= MIN_RENDER_SIDE { Ok(v) } else { Err(bad(format!("render size {v} must be at least {MIN_RENDER_SIDE} pixels"))) }
         };
         let size = [checked_side(options.width, session.viewport.x)?, checked_side(options.height, session.viewport.y)?];
         let mut camera = session.camera;
@@ -372,7 +399,8 @@ impl Headless {
                 return Err(bad(format!("path tracing renders the 3D view with 1 to {MAX_TRACE_SAMPLES} samples")));
             }
 
-            let settings = texturecraft_render::trace::TraceSettings { bounces: options.bounces.unwrap_or(6).clamp(1, 32) };
+            let settings = texturecraft_render::trace::TraceSettings { bounces: options.bounces.unwrap_or(DEFAULT_BOUNCES).clamp(1, MAX_BOUNCES) };
+            let background = self.background;
             let mut traced = None;
             let mut by = "CPU path tracer".to_string();
             if !options.cpu
@@ -380,7 +408,13 @@ impl Headless {
             {
                 // Last-resort guard, as for viewport renders below
                 let session = &mut self.session;
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu.path_trace(session, size, camera, samples, &settings))) {
+                let max_side = gpu.max_texture_side();
+                let traced_on_gpu = if size.iter().any(|&side| side > max_side) {
+                    Ok(Err(format!("{} pixels a side is more than this GPU's {max_side}", size[0].max(size[1]))))
+                } else {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu.path_trace(session, size, camera, samples, &settings, background)))
+                };
+                match traced_on_gpu {
                     Ok(Ok(px)) => {
                         by = format!("{} (GPU path tracer)", gpu.adapter());
                         traced = Some(px);
@@ -394,7 +428,7 @@ impl Headless {
             }
             let (w, h, rgba) = match traced {
                 Some(px) => px,
-                None => crate::render::path_trace(&mut self.session, size, camera, samples, &settings),
+                None => crate::render::path_trace(&mut self.session, size, camera, samples, &settings, background),
             };
             let png = encode_png(w, h, rgba)?;
             if !self.trusted() {
@@ -408,9 +442,15 @@ impl Headless {
             Err(e) => return Err(AutomationError::Other(format!("cannot render: {e}; path tracing (`samples`) needs no GPU"))),
         };
 
+        let max_side = gpu.max_texture_side();
+        if let Some(&side) = size.iter().find(|&&side| side > max_side) {
+            return Err(bad(format!("render size {side} is more than this GPU's {max_side} pixels; path tracing (`samples`) with `cpu` takes any size")));
+        }
+
         // Last-resort guard: wgpu panics on device errors; drop the device and report instead
         let session = &mut self.session;
-        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu.render(session, kind, size, camera)));
+        let background = self.background;
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| gpu.render(session, kind, size, camera, background)));
         let (w, h, rgba) = match out {
             Ok(Some(px)) => px,
             Ok(None) => return Err(AutomationError::Other("the GPU returned no image".into())),
@@ -477,6 +517,23 @@ mod tests {
         assert!(listed.as_array().unwrap().iter().any(|item| item["label"] == "Ink"));
         restarted_client.command_run("brush.preset.apply", json!({"preset": "Ink"})).unwrap();
         let _ = std::fs::remove_dir_all(&brush_dir);
+    }
+
+    #[test]
+    fn a_local_session_uses_the_export_templates_of_the_chosen_data_folder() {
+        let data_dir = std::env::temp_dir().join(format!("tc-headless-data-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let prefs = DesktopPrefs { data_folder: data_dir.display().to_string(), ..DesktopPrefs::default() };
+        let template = json!({"name": "Studio", "maps": [{"file": "$mesh_R", "format": "Png", "bit_depth": 8, "channels": [["L", {"Channel": {"channel": "Roughness", "component": 0}}]]}]});
+
+        let mut first_client = Headless::with_prefs(Headless::default_session().unwrap(), Filesystem::TrustedLocal, &prefs);
+        first_client.command_run("export.preset.save", json!({"preset": template})).unwrap();
+        let mut restarted_client = Headless::with_prefs(Headless::default_session().unwrap(), Filesystem::TrustedLocal, &prefs);
+        let agent_client = Headless::with_prefs(Headless::default_session().unwrap(), Filesystem::Denied, &prefs);
+
+        assert!(restarted_client.command_run("export.preset.get", json!({"name": "Studio"})).is_ok(), "the saved template is there after a restart");
+        assert!(agent_client.session.export_presets.list.is_empty(), "an agent session does not read the user's folders");
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[test]

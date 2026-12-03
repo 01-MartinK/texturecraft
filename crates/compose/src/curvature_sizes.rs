@@ -27,10 +27,6 @@ type CacheEntry = (Weak<Vec<f32>>, CacheKey, BlockScales, Arc<CurvatureSizes>);
 
 static CACHE: Mutex<Vec<CacheEntry>> = Mutex::new(Vec::new());
 
-// Undo snapshots keep old maps alive; their derived levels must not grow with the history
-const CACHE_BYTES: usize = 256 << 20;
-const CACHE_MAPS: usize = 16;
-
 impl CurvatureSizes {
     /// The sizes of the texture set `inp` composites, holding at least those `needed` marks (one flag per blurred size); None without a baked curvature map or a needed size.
     pub fn of(inp: &Inputs, needed: &[bool]) -> Option<Arc<CurvatureSizes>> {
@@ -55,7 +51,7 @@ impl CurvatureSizes {
         // Built without the cache locked: the build runs parallel work, and a thread waiting on it may composite a tile that asks the cache again
         let covered = covered_texels(inp, (width, height));
         let sizes = CurvatureSizes::build(curvature, (width, height), &covered, block, needed, built.as_deref());
-        Some(store(curvature, key, &inp.block_scales, sizes))
+        Some(store(curvature, key, &inp.block_scales, sizes, crate::cache_budget::tile_cache_bytes()))
     }
 
     /// Whether every size `needed` marks is built.
@@ -123,8 +119,8 @@ fn cached(curvature: &Arc<Vec<f32>>, key: CacheKey, scales: &BlockScales) -> Opt
     Some(sizes)
 }
 
-/// Cache `sizes`, merging any levels another thread stored meanwhile
-fn store(curvature: &Arc<Vec<f32>>, key: CacheKey, scales: &BlockScales, sizes: CurvatureSizes) -> Arc<CurvatureSizes> {
+/// Cache `sizes`, merging any levels another thread stored meanwhile, within `budget` bytes
+fn store(curvature: &Arc<Vec<f32>>, key: CacheKey, scales: &BlockScales, sizes: CurvatureSizes, budget: usize) -> Arc<CurvatureSizes> {
     let mut cache = CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let sizes = if let Some((.., cached_sizes)) = cache.iter().find(|entry| is_entry_for(entry, curvature, key, scales)) {
         let levels = cached_sizes.levels.iter().zip(sizes.levels).map(|(cached, built)| cached.clone().or(built)).collect();
@@ -137,23 +133,18 @@ fn store(curvature: &Arc<Vec<f32>>, key: CacheKey, scales: &BlockScales, sizes: 
     cache.retain(|entry| entry.0.strong_count() > 0 && !is_entry_for(entry, curvature, key, scales));
     let sizes = Arc::new(sizes);
     cache.push((Arc::downgrade(curvature), key, scales.clone(), sizes.clone()));
-    trim_cache(&mut cache, CACHE_BYTES);
+
+    // Undo snapshots keep old maps alive; their derived levels stay within the budget
+    trim_cache(&mut cache, budget);
     sizes
 }
 
 /// Evict the least recently used maps, retaining the newest even if it alone exceeds the budget
 fn trim_cache(cache: &mut Vec<CacheEntry>, budget: usize) {
     // Keeping the newest prevents a large atlas from rebuilding its levels for every tile
-    let mut bytes = 0usize;
-    let mut keep = 0;
-    for (.., sizes) in cache.iter().rev() {
-        let size = sizes.levels.iter().flatten().map(|level| level.deviation.len().saturating_mul(size_of::<i16>())).fold(0usize, usize::saturating_add);
-        bytes = bytes.saturating_add(size);
-        if keep > 0 && (bytes > budget || keep == CACHE_MAPS) {
-            break;
-        }
-        keep += 1;
-    }
+    let keep = crate::cache_budget::newest_within(cache, budget, 1, |(.., sizes)| {
+        sizes.levels.iter().flatten().map(|level| level.deviation.len().saturating_mul(size_of::<i16>())).fold(0usize, usize::saturating_add)
+    });
     cache.drain(..cache.len() - keep);
 }
 
@@ -349,17 +340,25 @@ mod tests {
     #[test]
     fn unused_maps_are_evicted_even_while_undo_keeps_the_sources_alive() {
         let _guard = CACHE_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let sources: Vec<_> = (0..=CACHE_MAPS).map(|_| Arc::new(vec![0.5; 16])).collect();
+        const MAPS_IN_BUDGET: usize = 16;
+        let sources: Vec<_> = (0..=MAPS_IN_BUDGET).map(|_| Arc::new(vec![0.5; 16])).collect();
         let scales = BlockScales::default();
         let key = ((4, 4), (4, 4), (4, 4));
-        let sizes = store(&sources[0], key, &scales, CurvatureSizes { levels: Vec::new() });
+        let budget = MAPS_IN_BUDGET * level_sizes().0;
+        let sizes = store(&sources[0], key, &scales, level_sizes().1, budget);
         let first = Arc::downgrade(&sizes);
         drop(sizes);
         for source in sources.iter().skip(1) {
-            store(source, key, &scales, CurvatureSizes { levels: Vec::new() });
+            store(source, key, &scales, level_sizes().1, budget);
         }
 
         assert!(first.upgrade().is_none(), "undo history may retain the bake, but not an unlimited number of derived maps");
+    }
+
+    /// Sizes holding one small level, and the bytes they hold
+    fn level_sizes() -> (usize, CurvatureSizes) {
+        let level = CurvatureSizeLevel { step: 1, width: 4, height: 1, block: (4, 1), deviation: vec![0; 4] };
+        (4 * size_of::<i16>(), CurvatureSizes { levels: vec![Some(Arc::new(level))] })
     }
 
     #[test]
@@ -429,8 +428,8 @@ mod tests {
         let scales = BlockScales::default();
         let viewport_key = ((4, 4), (4, 4), (4, 4));
         let thumbnail_key = ((4, 4), (4, 4), (2, 2));
-        let viewport = store(&curvature, viewport_key, &scales, CurvatureSizes { levels: Vec::new() });
-        let thumbnail = store(&curvature, thumbnail_key, &scales, CurvatureSizes { levels: Vec::new() });
+        let viewport = store(&curvature, viewport_key, &scales, CurvatureSizes { levels: Vec::new() }, usize::MAX);
+        let thumbnail = store(&curvature, thumbnail_key, &scales, CurvatureSizes { levels: Vec::new() }, usize::MAX);
 
         assert!(Arc::ptr_eq(&cached(&curvature, viewport_key, &scales).unwrap(), &viewport), "a thumbnail must not evict the viewport layout");
         assert!(Arc::ptr_eq(&cached(&curvature, thumbnail_key, &scales).unwrap(), &thumbnail), "both layouts stay reusable");
@@ -440,25 +439,27 @@ mod tests {
         let scaled = set.block_scales();
         assert_ne!(scaled, scales);
         assert!(cached(&curvature, viewport_key, &scaled).is_none(), "different tile scales cannot read the unscaled result");
-        let scaled_sizes = store(&curvature, viewport_key, &scaled, CurvatureSizes { levels: Vec::new() });
+        let scaled_sizes = store(&curvature, viewport_key, &scaled, CurvatureSizes { levels: Vec::new() }, usize::MAX);
         assert!(Arc::ptr_eq(&cached(&curvature, viewport_key, &scaled).unwrap(), &scaled_sizes));
         assert!(Arc::ptr_eq(&cached(&curvature, viewport_key, &scales).unwrap(), &viewport), "scale variants also coexist");
-        let replacement = store(&curvature, viewport_key, &scales, CurvatureSizes { levels: Vec::new() });
+        let replacement = store(&curvature, viewport_key, &scales, CurvatureSizes { levels: Vec::new() }, usize::MAX);
         assert!(Arc::ptr_eq(&cached(&curvature, viewport_key, &scales).unwrap(), &replacement));
         assert!(Arc::ptr_eq(&cached(&curvature, thumbnail_key, &scales).unwrap(), &thumbnail), "updating one layout keeps the other");
     }
 
     #[test]
-    fn layout_variants_obey_the_entry_limit() {
+    fn layout_variants_stay_within_the_byte_budget() {
         let _guard = CACHE_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        const LAYOUTS_IN_BUDGET: u32 = 16;
         let curvature = Arc::new(vec![0.5; 16]);
         let scales = BlockScales::default();
         let key = |size| ((4, 4), (4, 4), (size, size));
-        for size in 1..=CACHE_MAPS as u32 + 1 {
-            store(&curvature, key(size), &scales, CurvatureSizes { levels: Vec::new() });
+        let budget = LAYOUTS_IN_BUDGET as usize * level_sizes().0;
+        for size in 1..=LAYOUTS_IN_BUDGET + 1 {
+            store(&curvature, key(size), &scales, level_sizes().1, budget);
         }
         assert!(cached(&curvature, key(1), &scales).is_none(), "layout variants cannot grow without bound");
-        assert!(cached(&curvature, key(CACHE_MAPS as u32 + 1), &scales).is_some(), "the newest layout stays cached");
+        assert!(cached(&curvature, key(LAYOUTS_IN_BUDGET + 1), &scales).is_some(), "the newest layout stays cached");
     }
 
     #[test]

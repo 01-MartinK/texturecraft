@@ -687,9 +687,6 @@ const MAP_GAIN: f32 = 2.0;
 /// Gain per texel of a detail size: blurring spreads an edge over about twice its radius, so wider sizes need proportionally more to reach full strength.
 const GAIN_PER_DETAIL_TEXEL: f32 = 2.0 * std::f32::consts::SQRT_2;
 
-/// Samples along a directional or slope blur at most (beyond, samples spread out).
-pub(crate) const LINE_SAMPLES: i32 = 24;
-
 /// Fractal noise over texel position `(x, y)` (`res` texels per UV unit, `scale` features per
 /// UV unit), shifted by `d` in noise space.
 pub(crate) fn texel_noise(x: f32, y: f32, d: [f32; 2], res: u32, scale: f32, seed: u32) -> f32 {
@@ -781,7 +778,8 @@ fn gather(
 
             let (x, y) = ((x0 as usize + col) as f32, (y0 as usize + row) as f32);
             let mut acc = [0.0f32; 5];
-            let n = (r.ceil() as i32).clamp(1, LINE_SAMPLES);
+            // One sample per texel of reach, so wide blurs at 4K and 8K show no steps
+            let n = (r.ceil() as i32).max(1);
             let step = r / n as f32;
             match op {
                 Op::Line(d) => {
@@ -2548,9 +2546,6 @@ fn prepare_curvature_sizes(inp: &EvaluationInputs, layers: &[LayerId]) {
     prepare_mask_curvature_sizes(inp, masks);
 }
 
-/// Retain up to this many bytes of whole-map fields while planning tiles
-const EVALUATION_FIELD_BYTES: usize = 256 << 20;
-
 /// Generators whose fitted signal depends on a precomputed whole-atlas field
 fn whole_map_generator(kind: GeneratorKind) -> bool {
     matches!(kind, GeneratorKind::UvBorderDistance | GeneratorKind::DrippingRust | GeneratorKind::UvRandomColor | GeneratorKind::UvChecker)
@@ -2584,6 +2579,8 @@ fn prepare_generators(inp: &mut EvaluationInputs, requested_mask: Option<LayerId
     let mut retained_fields = HashSet::new();
     let field_bytes = (inp.gbuf.width as usize).saturating_mul(inp.gbuf.height as usize).saturating_mul(size_of::<f32>());
     let mut retained_bytes = 0usize;
+    // Whole-map fields retained while planning tiles stay within the cache budget's share
+    let retained_limit = crate::cache_budget::tile_cache_bytes();
 
     for (index, &(id, place)) in order.iter().enumerate() {
         let visible = inp.project.layers.get(&id).is_some_and(|layer| layer.visible);
@@ -2607,10 +2604,7 @@ fn prepare_generators(inp: &mut EvaluationInputs, requested_mask: Option<LayerId
                     generators_by_anchor.entry((anchor, *anchor_index)).or_default().insert(effect.id, generator);
                 }
 
-                if whole_map_generator(generator.kind)
-                    && retained_bytes.saturating_add(field_bytes) <= EVALUATION_FIELD_BYTES
-                    && considered_fields.insert(effect.id)
-                {
+                if whole_map_generator(generator.kind) && retained_bytes.saturating_add(field_bytes) <= retained_limit && considered_fields.insert(effect.id) {
                     let maps = GeneratorMaps::of(inp, generator, &curvature_sizes_in_use(generator), None, || inp.field_identity());
                     if let Some(field) = &maps.field
                         && retained_fields.insert(Arc::as_ptr(field))
@@ -6018,6 +6012,20 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_directional_blur_reaches_every_texel_along_its_line() {
+        const RADIUS: f32 = 100.0;
+        let width = 301;
+        let mut gray = vec![0.0; width as usize];
+        gray[width as usize / 2] = 1.0;
+        let coverage = vec![1.0; width as usize];
+
+        let blurred = gather(Op::Line([1.0, 0.0]), (&gray, &coverage, &[]), 1, (0, 0, width, 1), RADIUS, (width, [width, 1], [width, 1]), 1.0);
+
+        let reach = (width / 2 - RADIUS as u32 + 1) as usize..=(width / 2 + RADIUS as u32 - 1) as usize;
+        assert!(blurred[reach].iter().all(|value| *value > 0.0), "a sample gap leaves a dark texel inside the blur's reach");
+    }
+
+    #[test]
     fn a_rectangular_height_filter_tilts_equally_for_equal_uv_slopes() {
         let (width, height) = (16, 32);
         let texels = (width * height) as usize;
@@ -8504,8 +8512,9 @@ soft {soft:?}"
 
     #[test]
     fn a_whole_map_field_read_again_outlives_fields_built_before_it() {
-        let fields_kept = crate::field_cache::CACHE_ENTRIES as u32;
-        let cache = crate::field_cache::FieldCache::new();
+        const FIELDS_KEPT: u32 = 8;
+        // counted_build makes fields of four floats
+        let cache = crate::field_cache::FieldCache::with_byte_limit(FIELDS_KEPT as usize * 4 * size_of::<f32>());
         let builds = std::cell::Cell::new(0);
         let fixture = fixture();
         let images = ImageStore::default();
@@ -8514,9 +8523,9 @@ soft {soft:?}"
         let field = |settings: u32| {
             cache.get_or_build(&inputs, coverage, &[], vec![settings], counted_build(&builds));
         };
-        (0..fields_kept).for_each(field);
+        (0..FIELDS_KEPT).for_each(field);
         field(0);
-        field(fields_kept);
+        field(FIELDS_KEPT);
         let built = builds.get();
         field(0);
 

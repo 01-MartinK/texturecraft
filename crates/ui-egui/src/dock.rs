@@ -284,8 +284,8 @@ const EFFECT_OPACITY_WIDTH: f32 = 36.0;
 const EFFECT_REMOVE_WIDTH: f32 = 17.0;
 /// Hover tint of alternating layer rows
 const ALTERNATE_LAYER_SHADE: f32 = 0.45;
-/// Maximum layer-tree nesting shown by the dock
-const MAX_LAYER_TREE_DEPTH: usize = 12;
+/// Layer-tree nesting shown by the dock: every level a project can hold
+const MAX_LAYER_TREE_DEPTH: usize = texturecraft_engine::core::project::MAX_DEPTH;
 
 /// Width of the drop indicators: the line above a row and the outline round it or its mask
 const DROP_STROKE: f32 = 2.0;

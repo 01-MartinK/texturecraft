@@ -19,8 +19,6 @@ use crate::{EngineError, Result};
 
 /// Padding (texels) applied to composites for display.
 pub const DISPLAY_PADDING: u32 = 8;
-/// Undo steps kept.
-pub const MAX_HISTORY: usize = 200;
 
 /// Everything that undo/redo restores. Pixel data is copy-on-write, so snapshots are cheap.
 #[derive(Clone, Debug)]
@@ -963,7 +961,7 @@ impl Session {
     /// Append an undo step, dropping the oldest ones from a full history
     pub(crate) fn add_step(&mut self, label: String, before: Document) {
         self.undo.push((label, before));
-        let over = self.undo.len().saturating_sub(MAX_HISTORY);
+        let over = crate::history_limit::excess_steps(self.undo.len());
         self.undo.drain(..over);
 
         // A repaint of paths runs strokes on a temporary history, none of which is a step
@@ -1732,23 +1730,22 @@ fn tiles_ahead(dirty: &BTreeSet<(u32, u32)>, chunk: &[(u32, u32)]) -> Vec<(u32, 
 
 /// Valid texture set resolutions: powers of two from 128 to 8192.
 pub fn check_resolution(r: u32) -> Result<u32> {
-    if (128..=8192).contains(&r) && r.is_power_of_two() {
+    use texturecraft_core::{MAX_RESOLUTION, MIN_RESOLUTION};
+
+    if (MIN_RESOLUTION..=MAX_RESOLUTION).contains(&r) && r.is_power_of_two() {
         Ok(r)
     } else {
-        Err(EngineError::Other(format!("resolution {r} must be a power of two between 128 and 8192")))
+        Err(EngineError::Other(format!("resolution {r} must be a power of two between {MIN_RESOLUTION} and {MAX_RESOLUTION}")))
     }
 }
 
-/// A texture set's texels over all its UV tiles must stay within what bakes and caches hold.
+/// A texture set's texels over all its UV tiles must be addressable on this system; memory, not a
+/// texel count, bounds how many UV tiles a set holds.
 pub fn check_size(ts: &TextureSet) -> Result<()> {
     let (w, h) = ts.size();
-    if u64::from(w) * u64::from(h) > texturecraft_bake::MAX_TEXELS {
-        return Err(EngineError::Other(format!(
-            "{} UV tiles at {} exceed {} texels: lower the resolution",
-            ts.uv_tiles.len(),
-            ts.resolution,
-            texturecraft_bake::MAX_TEXELS
-        )));
+    let addressable = u64::from(w).checked_mul(u64::from(h)).and_then(|texels| usize::try_from(texels).ok());
+    if addressable.is_none() {
+        return Err(EngineError::Other(format!("Not enough memory for a {w} x {h} texture set: lower the resolution or use fewer UV tiles")));
     }
     Ok(())
 }

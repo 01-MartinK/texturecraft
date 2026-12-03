@@ -46,9 +46,7 @@ mod bake_paint_map;
 use crate::tracing::{CpuTracer, RayScene, Tracer};
 pub use bake_paint_map::BakePaintMap;
 
-pub const MAX_RESOLUTION: u32 = 8192;
 pub const MAX_RAYS: u32 = 4096;
-pub const MAX_TEXELS: u64 = 1 << 27;
 // Bound each supersampled G-buffer to roughly 200 MB
 const STRIP_TEXELS: usize = 1 << 24;
 const BATCH: usize = 1 << 18;
@@ -63,11 +61,17 @@ fn validate(request: &BakeRequest) -> Result<(), BakeError> {
     let (resolution, resolution_height) = settings.common.output_size();
 
     let (columns, rows) = request.tiles;
+    if columns == 0 || rows == 0 {
+        return invalid(format!("{columns} × {rows} UV tiles hold no texels"));
+    }
+
+    // The whole map must be addressable; whether it fits in memory shows when its buffers are allocated
     let width = u64::from(resolution) * u64::from(columns);
     let height = u64::from(resolution_height) * u64::from(rows);
-    if columns == 0 || rows == 0 || width.saturating_mul(height) > MAX_TEXELS {
-        return invalid(format!("{columns} × {rows} UV tiles at {} exceed {MAX_TEXELS} texels", resolution));
+    if u32::try_from(width).is_err() || u32::try_from(height).is_err() {
+        return invalid(format!("{columns} × {rows} UV tiles at {resolution} make a map wider than its size can record"));
     }
+    texel_count(width, height, 1)?;
 
     for (map, ray_settings) in [
         (BakedMap::AmbientOcclusion, &settings.maps.ao.parameters.rays),
@@ -149,9 +153,20 @@ fn validate(request: &BakeRequest) -> Result<(), BakeError> {
     Ok(())
 }
 
-fn alloc<T: Clone>(count: usize, value: T) -> Result<Vec<T>, BakeError> {
+/// Values in a `width` × `height` map of `components` per texel, an error when the count does not fit in memory addresses
+fn texel_count(width: u64, height: u64, components: usize) -> Result<usize, BakeError> {
+    width
+        .checked_mul(height)
+        .and_then(|texels| texels.checked_mul(components as u64))
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or_else(|| BakeError::OutOfMemory(format!("Not enough memory for a {width} x {height} map")))
+}
+
+/// A `width` × `height` map of `components` values per texel filled with `value`; running out of memory is an error, not an abort
+pub fn texel_buffer<T: Clone>(width: u32, height: u32, components: usize, value: T) -> Result<Vec<T>, BakeError> {
+    let count = texel_count(u64::from(width), u64::from(height), components)?;
     let mut values = Vec::new();
-    values.try_reserve_exact(count).map_err(|_| BakeError::Invalid(format!("out of memory allocating {count} texels")))?;
+    values.try_reserve_exact(count).map_err(|_| BakeError::OutOfMemory(format!("Not enough memory for a {width} x {height} map")))?;
     values.resize(count, value);
     Ok(values)
 }
@@ -225,8 +240,8 @@ fn bake_prepared(
         maps.push(BakedMap::WorldNormal);
     }
 
-    let mut buffers = maps.iter().map(|map| alloc(width * height * map.components(), 0.0f32)).collect::<Result<Vec<_>, _>>()?;
-    let mut covered = alloc(width * height, false)?;
+    let mut buffers = maps.iter().map(|map| texel_buffer(width as u32, height as u32, map.components(), 0.0f32)).collect::<Result<Vec<_>, _>>()?;
+    let mut covered = texel_buffer(width as u32, height as u32, 1, false)?;
     let mut padding_map = None;
     let total_rows = height.max(1) as u64;
     let mut rows_done = 0u64;

@@ -15,34 +15,31 @@ use crate::{Result, Session, cmd};
 
 const CMD: &str = "textureSet.meshMap.import";
 
-/// Most files one import takes: every mesh map of dozens of sets, each split over a few UV tiles
-const MAX_FILES: usize = 512;
-
-/// Bound retained file bytes, decoded RGBA floats and resampled maps together, before allocating pixels
-const MAX_TOTAL_BYTES: u64 = 2 << 30;
-
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
         "textureSet.meshMap.import",
         "Import baked maps",
         [],
         None,
-        "{files: [{path, map?: mesh map id}]} → {assigned: [{path, ts, map}], unmatched: [path]} — each image file becomes the mesh map its name names (`Body_ao.png`, `Body_world_normal.png`; or `map`) of the texture set its name starts with (any name when there is one set), read as by textureSet.meshMap.set. A UV-tiled set takes one file per tile, named with the tile number (`Body_ao.1001.png`, `Body_ao.1002.png`). Left out and listed in `unmatched`: files matching no set or map, a second file for one slot or tile, files of a UV-tiled set without one of its tile numbers, and every file of a map missing a tile. One undo step (none when nothing matches); at most 512 files and 2 GiB of file bytes, decoded images and mesh maps; desktop only",
+        "{files: [{path, map?: mesh map id}]} → {assigned: [{path, ts, map}], unmatched: [path]} — each image file becomes the mesh map its name names (`Body_ao.png`, `Body_world_normal.png`; or `map`) of the texture set its name starts with (any name when there is one set), read as by textureSet.meshMap.set. A UV-tiled set takes one file per tile, named with the tile number (`Body_ao.1001.png`, `Body_ao.1002.png`). Left out and listed in `unmatched`: files matching no set or map, a second file for one slot or tile, files of a UV-tiled set without one of its tile numbers, and every file of a map missing a tile. One undo step (none when nothing matches); file bytes, decoded images and mesh maps together stay within the \"Max RAM for file work\" setting; desktop only",
         always,
         import
     )]
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
-    import_with_budget(s, p, MAX_TOTAL_BYTES)
+    // Retained file bytes, decoded RGBA floats and resampled maps share the "Max RAM for file work" budget, checked before allocating pixels
+    #[cfg(not(target_arch = "wasm32"))]
+    let budget_bytes = texturecraft_formats::configured_ram_budget();
+    #[cfg(target_arch = "wasm32")]
+    let budget_bytes = u64::MAX;
+
+    // Decoding and resampling leave the cores kept for the UI free
+    texturecraft_formats::file_work::run_file_work(|| import_with_budget(s, p, budget_bytes))
 }
 
 fn import_with_budget(s: &mut Session, p: &Value, max_bytes: u64) -> Result<Value> {
     let files = p.get("files").and_then(Value::as_array).ok_or_else(|| bad(CMD, "`files` (a list of {path, map?}) is required"))?;
-    if files.len() > MAX_FILES {
-        return Err(bad(CMD, format!("at most {MAX_FILES} files at once")));
-    }
-
     let set_names: Vec<&str> = s.doc.project.texture_sets.iter().map(|set| set.name.as_str()).collect();
     let mut slots: BTreeMap<(usize, BakedMap), BTreeMap<u32, &str>> = BTreeMap::new();
     let mut unmatched = Vec::new();

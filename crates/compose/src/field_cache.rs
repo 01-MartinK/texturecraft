@@ -9,10 +9,6 @@ use crate::field_cache_key::FieldCacheKey;
 use crate::sampled_map::SampledMap;
 use crate::working_field::working_block;
 
-/// Most fields cached, and the bytes they may hold (the newest is kept whatever its size)
-pub(crate) const CACHE_ENTRIES: usize = 8;
-const CACHE_BYTES: usize = 256 << 20;
-
 /// FNV-1a prime for the dense texel scan
 const TEXEL_HASH_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const TEXEL_HASH_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -67,11 +63,19 @@ pub(crate) fn field_identity(inputs: &Inputs) -> u64 {
 /// Built fields by what they were built from, most recently used last
 pub(crate) struct FieldCache {
     entries: Mutex<Vec<(FieldCacheKey, Arc<Vec<f32>>)>>,
+    /// The bytes held, or the cache budget's share when unset (the newest is kept whatever its size)
+    byte_limit: Option<usize>,
 }
 
 impl FieldCache {
     pub(crate) const fn new() -> FieldCache {
-        FieldCache { entries: Mutex::new(Vec::new()) }
+        FieldCache { entries: Mutex::new(Vec::new()), byte_limit: None }
+    }
+
+    /// A cache holding at most `byte_limit` bytes whatever the cache budget
+    #[cfg(test)]
+    pub(crate) const fn with_byte_limit(byte_limit: usize) -> FieldCache {
+        FieldCache { entries: Mutex::new(Vec::new()), byte_limit: Some(byte_limit) }
     }
 
     /// Reuse a field keyed by [`field_identity`], the baked maps it reads and its settings.
@@ -108,16 +112,8 @@ impl FieldCache {
         let mut entries = self.entries.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         entries.retain(|(cached, _)| *cached != key);
         entries.push((key, field.clone()));
-        let mut bytes = 0usize;
-        let keep = entries
-            .iter()
-            .rev()
-            .take_while(|(_, built)| {
-                bytes = bytes.saturating_add(built.len().saturating_mul(size_of::<f32>()));
-                bytes <= CACHE_BYTES
-            })
-            .count()
-            .clamp(1, CACHE_ENTRIES);
+        let limit = self.byte_limit.unwrap_or_else(crate::cache_budget::tile_cache_bytes);
+        let keep = crate::cache_budget::newest_within(&entries, limit, 1, |(_, built)| built.len().saturating_mul(size_of::<f32>()));
         let excess = entries.len().saturating_sub(keep);
         entries.drain(..excess);
         field

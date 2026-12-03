@@ -1,30 +1,19 @@
 //! FBX scene import through the shared bounded reader.
-use super::{Corner, MAX_MESH_FILE_BYTES, MAX_TEXTURE_BYTES, MAX_ZIP_ENTRIES, PolygonSink, RawBaseColor, RawCamera, RawMesh};
+use super::{Corner, MAX_ZIP_ENTRIES, PolygonSink, RawBaseColor, RawCamera, RawMesh};
 use crate::{FormatError, Result, malformed};
 use texturecraft_geom::glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 const KIND: &str = "FBX";
 type Files<'a> = dyn FnMut(&[&str]) -> Option<Vec<u8>> + 'a;
 fn limits() -> craft_mesh::Limits {
-    craft_mesh::Limits {
-        max_vertices: super::MAX_VERTICES,
-        max_triangles: texturecraft_geom::MAX_TRIANGLES,
-        max_face_corners: super::MAX_VERTICES,
-        max_meshes: super::MAX_VERTICES,
-        max_parts: super::MAX_VERTICES,
-        max_materials: super::MAX_VERTICES,
-        max_nodes: super::MAX_VERTICES,
-        max_data_bytes: 1 << 31,
-        max_extras: 100_000,
-        ..Default::default()
-    }
+    craft_mesh::Limits { max_nodes: super::MAX_VERTICES, ..super::mesh_reader_limits() }
 }
 
 fn package_limits() -> craft_mesh::fbx::package::PackageLimits {
     craft_mesh::fbx::package::PackageLimits {
         max_entries: MAX_ZIP_ENTRIES as u64,
-        max_model_bytes: MAX_MESH_FILE_BYTES,
-        max_texture_bytes: MAX_TEXTURE_BYTES,
-        max_total_bytes: MAX_MESH_FILE_BYTES,
+        max_model_bytes: u64::MAX,
+        max_texture_bytes: u64::MAX,
+        max_total_bytes: u64::MAX,
     }
 }
 
@@ -85,7 +74,7 @@ fn read_inner(bytes: &[u8], files: &mut Files) -> Result<RawMesh> {
     let global = to_mat(doc.axes_to_y_up()) * Mat4::from_scale(Vec3::splat((doc.unit_scale().unwrap_or(1.0) / 100.0) as f32));
     let mut sink = PolygonSink::default();
     let mut cameras = Vec::new();
-    cameras.resize_with(scene.cameras.len().min(super::MAX_CAMERAS), || None);
+    cameras.resize_with(scene.cameras.len(), || None);
     // Bound the stored world matrices and pending node indices together: neither depends on
     // copying model names, even when a hierarchy fans out widely.
     let placement_bytes =

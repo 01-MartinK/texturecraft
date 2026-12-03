@@ -20,10 +20,6 @@ use crate::held_fields::HeldFields;
 use crate::image_identity::ImageIdentity;
 use crate::store::{BakedMaps, ImageStore, PixelStore};
 
-/// Default byte budget of a [`BelowCache`], per nesting level it holds (see
-/// [`BelowCache::limit`]).
-pub const BELOW_BUDGET: usize = 256 << 20;
-
 /// See the module docs. One per texture set.
 #[derive(Debug)]
 pub struct BelowCache {
@@ -38,9 +34,9 @@ pub struct BelowCache {
     order: VecDeque<((u32, u32), u64)>,
     clock: u64,
     bytes: usize,
-    /// Byte budget per nesting level; the least recently used tiles are dropped beyond
-    /// [`BelowCache::limit`].
-    pub budget: usize,
+    /// Byte budget per nesting level, or the cache budget's share when unset; the least recently
+    /// used tiles are dropped beyond [`BelowCache::limit`].
+    pub budget: Option<usize>,
     /// Nesting levels of the path to the hot layer (at least 1).
     levels: usize,
     /// Tiles of the whole pass a caller splits into several composites (0: each composite is a
@@ -64,7 +60,7 @@ impl Default for BelowCache {
             order: VecDeque::new(),
             clock: 0,
             bytes: 0,
-            budget: BELOW_BUDGET,
+            budget: None,
             levels: 1,
             pass: 0,
             ahead: Vec::new(),
@@ -388,7 +384,8 @@ impl BelowCache {
     /// The byte limit: the budget for the top level and as much again for a hot layer nested in
     /// folders (each tile then holds the stack at two or more levels).
     pub fn limit(&self) -> usize {
-        self.budget.saturating_mul(self.levels.clamp(1, 2))
+        let budget = self.budget.unwrap_or_else(crate::cache_budget::tile_cache_bytes);
+        budget.saturating_mul(self.levels.clamp(1, 2))
     }
 
     pub fn len(&self) -> usize {
@@ -536,7 +533,7 @@ mod tests {
 
     #[test]
     fn insert_keeps_to_the_budget_dropping_the_least_recently_used() {
-        let mut c = BelowCache { budget: 3 * 16, ..BelowCache::default() };
+        let mut c = BelowCache { budget: Some(3 * 16), ..BelowCache::default() };
         let band = |n: usize| vec![vec![0.0; n]];
         for i in 0..5 {
             c.insert((i, 0), band(4));

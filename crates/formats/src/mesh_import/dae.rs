@@ -8,18 +8,7 @@ use crate::{FormatError, Result, malformed};
 const KIND: &str = "COLLADA";
 
 fn limits() -> craft_mesh::Limits {
-    craft_mesh::Limits {
-        max_vertices: super::MAX_VERTICES,
-        max_triangles: texturecraft_geom::MAX_TRIANGLES,
-        max_face_corners: super::MAX_VERTICES,
-        max_meshes: super::MAX_VERTICES,
-        max_parts: super::MAX_VERTICES,
-        max_materials: super::MAX_VERTICES,
-        max_nodes: 1_000_000,
-        max_depth: 256,
-        max_data_bytes: super::MAX_MESH_FILE_BYTES as usize,
-        max_extras: super::MAX_CAMERAS,
-    }
+    craft_mesh::Limits { max_nodes: 1_000_000, max_depth: 256, ..super::mesh_reader_limits() }
 }
 
 fn convert(e: craft_mesh::Error) -> FormatError {
@@ -58,9 +47,6 @@ fn read_inner(bytes: &[u8]) -> Result<RawMesh> {
         let world = parent * to_mat(node.transform);
 
         for cam in cameras_doc.cameras_for_node(id) {
-            if cameras.len() >= super::MAX_CAMERAS {
-                break;
-            }
             let (fov, ortho) = match cam.projection {
                 craft_mesh::Projection::Perspective { yfov, .. } => (yfov.to_degrees() as f32, None),
                 craft_mesh::Projection::Orthographic { ymag, .. } => (40.0, Some(ymag as f32)),

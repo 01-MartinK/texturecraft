@@ -113,8 +113,8 @@ impl PreviewWorker {
         let (result_tx, results) = channel();
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new().name("texturecraft-shelf-previews".into()).spawn(move || {
-            // A separate pool keeps previews from queuing ahead of the UI's work
-            let threads = std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).max(1));
+            // A separate pool keeps previews from queuing ahead of the UI's work, within the worker threads and the cores kept for the UI
+            let threads = texturecraft_engine::formats::file_work::file_work_threads();
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("texturecraft-preview-{i}")).build();
             if let Err(e) = &pool {
                 log::warn!("shelf previews share the global thread pool: {e}");

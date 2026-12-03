@@ -57,6 +57,18 @@ const HALF_TURN_DEGREES: f32 = 180.0;
 /// Smallest size jitter leaves a stamp, as a fraction of its radius
 const MIN_JITTERED_SIZE: f32 = 0.05;
 
+/// A jump between two picked points longer than this many stamp radii is resampled in screen space
+const SILHOUETTE_JUMP_RADII: f32 = 4.0;
+
+/// How often a jump is resampled again inside its own pieces before it is stamped in a straight line
+const MAX_SILHOUETTE_RESAMPLE_DEPTH: u32 = 4;
+
+/// Fewest pieces a jump is resampled into
+const MIN_SILHOUETTE_PIECES: u32 = 2;
+
+/// Most pieces a jump is resampled into (each piece is resampled again when it is still a jump)
+const MAX_SILHOUETTE_PIECES: u32 = 64;
+
 /// One brush dab in world space
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stamp {
@@ -102,6 +114,13 @@ pub struct Stroke {
     last_dir: Option<Vec3>,
     /// Every stamp emitted so far (for replay, inspect and tests).
     pub stamps: Vec<Stamp>,
+}
+
+/// Distances along a segment of length `len` at which stamps sit: `first`, then every `step`, up to
+/// the end. Every stamp of a long segment is yielded; the walk only ends early where a step no
+/// longer moves the distance (far beyond any mesh) and could never reach the end.
+fn stamp_distances(first: f32, len: f32, step: f32) -> impl Iterator<Item = f32> {
+    std::iter::successors(Some(first), move |distance| Some(distance + step).filter(|next| next > distance)).take_while(move |distance| *distance <= len)
 }
 
 fn rand01(n: u32, k: u32) -> f32 {
@@ -168,9 +187,9 @@ impl Stroke {
             return;
         }
         let step = (self.settings.spacing * 2.0 * radius).max(1e-6);
-        if len > 4.0 * radius && depth < 4 {
+        if len > SILHOUETTE_JUMP_RADII * radius && depth < MAX_SILHOUETTE_RESAMPLE_DEPTH {
             // Jumped across a silhouette or gap: resample in screen space, never through air.
-            let n = ((len / radius).ceil() as u32).clamp(2, 64);
+            let n = ((len / radius).ceil() as u32).clamp(MIN_SILHOUETTE_PIECES, MAX_SILHOUETTE_PIECES);
             let a = last.screen;
             for k in 1..=n {
                 let s = a + (screen - a) * (k as f32 / n as f32);
@@ -179,9 +198,9 @@ impl Stroke {
             return;
         }
         self.last_dir = Some(seg / len);
-        let mut t = step - self.dist;
-        let mut emitted = 0;
-        while t <= len && emitted < 4096 {
+        let first = step - self.dist;
+        let mut last_stamp = first - step;
+        for t in stamp_distances(first, len, step) {
             let p = last.pos + seg * (t / len);
             // Snap to the surface by re-picking through the projected point.
             let aspect = ctx.viewport.x.max(1.0) / ctx.viewport.y.max(1.0);
@@ -193,10 +212,9 @@ impl Stroke {
                 .filter(|h| h.pos.distance(p) < radius * 2.0);
             let h = snapped.unwrap_or(SurfaceHit { pos: p, ..hit });
             out.push(self.stamp(ctx, &h, radius));
-            emitted += 1;
-            t += step;
+            last_stamp = t;
         }
-        self.dist = len - (t - step);
+        self.dist = len - last_stamp;
         self.last = Some(hit);
     }
 
@@ -305,6 +323,22 @@ mod tests {
         c.pitch = 0.0;
         c.frame(Vec3::splat(-1.0), Vec3::splat(1.0));
         (m, b, c)
+    }
+
+    #[test]
+    fn a_long_segment_is_stamped_all_the_way_to_its_end() {
+        let (len, step) = (10.0, 1e-4);
+
+        let distances: Vec<f32> = stamp_distances(step, len, step).collect();
+
+        assert!(distances.len() > 20_000, "far more stamps than a per-segment bound would allow");
+        assert!(len - distances.last().copied().unwrap_or(0.0) <= step * 2.0, "the last stamp sits at the end of the segment");
+        assert!(distances.windows(2).all(|pair| pair[1] > pair[0]));
+    }
+
+    #[test]
+    fn a_step_too_small_to_move_the_distance_ends_the_walk() {
+        assert_eq!(stamp_distances(1e8, 1e9, 1e-6).count(), 1);
     }
 
     #[test]
