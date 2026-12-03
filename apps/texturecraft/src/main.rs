@@ -1,7 +1,7 @@
 //! TextureCraft desktop app.
 //!
 //! Usage: `texturecraft [project.tcraft | mesh.glb] [--control <port>] [--empty] [--version]`
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -291,33 +291,31 @@ fn report_launch_profile_error(error: &str) {
     }
 }
 
-/// Select the immutable launch profile before any startup service or side effect, and answer the
-/// Launcher's version queries before root validation, logging, IPC or a window. `None` means the
-/// launch is already answered and the process returns.
+/// Select the immutable launch profile before any startup service or side effect, and answer
+/// version queries before root validation, logging, IPC or a window. `None` means the launch is
+/// already answered and the process returns.
 fn prepare_launch() -> Option<Vec<OsString>> {
     let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
-    // Plain `--version`, or the Launcher's `--launch-profile nightly-v1 --profile-root <dir>
-    // --version`: both are answered here, with nothing but standard output written.
-    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && (build_flavor::version_query(&argv) || launch_profile::version_query(&argv)) {
+    // Plain `--version` / `-V` is answered immediately with nothing but standard output written,
+    // even in a minimal environment without home/data variables.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && build_flavor::version_query(&argv) {
         use std::io::Write as _;
         let _ = writeln!(std::io::stdout(), "{}", build_flavor::version(build_flavor::COMPILED));
         return None;
     }
-    let early = launch_profile::parse(argv)
-        .and_then(|launch| {
-            build_flavor::require_profile(build_flavor::COMPILED, &launch.profile)?;
-            initialize_nightly_process_identity().map_err(|error| error.to_string())?;
-            Ok(launch)
-        })
-        .and_then(|launch| {
-            launch_profile::prepare(launch, |root| launch_profile::validate_root(root, |key| std::env::var_os(key), std::env::current_exe().ok().as_deref()))
-        })
-        .unwrap_or_else(|error| {
-            report_launch_profile_error(&error);
-            std::process::exit(2)
-        });
+    let early = launch_profile::prepare(build_flavor::COMPILED, argv).unwrap_or_else(|error| {
+        report_launch_profile_error(&error.to_string());
+        std::process::exit(2)
+    });
+    // Launcher's `--launch-profile nightly-v1 --profile-root <dir> --version`: `craft-nightly`
+    // skips root validation and profile installation for version queries.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && early.is_version_query() {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "{}", build_flavor::version(build_flavor::COMPILED));
+        return None;
+    }
     let identity = if early.profile.is_nightly() { LaunchIdentity::NightlyV1 } else { LaunchIdentity::Stable };
-    if let Err(error) = launch_profile::install(early.profile).and_then(|()| os_window::select_identity(identity)) {
+    if let Err(error) = initialize_nightly_process_identity().map_err(|error| error.to_string()).and_then(|()| os_window::select_identity(identity)) {
         report_launch_profile_error(&error);
         std::process::exit(2);
     }
@@ -326,7 +324,7 @@ fn prepare_launch() -> Option<Vec<OsString>> {
         texturecraft_ui_egui::set_data_root(root.clone());
         texturecraft_ui_egui::os_window::set_display_version(build_flavor::BUILT_VERSION.to_owned());
     }
-    Some(early.args)
+    Some(early.passthrough_args)
 }
 
 /// The launch arguments as text. A Nightly protocol argument is a path the app opens, so a value
@@ -385,6 +383,10 @@ fn main() {
         std::env::var_os("TEXTURECRAFT_NO_PREFS").map(|_| std::env::temp_dir().join(format!("texturecraft-noprefs-{}.ron", std::process::id())));
     let persistence_path = no_prefs_path.clone().or_else(|| storage_dir().map(|dir| dir.join("app.ron")));
     let ui_file = no_prefs_path.as_ref().map(|path| path.with_extension("json")).or_else(|| storage_dir().map(|folder| folder.join("ui.json")));
+    if let Some(file) = &ui_file {
+        let log = if persistence_path.is_some() { file.with_extension("performance.log") } else { file.with_file_name("performance.log") };
+        texturecraft_engine::log::set_performance_log_path(log);
+    }
     if let Some(file) = &ui_file {
         let _ = ui_state_store::FILE.set(file.clone());
     }
@@ -521,7 +523,7 @@ fn append_line(file: &std::path::Path, msg: &str) -> bool {
 }
 
 /// An error that ends the app: printed, logged, and (with `dialog`) shown in a message box, since
-/// a Windows release build has no console and would otherwise close without a word.
+/// the Windows desktop app has no console and would otherwise close without a word.
 fn fatal(msg: &str, dialog: bool) {
     eprintln!("texturecraft: {msg}");
     let log = error_log().filter(|f| append_line(f, msg));

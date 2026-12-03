@@ -155,6 +155,10 @@ pub struct Prefs {
     /// Viewport texture resolution: 0 full, 1 half, 2 quarter of each texture set's size (lighter
     /// on GPU memory and uploads for 4K and 8K sets; painting and export keep full resolution).
     pub viewport_texture: u8,
+    /// Prefer GPU layer compositing in the material viewport where available.
+    pub gpu_compositing: bool,
+    /// Show a coarse view of the whole material before its detailed CPU tiles arrive.
+    pub material_start_preview: bool,
     /// Interface brightness (the views keep their own background).
     pub brightness: crate::theme::Brightness,
     /// The colour of what is on, chosen or focused.
@@ -220,6 +224,8 @@ impl Default for Prefs {
             recent_projects_limit: 10,
             language: crate::i18n::SYSTEM_LANGUAGE.into(),
             viewport_texture: 0,
+            gpu_compositing: true,
+            material_start_preview: true,
             brightness: crate::theme::Brightness::default(),
             accent: crate::theme::Accent::default(),
             system_title_bar: false,
@@ -735,6 +741,15 @@ pub struct UiState {
     /// Identity of the log that owns the selected rows.
     #[serde(skip)]
     pub log_id: u64,
+    /// The History panel's last shown container and steps (added so far, done, undone): a change scrolls to the current step
+    #[serde(skip)]
+    pub history_shown: Option<(egui::Id, u64, usize, usize)>,
+    /// The History list's last height in points and whether the current step was on screen in it
+    #[serde(skip)]
+    pub history_view: Option<(f32, bool)>,
+    /// The widest line of each Log tab, measured once per line
+    #[serde(skip)]
+    pub log_widths: crate::log_panel::LogWidthCache,
 }
 
 pub(crate) const MAX_RECENT_PROJECTS: u16 = 100;
@@ -902,6 +917,9 @@ impl Default for UiState {
             log_selection: Default::default(),
             log_anchor: None,
             log_id: 0,
+            history_shown: None,
+            history_view: None,
+            log_widths: Default::default(),
         }
     }
 }

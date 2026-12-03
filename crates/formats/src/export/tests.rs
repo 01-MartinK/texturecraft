@@ -781,6 +781,30 @@ fn the_udim_name_is_the_file_name_with_its_tile_number_as_placeholder() {
 }
 
 #[test]
+fn numbering_a_full_length_udim_stem_drops_its_pattern() {
+    let mut fx = Fx::new(&default_channels());
+    let set = &mut fx.project.texture_sets[0];
+    set.uv_tiles = vec![1001, 1002];
+    set.name = format!("{}é", "身".repeat(MAX_STEM / '身'.len_utf8()));
+    let map = gray_map("$udim/$textureSet", SourceRef::Channel { channel: Channel::Roughness, component: 0 });
+    let options = ExportOptions::new(ExportPreset { name: "numbered tiles".into(), maps: vec![map.clone(), map] });
+
+    let planned = list_outputs(&fx.project, 0, "mesh", &options).unwrap();
+
+    assert_eq!(planned.len(), 4);
+    for file in planned {
+        let stem = file.name.strip_suffix(".png").unwrap();
+        assert_eq!(sanitize_file_path(stem), stem);
+        if file.map == 0 {
+            let tile = file.tile.unwrap().to_string();
+            assert_eq!(file.udim_name.unwrap().replace("<UDIM>", &tile), file.name);
+        } else {
+            assert!(file.udim_name.is_none(), "{} cannot use the original pattern", file.name);
+        }
+    }
+}
+
+#[test]
 fn lobe_channels_export_as_document_maps_and_gltf_extension_maps() {
     let mut channels = default_channels();
     channels.extend(Channel::LOBES);
@@ -1375,7 +1399,7 @@ fn feedback_psd_long_mesh_names_keep_distinct_texture_sets_and_tiles() {
 fn long_psd_names_in_other_alphabets_are_cut_between_characters() {
     let mut fx = Fx::new(&default_channels());
     let mut other = fx.project.texture_sets[0].clone();
-    // Two sets one file system takes for one, so each name gets a set number where a letter of two bytes ends
+    // Disambiguating suffixes meet the multibyte character at the stem boundary
     (fx.project.texture_sets[0].name, other.name) = ("x\u{e9}".into(), "X\u{c9}".into());
     fx.project.texture_sets.push(other);
     let options = one_map(FileFormat::Psd, 8, roughness());
@@ -2540,17 +2564,16 @@ fn names_keep_other_alphabets_and_replace_what_disguises_or_breaks_a_file() {
 fn a_long_name_in_another_alphabet_still_fits_a_file_name() {
     let fx = Fx::new(&default_channels());
     let files = fx.render_preset("Unreal Engine (Packed)");
-    let dir = std::env::temp_dir().join(format!("tc-formats-long-unicode-{}", std::process::id()));
     for long in ["身".repeat(300), format!("a{}", "😀".repeat(300))] {
+        let dir = tempfile::tempdir().unwrap();
         let stem = sanitize_file_stem(&long);
         assert!(stem.len() <= MAX_STEM && long.starts_with(&stem), "cut between characters: {} bytes", stem.len());
         assert_eq!(sanitize_file_stem(&stem), stem);
 
-        let _ = std::fs::remove_dir_all(&dir);
-        let paths = write_files(&[ExportedFile { name: format!("{stem}.png"), ..files[0].clone() }], &dir).unwrap();
+        let paths = write_files(&[ExportedFile { name: format!("{stem}.png"), ..files[0].clone() }], dir.path()).unwrap();
+
         assert!(paths[0].is_file());
     }
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -2565,6 +2588,24 @@ fn names_that_differ_only_in_the_case_of_an_accented_letter_are_one_file() {
     assert_eq!(files.len(), 1, "the second would replace the first on Windows and macOS");
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn writing_rejects_equivalent_names_before_publishing_either_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str, sample| ExportedFile { name: name.into(), bytes: vec![sample], width: 1, height: 1, warnings: Vec::new() };
+
+    for (first, second) in [("same.png", "same.png"), ("σ.png", "ς.png"), ("é.png", "e\u{301}.png")] {
+        let result = write_files(&[file(first, 1), file(second, 2)], dir.path());
+
+        assert!(result.is_err(), "published both {first:?} and {second:?}");
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
+
+    let written = write_files(&[file("ß.png", 1), file("ss.png", 2)], dir.path()).unwrap();
+
+    assert_ne!(std::fs::read(&written[0]).unwrap(), std::fs::read(&written[1]).unwrap());
+}
+
 #[test]
 fn a_reserved_name_that_fills_the_limit_stays_within_it() {
     for reserved in ["COM².", "con.", "LPT9."] {
@@ -2576,7 +2617,7 @@ fn a_reserved_name_that_fills_the_limit_stays_within_it() {
 
 #[test]
 fn numbering_names_cut_to_the_same_stem_keeps_them_within_the_limit() {
-    // One byte a character fills the limit exactly; four leave it a few bytes short
+    // Numbering can use every available byte for ASCII but must preserve UTF-8 boundaries
     for long in ["a".repeat(300), "😀".repeat(60)] {
         let mut fx = Fx::new(&default_channels());
         fx.project.texture_sets[0].name = long;
@@ -2620,6 +2661,7 @@ fn greek_sigmas_that_a_file_system_may_merge_are_one_file() {
     let fx = Fx::new(&default_channels());
     let rendered = fx.render_preset("Unreal Engine (Packed)");
     let named = |name: &str| ExportedFile { name: name.into(), ..rendered[0].clone() };
+
     // The capital at the end of a word, and the final form of the small letter
     for (first, second) in [("ΟΔΟΣ_a.png", "οδοσ_a.png"), ("σ.png", "ς.png")] {
         let mut files = vec![named(first), named(second)];

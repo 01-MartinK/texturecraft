@@ -58,6 +58,7 @@ const BIN_VERSION: u32 = 1;
 #[cfg(test)]
 const BIN_HEADER_BYTES: usize = 24;
 const MAX_JSON: u64 = 256 << 20;
+const STROKE_REPLAY_ENTRY: &str = "paint_strokes.json";
 const MAX_THUMBNAIL: u64 = 64 << 20;
 const MAX_RESOURCE: u64 = 512 << 20;
 const MAX_ENTRIES: usize = 100_000;
@@ -68,13 +69,18 @@ const MAX_TEXELS: u64 = 1 << 28;
 
 mod bake_paint_data;
 mod recovery;
+mod stroke_replay_data;
+mod stroke_replay_source;
 pub use bake_paint_data::BakePaintData;
+pub use stroke_replay_data::StrokeReplayData;
 
 /// Everything a project file holds.
 #[derive(Clone, Debug)]
 pub struct ProjectFile<Resource = Vec<u8>, MeshBytes = Vec<u8>> {
     pub project: Project,
     pub pixels: PixelStore,
+    /// Optional paint operations. Raster pixels are still saved for compatible readers.
+    pub stroke_replay: Option<StrokeReplayData>,
     /// Baked mesh maps per texture set index.
     pub baked: BTreeMap<usize, BakedMaps>,
     /// Original mesh file: (extension, bytes).
@@ -232,6 +238,11 @@ fn entries(project_file: &ProjectFile<impl Borrow<Vec<u8>>, impl Borrow<Vec<u8>>
     let json = serde_json::to_vec_pretty(project.as_ref()).map_err(|e| FormatError::Invalid(e.to_string()))?;
     let mut out = vec![Entry { name: "project.json".into(), options: deflate, weight: json.len() as u64, body: Box::new(move |w| w.write_all(&json)) }];
 
+    if let Some(replay) = &project_file.stroke_replay {
+        let bytes = replay.bytes()?;
+        let weight = bytes.len() as u64;
+        out.push(Entry { name: STROKE_REPLAY_ENTRY.into(), options: deflate, weight, body: Box::new(move |w| w.write_all(&bytes)) });
+    }
     if let Some((ext, bytes)) = &project_file.mesh {
         let bytes = bytes.borrow();
         out.push(Entry {
@@ -381,12 +392,15 @@ fn read_all(reader: &mut impl Read, cap: u64, budget: &mut LoadBudget, what: &st
 
     // Read at most one byte beyond either limit to detect overflow without a full entry allocation
     let read_limit = cap.min(budget.remaining()).saturating_add(1);
-    reader.take(read_limit).read_to_end(&mut out).map_err(|e| malformed(KIND, format!("{what}: {e}")))?;
+    let read_result = reader.take(read_limit).read_to_end(&mut out);
     if out.len() as u64 > cap {
         return Err(FormatError::TooLarge(format!("{what} is larger than {cap} bytes")));
     }
 
+    // Charge partial reads before a caller can recover from a damaged optional entry
     budget.take(out.len() as u64).map_err(FormatError::TooLarge)?;
+    read_result.map_err(|e| malformed(KIND, format!("{what}: {e}")))?;
+
     Ok(out)
 }
 
@@ -471,6 +485,7 @@ fn load_archive<R: Read + Seek>(mut zip: ZipArchive<R>, mut budget: LoadBudget) 
 
     let mut project_file = ProjectFile {
         pixels: PixelStore::default(),
+        stroke_replay: None,
         baked: BTreeMap::new(),
         mesh: None,
         mesh_uvs: None,
@@ -492,6 +507,14 @@ fn load_archive<R: Read + Seek>(mut zip: ZipArchive<R>, mut budget: LoadBudget) 
         // Unrecognized entries from newer minor revisions may be skipped
         if name == "thumbnail.png" {
             project_file.thumbnail = Some(read_all(&mut entry, MAX_THUMBNAIL, &mut budget, &name)?);
+        } else if name == STROKE_REPLAY_ENTRY {
+            match read_all(&mut entry, u64::MAX, &mut budget, &name) {
+                Ok(bytes) => project_file.stroke_replay = Some(StrokeReplayData::loaded(bytes)),
+                Err(FormatError::Malformed { .. }) => {
+                    project_file.warnings.push("Could not read recorded paint strokes. The project's raster paint is available.".into());
+                }
+                Err(error) => return Err(error),
+            }
         } else if let Some(res_name) = name.strip_prefix("resources/") {
             if res_name.is_empty() || sanitize_resource_name(res_name) != res_name {
                 return Err(malformed(KIND, format!("bad resource name {name}")));
