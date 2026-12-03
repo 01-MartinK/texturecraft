@@ -111,7 +111,10 @@ pub(crate) fn input_card(
         tabs
     };
     let picked = resource_picker::show(&response.pick, popup, &mut app.thumbs, current.as_ref(), current.is_some(), tabs);
-    match picked.filter(|choice| Some(choice) != current.as_ref()) {
+    match picked.filter(|choice| match (source, &current) {
+        (Some(source), Some(current)) => crate::fill_material_panel::replaces_source(source, current, choice),
+        _ => current.is_none(),
+    }) {
         Some(SourceChoice::Uniform) => {
             app.run("effect.set", json!({"effect": id, "input": input, "inputValue": slot.neutral()}));
         }

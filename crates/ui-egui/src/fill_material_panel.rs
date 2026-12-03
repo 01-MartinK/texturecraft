@@ -317,7 +317,7 @@ fn pick_source(app: &mut TextureCraftApp, ctx: &egui::Context, slot_of: SourceSl
 
 /// Whether picking `choice` changes the slot showing `source` (its picker choice `current`): any
 /// image picked for UV tiles replaces them, though the picker shows the tiles as their first image
-fn replaces_source(source: &Source, current: &SourceChoice, choice: &SourceChoice) -> bool {
+pub(crate) fn replaces_source(source: &Source, current: &SourceChoice, choice: &SourceChoice) -> bool {
     matches!(source, Source::ImageTiles { .. }) || choice != current
 }
 

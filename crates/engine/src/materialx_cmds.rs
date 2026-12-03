@@ -110,11 +110,14 @@ impl Session {
             }
 
             let (bytes, source) = load(file, remaining_bytes)?;
-            remaining_bytes = remaining_bytes.checked_sub(bytes.len() as u64).ok_or(Skipped::OverBudget)?;
+            let file_bytes = bytes.len() as u64;
             let (width, height) = texturecraft_formats::image_dimensions(&bytes).map_err(|e| Skipped::Unreadable(e.to_string()))?;
             let decoded_bytes = u64::from(width).saturating_mul(u64::from(height)).saturating_mul(DECODED_TEXEL_BYTES);
-            remaining_bytes = remaining_bytes.checked_sub(decoded_bytes).ok_or(Skipped::OverBudget)?;
+            let left = remaining_bytes.checked_sub(file_bytes).and_then(|left| left.checked_sub(decoded_bytes)).ok_or(Skipped::OverBudget)?;
+
+            // A file skipped as unreadable holds nothing: only what the import keeps counts
             let image = texturecraft_formats::decode_image(&bytes).map_err(|e| Skipped::Unreadable(e.to_string()))?;
+            remaining_bytes = left;
             let leaf = file.rsplit(['/', '\\']).next().unwrap_or(file);
             let base = texturecraft_formats::sanitize_resource_name(leaf);
             let unique = crate::resource_cmds::unique_resource_name(base, |name| {

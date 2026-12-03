@@ -111,6 +111,8 @@ impl LayerPanel {
     /// Finish the frame once everything shown has asked for its pictures: collect them, start the missing ones and ask for another frame while work is outstanding
     pub(crate) fn end(&mut self, ctx: &Context, session: &Session) {
         if !std::mem::take(&mut self.pictures_begun) {
+            // Hidden, the panel still gives back what the ledger evicted
+            self.count_textures();
             return;
         }
 
@@ -123,7 +125,11 @@ impl LayerPanel {
             self.textures.retain(|_, (_, _, used)| *used + 1 >= frame);
         }
 
-        // When memory gets tight, only the textures drawn this frame stay
+        self.count_textures();
+    }
+
+    /// Count the textures in the cache ledger; when memory gets tight, only those drawn in the last frame stay
+    fn count_textures(&mut self) {
         if self.texture_bytes.evicted() {
             let frame = self.frame;
             self.textures.retain(|_, (_, _, used)| *used == frame);

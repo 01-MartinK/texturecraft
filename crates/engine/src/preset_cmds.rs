@@ -62,7 +62,6 @@ pub fn unqualified_preset_name(name: &str) -> &str {
 }
 
 /// The names (trimmed, lowercase) and file keys of the presets a library read so far
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct TakenNames {
     names: HashSet<String>,
@@ -92,7 +91,6 @@ impl UserPresets {
 
     /// Restore a saved preset under the name existing settings use. `taken` holds the names and
     /// file keys of the presets restored so far, so each check is one lookup however large the library.
-    #[cfg(not(target_arch = "wasm32"))]
     fn restore(&mut self, preset: ExportPreset, taken: &mut TakenNames) -> std::result::Result<(), String> {
         preset.validate().map_err(|error| error.to_string())?;
         let reserved = builtin_preset(&preset.name).is_some_and(|builtin| !texturecraft_formats::NEW_BUILTIN_PRESET_NAMES.contains(&builtin.name.as_str()));
@@ -105,6 +103,13 @@ impl UserPresets {
         taken.keys.insert(key);
         self.list.push(preset);
         Ok(())
+    }
+
+    /// Restore saved presets in order under the names existing settings use; returns why each
+    /// one left out was refused (a reserved or repeated name)
+    pub fn restore_all(&mut self, presets: impl IntoIterator<Item = ExportPreset>) -> Vec<String> {
+        let mut taken = TakenNames::default();
+        presets.into_iter().filter_map(|preset| self.restore(preset, &mut taken).err()).collect()
     }
 
     /// The first available name, adding a numbered suffix and shortening the base to fit.

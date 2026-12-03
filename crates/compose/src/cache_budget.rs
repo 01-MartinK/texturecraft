@@ -233,9 +233,9 @@ impl CacheLedger {
 
     /// The bytes the caches can still take before memory gets tight (`usize::MAX` when nothing says)
     pub fn headroom(&self) -> usize {
-        let (held, cap, ram_percent) = {
+        let (held, pending, cap, ram_percent) = {
             let state = self.lock();
-            (state.held, state.cap, state.ram_percent)
+            (state.held, state.pending_bytes, state.cap, state.ram_percent)
         };
         let mut room = cap.map_or(usize::MAX, |cap| cap.saturating_sub(held));
         let memory = (self.memory)();
@@ -243,7 +243,8 @@ impl CacheLedger {
             let share = usize::try_from(memory.total.saturating_mul(u64::from(ram_percent)) / 100).unwrap_or(usize::MAX);
             let available = usize::try_from(memory.available).unwrap_or(usize::MAX);
             // Taking x leaves the system x less, and memory is tight once the caches hold more than it has left
-            room = room.min(share.saturating_sub(held)).min(available.saturating_sub(held) / 2);
+            // Evicted bytes not yet freed come back to what is available, as in trim
+            room = room.min(share.saturating_sub(held)).min(available.saturating_add(pending).saturating_sub(held) / 2);
         }
 
         room
