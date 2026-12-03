@@ -224,7 +224,7 @@ impl GpuProjectorDepth {
 mod tests {
     use std::sync::Arc;
 
-    use texturecraft_compose::projector_depth::{CELL_BUDGET, GRID_SIDE, ProjectorDepth};
+    use texturecraft_compose::projector_depth::{GRID_SIDE, ProjectorDepth};
     use texturecraft_compose::projector_view::ProjectorView;
     use texturecraft_core::{Projection, Projector, UvTransform};
     use texturecraft_geom::glam::Vec3;
@@ -232,8 +232,7 @@ mod tests {
     use super::*;
     use crate::headless::Headless;
 
-    /// `count` tilted squares stacked along +Z, each covering most of the view: more cell visits
-    /// than the CPU raster's budget at the full grid
+    /// `count` tilted squares stacked along +Z, each covering most of the view
     fn stacked_squares(count: usize) -> Mesh {
         let mut mesh = Mesh::default();
         for index in 0..count {
@@ -250,8 +249,8 @@ mod tests {
         mesh
     }
 
-    /// The GPU keeps the full grid for a mesh past the CPU raster's cell budget, and each cell
-    /// holds what the CPU raster finds at that grid without a budget
+    /// The GPU and the CPU raster keep the full grid for a mesh of many large overlapping
+    /// triangles, and each GPU cell holds what the CPU raster finds
     #[test]
     fn the_gpu_grid_keeps_full_resolution_and_matches_the_cpu_raster() {
         let Some(gpu) = Headless::for_required_tests() else { return };
@@ -259,8 +258,6 @@ mod tests {
         let projection =
             Projection::Planar { scale: 1.0, axis: 2, offset: [0.0; 3], uv: UvTransform::default(), projector: Projector::depth_culled(), placed: None };
         let view = ProjectorView::of(&projection, mesh.bounds()).unwrap();
-        assert!(mesh.triangle_count() * GRID_SIDE * GRID_SIDE / 2 > CELL_BUDGET, "the mesh exceeds the CPU budget");
-        assert!(ProjectorDepth::build(view, &mesh).unwrap().grid().grid_side < GRID_SIDE, "the CPU raster falls back to a coarser grid");
 
         let grids = super::super::depth_grids(&mesh, &[(projection, None)]);
         let grid = grids[0].as_ref().unwrap()[0].clone().unwrap();
@@ -268,8 +265,9 @@ mod tests {
 
         let passes = GpuProjectorDepth::new(&gpu.device).unwrap();
         let actual = passes.read((&gpu.device, &gpu.queue), grid.plane.raster.as_deref().unwrap()).unwrap();
-        let cpu = ProjectorDepth::build_for_copy(view, &mesh, None, GRID_SIDE, usize::MAX).unwrap();
+        let cpu = ProjectorDepth::build(view, &mesh).unwrap();
         let expected = cpu.grid();
+        assert_eq!(expected.grid_side, GRID_SIDE, "the CPU raster keeps the full grid");
         assert_eq!((grid.origin, grid.cell, grid.unit), (expected.origin, expected.cell, expected.nearness_unit));
         assert_eq!(actual.len(), expected.front.len() * 3);
         let close = |gpu: f32, cpu: f32| if cpu.is_finite() { (gpu - cpu).abs() <= 1e-4 * (1.0 + cpu.abs()) } else { gpu == cpu };

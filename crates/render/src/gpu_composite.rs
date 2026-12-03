@@ -1059,13 +1059,9 @@ thread_local! {
 }
 
 /// Bound scratch by the adapter limits and the shader's 32-bit word addressing.
-/// Paint words of the windows an update splits into (a working size: a texel whose own paint
-/// needs more uploads up to [`max_paint_words`])
-const PAINT_WINDOW_WORDS: usize = (64 << 20) / size_of::<u32>();
-
 /// The paint words one upload may hold: what the device binds as one storage buffer. Updates
-/// split into windows of [`PAINT_WINDOW_WORDS`]; only a single texel whose paint exceeds the
-/// device is refused.
+/// split into windows of this size; only a single texel whose paint exceeds the device is
+/// refused.
 fn max_paint_words(limits: &wgpu::Limits) -> usize {
     usize::try_from(scratch_limit(limits) / 4).unwrap_or(usize::MAX)
 }
@@ -1148,7 +1144,7 @@ fn paint_windows(
             }
         }
         let window = CompositePaintWindow::covering(source.min, source.max, [size.0, size.1], &program.paint);
-        if let Some(words) = window.words(&program.paint, limit.min(PAINT_WINDOW_WORDS)) {
+        if let Some(words) = window.words(&program.paint, limit) {
             windows.push((chunk, window, words));
             continue;
         }
@@ -1158,10 +1154,7 @@ fn paint_windows(
         let axis = usize::from(height >= width);
         let length = chunk.max[axis] - chunk.min[axis];
         if length < 2 {
-            // One texel's own paint (a far-reaching filter) uploads as much as the device binds
-            let words = window.words(&program.paint, limit).ok_or("Paint inputs for one GPU texel exceed the adapter's buffer limit")?;
-            windows.push((chunk, window, words));
-            continue;
+            return Err("Paint inputs for one GPU texel exceed the adapter's buffer limit".into());
         }
 
         let mut first = chunk;
@@ -3167,10 +3160,10 @@ mod paint_window_tests {
         }
     }
 
-    /// A texel whose own paint (a filter reaching the whole 4K set) exceeds an update window
-    /// uploads as much as the device binds
+    /// An update window holds as much paint as the device binds (here the whole 4K set's 128 MB
+    /// in one upload), not a fixed working size
     #[test]
-    fn one_texel_paint_past_the_window_size_uploads_up_to_the_device_limit() {
+    fn an_update_window_holds_what_the_device_binds() {
         let mut paint = TileImage::new(4096, 4096, 4);
         let pixels = Arc::new(vec![65535; (TILE * TILE * 4) as usize]);
         for y in 0..4096 / TILE {
@@ -3179,13 +3172,13 @@ mod paint_window_tests {
             }
         }
         let program = program_of(paint);
-        let region = CompositeRegion { min: [2048, 2048], max: [2049, 2049] };
+        let region = CompositeRegion { min: [0, 0], max: [4096, 4096] };
         let limits = wgpu::Limits { max_storage_buffer_binding_size: 1 << 30, max_buffer_size: 1 << 30, ..wgpu::Limits::default() };
 
-        let windows = paint_windows(&program, region, (4096, 4096), 0, 4096, max_paint_words(&limits)).unwrap();
+        let windows = paint_windows(&program, region, (4096, 4096), 0, 0, max_paint_words(&limits)).unwrap();
 
-        assert_eq!(windows.len(), 1);
-        assert!(windows[0].2 > PAINT_WINDOW_WORDS, "the window holds the whole set's paint");
+        assert_eq!(windows.len(), 1, "the whole set's paint fits one upload");
+        assert!(windows[0].2 * 4 > 64 << 20, "the window holds more than 64 MB");
     }
 
     #[test]
