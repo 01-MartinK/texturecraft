@@ -990,7 +990,8 @@ mod tests {
     #[test]
     fn every_material_and_smart_mask_applies_on_the_sample() {
         let mut s = crate::sample_session(256, 256).unwrap();
-        // A baseline no material matches, so every material must visibly change the composite.
+
+        // The magenta baseline differs visibly from every material preset
         crate::execute(&mut s, "layer.add.fill", &serde_json::json!({"color": [1.0, 0.0, 1.0], "roughness": 0.123})).unwrap();
         s.update();
         let before = snapshot(&s, 0);
@@ -1004,14 +1005,15 @@ mod tests {
             s.undo().unwrap();
         }
         assert!(apply(&mut s, "nope").is_err());
-        // Smart masks on the pedestal: it has edges and cavities (the ball is a plain sphere).
+
+        // The pedestal exposes edges and cavities for the smart mask generators
         s.active_set = 1;
         apply(&mut s, "gold_polished").unwrap();
         let layer = s.selected_layer().unwrap();
         for sm in crate::smart_masks::SMART_MASKS {
             crate::smart_masks::apply(&mut s, layer, sm.id).unwrap();
             s.update();
-            let view = s.mask_view_rgba(layer, 64).unwrap();
+            let view = s.mask_view_rgba(layer, (64, 64)).unwrap();
             assert!(view.chunks(4).any(|px| px[0] > 0), "{} is empty", sm.id);
             assert!(snapshot(&s, 1).iter().flatten().all(|v| v.is_finite()), "{}", sm.id);
         }

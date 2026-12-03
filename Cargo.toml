@@ -26,6 +26,10 @@ texturecraft-ui-egui = { path = "crates/ui-egui" }
 
 # external
 thiserror = "2"
+# The command line of texturecraft-cli (RFC-0018); the generators are dev-dependencies, for the man pages and completions.
+clap = { version = "4", features = ["derive", "string", "env"] }
+clap_complete = "4"
+clap_mangen = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["now", "wasmbind"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -40,6 +44,8 @@ skrifa = { version = "0.44", default-features = false, features = ["std"] }
 # The UI's built-in fonts (Ubuntu Light, Hack): text alphas fall back to them without system fonts.
 epaint_default_fonts = "0.37"
 log = "0.4"
+# Canonical Unicode names for export collision checks
+icu_normalizer = "2.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "tiff", "exr", "hdr", "bmp", "webp"] }
 craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
 half = "2"
@@ -51,7 +57,6 @@ rfd = "0.17"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names", "KHR_materials_emissive_strength"] }
 flate2 = "1"
-quick-xml = "0.41"
 mikktspace = { version = "0.3", default-features = false, features = ["glam"] }
 rmcp = { version = "3.5", default-features = false, features = ["server", "macros", "transport-io"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "sync", "net", "io-util", "time"] }
@@ -86,6 +91,8 @@ craft-menu = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a
 craft-host = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
 # The theme mode the app hands the runtime (crates/ui-egui/src/framework.rs).
 craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
+# Nightly profile isolation, launch protocol, and security fence (apps/texturecraft).
+craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "1f6c3a21f85ed96f8fd4ddd5a959d4e1edbedb24" }
 
 # egui 0.37 and winit: the suite's forks (storytold/egui, storytold/winit), as craft-libs pins them.
 [patch.crates-io]
@@ -135,12 +142,26 @@ codegen-units = 16
 
 [profile.wasm-release]
 inherits = "release"
-opt-level = "s"
+# "z" over "s": the browser build must stay under the 24 MiB gate in packaging/web/package.sh.
+# Measured on main 7c8dd1ae: 30,812,862 bytes with "s", 26,654,524 bytes with the levels below.
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = "debuginfo"
 
 [profile.wasm-release.package."*"]
+opt-level = "z"
+
+# Kept at "s": these rely on inlining, and at "z" they come out larger, not smaller.
+[profile.wasm-release.package.fearless_simd]
+opt-level = "s"
+[profile.wasm-release.package.vello_cpu]
+opt-level = "s"
+[profile.wasm-release.package.vello_common]
+opt-level = "s"
+[profile.wasm-release.package.craft-image-codecs]
+opt-level = "s"
+[profile.wasm-release.package.texturecraft-core]
 opt-level = "s"
 
 [profile.wasm-release.package.texturecraft-texel]

@@ -126,9 +126,7 @@ impl TextureCraftApp {
             }
         }
 
-        if let Some(toast) = self.toasts.last_mut() {
-            toast.announce = true;
-        }
+        self.announce_latest_toast();
     }
 }
 
@@ -232,6 +230,29 @@ mod tests {
         assert!(h.state().session.modified);
         assert_eq!(h.state().ui.windows.unsaved, Some(Unsaved::Quit));
         assert!(prompt_is_usable(&h), "the prompt answers again after the failed write");
+
+        let message = &h.state().toasts.iter().find(|toast| toast.error).expect("the failed write shows an error").text;
+        let announced = h.get_all_by_label(message).any(|node| node.accesskit_node().live() == egui::accesskit::Live::Polite);
+        assert!(announced, "the save error is announced away from focus");
+    }
+
+    #[test]
+    fn autosave_failure_is_announced_until_a_successful_save() {
+        let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut h = harness();
+        let path = std::path::PathBuf::from("backup.tcraft");
+        let context = egui::Context::default();
+
+        h.state().autosave_notice.reporter(&context).report(path.clone(), Err("disk full".into()));
+        h.run_steps(2);
+
+        let message = h.state().toasts.iter().find(|toast| toast.error).expect("the failed autosave shows an error").text.clone();
+        assert!(h.get_all_by_label(&message).any(|node| node.accesskit_node().live() == egui::accesskit::Live::Polite));
+
+        h.state().autosave_notice.reporter(&context).report(path, Ok(()));
+        h.run_steps(2);
+
+        assert!(h.state().toasts.iter().all(|toast| toast.text != message));
     }
 
     #[test]

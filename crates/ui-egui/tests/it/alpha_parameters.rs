@@ -4,14 +4,13 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use texturecraft_engine::paint::{AlphaParams, BrushAlpha, BrushSettings};
 use texturecraft_ui_egui::TextureCraftApp;
-use texturecraft_ui_egui::state::PropsTab;
 
 const WINDOW_SIZE: egui::Vec2 = egui::vec2(1600.0, 960.0);
 const STARTUP_FRAMES: usize = 4;
 const SETTLE_FRAMES: usize = 3;
 
 fn changed_params() -> AlphaParams {
-    AlphaParams { size_x: 0.5, size_y: 0.25, roundness: 0.2, contrast: 3.0, invert: true }
+    AlphaParams { size_x: 0.5, size_y: 0.25, rotation: 90.0, roundness: 0.2, contrast: 3.0, invert: true }
 }
 
 /// The app showing the Alpha tab of Properties, with `brush`
@@ -23,13 +22,19 @@ fn app_with_brush(brush: BrushSettings) -> Harness<'static, TextureCraftApp> {
         .build_eframe(|cc| TextureCraftApp::new(cc, session));
     harness.state_mut().ui.prefs.language = "en".into();
     harness.state_mut().session.tool.brush = brush;
-    harness.state_mut().ui.props_tab = PropsTab::Alpha;
     harness.run_steps(STARTUP_FRAMES);
+    harness.get_by_role_and_label(egui::Role::Tab, "Alpha").click();
+    harness.run_steps(SETTLE_FRAMES);
     harness
 }
 
+/// The reset on the Parameters band's row
 fn restore_defaults<'tree>(harness: &'tree Harness<'_, TextureCraftApp>) -> egui_kittest::Node<'tree> {
-    harness.get_by_role_and_label(egui::Role::Button, "Parameters: Reset to defaults")
+    let band = harness.get_by_role_and_label(egui::Role::Button, "Parameters").rect();
+    harness
+        .query_all_by_role_and_label(egui::Role::Button, "Restore defaults")
+        .find(|node| node.rect().y_range().intersects(band.y_range()))
+        .unwrap_or_else(|| panic!("no reset on the Parameters band"))
 }
 
 fn invert_checkbox<'tree>(harness: &'tree Harness<'_, TextureCraftApp>) -> Option<egui_kittest::Node<'tree>> {
@@ -75,8 +80,10 @@ fn the_invert_checkbox_sets_the_brush_parameter() {
     show_group(&mut harness);
     assert!(restore_defaults(&harness).accesskit_node().is_disabled(), "at the defaults there is nothing to restore");
 
+    let revision = harness.state().session.revision;
     click_invert(&mut harness);
 
+    assert!(harness.state().session.revision > revision, "editing the alpha advances the session revision");
     assert!(harness.state().session.tool.brush.alpha_params.invert);
     assert!(!restore_defaults(&harness).accesskit_node().is_disabled());
 
@@ -86,10 +93,11 @@ fn the_invert_checkbox_sets_the_brush_parameter() {
 
 #[test]
 fn hardness_left_the_brush_tab_and_its_reset() {
-    let mut harness = app_with_brush(BrushSettings::default());
-    harness.state_mut().ui.props_tab = PropsTab::Brush;
-    harness.run_steps(SETTLE_FRAMES);
+    let harness = app_with_brush(BrushSettings::default());
 
-    assert!(harness.query_by_label("Hardness").is_none(), "Hardness is in the Alpha tab now");
-    assert!(harness.query_by_label("Flow").is_some());
+    // One page: the Brush section comes first, Hardness only in the Alpha section under it
+    let hardness: Vec<_> = harness.query_all_by_role_and_label(egui::Role::Slider, "Hardness").map(|node| node.rect().top()).collect();
+    let flow = harness.get_by_role_and_label(egui::Role::Slider, "Flow").rect().top();
+    assert_eq!(hardness.len(), 1, "Hardness is in the Alpha section alone");
+    assert!(hardness[0] > flow, "the Alpha section follows the Brush section's Flow");
 }
