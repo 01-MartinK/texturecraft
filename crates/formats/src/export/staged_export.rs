@@ -12,7 +12,7 @@ use crate::{BATCH_LOCK, BatchRoot, FormatError, Result, StagedFile, create_temp_
 pub struct StagedExport {
     root: cap_std::fs::Dir,
     dir: PathBuf,
-    /// Lowercased names of the staged files and of their folders
+    /// The claimed names of the staged files and of their folders (`claim_path`)
     files: BTreeSet<String>,
     folders: BTreeSet<String>,
     /// Every name a temporary file or a backup must avoid

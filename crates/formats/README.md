@@ -102,8 +102,12 @@ pub fn preset_to_json(preset: &ExportPreset) -> Result<String>;
   `Padding::{None, Dilation(n), DilationDefault(n), DilationDiffusion(n), Infinite}`; `size` must be a power of two
   (box filter down, bilinear up).
 - File templates: `$project`, `$mesh`, `$textureSet`, `$channel`, `$colorSpace`; names are
-  sanitized to `[A-Za-z0-9_.-]` (reserved device names get a `_` prefix); case-insensitive
-  collisions get `_2`, `_3`, … plus a warning.
+  sanitized: ASCII keeps `[A-Za-z0-9_.-]`, other alphabets keep their characters except controls,
+  spaces and text direction marks, and the rest becomes `_`. Each stem and folder component has a
+  200-byte limit. Reserved device names get a `_` prefix. Within a set, names that differ only by
+  canonical Unicode spelling or the case comparison get `_2`, `_3`, … plus a warning. The export
+  keeps the original spelling in the names it writes. Full case folds such as `ß` to `ss` are
+  outside this comparison.
 - A map is written only when one of its sources has data in the texture set (channel present,
   map baked, …); alpha from a missing channel is dropped.
 - Formats: PNG 8/16, JPEG 8 (q 95), JNG 8 (JPEG colour,
