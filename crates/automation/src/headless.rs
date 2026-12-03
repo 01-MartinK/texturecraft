@@ -129,7 +129,7 @@ impl Headless {
         match &self.fs {
             Filesystem::Denied => Err(bad("file access is not granted: start the server with --write-root <dir>")),
             Filesystem::TrustedLocal => {
-                // Atomic: a crash or full disk never leaves a half-written project.
+                // Replace the project only after the temporary file has been written
                 let tmp = format!("{path}.tmp");
                 let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
                 if res.is_err() {
@@ -280,7 +280,6 @@ impl Headless {
     }
 
     /// Save as `.tcraft` to `path`, or to the project's own file.
-    /// The reply includes a warning if oversized stroke replay data was omitted.
     pub fn save(&mut self, path: Option<&str>) -> Result<Value, AutomationError> {
         self.require_project()?;
 
@@ -290,20 +289,12 @@ impl Headless {
             None => return Err(bad("the project has no file yet: give `path`")),
         };
 
-        let replay_omitted = {
-            let (bytes, replay_omitted) = self.session.to_project_bytes_reporting()?;
-            self.write(&target, &bytes)?;
-            replay_omitted
-        };
+        self.write(&target, &self.session.to_project_bytes()?)?;
 
         self.session.path = Some(target.clone());
         self.session.modified = false;
 
-        let mut reply = json!({ "path": target });
-        if replay_omitted {
-            reply["warning"] = json!(file_cmds::REPLAY_OMITTED_WARNING);
-        }
-        Ok(reply)
+        Ok(json!({ "path": target }))
     }
 
     /// Export textures to `dir` (`file.exportTextures` params: preset, ts, format, padding, size…).

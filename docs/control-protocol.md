@@ -235,9 +235,8 @@ inherited tile resolutions appear only on hover or while their menu is open. Rem
 override hides the number and restores inheritance from the set, including when their current
 sizes happen to match.
 
-`textureSet.resolution` returns `{ts, resolution, height, deferredReplayTargets}`. The count is the number
-of recorded paint targets whose pixels were resampled because stroke replay exceeded its budget.
-Those targets keep their recorded strokes for a later resize.
+`textureSet.resolution` returns `{ts, resolution, height}`. Paint with a complete stroke history
+is redrawn at the new size on texture sets without a UV tile layout. Other paint is resampled.
 
 Baked maps use a uniform UV tile atlas: every selected tile receives the full bake Output Size,
 including rectangular output sizes. Changing a texture-set or tile working resolution preserves
