@@ -1,9 +1,6 @@
 //! Floating windows and the dockable History panel
 
-#[cfg(any(target_arch = "wasm32", test))]
-use egui::vec2;
-use egui::{RichText, Ui};
-use egui_phosphor::regular as ic;
+use egui::{RichText, Ui, vec2};
 use serde_json::json;
 
 use crate::TextureCraftApp;
@@ -23,6 +20,7 @@ pub fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
     {
         crate::project_config::show(app, ctx);
         crate::import_resources::show(app, ctx);
+        crate::resources_updater::show(app, ctx);
     }
     crate::keymap::window(app, ctx);
     crate::export_window::show(app, ctx);
@@ -41,7 +39,7 @@ pub(crate) fn reset_ui_keys(app: &mut TextureCraftApp, input: &mut egui::InputSt
     if input.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
         app.ui.windows.confirm_reset_ui = false;
     } else if nothing_focused && input.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
-        app.ui.adopt_layout(crate::UiState::default());
+        app.ui.reset_ui();
         app.ui.windows.confirm_reset_ui = false;
     }
 }
@@ -54,7 +52,7 @@ fn reset_ui(app: &mut TextureCraftApp, ctx: &egui::Context) {
     let mut open = true;
     let (mut reset, mut cancel) = (false, false);
     dialog(ctx, "reset_ui", tr("Reset UI"), &mut open).show(ctx, |ui| {
-        ui.label(tr("Reset the panels, view layout, zoom and every other view setting to their defaults? Settings and shortcuts stay."));
+        ui.label(tr("Reset the panels, view settings and interface language to their defaults? Other preferences and shortcuts stay."));
         ui.add_space(8.0);
 
         // One row keeps the window to its contents; a bare right-to-left layout fills the screen height
@@ -67,7 +65,7 @@ fn reset_ui(app: &mut TextureCraftApp, ctx: &egui::Context) {
     });
 
     if reset {
-        app.ui.adopt_layout(crate::UiState::default());
+        app.ui.reset_ui();
     }
     if reset || cancel || !open {
         app.ui.windows.confirm_reset_ui = false;
@@ -248,52 +246,107 @@ pub(crate) fn dialog_scroll_margin(ui: &egui::Ui) -> egui::Margin {
     margin
 }
 
-/// The History panel body (a dock tab)
+/// The height of one History row
+const HISTORY_ROW_HEIGHT: f32 = 21.0;
+/// Where a History row's name starts, from the panel's left edge
+const HISTORY_NAME_LEFT: f32 = 12.0;
+const HISTORY_NAME_SIZE: f32 = 12.0;
+/// The current step's outline sits inside the row: a little air at the left, less before the scrollbar
+const HISTORY_MARK_INSET_LEFT: f32 = 4.0;
+const HISTORY_MARK_INSET_RIGHT: f32 = 3.0;
+
+/// The History panel body (a dock tab): one row per step, the current one outlined
 pub(crate) fn history(app: &mut TextureCraftApp, ui: &mut Ui) {
     let tokens = Tokens::get(ui.ctx());
-    let (done, undone) = (app.session.history_labels(), app.session.redo_labels());
+    let done = app.session.iter_history_labels();
+    let undone = app.session.iter_redo_labels();
+    let done_count = done.len();
+    let total_rows = 1 + done_count + undone.len();
+
+    // Follow document steps and moved panels while leaving tool changes alone
+    let history_key = Some((ui.make_persistent_id("history"), app.session.steps_added(), done_count, undone.len()));
+
+    // Preserve visibility during a resize if the user was already viewing the current step
+    let height = ui.available_height();
+    let shrunk = app.ui.history_view.is_some_and(|(previous_height, was_in_view)| was_in_view && height < previous_height);
+    let follow = app.ui.history_shown != history_key || shrunk;
+    app.ui.history_shown = history_key;
 
     // A click on a step goes back (or forward) to it: steps to undo, or to redo when negative
     let mut jump = 0i64;
 
-    // Bottom up: the Undo and Redo row keeps its place under a list that fills the rest of the panel
-    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-        ui.horizontal(|ui| {
-            if ui.add_enabled(app.session.can_undo(), egui::Button::new(format!("{} {}", ic::ARROW_COUNTER_CLOCKWISE, tr("Undo")))).clicked() {
-                app.run("edit.undo", json!({}));
-            }
-            if ui.add_enabled(app.session.can_redo(), egui::Button::new(format!("{} {}", ic::ARROW_CLOCKWISE, tr("Redo")))).clicked() {
-                app.run("edit.redo", json!({}));
-            }
-        });
+    // Update the returned offset immediately so each frame of a dragged resize sees the previous reveal
+    let area = egui::ScrollArea::vertical().id_salt("history").auto_shrink([false, false]).animated(false).vertical_scroll_bar_label(tr("History scrollbar"));
+    let current_row_top = done_count as f32 * HISTORY_ROW_HEIGHT;
+    let list = crate::log_panel::panel_rows(ui, area, HISTORY_ROW_HEIGHT, total_rows, |ui, range| {
+        if follow {
+            let top = ui.max_rect().top() + current_row_top - range.start as f32 * HISTORY_ROW_HEIGHT;
+            let current = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=top + HISTORY_ROW_HEIGHT);
+            ui.scroll_to_rect_animation(current, None, egui::style::ScrollAnimation::none());
+        }
 
-        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                let done_count = done.len() as i64;
-                let rows = std::iter::once(RichText::new(tr("Project opened")).color(tokens.text_dim))
-                    .chain(done.iter().map(|label| RichText::new(tr_history(label))))
-                    .chain(undone.iter().map(|label| RichText::new(trf("{action} (undone)", &[("action", &tr_history(label))])).color(tokens.text_dim)));
-                for (row, text) in rows.enumerate() {
-                    // Each row is the state after that many steps
-                    let steps = done_count - row as i64;
-                    if ui.selectable_label(steps == 0, text).on_hover_text(tr("Return to this step")).clicked() {
-                        // Point history is consumed before the document rows shown here
-                        jump = if steps >= 0 {
-                            app.session.history_undo_steps(steps as usize) as i64
-                        } else {
-                            -(app.session.history_redo_steps((-steps) as usize) as i64)
-                        };
-                    }
-                }
-            });
-        });
+        let labels = std::iter::once(None).chain(done.map(|label| Some((label, false)))).chain(undone.map(|label| Some((label, true))));
+        for (row, label) in labels.enumerate().skip(range.start).take(range.len()) {
+            let (name, color) = history_row_name(label, &tokens);
+            let steps = done_count as i64 - row as i64;
+
+            if history_row(ui, &tokens, &name, color, steps == 0).on_hover_text(tr("Return to this step")).clicked() {
+                // Point history is consumed before the document rows shown here
+                jump = if steps >= 0 {
+                    app.session.history_undo_steps(steps as usize) as i64
+                } else {
+                    -(app.session.history_redo_steps((-steps) as usize) as i64)
+                };
+            }
+        }
     });
+
+    let current_top_in_view = current_row_top - list.state.clamped_offset().y;
+    let current_in_view = current_top_in_view < list.inner_rect.height() && current_top_in_view + HISTORY_ROW_HEIGHT > 0.0;
+    app.ui.history_view = Some((height, current_in_view));
 
     if jump > 0 {
         app.run("edit.undo", json!({ "steps": jump }));
     } else if jump < 0 {
         app.run("edit.redo", json!({ "steps": -jump }));
     }
+}
+
+/// The name and colour of a History row, with no step label for the opened project
+fn history_row_name(step: Option<(&str, bool)>, tokens: &Tokens) -> (String, egui::Color32) {
+    let Some((label, undone)) = step else { return (tr("Project opened").to_owned(), tokens.text_dim) };
+
+    let translated = tr_history(label);
+    if undone { (trf("{action} (undone)", &[("action", &translated)]), tokens.text_dim) } else { (translated, tokens.text) }
+}
+
+/// One History row across the panel: a band under the pointer, the current step outlined
+fn history_row(ui: &mut Ui, tokens: &Tokens, name: &str, color: egui::Color32, current: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), HISTORY_ROW_HEIGHT), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, current, name));
+    crate::log_panel::reveal_focused_row(ui, &response, rect);
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    if current {
+        let mark = egui::Rect::from_min_max(rect.min + vec2(HISTORY_MARK_INSET_LEFT, 0.0), rect.max - vec2(HISTORY_MARK_INSET_RIGHT, 0.0));
+        painter.rect(mark, 0.0, tokens.field, egui::Stroke::new(1.0, tokens.accent), egui::StrokeKind::Inside);
+    } else if response.hovered() {
+        painter.rect_filled(rect, 0.0, tokens.row);
+    }
+
+    // Inset both text edges equally from the current-step outline
+    let room = rect.width() - HISTORY_NAME_LEFT - HISTORY_MARK_INSET_RIGHT - (HISTORY_NAME_LEFT - HISTORY_MARK_INSET_LEFT);
+    let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), egui::FontId::proportional(HISTORY_NAME_SIZE), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(0.0));
+    let shown = painter.layout_job(job);
+    painter.galley(egui::pos2(rect.left() + HISTORY_NAME_LEFT, rect.center().y - shown.size().y / 2.0), shown, color);
+    if response.has_focus() {
+        crate::property_sheet::paint_focus_outline(&painter, rect, tokens.text_strong);
+    }
+    response
 }
 
 /// Browser File › Export Mesh: pick the download format
@@ -631,7 +684,8 @@ pub fn file_action(app: &mut TextureCraftApp, _ctx: &egui::Context, id: &str) ->
                 .file_name(name);
             app.ask_file(dialog, Bound::Project, |app, paths| {
                 if let Some(path) = paths.first()
-                    && let Some(result) = app.run("file.exportMesh", json!({"path": path.display().to_string()}))
+                    && let Some(result) =
+                        app.run("file.exportMesh", json!({"path": path.display().to_string(), "recomputeNormals": app.ui.mesh_recompute_normals}))
                 {
                     let saved_path = result["path"].as_str().unwrap_or_default();
                     app.toast(trf("Exported mesh to {path}", &[("path", &saved_path)]), false);

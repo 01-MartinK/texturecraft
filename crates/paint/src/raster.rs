@@ -9,11 +9,17 @@ use texturecraft_geom::glam::{Vec2, Vec3};
 use texturecraft_geom::{Bvh, Mesh, NO_TRI, Surface, UvGBuffer, surface_at};
 use texturecraft_texel::{TILE, TileImage, from_u16, to_u16};
 
-use crate::brush::Shape;
+use crate::brush::{Shape, StampBlending};
 use crate::pickup::Pickup;
 use crate::stamp_source::StampSource;
 use crate::stroke::Stamp;
 use crate::visibility::EyeDepth;
+
+mod fill_triangle;
+mod projected_dab;
+
+use fill_triangle::FillTriangle;
+use projected_dab::ProjectedDab;
 
 /// The stroke alpha being accumulated for one texture set.
 #[derive(Clone, Debug)]
@@ -28,19 +34,33 @@ pub struct StrokeCanvas {
     pub limit: Option<(TileImage, bool)>,
     /// Clone and smudge: the channel values the stroke carries.
     pub pickup: Option<Pickup>,
+    stamp_blending: StampBlending,
     /// The stamp being added: `(x, y, alpha)` per texel (reused between stamps).
     texels: Vec<(u32, u32, f32)>,
 }
 
 impl StrokeCanvas {
     pub fn new(width: u32, height: u32) -> StrokeCanvas {
-        StrokeCanvas { alpha: TileImage::new(width, height, 1), dirty: BTreeSet::new(), recent: BTreeSet::new(), limit: None, pickup: None, texels: Vec::new() }
+        StrokeCanvas {
+            alpha: TileImage::new(width, height, 1),
+            dirty: BTreeSet::new(),
+            recent: BTreeSet::new(),
+            limit: None,
+            pickup: None,
+            stamp_blending: StampBlending::Normal,
+            texels: Vec::new(),
+        }
+    }
+
+    pub fn with_stamp_blending(mut self, stamp_blending: StampBlending) -> Self {
+        self.stamp_blending = stamp_blending;
+        self
     }
 
     /// Start over when the canvas is not the size of `gbuf`.
     fn fit(&mut self, gbuf: &UvGBuffer) {
         if (self.alpha.width(), self.alpha.height()) != (gbuf.width, gbuf.height) {
-            *self = StrokeCanvas::new(gbuf.width, gbuf.height);
+            *self = StrokeCanvas::new(gbuf.width, gbuf.height).with_stamp_blending(self.stamp_blending);
         }
     }
 
@@ -52,32 +72,40 @@ impl StrokeCanvas {
 
     /// Blend the gathered stamp texels (stamp center `center` in texels) into the stroke: the
     /// quick mask scales them, then the pickup deposits its values or the alpha accumulates
-    /// ("over": `m = a + m·(1 − a)`).
+    /// with the brush's stamp blending mode.
     fn add_stamp(&mut self, center: [f32; 2], source: Option<StampSource>) {
+        self.add_stamp_with(center, source, |_, _| {});
+    }
+
+    fn add_stamp_with(&mut self, center: [f32; 2], source: Option<StampSource>, deposited: impl FnOnce(&TileImage, &[(u32, u32, f32)])) {
         let mut texels = std::mem::take(&mut self.texels);
         if let Some((mask, invert)) = &self.limit {
-            for t in &mut texels {
-                let m = from_u16(mask.get(t.0, t.1)[0]);
-                t.2 *= if *invert { 1.0 - m } else { m };
+            for (x, y, strength) in &mut texels {
+                let factor = from_u16(mask.get(*x, *y)[0]);
+                *strength *= if *invert { 1.0 - factor } else { factor };
             }
         }
+
         let painted = match &mut self.pickup {
-            Some(p) => p.stamp(&mut self.alpha, &texels, center, source),
+            Some(pickup) => pickup.stamp(&mut self.alpha, &texels, center, source, self.stamp_blending),
             None => {
-                for &(x, y, a) in &texels {
-                    let m = from_u16(self.alpha.get(x, y)[0]);
-                    self.alpha.set(x, y, &[to_u16(a + m * (1.0 - a))]);
+                for &(x, y, strength) in &texels {
+                    let previous = from_u16(self.alpha.get(x, y)[0]);
+                    self.alpha.set(x, y, &[to_u16(self.stamp_blending.accumulate(previous, strength))]);
                 }
                 true
             }
         };
+
         if painted {
-            for &(x, y, a) in &texels {
-                if a > 0.0 {
+            deposited(&self.alpha, self.pickup.as_ref().map_or(texels.as_slice(), Pickup::deposits));
+            for &(x, y, strength) in &texels {
+                if strength > 0.0 {
                     self.touch(x, y);
                 }
             }
         }
+
         texels.clear();
         self.texels = texels;
     }
@@ -171,18 +199,24 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Accumulate `stamps` into `canvas` ("over": `m = a + m·(1 − a)`).
+/// Accumulate `stamps` using the canvas's stamp blending mode.
 pub fn rasterize(canvas: &mut StrokeCanvas, context: &RasterCtx, stamps: &[Stamp]) {
-    // Broad-phase padding for rotated stamp footprints
-    const STAMP_QUERY_PADDING: f32 = 1.42;
+    rasterize_with_stencil(canvas, context, stamps, None);
+}
 
-    // Keep small batches serial to avoid scheduling overhead
-    const PARALLEL_TRIANGLE_THRESHOLD: usize = 16;
+/// Capture a screen stencil at each contributing surface of a shared-UV world stroke.
+/// Pass the same stroke-local stencil for each batch and a fresh stencil for the next stroke.
+pub fn rasterize_with_stencil(canvas: &mut StrokeCanvas, context: &RasterCtx, stamps: &[Stamp], stencil: Option<&mut texturecraft_compose::Stencil>) {
+    let mut stencil = stencil.filter(|_| context.gbuf.shared_surfaces);
+    if (canvas.alpha.width(), canvas.alpha.height()) != (context.gbuf.width, context.gbuf.height)
+        && let Some(stencil) = stencil.as_deref_mut()
+    {
+        stencil.surface_samples = None;
+    }
 
-    let (width, height) = (context.gbuf.width, context.gbuf.height);
     canvas.fit(context.gbuf);
-    let fade_lo = context.angle_fade.1.to_radians().cos();
-    let fade_hi = context.angle_fade.0.to_radians().cos();
+    let fade_start_cosine = context.angle_fade.1.to_radians().cos();
+    let fade_end_cosine = context.angle_fade.0.to_radians().cos();
 
     // The camera scale is shared by every candidate texel in this batch
     let pixels_per_unit = context.depth.map_or(1.0, |depth| {
@@ -196,32 +230,36 @@ pub fn rasterize(canvas: &mut StrokeCanvas, context: &RasterCtx, stamps: &[Stamp
             continue;
         }
 
-        let extent = Vec3::splat(stamp.radius * stamp.depth.max(1.0) * STAMP_QUERY_PADDING);
+        let extent = stamp.world_extent();
         triangles.clear();
         context.bvh.query_box(stamp.center - extent, stamp.center + extent, |triangle| triangles.push(triangle));
 
-        // Triangles scan independently (in parallel for large stamps); stamp alphas combine
-        // commutatively, so the order does not matter
-        let scan = |&triangle: &u32| scan_triangle(context, stamp, triangle, width, height, fade_lo, fade_hi, pixels_per_unit);
-        let parts: Vec<TriTexels> = if triangles.len() > PARALLEL_TRIANGLE_THRESHOLD {
-            triangles.par_iter().filter_map(scan).collect()
-        } else {
-            triangles.iter().filter_map(scan).collect()
-        };
+        if let Some(stencil) = stencil.as_deref_mut() {
+            let sample = |position, alpha, owner| ProjectedDab::sample(stencil, position, alpha, owner);
+            let parts =
+                scan_triangles(&triangles, |triangle| scan_triangle(context, stamp, triangle, (fade_start_cosine, fade_end_cosine), pixels_per_unit, &sample));
+            add_projected_stamp(canvas, context, stencil, parts, stamp.source);
+            continue;
+        }
+
+        let parts = scan_triangles(&triangles, |triangle| {
+            scan_triangle(context, stamp, triangle, (fade_start_cosine, fade_end_cosine), pixels_per_unit, &|_, alpha, _| Some(alpha))
+        });
 
         // The footprint texel nearest the stamp center supplies the pickup's center
         let mut center = ([0.0f32; 2], f32::MAX);
-        let mut shared = false;
-        for (texels, nearest, sh) in parts {
+        let mut has_non_owner_coverage = false;
+        for (texels, nearest, non_owner_coverage) in parts {
             if nearest.1 < center.1 {
                 center = nearest;
             }
-            shared |= sh;
+
+            has_non_owner_coverage |= non_owner_coverage;
             canvas.texels.extend(texels);
         }
-        if shared {
-            // Texels reached through shared UVs can be painted by several triangles (every part
-            // mapped to those UVs): keep each texel once, with its strongest alpha.
+
+        if has_non_owner_coverage {
+            // Apply the strongest coverage once per texel before blending this stamp
             canvas.texels.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)).then(b.2.total_cmp(&a.2)));
             canvas.texels.dedup_by_key(|t| (t.0, t.1));
         }
@@ -230,33 +268,97 @@ pub fn rasterize(canvas: &mut StrokeCanvas, context: &RasterCtx, stamps: &[Stamp
     }
 }
 
+fn scan_triangles<T: Send>(triangles: &[u32], scan: impl Fn(u32) -> Option<TriTexels<T>> + Sync) -> Vec<TriTexels<T>> {
+    // Keep small batches serial to avoid scheduling overhead
+    const PARALLEL_TRIANGLE_THRESHOLD: usize = 16;
+
+    if triangles.len() > PARALLEL_TRIANGLE_THRESHOLD {
+        triangles.par_iter().filter_map(|&triangle| scan(triangle)).collect()
+    } else {
+        triangles.iter().filter_map(|&triangle| scan(triangle)).collect()
+    }
+}
+
+fn add_projected_stamp(
+    canvas: &mut StrokeCanvas,
+    context: &RasterCtx,
+    stencil: &mut texturecraft_compose::Stencil,
+    parts: Vec<TriTexels<ProjectedDab>>,
+    source: Option<StampSource>,
+) {
+    let center = parts.iter().map(|(_, nearest, _)| nearest).min_by(|a, b| a.1.total_cmp(&b.1)).map_or([0.0; 2], |nearest| nearest.0);
+    let shared = parts.iter().any(|(_, _, non_owner)| *non_owner);
+    if !shared && stencil.surface_samples.is_none() {
+        // The owner can be sampled on demand throughout preview and commit
+        canvas.texels.extend(parts.into_iter().flat_map(|(hits, _, _)| hits).map(|(x, y, hit)| (x, y, hit.strength)));
+        canvas.add_stamp(center, source);
+        return;
+    }
+
+    let mut hits: Vec<_> = parts.into_iter().flat_map(|(hits, _, _)| hits).collect();
+    if shared {
+        // Choose the strongest visible stencil contribution before blending the dab
+        hits.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)).then_with(|| b.2.coverage().total_cmp(&a.2.coverage())));
+        hits.dedup_by_key(|hit| (hit.0, hit.1));
+    }
+
+    for (x, y, hit) in &mut hits {
+        hit.previous_alpha = from_u16(canvas.alpha.get(*x, *y)[0]);
+        canvas.texels.push((*x, *y, hit.strength));
+    }
+
+    let blending = canvas.stamp_blending;
+    canvas.add_stamp_with(center, source, |alpha, deposits| {
+        let mut overrides = stencil.surface_samples.take().unwrap_or_default();
+        let samples = std::sync::Arc::make_mut(&mut overrides);
+        let mut hits = hits.into_iter();
+
+        // Pickup may skip texels or reduce their weight, and preserves footprint order
+        for &(x, y, strength) in deposits {
+            let Some((_, _, hit)) = hits.find(|(column, row, _)| (*column, *row) == (x, y)) else { break };
+            if strength <= 0.0 {
+                continue;
+            }
+
+            samples.update(x, y, hit.owner, |stored| {
+                let previous = stored.unwrap_or_else(|| {
+                    // A previous owner-only dab can be reconstructed from the original projection
+                    if hit.previous_alpha > 0.0
+                        && let Some(surface) = context.gbuf.surface(context.mesh, (y * context.gbuf.width + x) as usize)
+                        && let Some((color, factor)) = stencil.paint_world(surface.pos)
+                    {
+                        let [red, green, blue] = color.unwrap_or_default();
+                        return [red, green, blue, factor];
+                    }
+
+                    [0.0; 4]
+                });
+                hit.blend(previous, strength, from_u16(alpha.get(x, y)[0]), blending)
+            });
+        }
+
+        stencil.surface_samples = Some(overrides);
+    });
+}
+
 /// Texels of one triangle a stamp covers, and the one nearest the stamp center.
 /// The flag is set when some painted texels are owned by another triangle in the G-buffer
 /// (the mesh has parts sharing UVs).
-type TriTexels = (Vec<(u32, u32, f32)>, ([f32; 2], f32), bool);
+type TriTexels<T> = (Vec<(u32, u32, T)>, ([f32; 2], f32), bool);
 
-/// Two surface points count as the same one when their squared distance is within this
-/// fraction of twice the triangle's area (a distance of about a thousandth of its size).
-const SAME_POINT_AREA_FRACTION: f32 = 1e-6;
-/// Two shading normals count as the same when the cosine between them is at least this. Only
-/// then does the owner's scan accept and reject the texel exactly as this triangle's would.
-const SAME_NORMAL_COS: f32 = 0.9999;
 /// A texel-space triangle with less double area than this (texels squared) has no usable barycentrics.
 const MIN_UV_TRIANGLE_AREA: f32 = 1e-12;
 /// How far outside an edge a texel center may sit and still count as on it, as a share of the double area.
 const UV_EDGE_SLACK: f32 = 1e-6;
 
-#[allow(clippy::too_many_arguments)]
-fn scan_triangle(
+fn scan_triangle<T>(
     context: &RasterCtx,
     stamp: &Stamp,
     triangle: u32,
-    width: u32,
-    height: u32,
-    fade_lo: f32,
-    fade_hi: f32,
+    (fade_start_cosine, fade_end_cosine): (f32, f32),
     pixels_per_unit: f32,
-) -> Option<TriTexels> {
+    sample: &impl Fn(Vec3, f32, bool) -> Option<T>,
+) -> Option<TriTexels<T>> {
     if context.mesh.material_of(triangle as usize) != Some(context.material) {
         return None;
     }
@@ -265,72 +367,54 @@ fn scan_triangle(
     let (uv_a, uv_b, uv_c) = (context.mesh.uvs.get(first)?, context.mesh.uvs.get(second)?, context.mesh.uvs.get(third)?);
     let (position_a, position_b, position_c) = (context.mesh.positions.get(first)?, context.mesh.positions.get(second)?, context.mesh.positions.get(third)?);
     let (normal_a, normal_b, normal_c) = (context.mesh.normals.get(first)?, context.mesh.normals.get(second)?, context.mesh.normals.get(third)?);
-    let seen_geometric_normal = (*position_b - *position_a)
-        .cross(*position_c - *position_a)
-        .try_normalize()
-        .map(|normal| stamp.source.map_or(normal, |source| source.direction(normal)));
-    let x0 = (uv_a.x.min(uv_b.x).min(uv_c.x) * width as f32).floor().max(0.0) as u32;
-    let x1 = ((uv_a.x.max(uv_b.x).max(uv_c.x) * width as f32).ceil().max(0.0) as u32).min(width);
-    let y0 = (uv_a.y.min(uv_b.y).min(uv_c.y) * height as f32).floor().max(0.0) as u32;
-    let y1 = ((uv_a.y.max(uv_b.y).max(uv_c.y) * height as f32).ceil().max(0.0) as u32).min(height);
+    let (width, height) = (context.gbuf.width, context.gbuf.height);
+    let world_cross = (*position_b - *position_a).cross(*position_c - *position_a);
+    let seen_geometric_normal = world_cross.try_normalize().map(|normal| stamp.source.map_or(normal, |source| source.direction(normal)));
+    let (left, top, right, bottom) = uv_texel_bounds([*uv_a, *uv_b, *uv_c], (width, height));
 
     // Stamp radius in texels on this triangle: texel area over world area
     let uv_area = (*uv_b - *uv_a).perp_dot(*uv_c - *uv_a).abs() * width as f32 * height as f32;
-    let world_area = (*position_b - *position_a).cross(*position_c - *position_a).length();
+    let world_area = world_cross.length();
     let shape = context.shape.at_radius(stamp.radius * (uv_area / world_area).sqrt());
 
-    // Only a layout with overlapping UVs can have texels owned by another triangle of a
-    // different surface point; without overlaps every texel has its single owner, and the
-    // scan below stays exactly the single-owner path.
-    let shared_uvs = context.gbuf.overlaps > 0;
+    // Layouts without UV overlaps only scan texels owned by this triangle
+    let shared_uvs = context.gbuf.shared_surfaces;
     let texel_size = Vec2::new(width as f32, height as f32);
     let uv_texels = [*uv_a * texel_size, *uv_b * texel_size, *uv_c * texel_size];
-    let same_point_tolerance2 = world_area * SAME_POINT_AREA_FRACTION;
 
     let mut texels = Vec::new();
     let mut center = ([0.0f32; 2], f32::MAX);
-    let mut shared = false;
+    let mut has_non_owner_coverage = false;
 
-    for y in y0..y1 {
-        for x in x0..x1 {
+    for y in top..bottom {
+        for x in left..right {
             let texel = (y * width + x) as usize;
             let owner = context.gbuf.tri.get(texel).copied().unwrap_or(NO_TRI);
-            let mut via_other_owner = false;
             let [b1, b2] = if owner == triangle {
                 let Some(bary) = context.gbuf.bary.get(texel).copied() else { continue };
+
                 bary
             } else if owner != NO_TRI && shared_uvs {
-                // The texel is owned by another triangle. When UVs overlap, this triangle can
-                // be another part mapped to the same UVs (mirrored or instanced): paint that
-                // part's surface point here too — unless the owner has the same surface point and
-                // normal (a plain edge two neighbours share), so its own scan paints it the same
-                // way. A coincident owner facing the other way (a double-sided card) rejects the
-                // texel for its normal, so this triangle still paints it.
                 let Some(bary) = uv_bary(uv_texels, [x as f32 + 0.5, y as f32 + 0.5]) else { continue };
-                let b0 = 1.0 - bary[0] - bary[1];
-                let point = *position_a * b0 + *position_b * bary[0] + *position_c * bary[1];
-                let normal = (*normal_a * b0 + *normal_b * bary[0] + *normal_c * bary[1]).try_normalize();
-                // Skip only when the owner's own point lies in the dab: two close parallel shells
-                // can be within the same-point tolerance yet farther apart than a thin dab is deep,
-                // and then the owner rejects the texel, so this triangle must paint it.
-                if same_as_owner(context.mesh, context.gbuf, owner, texel, point, normal, same_point_tolerance2)
-                    && owner_surface(context.mesh, context.gbuf, owner, texel).is_some_and(|(q, _)| in_dab(stamp, q))
-                {
+
+                // An indexed edge belongs to one continuous surface
+                if shares_texel_edge(context.mesh, owner, [first, second, third], bary) {
                     continue;
                 }
-                via_other_owner = true;
+
                 bary
             } else {
                 continue;
             };
+
             let b0 = 1.0 - b1 - b2;
             let position = *position_a * b0 + *position_b * b1 + *position_c * b2;
-            if !in_dab(stamp, position) {
-                continue;
-            }
             let offset = position - stamp.center;
             let local_x = offset.dot(stamp.tangent) / stamp.radius;
             let local_y = offset.dot(stamp.bitangent) / stamp.radius;
+            if local_x * local_x + local_y * local_y > 2.0 || offset.dot(stamp.normal).abs() > stamp.radius * stamp.depth {
+                continue;
+            }
 
             let distance_squared = offset.length_squared();
             if distance_squared < center.1 {
@@ -359,194 +443,201 @@ fn scan_triangle(
                 }
             }
 
-            let fade = if context.backface_culling { smoothstep(fade_lo, fade_hi, facing) } else { 1.0 };
+            let fade = if context.backface_culling { smoothstep(fade_start_cosine, fade_end_cosine, facing) } else { 1.0 };
             let alpha = shape.sample(local_x, local_y, stamp.hardness, stamp.seed) * stamp.flow * fade;
-            if alpha > 0.0 {
-                texels.push((x, y, alpha));
-                shared |= via_other_owner;
+            if alpha > 0.0
+                && let Some(hit) = sample(position, alpha, owner == triangle)
+            {
+                texels.push((x, y, hit));
+                has_non_owner_coverage |= owner != triangle;
             }
         }
     }
 
-    (center.1 < f32::MAX || !texels.is_empty()).then_some((texels, center, shared))
+    (center.1 < f32::MAX || !texels.is_empty()).then_some((texels, center, has_non_owner_coverage))
 }
 
-/// The surface point and shading normal the G-buffer's owner triangle `owner` has at texel `texel`.
-fn owner_surface(mesh: &Mesh, gbuf: &UvGBuffer, owner: u32, texel: usize) -> Option<(Vec3, Option<Vec3>)> {
-    let [a, b, c] = mesh.tri(owner as usize)?;
-    let [b1, b2] = gbuf.bary.get(texel).copied()?;
-    let b0 = 1.0 - b1 - b2;
-    let (positions, normals) = (&mesh.positions, &mesh.normals);
-    let point = *positions.get(a)? * b0 + *positions.get(b)? * b1 + *positions.get(c)? * b2;
-    let normal = (*normals.get(a)? * b0 + *normals.get(b)? * b1 + *normals.get(c)? * b2).try_normalize();
-    Some((point, normal))
-}
+/// Whether this cover sits on the indexed edge shared with the G-buffer owner.
+fn shares_texel_edge(mesh: &Mesh, owner: u32, vertices: [usize; 3], [second_weight, third_weight]: [f32; 2]) -> bool {
+    let Some(owner_vertices) = mesh.tri(owner as usize) else { return false };
 
-/// Whether the G-buffer owner of `texel` has the same surface point (within `tolerance2`, squared
-/// distance) and shading normal (cosine at least [`SAME_NORMAL_COS`]) as `point`/`normal`: then
-/// the owner's own scan decides the texel exactly as this one would, so this one can skip it.
-fn same_as_owner(mesh: &Mesh, gbuf: &UvGBuffer, owner: u32, texel: usize, point: Vec3, normal: Option<Vec3>, tolerance2: f32) -> bool {
-    owner_surface(mesh, gbuf, owner, texel)
-        .is_some_and(|(q, n)| q.distance_squared(point) <= tolerance2 && normal.zip(n).is_some_and(|(a, b)| a.dot(b) >= SAME_NORMAL_COS))
-}
-
-/// Whether `point` lies in the dab of `stamp`: within its footprint (`sqrt 2` radii in the
-/// stamp plane) and within its depth along the stamp normal.
-fn in_dab(stamp: &Stamp, point: Vec3) -> bool {
-    let offset = point - stamp.center;
-    let local_x = offset.dot(stamp.tangent) / stamp.radius;
-    let local_y = offset.dot(stamp.bitangent) / stamp.radius;
-    local_x * local_x + local_y * local_y <= 2.0 && offset.dot(stamp.normal).abs() <= stamp.radius * stamp.depth
+    let weights = [1.0 - second_weight - third_weight, second_weight, third_weight];
+    let mut unshared_weights = vertices.into_iter().zip(weights).filter_map(|(vertex, weight)| (!owner_vertices.contains(&vertex)).then_some(weight));
+    matches!((unshared_weights.next(), unshared_weights.next()), (Some(weight), None) if weight.abs() <= UV_EDGE_SLACK)
 }
 
 /// Barycentric weights (of vertices 1 and 2) of texel point `p` in the texel-space triangle
 /// `uv`, edges included as in the G-buffer; None outside or for a degenerate triangle.
-fn uv_bary(uv: [Vec2; 3], p: [f32; 2]) -> Option<[f32; 2]> {
-    let edge = |a: Vec2, b: Vec2, p: Vec2| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
-    let [pa, pb, pc] = uv;
-    let p = Vec2::from(p);
-    let area = edge(pa, pb, pc);
-    if area.abs() < MIN_UV_TRIANGLE_AREA {
+fn uv_bary([first, second, third]: [Vec2; 3], center: [f32; 2]) -> Option<[f32; 2]> {
+    let edge = |start: Vec2, end: Vec2, point: Vec2| (end.x - start.x) * (point.y - start.y) - (end.y - start.y) * (point.x - start.x);
+    let signed_double_area = edge(first, second, third);
+    let double_area = signed_double_area.abs();
+    if double_area < MIN_UV_TRIANGLE_AREA {
         return None;
     }
-    let sign = area.signum();
-    let (w0, w1, w2) = (edge(pb, pc, p) * sign, edge(pc, pa, p) * sign, edge(pa, pb, p) * sign);
-    let eps = -UV_EDGE_SLACK * area.abs();
-    if w0 < eps || w1 < eps || w2 < eps {
+
+    let center = Vec2::from(center);
+    let sign = signed_double_area.signum();
+    let first_weight = edge(second, third, center) * sign;
+    let second_weight = edge(third, first, center) * sign;
+    let third_weight = edge(first, second, center) * sign;
+    let outside_limit = -UV_EDGE_SLACK * double_area;
+    if first_weight < outside_limit || second_weight < outside_limit || third_weight < outside_limit {
         return None;
     }
-    let inv = 1.0 / area.abs();
-    Some([w1 * inv, w2 * inv])
+
+    let inverse_area = double_area.recip();
+    Some([second_weight * inverse_area, third_weight * inverse_area])
 }
 
-/// Stroke alpha covering whole triangles (polygon fill): every texel of `tris` gets alpha 1.
-/// With overlapping UVs a selected triangle also fills the texels it covers that another part
-/// owns in the G-buffer.
-pub fn fill_triangles(canvas: &mut StrokeCanvas, mesh: &Mesh, material: usize, gbuf: &UvGBuffer, tris: &BTreeSet<u32>) {
-    fill_coverage_surfaces(canvas, mesh, material, gbuf, |_, surface| if tris.contains(&surface.tri) { 1.0 } else { 0.0 });
+fn uv_texel_bounds([a, b, c]: [Vec2; 3], (width, height): (u32, u32)) -> (u32, u32, u32, u32) {
+    let size = Vec2::new(width as f32, height as f32);
+    let low = (a.min(b).min(c) * size).floor().max(Vec2::ZERO).as_uvec2();
+    let high = (a.max(b).max(c) * size).ceil().max(Vec2::ZERO).min(size).as_uvec2();
+    (low.x, low.y, high.x, high.y)
+}
+
+/// Fill texels whose G-buffer owner is one of the selected triangles.
+pub fn fill_triangles(canvas: &mut StrokeCanvas, gbuf: &UvGBuffer, selected: &BTreeSet<u32>) {
+    fill_coverage(canvas, gbuf, |_, triangle| f32::from(selected.contains(&triangle)));
+}
+
+/// Fill every texel a selected triangle covers, including those owned by another UV surface.
+pub fn fill_triangle_surfaces(canvas: &mut StrokeCanvas, mesh: &Mesh, material: usize, gbuf: &UvGBuffer, selected: &BTreeSet<u32>) {
+    if !gbuf.shared_surfaces {
+        fill_triangles(canvas, gbuf, selected);
+        return;
+    }
+
+    let triangles = selected.iter().copied().filter(|&triangle| mesh.material_of(triangle as usize) == Some(material));
+    fill_overlapping_texels(canvas, mesh, gbuf, triangles, |_, triangle, bary| f32::from(bary.is_some() || selected.contains(&triangle)));
 }
 
 /// One-shot fill of the texture set's texels: `coverage(texel index, triangle)` gives each
-/// covered texel's alpha (lasso and polygon fills).
+/// covered texel's alpha from the G-buffer owner.
 pub fn fill_coverage(canvas: &mut StrokeCanvas, gbuf: &UvGBuffer, coverage: impl Fn(usize, u32) -> f32 + Sync) {
-    let w = gbuf.width.max(1);
+    let width = gbuf.width.max(1);
     canvas.fit(gbuf);
+
     canvas.texels = gbuf
         .tri
         .par_iter()
         .enumerate()
-        .filter(|(_, t)| **t != NO_TRI)
-        .filter_map(|(i, t)| {
-            let a = coverage(i, *t).min(1.0);
-            (a > 0.0).then_some(((i as u32) % w, (i as u32) / w, a))
+        .filter(|(_, triangle)| **triangle != NO_TRI)
+        .filter_map(|(texel, &triangle)| {
+            let alpha = coverage(texel, triangle).min(1.0);
+            let texel = texel as u32;
+            (alpha > 0.0).then_some((texel % width, texel / width, alpha))
         })
         .collect();
     canvas.add_stamp([0.0; 2], None);
 }
 
-/// One-shot fill considering every part that covers each texel: `coverage(texel, surface)` runs
-/// for the G-buffer owner's surface and, when the layout has overlapping UVs, for every other
-/// triangle of `material` covering that texel too; a texel takes the strongest coverage of the
-/// parts evaluated. A part with the owner's surface point and normal (a plain edge two
-/// neighbours share) is not evaluated where the owner already has coverage: it is taken to get
-/// the owner's coverage there, so `coverage` must give such coincident points the same value.
-/// Where the owner has none (a polygon fill can select a coincident part but not its owner),
-/// that part is evaluated. Without overlaps this is exactly the single-owner fill.
+/// One-shot fill using the strongest coverage returned for the surfaces at each texel.
+/// The callback can be skipped once that texel has full coverage.
 pub fn fill_coverage_surfaces(canvas: &mut StrokeCanvas, mesh: &Mesh, material: usize, gbuf: &UvGBuffer, coverage: impl Fn(usize, &Surface) -> f32 + Sync) {
-    let w = gbuf.width.max(1);
-    canvas.fit(gbuf);
-    let mut texels: Vec<(u32, u32, f32)> = gbuf
-        .tri
-        .par_iter()
-        .enumerate()
-        .filter(|(_, t)| **t != NO_TRI)
-        .filter_map(|(i, _)| {
-            let alpha = gbuf.surface(mesh, i).map_or(0.0, |surface| coverage(i, &surface).min(1.0));
-            (alpha > 0.0).then_some(((i as u32) % w, (i as u32) / w, alpha))
-        })
-        .collect();
+    let owner_coverage = |texel| gbuf.surface(mesh, texel).map_or(0.0, |surface| coverage(texel, &surface));
+    if !gbuf.shared_surfaces {
+        fill_coverage(canvas, gbuf, |texel, _| owner_coverage(texel));
+        return;
+    }
 
-    // Only a layout with overlapping UVs can have another part covering an owned texel;
-    // without overlaps the fill stays exactly the single-owner path. Only the texels a
-    // non-owner part actually covers are kept, so a small fill on a large mirrored mesh stays
-    // small in memory.
-    if gbuf.overlaps > 0 {
-        let mut owner_covered = vec![false; gbuf.tri.len()];
-        for &(x, y, _) in &texels {
-            if let Some(covered) = owner_covered.get_mut((y * w + x) as usize) {
-                *covered = true;
-            }
-        }
-        let triangles: Vec<usize> = mesh.triangles_of(material).collect();
-        let shared: Vec<(u32, u32, f32)> = triangles
-            .par_iter()
-            .flat_map_iter(|&triangle| {
-                let mut covered = Vec::new();
-                let skip_same = |texel: usize| owner_covered.get(texel).copied().unwrap_or(false);
-                for_each_non_owner_texel(mesh, gbuf, triangle, skip_same, |texel, bary| {
-                    let alpha = surface_at(mesh, triangle as u32, bary[0], bary[1]).map_or(0.0, |surface| coverage(texel, &surface).min(1.0));
-                    if alpha > 0.0 {
-                        covered.push(((texel as u32) % w, (texel as u32) / w, alpha));
-                    }
-                });
-                covered
-            })
-            .collect();
-        if !shared.is_empty() {
-            // The strongest coverage of each texel wins, as for a stamp crossing shared UVs
-            texels.extend(shared);
-            texels.sort_unstable_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)).then(b.2.total_cmp(&a.2)));
-            texels.dedup_by_key(|t| (t.0, t.1));
+    let triangles = mesh.triangles_of(material).map(|triangle| triangle as u32);
+    fill_overlapping_texels(canvas, mesh, gbuf, triangles, |texel, triangle, bary| match bary {
+        Some([second, third]) => surface_at(mesh, triangle, second, third).map_or(0.0, |surface| coverage(texel, &surface)),
+        None => owner_coverage(texel),
+    });
+}
+
+fn fill_overlapping_texels(
+    canvas: &mut StrokeCanvas,
+    mesh: &Mesh,
+    gbuf: &UvGBuffer,
+    triangles: impl Iterator<Item = u32>,
+    coverage: impl Fn(usize, u32, Option<[f32; 2]>) -> f32 + Sync,
+) {
+    // One working coverage value per texel in each active band
+    const BAND_ROWS: u32 = 32;
+
+    let width = gbuf.width.max(1) as usize;
+    let band_texels = width * BAND_ROWS as usize;
+    let triangles: Vec<_> = triangles.filter_map(|index| FillTriangle::new(mesh, index, gbuf.width, gbuf.height)).collect();
+    let mut bands = vec![Vec::new(); gbuf.height.div_ceil(BAND_ROWS) as usize];
+    for triangle in &triangles {
+        let first_band = (triangle.rows.start / BAND_ROWS) as usize;
+        let after_last_band = triangle.rows.end.div_ceil(BAND_ROWS) as usize;
+        for band in &mut bands[first_band..after_last_band] {
+            band.push(triangle);
         }
     }
-    canvas.texels = texels;
+
+    canvas.fit(gbuf);
+    canvas.texels = gbuf
+        .tri
+        .par_chunks(band_texels)
+        .zip(bands.into_par_iter())
+        .enumerate()
+        .flat_map_iter(|(band_index, (owners, triangles))| {
+            let first_texel = band_index * band_texels;
+            let first_row = band_index as u32 * BAND_ROWS;
+            let last_row = first_row + (owners.len() / width) as u32;
+            let mut alphas: Vec<_> = owners
+                .iter()
+                .enumerate()
+                .map(|(local, &owner)| if owner == NO_TRI { 0.0 } else { coverage(first_texel + local, owner, None).min(1.0) })
+                .collect();
+
+            for triangle in triangles {
+                for y in triangle.rows.start.max(first_row)..triangle.rows.end.min(last_row) {
+                    for x in triangle.columns.clone() {
+                        let local = (y - first_row) as usize * width + x as usize;
+                        let owner = owners[local];
+                        if owner == NO_TRI || owner == triangle.index || alphas[local] >= 1.0 {
+                            continue;
+                        }
+
+                        let Some(bary) = uv_bary(triangle.texel_uvs, [x as f32 + 0.5, y as f32 + 0.5]) else { continue };
+
+                        let alpha = coverage(first_texel + local, triangle.index, Some(bary)).min(1.0);
+                        alphas[local] = alphas[local].max(alpha);
+                    }
+                }
+            }
+
+            alphas.into_iter().enumerate().filter_map(move |(local, alpha)| {
+                let texel = first_texel + local;
+                (alpha > 0.0).then_some(((texel % width) as u32, (texel / width) as u32, alpha))
+            })
+        })
+        .collect();
     canvas.add_stamp([0.0; 2], None);
 }
 
-/// Calls `visit(texel, barycentrics)` for every texel `triangle` covers that another triangle
-/// owns in the G-buffer, except where the owner has the same surface point and shading normal
-/// (a plain edge two neighbours share, as in [`scan_triangle`]) and `skip_same(texel)` holds.
-fn for_each_non_owner_texel(mesh: &Mesh, gbuf: &UvGBuffer, triangle: usize, skip_same: impl Fn(usize) -> bool, mut visit: impl FnMut(usize, [f32; 2])) {
-    let Some([a, b, c]) = mesh.tri(triangle) else { return };
-    let (Some(uv_a), Some(uv_b), Some(uv_c)) = (mesh.uvs.get(a), mesh.uvs.get(b), mesh.uvs.get(c)) else { return };
-    let (Some(pa), Some(pb), Some(pc)) = (mesh.positions.get(a), mesh.positions.get(b), mesh.positions.get(c)) else { return };
-    let (Some(na), Some(nb), Some(nc)) = (mesh.normals.get(a), mesh.normals.get(b), mesh.normals.get(c)) else { return };
-
-    let size = Vec2::new(gbuf.width as f32, gbuf.height as f32);
-    let uv_texels = [*uv_a * size, *uv_b * size, *uv_c * size];
-    let x0 = (uv_a.x.min(uv_b.x).min(uv_c.x) * gbuf.width as f32).floor().max(0.0) as u32;
-    let x1 = ((uv_a.x.max(uv_b.x).max(uv_c.x) * gbuf.width as f32).ceil().max(0.0) as u32).min(gbuf.width);
-    let y0 = (uv_a.y.min(uv_b.y).min(uv_c.y) * gbuf.height as f32).floor().max(0.0) as u32;
-    let y1 = ((uv_a.y.max(uv_b.y).max(uv_c.y) * gbuf.height as f32).ceil().max(0.0) as u32).min(gbuf.height);
-    let world_area = (*pb - *pa).cross(*pc - *pa).length();
-    let tolerance2 = world_area * SAME_POINT_AREA_FRACTION;
-
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let texel = (y * gbuf.width + x) as usize;
-            let owner = gbuf.tri.get(texel).copied().unwrap_or(NO_TRI);
-            if owner == NO_TRI || owner == triangle as u32 {
-                continue;
-            }
-            let Some(bary) = uv_bary(uv_texels, [x as f32 + 0.5, y as f32 + 0.5]) else { continue };
-            let b0 = 1.0 - bary[0] - bary[1];
-            let point = *pa * b0 + *pb * bary[0] + *pc * bary[1];
-            let normal = (*na * b0 + *nb * bary[0] + *nc * bary[1]).try_normalize();
-            if skip_same(texel) && same_as_owner(mesh, gbuf, owner, texel, point, normal, tolerance2) {
-                continue;
-            }
-            visit(texel, bary);
-        }
-    }
-}
-
-/// Every non-owner cover of `material`'s texels as `(texel, triangle, barycentrics)`.
+/// Non-owner covers beyond the indexed edges shared with their owners.
 #[cfg(test)]
 fn non_owner_covers(mesh: &Mesh, material: usize, gbuf: &UvGBuffer) -> Vec<(usize, u32, [f32; 2])> {
     let mut covers = Vec::new();
-    for triangle in mesh.triangles_of(material) {
-        for_each_non_owner_texel(mesh, gbuf, triangle, |_| true, |texel, bary| covers.push((texel, triangle as u32, bary)));
+    for index in mesh.triangles_of(material).map(|index| index as u32) {
+        let Some(triangle) = FillTriangle::new(mesh, index, gbuf.width, gbuf.height) else { continue };
+
+        let vertices = mesh.tri(index as usize).unwrap();
+        for y in triangle.rows {
+            for x in triangle.columns.clone() {
+                let texel = (y * gbuf.width + x) as usize;
+                let owner = gbuf.tri[texel];
+                if owner == NO_TRI || owner == index {
+                    continue;
+                }
+
+                let Some(bary) = uv_bary(triangle.texel_uvs, [x as f32 + 0.5, y as f32 + 0.5]) else { continue };
+
+                if !shares_texel_edge(mesh, owner, vertices, bary) {
+                    covers.push((texel, index, bary));
+                }
+            }
+        }
     }
+
     covers
 }
 
@@ -554,6 +645,29 @@ fn non_owner_covers(mesh: &Mesh, material: usize, gbuf: &UvGBuffer) -> Vec<(usiz
 mod tests {
     use super::*;
     use texturecraft_geom::primitives;
+
+    #[test]
+    fn disconnected_edges_through_texel_centers_fill_the_selected_surface() {
+        let positions = [-Vec3::X, Vec3::X, Vec3::Z];
+        let uvs = [Vec2::ZERO, Vec2::ONE, Vec2::new(0.0, 0.001)];
+        let mesh = Mesh::from_parts(
+            positions.into_iter().chain(positions.map(|point| point + Vec3::Y)).collect(),
+            Some(vec![Vec3::Y; 6]),
+            uvs.into_iter().cycle().take(6).collect(),
+            (0..6).collect(),
+            "two thin parts",
+        )
+        .unwrap();
+        let gbuf = UvGBuffer::new(&mesh, 0, 256, 256);
+        let center = 128 * gbuf.width as usize + 128;
+        let mut canvas = StrokeCanvas::new(gbuf.width, gbuf.height);
+
+        fill_triangle_surfaces(&mut canvas, &mesh, 0, &gbuf, &BTreeSet::from([0]));
+
+        assert_eq!(gbuf.tri[center], 1);
+        assert_eq!(gbuf.overlaps, 0, "the bake diagnostic counts strict interiors");
+        assert!(canvas.alpha.get(128, 128)[0] > 0, "the selected triangle shares the diagonal through this texel center");
+    }
 
     #[test]
     fn tilted_normals_do_not_hide_a_visible_grazing_plane() {
@@ -592,7 +706,7 @@ mod tests {
             eye: camera.eye(),
             backface_culling: false,
             angle_fade: (89.0, 90.0),
-            shape: Shape { alpha: crate::BrushAlpha::Round, image: None, library: None, params: Default::default(), level: 0 },
+            shape: Shape::new(crate::BrushAlpha::Round, None, None, Default::default()),
         };
         let stamp = Stamp {
             center: Vec3::new(0.0, 0.03, 0.0),
@@ -637,7 +751,7 @@ mod tests {
             eye: camera.eye(),
             backface_culling: true,
             angle_fade: (89.0, 90.0),
-            shape: Shape { alpha: crate::BrushAlpha::Round, image: None, library: None, params: Default::default(), level: 0 },
+            shape: Shape::new(crate::BrushAlpha::Round, None, None, Default::default()),
         };
         let point = Vec3::ZERO;
         let to_eye = (camera.eye() - point).normalize();
@@ -668,7 +782,7 @@ mod tests {
             eye: camera.eye(),
             backface_culling: true,
             angle_fade: (89.0, 90.0),
-            shape: Shape { alpha: crate::BrushAlpha::Round, image: None, library: None, params: Default::default(), level: 0 },
+            shape: Shape::new(crate::BrushAlpha::Round, None, None, Default::default()),
         };
         let point = Vec3::new(1.0, 0.0, 0.0);
         let to_eye = (camera.eye() - point).normalize();
@@ -694,7 +808,7 @@ mod tests {
             eye: camera.eye(),
             backface_culling: false,
             angle_fade: (89.0, 90.0),
-            shape: Shape { alpha: crate::BrushAlpha::Round, image: None, library: None, params: Default::default(), level: 0 },
+            shape: Shape::new(crate::BrushAlpha::Round, None, None, Default::default()),
         };
         let to_eye = -camera.forward();
         let behind = context.eye + to_eye;
@@ -756,7 +870,7 @@ mod tests {
             eye: camera.eye(),
             backface_culling: culling,
             angle_fade: (89.0, 90.0),
-            shape: Shape { alpha: crate::BrushAlpha::Round, image: None, library: None, params: Default::default(), level: 0 },
+            shape: Shape::new(crate::BrushAlpha::Round, None, None, Default::default()),
         };
         let stamp =
             Stamp { center, normal: Vec3::Y, tangent: Vec3::X, bitangent: Vec3::Z, radius, flow: 1.0, hardness: 0.9, depth: 1.0, seed: 0, source: None };
@@ -885,7 +999,7 @@ mod tests {
             eye: camera.eye(),
             backface_culling: false,
             angle_fade: (89.0, 90.0),
-            shape: Shape { alpha: crate::BrushAlpha::Round, image: None, library: None, params: Default::default(), level: 0 },
+            shape: Shape::new(crate::BrushAlpha::Round, None, None, Default::default()),
         };
 
         // A silhouette normal is perpendicular to the direction from the surface to the eye
@@ -955,7 +1069,7 @@ mod tests {
             eye: Vec3::new(0.0, 5.0, 0.0),
             backface_culling: true,
             angle_fade: (70.0, 85.0),
-            shape: Shape { alpha: crate::BrushAlpha::Round, image: None, library: None, params: Default::default(), level: 0 },
+            shape: Shape::new(crate::BrushAlpha::Round, None, None, Default::default()),
         };
         let stamp = Stamp {
             center: Vec3::ZERO,
@@ -993,18 +1107,18 @@ mod tests {
     /// in the G-buffer.
     #[test]
     fn parts_sharing_uvs_are_both_paintable() {
-        // Two copies of one subdivided quad, 10 units apart along Z, with identical UVs.
+        // Two subdivided quads share UVs while lying apart along Z
         let part = primitives::plane(2.0, 2);
-        let n = part.positions.len() as u32;
+        let vertex_count = part.positions.len() as u32;
         let positions: Vec<Vec3> = part.positions.iter().copied().chain(part.positions.iter().map(|p| *p + Vec3::new(0.0, 0.0, 10.0))).collect();
         let uvs: Vec<Vec2> = part.uvs.iter().chain(part.uvs.iter()).copied().collect();
-        let indices: Vec<u32> = part.indices.iter().copied().chain(part.indices.iter().map(|i| i + n)).collect();
+        let indices: Vec<u32> = part.indices.iter().copied().chain(part.indices.iter().map(|i| i + vertex_count)).collect();
         let mesh = Mesh::from_parts(positions, None, uvs, indices, "two parts").unwrap();
         let bvh = Bvh::new(&mesh);
         let gbuf = UvGBuffer::new(&mesh, 0, 128, 128);
         assert!(gbuf.overlaps > 0, "both parts cover the same texels");
 
-        // The same quad alone: the reference footprint of one stamp.
+        // The lone quad supplies the reference footprint
         let lone = primitives::plane(2.0, 2);
         let lone_bvh = Bvh::new(&lone);
         let lone_gbuf = UvGBuffer::new(&lone, 0, 128, 128);
@@ -1021,6 +1135,7 @@ mod tests {
             seed: 0,
             source: None,
         };
+
         fn context<'a>(mesh: &'a Mesh, bvh: &'a Bvh, gbuf: &'a UvGBuffer, z: f32) -> RasterCtx<'a> {
             RasterCtx {
                 mesh,
@@ -1031,9 +1146,10 @@ mod tests {
                 eye: Vec3::new(0.0, 5.0, z),
                 backface_culling: true,
                 angle_fade: (70.0, 85.0),
-                shape: Shape { alpha: crate::BrushAlpha::Round, image: None, library: None, params: Default::default(), level: 0 },
+                shape: Shape::new(crate::BrushAlpha::Round, None, None, Default::default()),
             }
         }
+
         let painted = |canvas: &StrokeCanvas| {
             (0..128).flat_map(|y| (0..128).map(move |x| (x, y))).filter(|&(x, y)| from_u16(canvas.alpha.get(x, y)[0]) > 0.01).collect::<Vec<_>>()
         };
@@ -1045,8 +1161,11 @@ mod tests {
 
         for z in [0.0, 10.0] {
             let mut canvas = StrokeCanvas::new(128, 128);
+
             rasterize(&mut canvas, &context(&mesh, &bvh, &gbuf, z), &[stamp(z)]);
+
             assert_eq!(painted(&canvas), reference_texels, "a stroke on the part at z={z} paints the same texels as on a lone part");
+
             assert!(from_u16(canvas.alpha.get(64, 64)[0]) > 0.99, "the part at z={z} takes the stamp center");
             assert!(!canvas.dirty.is_empty(), "the stroke on the part at z={z} touches tiles");
         }
@@ -1077,13 +1196,13 @@ mod tests {
             eye: Vec3::new(0.0, 5.0, 0.0),
             backface_culling: true,
             angle_fade: (70.0, 85.0),
-            shape: Shape { alpha: crate::BrushAlpha::Round, image: None, library: None, params: Default::default(), level: 0 },
+            shape: Shape::new(crate::BrushAlpha::Round, None, None, Default::default()),
         };
         let (fade_hi, fade_lo) = (70.0f32.to_radians().cos(), 85.0f32.to_radians().cos());
 
         let mut texels = 0;
         for t in 0..mesh.triangle_count() as u32 {
-            if let Some((t_texels, _, shared)) = scan_triangle(&context, &stamp, t, gbuf.width, gbuf.height, fade_lo, fade_hi, 1.0) {
+            if let Some((t_texels, _, shared)) = scan_triangle(&context, &stamp, t, (fade_lo, fade_hi), 1.0, &|_, alpha, _| Some(alpha)) {
                 assert!(!shared, "triangle {t} counts a texel owned by a neighbour as shared-UV");
                 texels += t_texels.len();
             }
@@ -1092,7 +1211,7 @@ mod tests {
     }
 
     /// A mesh without overlapping UVs never takes the shared-UV path: with no overlaps in
-    /// the G-buffer, stamps keep the single-owner scan, so painting is not slower than before.
+    /// the G-buffer, stamps keep the single-owner scan.
     #[test]
     fn a_mesh_without_shared_uvs_never_takes_the_shared_path() {
         let mesh = primitives::plane(2.0, 8);
@@ -1110,10 +1229,10 @@ mod tests {
     fn regular_parts_of_a_mesh_with_shared_uvs_do_not_take_the_shared_path() {
         let plane = primitives::plane(2.0, 8);
         let [a, b, c] = plane.tri(0).unwrap();
-        let n = plane.positions.len() as u32;
+        let vertex_count = plane.positions.len() as u32;
         let positions: Vec<Vec3> = plane.positions.iter().copied().chain([a, b, c].iter().map(|&i| plane.positions[i] + Vec3::new(0.0, 0.0, 10.0))).collect();
         let uvs: Vec<Vec2> = plane.uvs.iter().copied().chain([a, b, c].iter().map(|&i| plane.uvs[i])).collect();
-        let indices: Vec<u32> = plane.indices.iter().copied().chain([n, n + 1, n + 2]).collect();
+        let indices: Vec<u32> = plane.indices.iter().copied().chain([vertex_count, vertex_count + 1, vertex_count + 2]).collect();
         let mesh = Mesh::from_parts(positions, None, uvs, indices, "plane plus a shared-UV triangle").unwrap();
         let bvh = Bvh::new(&mesh);
         let gbuf = UvGBuffer::new(&mesh, 0, 128, 128);
@@ -1127,17 +1246,18 @@ mod tests {
     #[test]
     fn a_double_sided_card_is_paintable_whichever_side_owns_the_texels() {
         let front = primitives::plane(2.0, 2);
-        let n = front.positions.len() as u32;
+        let vertex_count = front.positions.len() as u32;
         let back_indices: Vec<u32> = front.indices.chunks(3).flat_map(|t| [t[0], t[2], t[1]]).collect();
         for back_first in [false, true] {
             let (first, second): (Vec<u32>, Vec<u32>) = if back_first {
-                (back_indices.clone(), front.indices.iter().map(|i| i + n).collect())
+                (back_indices.clone(), front.indices.iter().map(|i| i + vertex_count).collect())
             } else {
-                (front.indices.clone(), back_indices.iter().map(|i| i + n).collect())
+                (front.indices.clone(), back_indices.iter().map(|i| i + vertex_count).collect())
             };
             let (first_normal, second_normal) = if back_first { (Vec3::NEG_Y, Vec3::Y) } else { (Vec3::Y, Vec3::NEG_Y) };
             let positions: Vec<Vec3> = front.positions.iter().chain(front.positions.iter()).copied().collect();
-            let normals: Vec<Vec3> = std::iter::repeat_n(first_normal, n as usize).chain(std::iter::repeat_n(second_normal, n as usize)).collect();
+            let normals: Vec<Vec3> =
+                std::iter::repeat_n(first_normal, vertex_count as usize).chain(std::iter::repeat_n(second_normal, vertex_count as usize)).collect();
             let uvs: Vec<Vec2> = front.uvs.iter().chain(front.uvs.iter()).copied().collect();
             let indices: Vec<u32> = first.into_iter().chain(second).collect();
             let mesh = Mesh::from_parts(positions, Some(normals), uvs, indices, "double-sided card").unwrap();
@@ -1166,21 +1286,22 @@ mod tests {
                 eye: Vec3::new(0.0, 5.0, 0.0),
                 backface_culling: true,
                 angle_fade: (70.0, 85.0),
-                shape: Shape { alpha: crate::BrushAlpha::Round, image: None, library: None, params: Default::default(), level: 0 },
+                shape: Shape::new(crate::BrushAlpha::Round, None, None, Default::default()),
             };
             let mut canvas = StrokeCanvas::new(128, 128);
+
             rasterize(&mut canvas, &context, &[stamp]);
+
             assert!(from_u16(canvas.alpha.get(64, 64)[0]) > 0.99, "the front takes the stamp center (back listed first: {back_first})");
         }
     }
 
-    /// Two same-facing shells with identical UVs, closer together than the same-point tolerance
-    /// (about 7e-4 here) but farther apart than a thin dab is deep (5e-4): whichever shell owns
-    /// the texels, a dab on the front shell paints them.
+    /// Two same-facing shells with identical UVs, closer together than the old position tolerance but farther apart
+    /// than the dab is deep. The front shell receives paint in either owner order.
     #[test]
     fn a_thin_dab_on_the_front_of_two_close_shells_paints_whichever_owns_the_texels() {
         let shell = primitives::plane(2.0, 2);
-        let n = shell.positions.len() as u32;
+        let vertex_count = shell.positions.len() as u32;
         let gap = Vec3::new(0.0, -6e-4, 0.0);
         for rear_first in [false, true] {
             let rear: Vec<Vec3> = shell.positions.iter().map(|p| *p + gap).collect();
@@ -1190,7 +1311,7 @@ mod tests {
                 shell.positions.iter().chain(rear.iter()).copied().collect()
             };
             let uvs: Vec<Vec2> = shell.uvs.iter().chain(shell.uvs.iter()).copied().collect();
-            let indices: Vec<u32> = shell.indices.iter().copied().chain(shell.indices.iter().map(|i| i + n)).collect();
+            let indices: Vec<u32> = shell.indices.iter().copied().chain(shell.indices.iter().map(|i| i + vertex_count)).collect();
             let mesh = Mesh::from_parts(positions, None, uvs, indices, "close shells").unwrap();
             let bvh = Bvh::new(&mesh);
             let gbuf = UvGBuffer::new(&mesh, 0, 256, 256);
@@ -1217,23 +1338,130 @@ mod tests {
                 eye: Vec3::new(0.0, 5.0, 0.0),
                 backface_culling: true,
                 angle_fade: (70.0, 85.0),
-                shape: Shape { alpha: crate::BrushAlpha::Round, image: None, library: None, params: Default::default(), level: 0 },
+                shape: Shape::new(crate::BrushAlpha::Round, None, None, Default::default()),
             };
             let mut canvas = StrokeCanvas::new(256, 256);
+
             rasterize(&mut canvas, &context, &[stamp]);
+
             assert!(from_u16(canvas.alpha.get(128, 128)[0]) > 0.99, "the front shell takes the dab center (rear listed first: {rear_first})");
         }
+    }
+
+    #[test]
+    fn a_close_uv_copy_paints_when_its_owner_is_inside_the_dab_bounds_but_outside_the_tip() {
+        const TEXEL_ROW: u32 = 65;
+        const TEXEL_COLUMN: u32 = 64;
+        const SIZE: u32 = 128;
+        let mut mesh = two_parts_sharing_uvs();
+        let vertices_per_part = mesh.positions.len() / 2;
+        let (first, second) = mesh.positions.split_at_mut(vertices_per_part);
+        let shift = Vec3::X * 0.0006;
+        second.iter_mut().zip(first).for_each(|(destination, source)| *destination = *source + shift);
+        let gbuf = UvGBuffer::new(&mesh, 0, SIZE, SIZE);
+        let bvh = Bvh::new(&mesh);
+        let texel = (TEXEL_ROW * SIZE + TEXEL_COLUMN) as usize;
+        let owner = gbuf.surface(&mesh, texel).unwrap();
+        assert!(owner.tri as usize >= mesh.triangle_count() / 2);
+        let stamp = Stamp {
+            center: owner.pos - shift,
+            normal: Vec3::Y,
+            tangent: Vec3::X,
+            bitangent: Vec3::Z,
+            radius: shift.x / 1.1,
+            flow: 1.0,
+            hardness: 0.9,
+            depth: 1.0,
+            seed: 0,
+            source: None,
+        };
+        let context = RasterCtx {
+            mesh: &mesh,
+            bvh: &bvh,
+            gbuf: &gbuf,
+            material: 0,
+            depth: None,
+            eye: Vec3::Y * 5.0,
+            backface_culling: false,
+            angle_fade: (70.0, 85.0),
+            shape: Shape::new(crate::BrushAlpha::Round, None, None, Default::default()),
+        };
+        let mut canvas = StrokeCanvas::new(SIZE, SIZE);
+
+        rasterize(&mut canvas, &context, &[stamp]);
+
+        assert!(from_u16(canvas.alpha.get(TEXEL_COLUMN, TEXEL_ROW)[0]) > 0.99);
     }
 
     /// Two copies of one subdivided quad, 10 units apart along Z, with identical UVs: two mesh
     /// parts sharing one UV island.
     fn two_parts_sharing_uvs() -> Mesh {
         let part = primitives::plane(2.0, 2);
-        let n = part.positions.len() as u32;
+        let vertex_count = part.positions.len() as u32;
         let positions: Vec<Vec3> = part.positions.iter().copied().chain(part.positions.iter().map(|p| *p + Vec3::new(0.0, 0.0, 10.0))).collect();
         let uvs: Vec<Vec2> = part.uvs.iter().chain(part.uvs.iter()).copied().collect();
-        let indices: Vec<u32> = part.indices.iter().copied().chain(part.indices.iter().map(|i| i + n)).collect();
+        let indices: Vec<u32> = part.indices.iter().copied().chain(part.indices.iter().map(|i| i + vertex_count)).collect();
         Mesh::from_parts(positions, None, uvs, indices, "two parts").unwrap()
+    }
+
+    #[test]
+    fn repeated_dabs_keep_fractional_stencil_opacity_on_either_surface() {
+        use texturecraft_compose::{ImageRes, Stencil};
+        use texturecraft_geom::glam::Mat4;
+
+        let mesh = two_parts_sharing_uvs();
+        let bvh = Bvh::new(&mesh);
+        let gbuf = UvGBuffer::new(&mesh, 0, 64, 64);
+        let context = RasterCtx {
+            mesh: &mesh,
+            bvh: &bvh,
+            gbuf: &gbuf,
+            material: 0,
+            depth: None,
+            eye: Vec3::Y * 5.0,
+            backface_culling: false,
+            angle_fade: (70.0, 85.0),
+            shape: Shape::new(crate::BrushAlpha::Round, None, None, Default::default()),
+        };
+        let image = std::sync::Arc::new(ImageRes::new(1, 1, vec![[1.0, 0.0, 0.0, 0.5]], false));
+        let stamp = Stamp {
+            center: Vec3::ZERO,
+            normal: Vec3::Y,
+            tangent: Vec3::X,
+            bitangent: Vec3::Z,
+            radius: 0.5,
+            flow: 0.4,
+            hardness: 1.0,
+            depth: 0.1,
+            seed: 0,
+            source: None,
+        };
+        let owner = gbuf.surface(&mesh, 32 * 64 + 32).unwrap();
+
+        for mode in [StampBlending::Normal, StampBlending::Lighten, StampBlending::Add] {
+            let mut canvas = StrokeCanvas::new(64, 64).with_stamp_blending(mode);
+            let mut stencil = Stencil {
+                image: image.clone(),
+                view_proj: Mat4::IDENTITY,
+                center: [0.0; 2],
+                half: [1.0; 2],
+                rotation: 0.0,
+                tile: true,
+                colors: true,
+                surface_samples: None,
+            };
+
+            for depth in [10.0, 0.0, 0.0, 10.0] {
+                let dab = Stamp { center: Vec3::Z * depth, ..stamp };
+                rasterize_with_stencil(&mut canvas, &context, &[dab], Some(&mut stencil));
+
+                let raw = from_u16(canvas.alpha.get(32, 32)[0]);
+                let (color, factor) = stencil.paint_texel(32, 32, || Some(owner.pos)).unwrap();
+                assert!(raw > 0.0);
+                assert_eq!(color, Some([1.0, 0.0, 0.0]));
+                assert!((raw * factor - raw * 0.5).abs() < 1.0 / u16::MAX as f32, "fractional stencil across {mode:?} dabs");
+            }
+        }
     }
 
     /// Texels of `canvas` with alpha above 1 %
@@ -1261,7 +1489,7 @@ mod tests {
 
         // A polygon fill selecting only the part that does NOT own the texels fills them
         let mut canvas = StrokeCanvas::new(128, 128);
-        fill_triangles(&mut canvas, &mesh, 0, &gbuf, &tris_of(other_part));
+        fill_triangle_surfaces(&mut canvas, &mesh, 0, &gbuf, &tris_of(other_part));
         assert_eq!(from_u16(canvas.alpha.get(64, 64)[0]), 1.0, "the non-owning part's triangles fill the shared texels");
         assert!(!canvas.dirty.is_empty(), "the fill touches tiles");
 
@@ -1278,18 +1506,16 @@ mod tests {
         }
     }
 
-    /// Without overlapping UVs a fill stays on the single-owner path: no other part is ever
-    /// considered, so filling costs and results are exactly the old ones.
     /// Two coincident, same-facing copies of one quad with the same UVs: a polygon fill that
     /// selects only one copy fills the texels whichever copy owns them (the owner, not selected,
     /// has no coverage there, so the selected copy must not be skipped as "same as the owner").
     #[test]
     fn a_fill_selecting_one_of_two_coincident_parts_fills_whichever_owns_the_texels() {
         let part = primitives::plane(2.0, 2);
-        let n = part.positions.len() as u32;
+        let vertex_count = part.positions.len() as u32;
         let positions: Vec<Vec3> = part.positions.iter().chain(part.positions.iter()).copied().collect();
         let uvs: Vec<Vec2> = part.uvs.iter().chain(part.uvs.iter()).copied().collect();
-        let indices: Vec<u32> = part.indices.iter().copied().chain(part.indices.iter().map(|i| i + n)).collect();
+        let indices: Vec<u32> = part.indices.iter().copied().chain(part.indices.iter().map(|i| i + vertex_count)).collect();
         let mesh = Mesh::from_parts(positions, None, uvs, indices, "coincident parts").unwrap();
         let gbuf = UvGBuffer::new(&mesh, 0, 128, 128);
         assert!(gbuf.overlaps > 0, "both parts cover the same texels");
@@ -1297,8 +1523,29 @@ mod tests {
         let half = mesh.triangle_count() as u32 / 2;
         for selected in [(0..half).collect::<BTreeSet<u32>>(), (half..2 * half).collect()] {
             let mut canvas = StrokeCanvas::new(128, 128);
-            fill_triangles(&mut canvas, &mesh, 0, &gbuf, &selected);
+
+            fill_triangle_surfaces(&mut canvas, &mesh, 0, &gbuf, &selected);
+
             assert!(from_u16(canvas.alpha.get(64, 64)[0]) > 0.99, "the selected copy fills the shared texel (first triangle {:?})", selected.first());
+        }
+    }
+
+    #[test]
+    fn a_coincident_non_owner_can_supply_stronger_fractional_coverage() {
+        let mut mesh = two_parts_sharing_uvs();
+        let first_part_vertices = mesh.positions.len() / 2;
+        let (first, second) = mesh.positions.split_at_mut(first_part_vertices);
+        second.copy_from_slice(first);
+        let gbuf = UvGBuffer::new(&mesh, 0, 129, 101);
+        assert!(gbuf.overlaps > 0);
+        let mut canvas = StrokeCanvas::new(gbuf.width, gbuf.height);
+        let owner_alpha = 0.25;
+        let other_alpha = 0.75;
+
+        fill_coverage_surfaces(&mut canvas, &mesh, 0, &gbuf, |texel, surface| if surface.tri == gbuf.tri[texel] { owner_alpha } else { other_alpha });
+
+        for row in [0, 31, 32, gbuf.height - 1] {
+            assert_eq!(canvas.alpha.get(64, row)[0], to_u16(other_alpha), "row {row}");
         }
     }
 
@@ -1317,9 +1564,9 @@ mod tests {
         // A triangle fill paints exactly what the single-owner fill paints
         let tris: BTreeSet<u32> = [0, 1].into_iter().collect();
         let mut via_surfaces = StrokeCanvas::new(128, 128);
-        fill_triangles(&mut via_surfaces, &mesh, 0, &gbuf, &tris);
+        fill_triangle_surfaces(&mut via_surfaces, &mesh, 0, &gbuf, &tris);
         let mut single = StrokeCanvas::new(128, 128);
-        fill_coverage(&mut single, &gbuf, |_, t| if tris.contains(&t) { 1.0 } else { 0.0 });
+        fill_triangles(&mut single, &gbuf, &tris);
         assert_eq!(filled_texels(&via_surfaces), filled_texels(&single), "the same texels as the single-owner fill");
         assert!(!single.dirty.is_empty());
     }
@@ -1331,10 +1578,10 @@ mod tests {
     fn regular_parts_of_a_mesh_with_shared_uvs_have_no_non_owner_covers() {
         let plane = primitives::plane(2.0, 8);
         let [a, b, c] = plane.tri(0).unwrap();
-        let n = plane.positions.len() as u32;
+        let vertex_count = plane.positions.len() as u32;
         let positions: Vec<Vec3> = plane.positions.iter().copied().chain([a, b, c].iter().map(|&i| plane.positions[i] + Vec3::new(0.0, 0.0, 10.0))).collect();
         let uvs: Vec<Vec2> = plane.uvs.iter().copied().chain([a, b, c].iter().map(|&i| plane.uvs[i])).collect();
-        let indices: Vec<u32> = plane.indices.iter().copied().chain([n, n + 1, n + 2]).collect();
+        let indices: Vec<u32> = plane.indices.iter().copied().chain([vertex_count, vertex_count + 1, vertex_count + 2]).collect();
         let mesh = Mesh::from_parts(positions, None, uvs, indices, "plane plus a shared-UV triangle").unwrap();
         let gbuf = UvGBuffer::new(&mesh, 0, 128, 128);
         assert!(gbuf.overlaps > 0, "the far-away triangle shares the first triangle's UVs");
@@ -1343,9 +1590,7 @@ mod tests {
         let covers = non_owner_covers(&mesh, 0, &gbuf);
         assert!(!covers.is_empty(), "the UV-sharing triangles cover texels the other part owns");
 
-        // Non-owner covers only where UVs really overlap (the far triangle copies triangle
-        // 0's island, edges included): a plain edge between neighbours is the owner's own
-        // surface and never a cover.
+        // The distant copy adds covers only in the UV footprint of triangle zero
         let size = Vec2::new(gbuf.width as f32, gbuf.height as f32);
         let shared_uv = [plane.uvs[a] * size, plane.uvs[b] * size, plane.uvs[c] * size];
         let outside: Vec<usize> = covers
@@ -1385,10 +1630,10 @@ pub fn rasterize_uv(canvas: &mut StrokeCanvas, gbuf: &UvGBuffer, shape: Shape, s
         }
 
         let (cx, cy, r) = (s.center.x * w as f32, s.center.y * h as f32, s.radius * w as f32);
-        let x0 = (cx - r * 1.42).floor().max(0.0) as u32;
-        let x1 = ((cx + r * 1.42).ceil().max(0.0) as u32).min(w);
-        let y0 = (cy - r * 1.42).floor().max(0.0) as u32;
-        let y1 = ((cy + r * 1.42).ceil().max(0.0) as u32).min(h);
+        let x0 = (cx - r * Stamp::PLANAR_RADIUS_SCALE).floor().max(0.0) as u32;
+        let x1 = ((cx + r * Stamp::PLANAR_RADIUS_SCALE).ceil().max(0.0) as u32).min(w);
+        let y0 = (cy - r * Stamp::PLANAR_RADIUS_SCALE).floor().max(0.0) as u32;
+        let y1 = ((cy + r * Stamp::PLANAR_RADIUS_SCALE).ceil().max(0.0) as u32).min(h);
         let (sn, cs) = s.angle.to_radians().sin_cos();
         let shape = shape.at_radius(r);
         for y in y0..y1 {

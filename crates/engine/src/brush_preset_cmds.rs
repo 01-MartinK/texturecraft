@@ -146,6 +146,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("brush.preset.delete", "Delete a brush preset", [], None, "{name} — one of the user's presets (built-ins are read-only)", always, delete),
         cmd!("brush.preset.save", "Save brush preset", [], None, "{path} — the current brush as a .tcbrush file", always, save),
         cmd!("brush.preset.load", "Load brush preset", [], None, "{path} — a .tcbrush file's stroke on the brush, keeping the size", always, load),
+        cmd!(
+            "brush.preset.export",
+            "Export brush preset",
+            [],
+            None,
+            "{name, path} — one of the user's presets as a .tcbrush file, as its library folder holds it",
+            always,
+            export
+        ),
     ]
 }
 
@@ -325,6 +334,26 @@ fn load(_: &mut Session, _: &Value) -> Result<Value> {
     Err(bad("brush.preset.load", "file paths are not available in the browser"))
 }
 
+/// Writes user preset `name` to `path` as the library folder holds it
+#[cfg(not(target_arch = "wasm32"))]
+fn export(session: &mut Session, params: &Value) -> Result<Value> {
+    const CMD: &str = "brush.preset.export";
+    let name = name_param(params, "name", CMD)?;
+    let path = strp(params, "path").ok_or_else(|| bad(CMD, "`path` is required"))?;
+    let preset = session.brush_presets.find(&name).and_then(|index| session.brush_presets.list.get(index));
+    let preset = preset.ok_or_else(|| bad(CMD, format!("no user brush preset `{name}`")))?;
+    let bytes = serde_json::to_vec_pretty(preset).map_err(|error| bad(CMD, error.to_string()))?;
+
+    std::fs::write(path, bytes).map_err(|error| bad(CMD, format!("cannot write {path}: {error}")))?;
+
+    Ok(json!({ "path": path }))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn export(_: &mut Session, _: &Value) -> Result<Value> {
+    Err(bad("brush.preset.export", "file paths are not available in the browser"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +437,31 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn an_exported_preset_loads_as_the_same_brush() {
+        let dir = std::env::temp_dir().join(format!("tc-brush-export-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut test_session = session();
+        run(&mut test_session, "tool.brush", json!({"size": 41, "hardness": 70})).unwrap();
+        run(&mut test_session, "brush.preset.store", json!({"name": "Ink pen"})).unwrap();
+        run(&mut test_session, "tool.brush", json!({"size": 5})).unwrap();
+
+        let path = dir.join("shared.tcbrush");
+        run(&mut test_session, "brush.preset.export", json!({"name": "ink pen", "path": path.to_str().unwrap()})).unwrap();
+
+        let mut fresh = session();
+        assert!(fresh.load_brush_presets(dir.clone()).is_empty());
+        assert_eq!(names(&fresh), ["Ink pen"], "the file carries the preset's name");
+        assert_eq!(fresh.brush_presets.list[0].brush, test_session.brush_presets.list[0].brush, "the stored brush, not the current one");
+        assert!(
+            run(&mut test_session, "brush.preset.export", json!({"name": "Airbrush", "path": path.to_str().unwrap()})).is_err(),
+            "built-ins are not exported"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn presets_persist_in_the_folder() {
         let dir = std::env::temp_dir().join(format!("tc-brush-lib-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -423,7 +477,9 @@ mod tests {
         assert!(!dir.join("Scratchy.tcbrush").exists());
 
         // Legacy files and invalid files share the brush folder
-        run(&mut test_session, "brush.preset.save", json!({"path": dir.join("Old style.tcbrush").to_str().unwrap()})).unwrap();
+        let mut old_brush = serde_json::to_value(&test_session.tool.brush).unwrap();
+        old_brush.as_object_mut().unwrap().remove("stamp_blending");
+        std::fs::write(dir.join("Old style.tcbrush"), serde_json::to_vec(&old_brush).unwrap()).unwrap();
         std::fs::write(dir.join("broken.tcbrush"), b"{ nope").unwrap();
         std::fs::write(dir.join("Chalk.tcbrush"), serde_json::to_vec(&BrushSettings::default()).unwrap()).unwrap();
 
@@ -434,6 +490,7 @@ mod tests {
         assert_eq!(names(&fresh), ["Ink pen", "Old style"]);
         assert!((fresh.brush_presets.list[0].brush.size - test_session.tool.brush.size).abs() < 1e-6);
         assert!(fresh.brush_presets.list[0].channels.is_some() && fresh.brush_presets.list[1].channels.is_none());
+        assert_eq!(fresh.brush_presets.list[1].brush.stamp_blending, texturecraft_paint::StampBlending::Normal);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -444,7 +501,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&directory);
         let mut source = session();
         source.load_brush_presets(directory.clone());
-        source.tool.brush = BrushSettings { size: 0.08, flow: 0.3, hardness: 0.7, ..BrushSettings::default() };
+        source.tool.brush =
+            BrushSettings { size: 0.08, flow: 0.3, hardness: 0.7, stamp_blending: texturecraft_paint::StampBlending::Add, ..BrushSettings::default() };
         source.tool.enabled = [Channel::Roughness].into_iter().collect();
         run(&mut source, "brush.preset.store", json!({"name": "Ink"})).unwrap();
         let bare_path = directory.join("bare.tcbrush");
@@ -458,6 +516,7 @@ mod tests {
             run(&mut destination, "brush.preset.load", json!({"path": path})).unwrap();
 
             assert_eq!(destination.tool.brush.flow, source.tool.brush.flow);
+            assert_eq!(destination.tool.brush.stamp_blending, source.tool.brush.stamp_blending);
             assert_eq!(destination.tool.brush.hardness, source.tool.brush.hardness);
             assert_eq!(destination.tool.brush.size, 0.15);
             assert_eq!(destination.tool.enabled, [Channel::BaseColor].into_iter().collect());

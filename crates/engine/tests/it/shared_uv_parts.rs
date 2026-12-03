@@ -2,11 +2,19 @@
 //! path on any of them paints the shared texels, not only the part that owns them in the
 //! G-buffer. Driven through engine commands the way agents paint.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use serde_json::json;
+use texturecraft_engine::brush_device::BrushBackend;
 use texturecraft_engine::core::Channel;
 use texturecraft_engine::geom::glam::{Vec2, Vec3, Vec4};
 use texturecraft_engine::geom::{Mesh, primitives};
 use texturecraft_engine::{Session, execute};
+
+mod brush_start_counter;
+
+use brush_start_counter::BrushStartCounter;
 
 const TEXTURE_SIZE: f32 = 256.0;
 const VIEWPORT: f32 = 400.0;
@@ -34,11 +42,11 @@ fn two_walls_sharing_uvs() -> Mesh {
     wall.normals.iter_mut().for_each(|normal| *normal = Vec3::Z);
     wall.tangents.iter_mut().for_each(|tangent| *tangent = Vec4::new(1.0, 0.0, 0.0, 1.0));
 
-    let n = wall.positions.len() as u32;
+    let vertices_per_wall = wall.positions.len() as u32;
     let positions: Vec<Vec3> = wall.positions.iter().copied().chain(wall.positions.iter().map(|p| *p + Vec3::new(4.0, 0.0, 0.0))).collect();
     let normals: Vec<Vec3> = wall.normals.iter().chain(wall.normals.iter()).copied().collect();
     let uvs: Vec<Vec2> = wall.uvs.iter().chain(wall.uvs.iter()).copied().collect();
-    let indices: Vec<u32> = wall.indices.iter().copied().chain(wall.indices.iter().map(|i| i + n)).collect();
+    let indices: Vec<u32> = wall.indices.iter().copied().chain(wall.indices.iter().map(|index| index + vertices_per_wall)).collect();
     Mesh::from_parts(positions, Some(normals), uvs, indices, "two walls").unwrap()
 }
 
@@ -59,15 +67,34 @@ fn a_stroke_on_either_part_sharing_uvs_paints_the_shared_texels() {
     let mut session = session(two_walls_sharing_uvs());
     assert!(session.caches[0].gbuf.overlaps > 0, "both walls cover the same texels");
 
-    // Stroke each wall where it is on screen; each stroke must paint the texel its own
-    // surface point maps to, whichever wall the G-buffer picked as the texel's owner.
+    // Stroke each wall at a different UV so each stroke supplies its own paint
     for point in [Vec3::new(-0.5, 0.0, 0.0), Vec3::new(4.5, 0.0, 0.0)] {
         let pixel = screen(&session, point);
         let hit = session.pick(pixel, session.viewport).unwrap();
         execute(&mut session, "tool.stroke", &json!({"points": [[pixel.x, pixel.y]]})).unwrap();
         session.update();
+
         assert!(red_at_uv(&session, hit.uv), "a stroke at {point} paints its texel");
     }
+}
+
+#[test]
+fn overlapping_world_strokes_use_the_cpu_even_when_a_brush_device_is_available() {
+    let mut session = session(two_walls_sharing_uvs());
+    let device_starts = Arc::new(AtomicUsize::new(0));
+    session.brush_device = Some(BrushBackend { device: Arc::new(BrushStartCounter(device_starts.clone())), surface: Arc::downgrade(&session.caches[0].gbuf) });
+    let other_wall = if owner_is_first_wall(&session) { Vec3::new(4.5, 0.0, 0.0) } else { Vec3::new(-0.5, 0.0, 0.0) };
+    let pixel = screen(&session, other_wall);
+
+    execute(&mut session, "tool.stroke", &json!({"points": [[pixel.x, pixel.y]]})).unwrap();
+    session.update();
+
+    assert_eq!(device_starts.load(Ordering::Relaxed), 0, "the owner-only device must not start a shared-UV world stroke");
+    assert!(red_at_uv(&session, wall_uv(other_wall)));
+
+    execute(&mut session, "tool.strokeUv", &json!({"points": [[0.5, 0.5]]})).unwrap();
+
+    assert_eq!(device_starts.load(Ordering::Relaxed), 1, "texture-space strokes can still use the device");
 }
 
 /// The UV a wall point maps to: wall UVs run (x + 1) / 2 on the first wall, (x - 3) / 2 on the
@@ -97,8 +124,7 @@ fn a_closed_filled_3d_path_over_either_part_sharing_uvs_paints_the_shared_texels
     let second = Vec3::new(4.5, 0.0, 0.0);
     let (owner, other) = if owner_is_first_wall(&session) { (first, second) } else { (second, first) };
 
-    // First the part that does NOT own the texels (the reported case), then the owner, whose
-    // fill already worked: both must paint the texel their own surface point maps to.
+    // Start with the non-owner so its result cannot come from an earlier path
     for point in [other, owner] {
         let rect = [point + Vec3::new(-0.4, -0.5, 0.0), point + Vec3::new(0.4, -0.5, 0.0), point + Vec3::new(0.4, 0.5, 0.0), point + Vec3::new(-0.4, 0.5, 0.0)];
         let pixels: Vec<[f64; 2]> = rect
@@ -111,9 +137,10 @@ fn a_closed_filled_3d_path_over_either_part_sharing_uvs_paints_the_shared_texels
         let report =
             execute(&mut session, "tool.path", &json!({"points": pixels, "corners": [true, true, true, true], "closed": true, "fill": true, "commit": true}))
                 .unwrap();
+        session.update();
+
         let tiles = report["committed"]["filledTiles"].as_u64().unwrap_or(0);
         assert!(tiles > 0, "the filled path over {point} fills tiles: {report}");
-        session.update();
         assert!(red_at_uv(&session, wall_uv(point)), "a closed filled 3D path over {point} paints the texel at {:?}", wall_uv(point));
     }
 }
@@ -131,7 +158,49 @@ fn a_polygon_fill_on_a_part_sharing_uvs_fills_the_texels_it_covers() {
 
     let pixel = screen(&session, other);
     let hit = session.pick(pixel, session.viewport).unwrap();
+
     session.polygon_fill(pixel, session.viewport).unwrap();
     session.update();
+
     assert!(red_at_uv(&session, hit.uv), "a polygon fill clicked at {other} paints the texel at {:?}", hit.uv);
+}
+
+#[test]
+fn a_world_stencil_samples_the_hit_wall_for_preview_and_commit() {
+    for projection in [false, true] {
+        let mut mesh = two_walls_sharing_uvs();
+        let indices_per_wall = mesh.indices.len() / 2;
+        mesh.indices.rotate_left(indices_per_wall);
+        let mut session = session(mesh);
+        let pixel = screen(&session, Vec3::new(4.5, 0.0, 0.0));
+        let hit = session.pick(pixel, session.viewport).unwrap();
+        let image = image::RgbaImage::from_fn(16, 16, |x, _| {
+            let rgba = if x < 8 {
+                [0, 0, 0, 0]
+            } else if projection {
+                [255, 0, 0, 255]
+            } else {
+                [255; 4]
+            };
+            image::Rgba(rgba)
+        });
+        let mut png = Vec::new();
+        image.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let name = session.import_resource_bytes("stencil.png", png).unwrap();
+
+        if projection {
+            execute(&mut session, "tool.select", &json!({"tool": "projection"})).unwrap();
+            execute(&mut session, "tool.material", &json!({"channel": "baseColor", "color": [0.0, 1.0, 0.0]})).unwrap();
+        }
+        execute(&mut session, "tool.stencil", &json!({"image": name, "scale": 1.0, "tile": false})).unwrap();
+        session.begin_stroke(pixel, session.viewport, 1.0).unwrap();
+        session.update();
+
+        assert!(red_at_uv(&session, hit.uv), "live preview on the hit wall, projection={projection}");
+
+        session.end_stroke().unwrap();
+        session.update();
+
+        assert!(red_at_uv(&session, hit.uv), "committed stencil on the hit wall, projection={projection}");
+    }
 }

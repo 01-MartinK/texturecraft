@@ -58,6 +58,9 @@ const QUAD_SECOND_MARK: u8 = 0b001;
 
 /// Hard cap on mesh size accepted from files (triangles).
 pub const MAX_TRIANGLES: usize = 20_000_000;
+/// Largest UV coordinate a mesh may carry (UDIM tiles stop at 10 columns; this is far beyond any
+/// real layout). Texel lookups turn UVs into integers, which a UV like 1e30 would overflow.
+pub const MAX_UV: f32 = 1.0e6;
 
 impl Mesh {
     pub fn triangle_count(&self) -> usize {
@@ -220,6 +223,12 @@ impl Mesh {
         if self.positions.iter().any(|p| !p.is_finite()) {
             return Err(GeomError::Invalid("mesh has non-finite positions".into()));
         }
+        if self.normals.iter().any(|n| !n.is_finite()) {
+            return Err(GeomError::Invalid("mesh has non-finite normals".into()));
+        }
+        if self.uvs.iter().any(|uv| !uv.is_finite() || uv.x.abs() > MAX_UV || uv.y.abs() > MAX_UV) {
+            return Err(GeomError::Invalid(format!("mesh has non-finite UVs or UVs beyond ±{MAX_UV}")));
+        }
         for s in &self.submeshes {
             if s.start as usize + s.count as usize > self.indices.len() || s.material >= self.materials.len().max(1) {
                 return Err(GeomError::Invalid(format!("submesh {} is out of range", s.name)));
@@ -243,6 +252,27 @@ impl Mesh {
         }
 
         self.normals = normals.into_iter().map(|v| v.try_normalize().unwrap_or(Vec3::Y)).collect();
+    }
+
+    /// Area-weighted smooth normals over welded positions, so UV and material seams do not split shading.
+    pub fn smooth_normals(&self) -> Vec<Vec3> {
+        let welded_vertices = crate::unwrap::weld_ids(&self.positions);
+        let mut normals = vec![Vec3::ZERO; self.positions.len()];
+        for triangle in self.indices.as_chunks::<3>().0 {
+            let p = |i: u32| self.positions.get(i as usize).copied().unwrap_or_default();
+            let face = (p(triangle[1]) - p(triangle[0])).cross(p(triangle[2]) - p(triangle[0]));
+            for v in triangle {
+                if let Some(accumulated) = welded_vertices.get(*v as usize).and_then(|welded| normals.get_mut(*welded as usize)) {
+                    *accumulated += face;
+                }
+            }
+        }
+        welded_vertices.iter().map(|welded| normals.get(*welded as usize).and_then(|normal| normal.try_normalize()).unwrap_or(Vec3::Y)).collect()
+    }
+
+    /// Replace normals with [`Mesh::smooth_normals`] on this mesh.
+    pub fn compute_smooth_normals(&mut self) {
+        self.normals = self.smooth_normals();
     }
 
     /// The faces MikkTSpace sees: each importer quad (a fan pair marked in [`Mesh::diagonals`])
@@ -872,6 +902,27 @@ mod tests {
         let mut m = quad();
         m.uvs.pop();
         assert!(m.validate().is_err());
+    }
+
+    /// Validation rejects non-finite normals and non-finite or beyond-limit UVs, but accepts UDIM-style UVs.
+    #[test]
+    fn validate_refuses_non_finite_normals_and_absurd_uvs() {
+        assert!(quad().validate().is_ok());
+        for bad in [f32::NAN, f32::INFINITY, -f32::INFINITY, 1.0e30, -2.0e6] {
+            let mut m = quad();
+            m.uvs[1].x = bad;
+            assert!(m.validate().is_err(), "uv {bad}");
+            let mut m = quad();
+            m.uvs[2].y = bad;
+            assert!(m.validate().is_err(), "uv {bad}");
+        }
+        let mut m = quad();
+        m.normals[0].z = f32::NAN;
+        assert!(m.validate().is_err());
+        // Large but real UDIM-style layouts stay valid.
+        let mut m = quad();
+        m.uvs[0] = Vec2::new(1009.5, 0.5);
+        assert!(m.validate().is_ok());
     }
 
     #[test]
