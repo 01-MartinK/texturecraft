@@ -29,8 +29,8 @@ pub use export_map_params::ExportMapParams;
 
 /// Where tools run.
 pub enum Backend {
-    /// An in-process session.
-    Headless(Arc<Mutex<Headless>>),
+    /// An in-process session, with its `agent_folders` answer.
+    Headless(Arc<Mutex<Headless>>, Value),
     /// The running desktop app, over its control channel.
     Bridge(Arc<BridgeClient>),
     /// The open window while agents may use it, otherwise a headless session ([`crate::live`]).
@@ -42,8 +42,8 @@ pub enum Backend {
 /// halfway doesn't finish the call in another session.
 #[derive(Clone)]
 enum On {
-    /// An in-process session; `folders` is its `agent_folders` answer.
-    Session(Arc<Mutex<Headless>>, Option<Value>),
+    /// An in-process session and its `agent_folders` answer.
+    Session(Arc<Mutex<Headless>>, Value),
     /// An app started with `--control`: path tools are refused here, the app has no folders.
     Bridge(Arc<BridgeClient>),
     /// The open window's agent server: the window holds requests to the agent folders itself.
@@ -331,7 +331,8 @@ fn params<T: Serialize>(p: &T) -> Value {
 
 impl TexturecraftMcp {
     pub fn headless(h: Headless) -> Self {
-        Self::with_backend(Backend::Headless(Arc::new(Mutex::new(h))))
+        let folders = h.folders_answer();
+        Self::with_backend(Backend::Headless(Arc::new(Mutex::new(h)), folders))
     }
 
     pub fn bridge(client: BridgeClient) -> Self {
@@ -359,11 +360,11 @@ impl TexturecraftMcp {
     /// choice); its error tells the agent what to do.
     async fn on(&self) -> Result<On, AutomationError> {
         match &*self.backend {
-            Backend::Headless(h) => Ok(On::Session(h.clone(), None)),
+            Backend::Headless(h, folders) => Ok(On::Session(h.clone(), folders.clone())),
             Backend::Bridge(b) => Ok(On::Bridge(b.clone())),
             Backend::Live(live) => match live.resolve().await.map_err(AutomationError::Other)? {
                 Target::Window(b) => Ok(On::Window(b)),
-                Target::Headless(h) => Ok(On::Session(h.session.clone(), Some(h.folders.clone()))),
+                Target::Headless(h) => Ok(On::Session(h.session.clone(), h.folders.clone())),
             },
         }
     }
@@ -462,11 +463,11 @@ impl TexturecraftMcp {
     async fn folders(&self) -> Result<Value, AutomationError> {
         match self.on().await? {
             On::Window(b) => b.call(crate::agents::FOLDERS_METHOD, json!({})).await,
-            On::Session(_, Some(folders)) => Ok(folders),
-            On::Session(_, None) | On::Bridge(_) => Ok(json!({
+            On::Session(_, folders) => Ok(folders),
+            On::Bridge(_) => Ok(json!({
                 "read_folder": null,
                 "write_folder": null,
-                "note": "This session has no agent folders: its file tools use the folders it was started with (--automation-read-root, --automation-write-root), or none.",
+                "note": "This session drives an app started with --control, which opens and saves its own files: the file tools are unavailable here.",
             })),
         }
     }
@@ -662,7 +663,7 @@ mod tests {
     async fn a_panic_does_not_wedge_the_session() {
         let s = texturecraft_engine::Session::new_project("t", texturecraft_engine::geom::primitives::cube(2.0), "builtin:cube", None, 128).unwrap();
         let mcp = TexturecraftMcp::headless(Headless::new(s, Filesystem::Denied));
-        let Backend::Headless(h) = &*mcp.backend else { panic!("headless") };
+        let Backend::Headless(h, _) = &*mcp.backend else { panic!("headless") };
         let h2 = h.clone();
         let _ = tokio::task::spawn_blocking(move || {
             let _g = h2.lock().unwrap();

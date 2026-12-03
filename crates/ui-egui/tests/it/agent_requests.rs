@@ -48,6 +48,20 @@ fn an_agent_opens_and_saves_only_in_its_folders() {
     let prefs = serde_json::to_value(&app.ui.prefs).unwrap();
     assert_eq!(agent(app, "ui.set", json!({"prefs": prefs}))["ok"], false);
     assert!(std::fs::read_dir(&*outside).unwrap().next().is_none(), "something was written outside the agent folder");
+    // The person's libraries (brush presets, export presets, templates) are files outside the folders.
+    for (id, params) in [
+        ("brush.preset.store", json!({"name": "Agent ink"})),
+        ("brush.preset.rename", json!({"name": "Agent ink", "to": "Other"})),
+        ("brush.preset.delete", json!({"name": "Agent ink"})),
+        ("export.preset.save", json!({"preset": {"name": "Agent preset", "maps": []}})),
+        ("export.preset.remove", json!({"name": "Agent preset"})),
+        ("project.template.save", json!({"name": "Agent template"})),
+    ] {
+        let r = agent(app, "command.run", json!({"id": id, "params": params}));
+        assert!(r["error"].as_str().is_some_and(|e| e.contains("libraries")), "{id}: {r}");
+    }
+    assert!(agent(app, "ui.menu.invoke", json!({"id": "brush.preset.store"}))["error"].as_str().is_some_and(|e| e.contains("libraries")));
+    assert!(app.session.brush_presets.find("Agent ink").is_none());
 
     // Inside the folder: saved there, and the window keeps the file's real path for Save and the title.
     let saved = agent(app, "project.save", json!({"path": "made"}));

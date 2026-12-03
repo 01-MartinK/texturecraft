@@ -117,13 +117,14 @@ pub fn allowed_now() -> bool {
 
 /// The file access of an agent session with these folders: paths relative to the read folder
 /// (the write folder when there is no read folder, so an agent reopens what it saved) and to the
-/// write folder. No folder grants nothing. Nothing may be written in the settings folder
-/// `settings` (the agent settings there choose these folders), even when the write folder holds it.
+/// write folder. No folder grants nothing. Nothing may be read or written in the settings folder
+/// `settings` (the agent settings there choose these folders, and the window's agent token is
+/// there), even when a folder holds it.
 pub fn workspace(folders: &AgentFolders, settings: Option<&Path>) -> Result<AuthorizedWorkspace, AutomationError> {
     let read = folders.read.as_deref().or(folders.write.as_deref());
     let workspace = AuthorizedWorkspace::new(read, folders.write.as_deref())?;
     Ok(match settings {
-        Some(dir) => workspace.denying_writes_in(dir),
+        Some(dir) => workspace.denying_access_in(dir),
         None => workspace,
     })
 }
@@ -192,6 +193,14 @@ mod tests {
         assert!(ws.write(&format!("settings/{SETTINGS_FILE}"), b"{}").is_err(), "an agent rewrote its own folders");
         assert!(ws.create_dir_all("settings/sub").is_err());
         assert!(!settings.join(SETTINGS_FILE).exists());
+        // Nor read there: the window's agent token is in the settings folder.
+        std::fs::write(settings.join("agent-control.token"), b"secret").unwrap();
+        assert!(ws.read("settings/agent-control.token").unwrap_err().to_string().contains("settings folder"));
+        // Another letter case names the same folder where the volume ignores case; it must not
+        // reach the settings folder either way (on Linux it names a folder that doesn't exist).
+        let _ = ws.write(&format!("SETTINGS/{SETTINGS_FILE}"), b"{}");
+        let _ = ws.read("SETTINGS/agent-control.token").map(|bytes| assert_ne!(bytes, b"secret"));
+        assert!(!settings.join(SETTINGS_FILE).exists(), "a differently cased path wrote into the settings folder");
         // With no read folder, the write folder is read: an agent reopens what it saved.
         assert_eq!(ws.read("made.txt").unwrap(), b"x");
         let answer = folders_answer(&ws);

@@ -92,6 +92,25 @@ impl Headless {
         Headless { session, fs, gpu: None }
     }
 
+    /// The `agent_folders` answer for this session: the roots its file tools use.
+    pub fn folders_answer(&self) -> Value {
+        match &self.fs {
+            Filesystem::Workspace(workspace) => crate::agents::folders_answer(workspace),
+            Filesystem::Denied => json!({
+                "read_folder": null,
+                "write_folder": null,
+                "confined": true,
+                "note": "This session has no file access: start it with --read-root and --write-root.",
+            }),
+            Filesystem::TrustedLocal => json!({
+                "read_folder": null,
+                "write_folder": null,
+                "confined": false,
+                "note": "File tools take this computer's paths as given.",
+            }),
+        }
+    }
+
     /// The open window's `session` for one agent request, with file access only below the agent
     /// folders in `workspace`. Unlike [`Self::new`] it leaves the session as the window has it (its
     /// brush presets, the window's GPU baker); [`Self::into_session`] hands it back.

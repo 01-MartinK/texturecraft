@@ -569,8 +569,10 @@ empty one; `agent_folders` names them. In the window:
   forward-slash paths relative to those folders, as without a window. `project_save` without a path
   saves the project's own file only when it is in the save folder.
 - The window itself refuses host paths in `command_run` (the same rules as above), File › Save and
-  Save and Reduce File Size through `ui_menu_invoke`, and `ui.set` of `prefs` (they name folders).
-  Nothing is written in the settings folder, even when a save folder holds it.
+  Save and Reduce File Size through `ui_menu_invoke`, `ui.set` of `prefs` (they name folders), and
+  the commands that change files in the person's libraries (`brush.preset.store`, `.rename`,
+  `.delete`, `export.preset.save`, `.remove`, `project.template.save`). Nothing in the settings
+  folder is opened or written, even when an agent folder holds it.
 - An agent doesn't replace or close a project with unsaved changes (`project_open`, `mesh_import`,
   `file.close`, `project.new`, `project.sample`): it saves first, or asks the person.
 - Screenshots are downscaled to 2048 px a side, so a reply stays within the agent server's 8 MiB.

@@ -149,6 +149,18 @@ const REPLACES_PROJECT: [&str; 3] = ["file.close", "project.new", "project.sampl
 #[cfg(not(target_arch = "wasm32"))]
 const WRITES_OWN_FILE: [&str; 2] = ["file.save", "ui.saveReduced"];
 
+/// Commands that write, rename or remove files in the person's libraries (brush presets, export
+/// presets, project templates), which are outside the agent folders.
+#[cfg(not(target_arch = "wasm32"))]
+const WRITES_LIBRARY: [&str; 6] =
+    ["brush.preset.store", "brush.preset.rename", "brush.preset.delete", "export.preset.save", "export.preset.remove", "project.template.save"];
+
+/// Why an agent may not change the person's libraries.
+#[cfg(not(target_arch = "wasm32"))]
+fn library_refusal(id: &str) -> Value {
+    err(format!("`{id}` changes files in the person's libraries, outside the agent folders: ask the person to do it"))
+}
+
 /// Why an agent may not replace the open project now.
 #[cfg(not(target_arch = "wasm32"))]
 const UNSAVED: &str = "the open project has unsaved changes, which this would discard: save it first (project_save), or ask the person to save or close it";
@@ -166,11 +178,15 @@ pub fn handle_agent(app: &mut TextureCraftApp, ctx: &egui::Context, method: &str
             if let Err(e) = texturecraft_automation::workspace::authorize_command(id, params.get("params").unwrap_or(&Value::Null)) {
                 return err(e);
             }
+            if WRITES_LIBRARY.contains(&id) {
+                return library_refusal(id);
+            }
             if REPLACES_PROJECT.contains(&id) && app.session.modified {
                 return err(UNSAVED);
             }
             handle(app, ctx, method, params)
         }
+        "ui.menu.invoke" if WRITES_LIBRARY.contains(&id) => library_refusal(id),
         "ui.menu.invoke" if WRITES_OWN_FILE.contains(&id) => {
             err(format!("`{id}` writes the project's own file, which may be outside the agent folders: use project_save (agent_folders names the folders)"))
         }
@@ -237,6 +253,8 @@ fn relative_in(folder: Option<&std::path::Path>, path: &std::path::Path) -> Opti
 
 /// Work from the old project must not reach its replacement.
 fn project_replaced(app: &mut TextureCraftApp) {
+    // A glide still running would carry the old project's camera into the new one
+    app.camera_glide = None;
     app.resize = None;
     app.pbr_import = None;
     app.layer_panel = Default::default();

@@ -25,8 +25,8 @@ pub struct AuthorizedWorkspace {
     /// The roots as given, for the `agent_folders` answer.
     read_path: Option<PathBuf>,
     write_path: Option<PathBuf>,
-    /// The write root and a folder below it nothing may be written in, both canonical.
-    guard: Option<(PathBuf, PathBuf)>,
+    /// A folder nothing may be read or written in, resolved ([`resolved`]).
+    guard: Option<PathBuf>,
 }
 
 impl AuthorizedWorkspace {
@@ -50,19 +50,20 @@ impl AuthorizedWorkspace {
         self.write_path.as_deref()
     }
 
-    /// The same roots with nothing written in `dir` or below it (an app's settings folder, which a
-    /// write root chosen wide may hold). A write root inside `dir` can't be written at all.
-    pub fn denying_writes_in(mut self, dir: &Path) -> Self {
-        let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        self.guard = self.write_path.as_deref().map(|root| (canonical(root), canonical(dir)));
+    /// The same roots with nothing read or written in `dir` or below it (an app's settings folder,
+    /// with its agent token, which a root chosen wide may hold). A root inside `dir` can't be used.
+    pub fn denying_access_in(mut self, dir: &Path) -> Self {
+        self.guard = Some(resolved(dir));
         self
     }
 
-    /// Refuses `rel` (already validated) when it lies in the guarded folder.
-    fn check_guard(&self, rel: &Path, path: &str) -> Result<(), AutomationError> {
-        match &self.guard {
-            Some((root, denied)) if root.join(rel).starts_with(denied) => {
-                Err(bad(format!("`{path}` is in the app's settings folder, which agents can't write to")))
+    /// Refuses `rel` (already validated) below `root` when it lies in the guarded folder. The path
+    /// is resolved as the file system will open it, so another letter case on a case-insensitive
+    /// volume, or a link on the way, names the guarded folder too.
+    fn check_guard(&self, root: Option<&Path>, rel: &Path, path: &str) -> Result<(), AutomationError> {
+        match (&self.guard, root) {
+            (Some(denied), Some(root)) if is_within(&resolved(&root.join(rel)), denied) => {
+                Err(bad(format!("`{path}` is in the app's settings folder, which agents can't open or write to")))
             }
             _ => Ok(()),
         }
@@ -72,6 +73,7 @@ impl AuthorizedWorkspace {
     pub fn read(&self, path: &str) -> Result<Vec<u8>, AutomationError> {
         let rel = relative_path(path)?;
         let root = self.read.as_ref().ok_or_else(|| denied("read"))?;
+        self.check_guard(self.read_path.as_deref(), &rel, path)?;
         let file = root.open(&rel).map_err(|e| file_error("read", path, e))?;
         let meta = file.metadata().map_err(|e| file_error("read", path, e))?;
         if !meta.is_file() {
@@ -90,7 +92,7 @@ impl AuthorizedWorkspace {
     pub fn write(&self, path: &str, bytes: &[u8]) -> Result<(), AutomationError> {
         let rel = relative_path(path)?;
         let root = self.write.as_ref().ok_or_else(|| denied("write"))?;
-        self.check_guard(&rel, path)?;
+        self.check_guard(self.write_path.as_deref(), &rel, path)?;
         let leaf = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let tmp = rel.with_file_name(format!(".{leaf}.{}.tmp", std::process::id()));
         let mut options = OpenOptions::new();
@@ -113,7 +115,7 @@ impl AuthorizedWorkspace {
     pub fn create_dir_all(&self, path: &str) -> Result<(), AutomationError> {
         let rel = relative_path(path)?;
         let root = self.write.as_ref().ok_or_else(|| denied("write"))?;
-        self.check_guard(&rel, path)?;
+        self.check_guard(self.write_path.as_deref(), &rel, path)?;
         root.create_dir_all(&rel).map_err(|e| file_error("create", path, e))
     }
 }
@@ -195,6 +197,39 @@ pub fn authorize_command(id: &str, params: &Value) -> Result<(), AutomationError
             "`{id}` with host paths is disabled for automation; use project_open, project_save, mesh_import, resource_import, material_save, material_load or textures_export"
         )))
     }
+}
+
+/// `path` as the file system resolves it: its deepest existing folder canonical (the letter case on
+/// disk, links followed), the components below that as given.
+fn resolved(path: &Path) -> PathBuf {
+    let mut existing = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(mut found) = std::fs::canonicalize(existing) {
+            found.extend(rest.iter().rev());
+            return found;
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// Whether `path` lies in `folder` (both [`resolved`]). Windows and macOS volumes usually ignore
+/// letter case, so there the names below the existing part compare without it.
+fn is_within(path: &Path, folder: &Path) -> bool {
+    let mut parts = path.components();
+    folder.components().all(|want| {
+        parts.next().is_some_and(
+            |got| {
+                if cfg!(any(windows, target_os = "macos")) { got.as_os_str().eq_ignore_ascii_case(want.as_os_str()) } else { got == want }
+            },
+        )
+    })
 }
 
 /// Whether `params` names a host path or folder at its own top level
