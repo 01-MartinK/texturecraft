@@ -87,6 +87,13 @@ pub fn flatten_folder(
     let walk = project.walk(inputs.ts);
     let at = walk.iter().position(|&(id, _)| id == folder).ok_or("The folder's place is missing.")?;
     let below: Vec<LayerId> = walk.iter().take(at).map(|&(id, _)| id).collect();
+
+    // The probes draw a holding folder at full blend with the folder in it, so an instance of it below would change between them
+    let holding = holding_folders(project, folder)?;
+    let instances_below = below.iter().filter_map(|id| project.layers.get(id)?.instance_source());
+    if instances_below.flat_map(|source| project.render_tree(&[source])).any(|id| holding.contains(&id)) {
+        return Err("An instance of a folder holding the folder is drawn below it.".into());
+    }
     let mut with_folder = below.clone();
     with_folder.push(folder);
     let under = compile(inputs, &alone_project(project, inputs.ts, folder, &below, (drawn.id, &[]))?)?;
@@ -183,17 +190,12 @@ fn drawn_channels(drawn: &Layer, set: &[Channel]) -> Vec<Channel> {
 /// target folder with its contents). Those folders draw in place: forced visible, their masks
 /// left out and every channel at Normal full opacity. A shown `target` is forced visible, its mask
 /// left out when it is a folder, and `channels` of it and the layer it draws (`content`) blend
-/// Normal at full opacity.
+/// Normal at full opacity. Other instances of `content` then draw an untouched copy of it, and a
+/// hidden folder's contents keep their own visibility for the instances of it that stay in view.
 fn alone_project(project: &Project, ts: usize, target: LayerId, shown: &[LayerId], (content, channels): (LayerId, &[Channel])) -> Result<Project, String> {
     let mut alone = project.clone();
     let set_channels = alone.texture_set(ts).map_err(|error| error.to_string())?.channel_list();
-    let mut holding = Vec::new();
-    let mut parent = project.locate(target).ok_or("The layer is not in a stack.")?.1;
-    for _ in 0..=texturecraft_core::project::MAX_DEPTH {
-        let Some(folder) = parent else { break };
-        holding.push(folder);
-        parent = project.locate(folder).and_then(|(_, parent, _)| parent);
-    }
+    let holding = holding_folders(project, target)?;
 
     // Everything else in the set is hidden: the shown layers, a shown target folder's contents and the holding folders stay
     let walk = project.walk(ts);
@@ -201,10 +203,17 @@ fn alone_project(project: &Project, ts: usize, target: LayerId, shown: &[LayerId
     if let Some((at, depth)) = walk.iter().position(|&(id, _)| id == target).filter(|_| shown.contains(&target)).and_then(|at| Some((at, walk.get(at)?.1))) {
         kept.extend(walk.iter().skip(at + 1).take_while(|&&(_, inner)| inner > depth).map(|&(id, _)| id));
     }
+
+    // A hidden folder's contents keep their own visibility: an instance of the folder kept in view draws them
+    let mut hidden = std::collections::BTreeSet::new();
     for (id, _) in &walk {
-        if !kept.contains(id)
-            && let Some(layer) = alone.layers.get_mut(id)
-        {
+        if kept.contains(id) {
+            continue;
+        }
+
+        hidden.insert(*id);
+        let inside_hidden = project.locate(*id).and_then(|(_, parent, _)| parent).is_some_and(|parent| hidden.contains(&parent));
+        if !inside_hidden && let Some(layer) = alone.layers.get_mut(id) {
             layer.visible = false;
         }
     }
@@ -217,6 +226,9 @@ fn alone_project(project: &Project, ts: usize, target: LayerId, shown: &[LayerId
             }
         }
     }
+    if shown.contains(&target) {
+        keep_other_instances(&mut alone, target, content);
+    }
     if let Some(layer) = alone.layers.get_mut(&target).filter(|_| shown.contains(&target)) {
         layer.visible = true;
         if layer.is_group() || layer.instance_source().is_some_and(|source| project.layers.get(&source).is_some_and(Layer::is_group)) {
@@ -225,6 +237,48 @@ fn alone_project(project: &Project, ts: usize, target: LayerId, shown: &[LayerId
     }
     full_blend(&mut alone, [target, content], channels);
     Ok(alone)
+}
+
+/// Point the instances of `content` other than `target` at an untouched copy of it, so they keep
+/// its blending and mask while the shown target's are changed (a lower instance stays the stack
+/// the target is laid over, as in the probe without the target)
+fn keep_other_instances(project: &mut Project, target: LayerId, content: LayerId) {
+    // The instances `target` itself draws through keep the changed content
+    let mut chain = vec![target];
+    while let Some(source) = chain.last().and_then(|id| project.layers.get(id)?.instance_source()).filter(|&source| source != content) {
+        if chain.len() > texturecraft_core::project::MAX_DEPTH {
+            break;
+        }
+        chain.push(source);
+    }
+
+    let instances: Vec<LayerId> =
+        project.layers.values().filter(|layer| !chain.contains(&layer.id) && layer.instance_source() == Some(content)).map(|layer| layer.id).collect();
+    if instances.is_empty() {
+        return;
+    }
+
+    let Some(mut copy) = project.layers.get(&content).cloned() else { return };
+    copy.id = project.alloc_id();
+    let copy_id = copy.id;
+    project.layers.insert(copy_id, copy);
+    for id in instances {
+        if let Some(layer) = project.layers.get_mut(&id) {
+            layer.kind = texturecraft_core::LayerKind::Instance { source: copy_id };
+        }
+    }
+}
+
+/// The folders holding `id`, innermost first
+fn holding_folders(project: &Project, id: LayerId) -> Result<Vec<LayerId>, String> {
+    let mut holding = Vec::new();
+    let mut parent = project.locate(id).ok_or("The layer is not in a stack.")?.1;
+    for _ in 0..=texturecraft_core::project::MAX_DEPTH {
+        let Some(folder) = parent else { break };
+        holding.push(folder);
+        parent = project.locate(folder).and_then(|(_, parent, _)| parent);
+    }
+    Ok(holding)
 }
 
 /// Leave `layer`'s mask out: an instance without a mask of its own gets a disabled one, as the solo view does

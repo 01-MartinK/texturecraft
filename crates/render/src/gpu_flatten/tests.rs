@@ -237,6 +237,66 @@ fn a_masked_folder_flattens_on_the_gpu_as_on_the_cpu() {
     assert_folder_matches(&mut gpu, (&project, &pixels), folder, "masked folder");
 }
 
+/// A masked folder at Multiply half opacity with an instance of it lower in the set flattens over
+/// that instance as it draws: with the folder's own blending and mask, as on the CPU
+#[test]
+fn a_folder_over_an_instance_of_itself_flattens_on_the_gpu_as_on_the_cpu() {
+    let Some(mut gpu) = headless() else { return };
+    let mut project = project();
+    let mut pixels = PixelStore::default();
+    let below = project.texture_sets[0].stack[0];
+    let folder = folder(&mut project, &mut pixels, Some((below, false)));
+    ramp_mask(&mut project, &mut pixels, folder);
+    project.layers.get_mut(&folder).unwrap().channels.insert(Channel::BaseColor, ChannelBlend { mode: BlendMode::Multiply, opacity: 0.5 });
+    let instance = project.alloc_id();
+    project.insert_layer(0, Layer::new(instance, "Instance", LayerKind::Instance { source: folder }, &[]), Some(below), false).unwrap();
+    assert_eq!(project.texture_sets[0].stack, vec![below, instance, folder], "the instance draws between the fill and the folder");
+
+    assert_folder_matches(&mut gpu, (&project, &pixels), folder, "folder over an instance of itself");
+}
+
+/// An instance of a folder's outer folder below them is refused: the probes would draw it with the outer folder's blending changed
+#[test]
+fn a_folder_over_an_instance_of_its_outer_folder_is_left_to_the_cpu() {
+    let Some(mut gpu) = headless() else { return };
+    let mut project = project();
+    let mut pixels = PixelStore::default();
+    let below = project.texture_sets[0].stack[0];
+    let outer = project.alloc_id();
+    project.insert_layer(0, Layer::new(outer, "Outer", LayerKind::folder(), &CHANNELS), Some(below), false).unwrap();
+    let inner = folder(&mut project, &mut pixels, Some((outer, true)));
+    let instance = project.alloc_id();
+    project.insert_layer(0, Layer::new(instance, "Instance", LayerKind::Instance { source: outer }, &[]), Some(below), false).unwrap();
+    let scene = Scene::new();
+
+    let refusal = gpu_folder((&gpu.device, &gpu.queue), &mut gpu.renderer, &scene.gpu(&project, &pixels), inner).unwrap_err();
+    assert!(refusal.contains("holding the folder"), "refused for another reason: {refusal}");
+}
+
+/// A folder instance drawing through a hidden instance of a folder in another set flattens with the
+/// blending it draws, as on the CPU
+#[test]
+fn an_instance_of_an_instance_of_a_folder_in_another_set_flattens_on_the_gpu_as_on_the_cpu() {
+    let Some(mut gpu) = headless() else { return };
+    let mut project = project();
+    let mut pixels = PixelStore::default();
+    let below = project.texture_sets[0].stack[0];
+    let source = folder(&mut project, &mut pixels, Some((below, false)));
+    project.layers.get_mut(&source).unwrap().channels.insert(Channel::BaseColor, ChannelBlend { mode: BlendMode::Multiply, opacity: 0.5 });
+    project.texture_sets[0].stack.retain(|&id| id != source);
+    let mut other = TextureSet::new("Other", 0, SIZE);
+    other.stack.push(source);
+    project.texture_sets.push(other);
+    let through = project.alloc_id();
+    let mut hidden = Layer::new(through, "Through", LayerKind::Instance { source }, &[]);
+    hidden.visible = false;
+    project.insert_layer(0, hidden, Some(below), false).unwrap();
+    let instance = project.alloc_id();
+    project.insert_layer(0, Layer::new(instance, "Instance", LayerKind::Instance { source: through }, &[]), Some(through), false).unwrap();
+
+    assert_folder_matches(&mut gpu, (&project, &pixels), instance, "instance of an instance");
+}
+
 /// A folder inside a folder, over a fill inside the outer one, flattens over everything drawn
 /// before it, the outer folder's mask and blending left out
 #[test]
