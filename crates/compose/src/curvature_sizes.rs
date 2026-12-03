@@ -140,27 +140,25 @@ fn cached(curvature: &Arc<Vec<f32>>, key: CacheKey, scales: &BlockScales) -> Opt
 
 /// Cache `sizes`, merging any levels another thread stored meanwhile, counted in `ledger`
 fn store(curvature: &Arc<Vec<f32>>, key: CacheKey, scales: &BlockScales, sizes: CurvatureSizes, ledger: &Arc<CacheLedger>) -> Arc<CurvatureSizes> {
-    let merged = {
-        let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        match cache.iter().find(|entry| is_entry_for(entry, curvature, key, scales)) {
-            Some(entry) => CurvatureSizes { levels: entry.sizes.levels.iter().zip(sizes.levels).map(|(cached, built)| cached.clone().or(built)).collect() },
-            None => sizes,
-        }
-    };
-    let sizes = Arc::new(merged);
-
     // Undo snapshots keep old maps alive; the ledger evicts their derived levels when memory gets tight
     let owner: Weak<dyn Evict> = Arc::downgrade(&*CACHE) as Weak<dyn Evict>;
 
-    // Keep layout variants so thumbnails and the viewport reuse their own levels
-    let replaced: Vec<CacheEntry> = {
+    // Merged and published under one lock: a worker storing other levels meanwhile keeps them
+    let (sizes, replaced) = {
         let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        let (replaced, kept) =
+        let (replaced, kept): (Vec<CacheEntry>, Vec<CacheEntry>) =
             std::mem::take(&mut *cache).into_iter().partition(|entry| entry.source.strong_count() == 0 || is_entry_for(entry, curvature, key, scales));
         *cache = kept;
+        let merged = match replaced.iter().find(|entry| is_entry_for(entry, curvature, key, scales)) {
+            Some(entry) => CurvatureSizes { levels: entry.sizes.levels.iter().zip(sizes.levels).map(|(cached, built)| cached.clone().or(built)).collect() },
+            None => sizes,
+        };
+        let sizes = Arc::new(merged);
+
+        // Keep layout variants so thumbnails and the viewport reuse their own levels
         let ticket = ledger.register(owner, sizes_bytes(&sizes));
         cache.push(CacheEntry { source: Arc::downgrade(curvature), key, scales: scales.clone(), sizes: sizes.clone(), ticket });
-        replaced
+        (sizes, replaced)
     };
     drop(replaced);
     ledger.trim();

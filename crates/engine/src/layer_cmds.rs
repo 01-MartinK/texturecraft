@@ -681,7 +681,7 @@ fn fill_set(session: &mut Session, params: &Value) -> Result<Value> {
         // `normalFormat` alone: the convention of the channel's image
         if let Some(format) = format_existing_image {
             match source.as_mut().or_else(|| fill.sources.get_mut(&channel)) {
-                Some(Source::Image { normal_format, .. }) => *normal_format = format,
+                Some(Source::Image { normal_format, .. } | Source::ImageTiles { normal_format, .. }) => *normal_format = format,
                 _ => return Err(bad(FILL_SET, "`normalFormat` needs an image on the channel")),
             }
         }

@@ -1618,6 +1618,35 @@ fn a_budgeted_slice_composites_the_brush_then_the_visible_uv_before_the_backlog(
 }
 
 #[test]
+fn parked_bands_stay_while_the_cache_ledger_has_them_counted() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use texturecraft_engine::compose::cache_budget::{CacheLedger, Memory};
+
+    let available = Arc::new(AtomicU64::new(u64::MAX / 2));
+    let reading = available.clone();
+    let ledger = CacheLedger::new(Box::new(move || Memory { total: u64::MAX, available: reading.load(Ordering::Relaxed) }));
+    let mut s = Session::new_project("bands", primitives::crate_scene(), "builtin:crate", None, 128).unwrap();
+    for cache in &mut s.caches {
+        cache.below.count_in(ledger.clone());
+    }
+    execute(&mut s, "textureSet.select", &json!({"ts":0})).unwrap();
+    execute(&mut s, "layer.add.fill", &json!({"color":[0.1,0.3,0.7]})).unwrap();
+    execute(&mut s, "layer.add.paint", &Value::Null).unwrap();
+    s.update();
+    execute(&mut s, "textureSet.select", &json!({"ts":1})).unwrap();
+    s.update();
+    let parked = s.caches[0].below.bytes();
+    assert!(parked > 0);
+
+    // The caches already hold the parked bands: no more room is not too little room
+    available.store(ledger.held_bytes() as u64, Ordering::Relaxed);
+    s.update();
+
+    assert_eq!(s.caches[0].below.bytes(), parked, "the parked bands fit in what the ledger counts");
+}
+
+#[test]
 fn switching_materials_reuses_idle_bands_within_the_active_budget() {
     let mut s = Session::new_project("bands", primitives::crate_scene(), "builtin:crate", None, 128).unwrap();
     let source = s.selected[&1];

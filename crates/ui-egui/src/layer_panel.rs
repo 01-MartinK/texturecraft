@@ -7,6 +7,7 @@ use std::time::Duration;
 use egui::{Context, TextureHandle, TextureId, TextureOptions};
 use texturecraft_engine::Session;
 use texturecraft_engine::compose::ThumbTarget;
+use texturecraft_engine::compose::cache_budget::LedgerShare;
 use texturecraft_engine::core::LayerId;
 use texturecraft_engine::thumbs::ThumbService;
 
@@ -40,6 +41,8 @@ pub(crate) fn effect_row_height(size: f32) -> f32 {
 pub struct LayerPanel {
     service: ThumbService,
     textures: HashMap<ThumbTarget, (u64, TextureHandle, u64)>,
+    /// The textures' bytes in the cache ledger, which drops those not drawn this frame when memory gets tight
+    texture_bytes: LedgerShare,
     frame: u64,
     /// Whether this frame's pictures are begun and not yet finished by [`LayerPanel::end`]
     pictures_begun: bool,
@@ -119,6 +122,15 @@ impl LayerPanel {
             let frame = self.frame;
             self.textures.retain(|_, (_, _, used)| *used + 1 >= frame);
         }
+
+        // When memory gets tight, only the textures drawn this frame stay
+        if self.texture_bytes.evicted() {
+            let frame = self.frame;
+            self.textures.retain(|_, (_, _, used)| *used == frame);
+        }
+        let bytes =
+            self.textures.values().map(|(_, texture, _)| texture.size().iter().product::<usize>().saturating_mul(4)).fold(0usize, usize::saturating_add);
+        self.texture_bytes.set_bytes(bytes);
     }
 
     /// The service, for tests.
@@ -198,6 +210,34 @@ mod tests {
 
         assert_eq!(panel.textures.len(), 0, "old outside pictures should leave the GPU cache");
         assert_eq!(context.tex_manager().read().num_allocated(), initial_textures);
+    }
+
+    #[test]
+    fn textures_count_in_the_cache_ledger_and_go_when_it_evicts_them() {
+        use texturecraft_engine::compose::cache_budget::{CacheLedger, Memory};
+
+        let session = Session::new_project("thumb", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        let context = Context::default();
+        let ledger = CacheLedger::new(Box::new(|| Memory { total: 0, available: 0 }));
+        ledger.set_limits(Some(1), 50);
+        let mut panel = LayerPanel { texture_bytes: LedgerShare::in_ledger(ledger.clone()), ..LayerPanel::default() };
+        panel.begin(&session, 0.0);
+        let mut shown = None;
+        for index in 0..2 {
+            let target = ThumbTarget::Content { layer: LayerId(index), channel: Channel::BaseColor };
+            let texture = context.load_texture("layer-thumb", egui::ColorImage::filled([512, 512], egui::Color32::WHITE), TextureOptions::LINEAR);
+            shown = Some(texture.id());
+            panel.textures.insert(target, (1, texture, panel.frame));
+        }
+
+        // 2 MiB of textures against a 1 MB cap: the next frame keeps only what it draws
+        panel.end(&context, &session);
+        assert_eq!(ledger.held_bytes(), 2 << 20, "the textures count in the ledger");
+        panel.begin(&session, 1.0);
+        panel.textures.values_mut().find(|(_, texture, _)| Some(texture.id()) == shown).unwrap().2 = panel.frame;
+        panel.end(&context, &session);
+
+        assert_eq!(panel.textures.len(), 1, "the texture not drawn went");
     }
 
     #[test]

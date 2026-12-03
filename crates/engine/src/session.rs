@@ -1440,7 +1440,10 @@ impl Session {
             self.cache_active = active;
         }
         let changed = self.update_tiles(budget_ms, clock, active, demand, include);
-        if let Some(previous) = self.cache_previous.filter(|&ts| self.caches.get(ts).is_some_and(|c| !c.below.is_empty())) {
+        // Without a fixed budget the parked bands are already counted in the cache ledger, which
+        // evicts them as the least recently used when memory gets tight
+        let fixed_budget = self.caches.get(active).is_some_and(|c| c.below.budget.is_some());
+        if fixed_budget && let Some(previous) = self.cache_previous.filter(|&ts| self.caches.get(ts).is_some_and(|c| !c.below.is_empty())) {
             // Only the active material can claim the full band budget
             let allowance = self.caches.get(active).map_or(0, |c| c.below.limit());
 

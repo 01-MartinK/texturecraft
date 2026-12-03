@@ -238,7 +238,7 @@ pub(crate) fn source_card(
         source_tabs(&app.session, &anchors, shown_color(uniform), true)
     };
     let picked = resource_picker::show(&slot.pick, popup, &mut app.thumbs, Some(&current), reveal, tabs);
-    if let Some(choice) = picked.filter(|choice| *choice != current) {
+    if let Some(choice) = picked.filter(|choice| replaces_source(&source, &current, choice)) {
         pick_source(app, sheet.ui.ctx(), slot_of, choice, &set);
     }
     if slot.clear {
@@ -266,7 +266,7 @@ pub(crate) fn source_card(
     match source {
         Source::Uniform(value) => uniform_rows(app, sheet, slot_of, value, &set),
         Source::Procedural { pattern, low, high, .. } => procedural_rows(app, sheet, slot_of, &pattern, [low, high], slot.reset, &set),
-        Source::Image { normal_format, .. } if slot_of.kind() == ChannelKind::NormalMap => {
+        Source::Image { normal_format, .. } | Source::ImageTiles { normal_format, .. } if slot_of.kind() == ChannelKind::NormalMap => {
             if sheet.fold(tr("Attributes"), None, false) {
                 let formats = [tr("OpenGL"), tr("DirectX")];
                 let chosen = usize::from(normal_format == NormalFormat::DirectX);
@@ -313,6 +313,12 @@ fn pick_source(app: &mut TextureCraftApp, ctx: &egui::Context, slot_of: SourceSl
             app.run("layer.fill.set", set(json!({"anchor": anchor.0})));
         }
     }
+}
+
+/// Whether picking `choice` changes the slot showing `source` (its picker choice `current`): any
+/// image picked for UV tiles replaces them, though the picker shows the tiles as their first image
+fn replaces_source(source: &Source, current: &SourceChoice, choice: &SourceChoice) -> bool {
+    matches!(source, Source::ImageTiles { .. }) || choice != current
 }
 
 /// The picker's choice `source` is: a library alpha's image is its alpha
@@ -651,5 +657,15 @@ mod tests {
         assert_eq!(whole.alone(), None);
         assert_eq!(roughness.alone(), Some(Channel::Roughness));
         assert_ne!(whole.key(), roughness.key(), "a new pick draws a new orb");
+    }
+
+    #[test]
+    fn an_image_picked_for_uv_tiles_replaces_them() {
+        let tiles = Source::ImageTiles { tiles: [(1001, "a.png".to_owned()), (1002, "b.png".to_owned())].into(), normal_format: Default::default() };
+        let first = SourceChoice::Image("a.png".into());
+        let single = Source::Image { name: "a.png".into(), normal_format: Default::default() };
+
+        assert!(replaces_source(&tiles, &first, &first), "the tiles' first image picked alone replaces the tiles");
+        assert!(!replaces_source(&single, &first, &first), "the image already shown stays");
     }
 }

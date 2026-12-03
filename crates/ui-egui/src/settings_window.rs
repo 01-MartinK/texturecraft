@@ -509,13 +509,21 @@ fn general(
     row(ui, tr("Local cache budget (in MB)"), |ui, label| {
         ui.spacing_mut().item_spacing.x = 2.0;
         // − halves the cap and goes back to Auto below 1 MB; + doubles it, starting from what the caches hold now
-        if ui.add(egui::Button::new("−").frame(false)).on_hover_text(tr("Smaller cache budget")).clicked() {
+        let smaller = ui.add(egui::Button::new("−").frame(false)).on_hover_text(tr("Smaller cache budget"));
+        let name = format!("−, {}", tr("Smaller cache budget"));
+        smaller.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+        if smaller.clicked() {
             prefs.cache_budget_mib = prefs.cache_budget_mib.map(|mib| mib / 2).filter(|&mib| mib > 0);
         }
-        if ui.add(egui::Button::new("+").frame(false)).on_hover_text(tr("Larger cache budget")).clicked() {
+        let larger = ui.add(egui::Button::new("+").frame(false)).on_hover_text(tr("Larger cache budget"));
+        let name = format!("+, {}", tr("Larger cache budget"));
+        larger.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+        if larger.clicked() {
             let held_mib = texturecraft_engine::compose::cache_budget::ledger().held_bytes().div_ceil(1 << 20);
             let held_mib = u32::try_from(held_mib).unwrap_or(u32::MAX).max(1);
-            prefs.cache_budget_mib = Some(prefs.cache_budget_mib.map_or(held_mib, |mib| mib.saturating_mul(2)));
+
+            // A saved 0 is Auto too
+            prefs.cache_budget_mib = Some(prefs.cache_budget_mib.filter(|&mib| mib > 0).map_or(held_mib, |mib| mib.saturating_mul(2)));
         }
 
         // 0 shows and types as Auto: no cap

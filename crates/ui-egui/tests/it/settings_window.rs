@@ -122,6 +122,19 @@ fn the_general_page_starts_at_the_reference_defaults() {
 }
 
 #[test]
+fn plus_leaves_a_saved_auto_cache_budget_for_a_cap() {
+    let mut h = harness(texturecraft_engine::sample_session(128, 32).unwrap());
+    open_settings(&mut h);
+    h.state_mut().ui.windows.settings_draft.as_mut().unwrap().prefs.cache_budget_mib = Some(0);
+    h.run_steps(3);
+
+    click(&mut h, "+, Larger cache budget");
+
+    let cap = h.state().ui.windows.settings_draft.as_ref().unwrap().prefs.cache_budget_mib;
+    assert!(cap.is_some_and(|mib| mib > 0), "a saved 0 is Auto, and + starts a cap from it: {cap:?}");
+}
+
+#[test]
 fn confirming_settings_keeps_a_texture_resolution_chosen_in_display_settings() {
     let mut h = harness(texturecraft_engine::sample_session(128, 32).unwrap());
     let old_display = h.state().session.doc.project.display.clone();
@@ -270,7 +283,7 @@ fn a_control_the_app_lacks_is_disabled_and_says_so_on_hover() {
         h.run_steps(6);
         assert!(h.query_by_label(NOT_AVAILABLE).is_some(), "hovering {label} says it is not available yet");
     }
-    for step in ["−", "+"] {
+    for step in ["−, Smaller cache budget", "+, Larger cache budget"] {
         assert!(h.query_all_by_label(step).any(|node| !node.accesskit_node().is_disabled()), "the cache budget's {step} can be used");
     }
     for label in ["Rotation speed", "Zoom speed", "Wheel speed"] {

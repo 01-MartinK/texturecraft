@@ -25,6 +25,12 @@ pub type MemoryProbe = Box<dyn Fn() -> Memory + Send + Sync>;
 pub trait Evict: Send + Sync {
     /// Drop the entry holding the ticket numbered `entry`, if it is still there
     fn evict(&self, entry: u64);
+
+    /// Whether eviction only marks the entry and the owner frees it at its next use: nothing
+    /// reads such an entry while the ledger evicts it, so it can go even when it is the only one
+    fn deferred(&self) -> bool {
+        false
+    }
 }
 
 /// A cache entry that carries its ledger ticket
@@ -78,6 +84,7 @@ struct Slot {
     id: u64,
     bytes: usize,
     owner: Weak<dyn Evict>,
+    deferred: bool,
 }
 
 #[derive(Default)]
@@ -89,6 +96,9 @@ struct LedgerState {
     by_age: BTreeMap<u64, Slot>,
     /// When each entry was last used, by ticket
     ages: HashMap<u64, u64>,
+    /// Evicted entries whose owner has not freed them yet, by ticket: their bytes stay in `held`
+    pending: HashMap<u64, usize>,
+    pending_bytes: usize,
     /// Local cache budget (in MB) in bytes; None is Auto
     cap: Option<usize>,
     /// Max RAM for file work, percent of the system's memory
@@ -106,6 +116,12 @@ impl LedgerState {
 pub struct CacheLedger {
     state: Mutex<LedgerState>,
     memory: MemoryProbe,
+}
+
+impl std::fmt::Debug for CacheLedger {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("CacheLedger").field("held", &self.held_bytes()).finish()
+    }
 }
 
 impl CacheLedger {
@@ -153,12 +169,13 @@ impl CacheLedger {
     /// call it while holding the owner's lock and push the entry before the lock goes, then
     /// [`CacheLedger::trim`] with the lock released, so no eviction can miss the entry
     pub fn register(self: &Arc<Self>, owner: Weak<dyn Evict>, bytes: usize) -> CacheTicket {
+        let deferred = owner.upgrade().is_some_and(|owner| owner.deferred());
         let id = {
             let mut state = self.lock();
             let id = state.next_id;
             state.next_id += 1;
             let age = state.tick();
-            state.by_age.insert(age, Slot { id, bytes, owner });
+            state.by_age.insert(age, Slot { id, bytes, owner, deferred });
             state.ages.insert(id, age);
             state.held = state.held.saturating_add(bytes);
             id
@@ -168,32 +185,39 @@ impl CacheLedger {
     }
 
     /// Evict least recently used entries across all caches while the caches hold more than the
-    /// cap or memory is tight. The most recently used entry stays: the evaluation in progress reads it.
+    /// cap or memory is tight. The most recently used entry stays unless its owner frees it at
+    /// its next use ([`Evict::deferred`]): otherwise the evaluation in progress reads it.
+    /// Evicted bytes count until their entry is freed, so no cache is offered them meanwhile.
     pub fn trim(&self) {
         let victims = {
             let mut state = self.lock();
-            if state.by_age.len() <= 1 {
+            if state.by_age.first_key_value().is_none_or(|(_, slot)| state.by_age.len() == 1 && !slot.deferred) {
                 return;
             }
 
             let memory = (self.memory)();
             let share = usize::try_from(memory.total.saturating_mul(u64::from(state.ram_percent)) / 100).unwrap_or(usize::MAX);
             let available = usize::try_from(memory.available).unwrap_or(usize::MAX);
-            let mut freed = 0usize;
             let mut victims = Vec::new();
-            while state.by_age.len() > 1 {
-                // Evicted bytes go back to what the system has available
-                let over_cap = state.cap.is_some_and(|cap| state.held > cap);
-                let over_share = memory.total != 0 && state.held > share;
-                let over_available = memory.total != 0 && state.held > available.saturating_add(freed);
+            loop {
+                // Bytes on their way out go back to what the system has available
+                let live = state.held.saturating_sub(state.pending_bytes);
+                let over_cap = state.cap.is_some_and(|cap| live > cap);
+                let over_share = memory.total != 0 && live > share;
+                let over_available = memory.total != 0 && live > available.saturating_add(state.pending_bytes);
                 if !(over_cap || over_share || over_available) {
                     break;
                 }
 
-                let Some((_, slot)) = state.by_age.pop_first() else { break };
+                let lone = state.by_age.len() == 1;
+                let Some(entry) = state.by_age.first_entry() else { break };
+                if lone && !entry.get().deferred {
+                    break;
+                }
+                let slot = entry.remove();
                 state.ages.remove(&slot.id);
-                state.held = state.held.saturating_sub(slot.bytes);
-                freed = freed.saturating_add(slot.bytes);
+                state.pending.insert(slot.id, slot.bytes);
+                state.pending_bytes = state.pending_bytes.saturating_add(slot.bytes);
                 victims.push(slot);
             }
             victims
@@ -218,7 +242,8 @@ impl CacheLedger {
         if memory.total != 0 {
             let share = usize::try_from(memory.total.saturating_mul(u64::from(ram_percent)) / 100).unwrap_or(usize::MAX);
             let available = usize::try_from(memory.available).unwrap_or(usize::MAX);
-            room = room.min(share.saturating_sub(held)).min(available);
+            // Taking x leaves the system x less, and memory is tight once the caches hold more than it has left
+            room = room.min(share.saturating_sub(held)).min(available.saturating_sub(held) / 2);
         }
 
         room
@@ -250,9 +275,13 @@ impl CacheLedger {
 
     fn release(&self, id: u64) {
         let mut state = self.lock();
-        let Some(age) = state.ages.remove(&id) else { return };
-        if let Some(slot) = state.by_age.remove(&age) {
-            state.held = state.held.saturating_sub(slot.bytes);
+        if let Some(age) = state.ages.remove(&id) {
+            if let Some(slot) = state.by_age.remove(&age) {
+                state.held = state.held.saturating_sub(slot.bytes);
+            }
+        } else if let Some(bytes) = state.pending.remove(&id) {
+            state.held = state.held.saturating_sub(bytes);
+            state.pending_bytes = state.pending_bytes.saturating_sub(bytes);
         }
     }
 
@@ -438,5 +467,38 @@ mod tests {
         let second_bytes = second.lock().unwrap().len() as u64 * GIB;
         drop(first);
         assert_eq!(ledger.held_bytes() as u64, second_bytes, "a dropped cache takes its bytes off");
+    }
+
+    #[test]
+    fn headroom_leaves_the_system_at_least_as_much_free_as_the_caches_hold() {
+        let available = Arc::new(AtomicU64::new(10 * GIB));
+        let ledger = ledger_with(64 * GIB, &available);
+        let cache: Cache = Arc::default();
+        add(&ledger, &cache, 2 * GIB);
+
+        let room = ledger.headroom() as u64;
+        available.fetch_sub(room, Ordering::Relaxed);
+        add(&ledger, &cache, room);
+
+        assert_eq!(room, 4 * GIB, "(10 GiB free - 2 GiB held) / 2");
+        assert_eq!(cache.lock().unwrap().len(), 2, "taking the headroom evicts nothing");
+    }
+
+    #[test]
+    fn a_lone_cache_its_owner_empties_goes_over_the_cap_and_counts_until_freed() {
+        let ledger = CacheLedger::new(Box::new(|| Memory { total: 0, available: 0 }));
+        ledger.set_limits(Some(1), 50);
+        let list: Cache = Arc::default();
+        add(&ledger, &list, 2 << 20);
+        assert_eq!(list.lock().unwrap().len(), 1, "a lone list entry stays: the evaluation in progress reads it");
+        drop(list);
+
+        let mut share = LedgerShare::in_ledger(ledger.clone());
+        share.set_bytes(2 << 20);
+
+        assert!(share.evicted(), "one cache of many tiles over the cap is evicted too");
+        assert_eq!((ledger.held_bytes(), ledger.headroom()), (2 << 20, 0), "its bytes count until the owner frees them");
+        drop(share);
+        assert_eq!(ledger.held_bytes(), 0);
     }
 }

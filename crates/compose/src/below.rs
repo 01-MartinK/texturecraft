@@ -356,17 +356,23 @@ impl BelowCache {
     pub fn clear(&mut self) {
         let tiles = std::mem::take(&mut self.tiles);
 
+        // The bands' bytes stay counted in the ledger until they are freed
+        let empty = self.ledger.empty();
+        let share = std::mem::replace(&mut self.ledger, empty);
+
         // Native builds free cached bands off-thread to avoid a frame stall
         #[cfg(not(target_arch = "wasm32"))]
         if !tiles.is_empty() {
-            let _ = std::thread::Builder::new().name("texturecraft-free".into()).spawn(move || drop(tiles));
+            let _ = std::thread::Builder::new().name("texturecraft-free".into()).spawn(move || {
+                drop(tiles);
+                drop(share);
+            });
         }
         #[cfg(target_arch = "wasm32")]
-        drop(tiles);
+        drop((tiles, share));
 
         self.order.clear();
         self.bytes = 0;
-        self.ledger.set_bytes(0);
         self.key = None;
         self.held = None;
     }
@@ -399,8 +405,14 @@ impl BelowCache {
     pub fn limit(&self) -> usize {
         match self.budget {
             Some(budget) => budget.saturating_mul(self.levels.clamp(1, 2)),
-            None => self.bytes.saturating_add(crate::cache_budget::headroom()),
+            None => self.bytes.saturating_add(self.ledger.ledger().headroom()),
         }
+    }
+
+    /// Count the cache in `ledger` instead of the app's (it starts empty)
+    pub fn count_in(&mut self, ledger: Arc<crate::cache_budget::CacheLedger>) {
+        self.clear();
+        self.ledger = LedgerShare::in_ledger(ledger);
     }
 
     pub fn len(&self) -> usize {
