@@ -66,7 +66,6 @@ mod generator_p2;
 use groups::{BEGIN_GROUP, END_GROUP, GroupPlan, StackWork};
 use pipelines::CompositePipelines;
 
-const MAX_PAINT_WORDS: usize = (64 << 20) / size_of::<u32>();
 const LOOKUP_WORDS: u32 = 4096;
 const NO_PAINT_IMAGE: u32 = u32::MAX;
 const BAKED_LIGHTING_OPCODE: u32 = 35;
@@ -1060,6 +1059,12 @@ thread_local! {
 }
 
 /// Bound scratch by the adapter limits and the shader's 32-bit word addressing.
+/// The paint words one upload may hold: what the device binds as one storage buffer. Larger
+/// updates split into windows; only a single texel whose paint exceeds the device is refused.
+fn max_paint_words(limits: &wgpu::Limits) -> usize {
+    usize::try_from(scratch_limit(limits) / 4).unwrap_or(usize::MAX)
+}
+
 fn scratch_limit(limits: &wgpu::Limits) -> u64 {
     let addressable = (u64::from(u32::MAX) + 1) * 4;
     limits.max_storage_buffer_binding_size.min(limits.max_buffer_size).min(addressable)
@@ -3115,6 +3120,15 @@ mod procedural_tests {
 #[cfg(test)]
 mod paint_window_tests {
     use super::*;
+
+    /// A texel's paint reaching far (Blur Slope at 1:1 on a 4K set reads 4096 texels around it) can
+    /// upload as much as the device binds, not a fixed 64 MB
+    #[test]
+    fn one_paint_upload_holds_what_the_device_binds() {
+        let limits = wgpu::Limits { max_storage_buffer_binding_size: 1 << 30, max_buffer_size: 2 << 30, ..wgpu::Limits::default() };
+
+        assert_eq!(max_paint_words(&limits), (1 << 30) / 4);
+    }
 
     #[test]
     fn a_small_paint_budget_splits_the_output_without_losing_padding_sources() {
