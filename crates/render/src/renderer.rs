@@ -1758,7 +1758,8 @@ impl Renderer {
             return Err(crate::gpu_composite::GPU_PIPELINES_PENDING.into());
         }
 
-        if program.is_mask_preview() {
+        // A layer thumbnail is one RGBA8 view, as the mask preview is
+        if program.is_mask_preview() || program.is_thumbnail() {
             return self.composite_mask_preview(device, queue, ts, program);
         }
 
@@ -2516,6 +2517,11 @@ impl Renderer {
     }
 
     /// Width and height of the aux texture of a set ((1, 1) until a mesh map or mask was shown).
+    /// The display size of texture set `ts`: its size halved by its display shift
+    pub fn display_extent(&self, ts: usize) -> Option<(u32, u32)> {
+        self.sets.get(ts).map(|set| display_dims(set.size, set.shift))
+    }
+
     pub fn aux_extent(&self, ts: usize) -> Option<(u32, u32)> {
         self.aux_texture(ts).map(|texture| (texture.width(), texture.height()))
     }

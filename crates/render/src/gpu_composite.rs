@@ -3150,6 +3150,7 @@ mod paint_window_tests {
             mask_preview: false,
             mask_layer: 0,
             mask_layers: Vec::new(),
+            thumb: [0; 4],
             image_words: Vec::new(),
             environment: None,
             bake_rows: false,

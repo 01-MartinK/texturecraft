@@ -476,10 +476,10 @@ fn bench_layer_thumbs_4k() {
     let ts = s.ts();
     let mut gbufs = GbufCache::default();
     let t = Instant::now();
-    let snap = ThumbSnapshot::new(&s, ts, &mut gbufs).unwrap();
+    let snap = ThumbSnapshot::new(&s, ts, &mut gbufs, None).unwrap();
     let first = t.elapsed();
     let t = Instant::now();
-    let _again = ThumbSnapshot::new(&s, ts, &mut gbufs).unwrap();
+    let _again = ThumbSnapshot::new(&s, ts, &mut gbufs, None).unwrap();
     let cached = t.elapsed();
     let p = &s.doc.project;
     let mut targets = Vec::new();

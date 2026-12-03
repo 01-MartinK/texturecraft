@@ -54,6 +54,8 @@ pub struct CompositeProgram {
     pub(super) p3b_fields: p3b::FieldPlan,
     /// P2: the micro details the generators read
     pub(super) micro: generator_p2::MicroPlan,
+    /// A layer thumbnail's output (`set_thumbnail`): mode, channel slot, display encoding, 0
+    pub(super) thumb: [u32; 4],
 }
 
 impl CompositeProgram {
@@ -81,6 +83,7 @@ impl CompositeProgram {
 
     pub fn is_neutral(&self) -> bool {
         !self.mask_preview
+            && !self.is_thumbnail()
             && !self.glossiness
             && self.underlay.is_none()
             && self.layer_count == 0
@@ -89,6 +92,31 @@ impl CompositeProgram {
 
     pub fn is_mask_preview(&self) -> bool {
         self.mask_preview
+    }
+
+    /// Write a layer thumbnail of `channel` into the grayscale view's slot instead of the display
+    /// maps: with `flat`, the program's draws of `channel` composited over nothing (straight
+    /// value, coverage as alpha; a paint or fill layer drawn alone); otherwise the composited
+    /// channel (a folder over the channel defaults). Texels no triangle covers are transparent.
+    /// Call before `set_surface_inputs`, which then reads coverage without padding.
+    pub fn set_thumbnail(&mut self, channel: Channel, flat: bool) -> Result<(), &'static str> {
+        if self.mask_preview || self.underlay.is_some() {
+            return Err("A thumbnail reads a material program's own draws.");
+        }
+
+        let encoding = match channel.kind() {
+            super::ChannelKind::Color => 0,
+            super::ChannelKind::Signed => 1,
+            super::ChannelKind::Scalar | super::ChannelKind::NormalMap => 2,
+        };
+        self.thumb = [if flat { 1 } else { 2 }, super::channel_slot(channel), encoding, 0];
+        self.display_outputs = display_bit(DisplayKind::BaseColor);
+        Ok(())
+    }
+
+    /// Whether the program writes a layer thumbnail ([`Self::set_thumbnail`])
+    pub fn is_thumbnail(&self) -> bool {
+        self.thumb[0] != 0
     }
 
     /// Work per output texel that sizes bands and submissions: Tile Generator placements per
@@ -113,7 +141,7 @@ impl CompositeProgram {
 
     /// Let the shader sample the nearest covered UV texel for island padding.
     pub fn set_coverage(&mut self, coverage: Arc<UvGBuffer>, radius: u32) {
-        self.coverage = Some((coverage, if self.mask_preview { 0 } else { radius.min(15) }));
+        self.coverage = Some((coverage, if self.mask_preview || self.is_thumbnail() { 0 } else { radius.min(15) }));
     }
 
     /// Resolve named images used by authored fills, decals and Tile Generators, and the
@@ -183,7 +211,10 @@ impl CompositeProgram {
 
         // Texels no triangle covers keep the channels' defaults, as the CPU leaves them
         let partly_covered = gbuf.tri.contains(&NO_TRI);
-        if self.mask_preview || ((partly_covered || !self.filters.stages.is_empty() || !self.geometry.parts.is_empty()) && self.coverage.is_none()) {
+        if self.mask_preview
+            || self.is_thumbnail()
+            || ((partly_covered || !self.filters.stages.is_empty() || !self.geometry.parts.is_empty()) && self.coverage.is_none())
+        {
             self.set_coverage(gbuf.clone(), 0);
         }
         self.baked = baked.map(|baked| BakedInputs::new(baked, self.bake_rows)).transpose()?.flatten();
@@ -640,6 +671,7 @@ impl CompositeProgram {
             mask_preview: false,
             mask_layer: 0,
             mask_layers,
+            thumb: [0; 4],
             image_words: procedural.image_words,
             environment: LateEnvironment::new(procedural.environment_word, &project.display),
             bake_rows: procedural.bake_rows,
@@ -737,6 +769,7 @@ impl CompositeProgram {
             mask_preview: true,
             mask_layer: 0,
             mask_layers: Vec::new(),
+            thumb: [0; 4],
             image_words: procedural.image_words,
             environment: LateEnvironment::new(procedural.environment_word, &project.display),
             bake_rows: procedural.bake_rows,

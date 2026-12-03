@@ -1,9 +1,9 @@
-//! A renderer can composite small material pictures (shelf and orb previews) on the GPU without
-//! the engine depending on wgpu.
+//! A renderer can composite small material pictures (shelf and orb previews, layer thumbnails,
+//! the material overview) on the GPU without the engine depending on wgpu.
 
 use std::sync::Arc;
 
-use texturecraft_compose::{BakedMaps, DisplayKind, ImageStore, PixelStore};
+use texturecraft_compose::{BakedMaps, DisplayKind, ImageStore, PixelStore, ThumbImage, ThumbOutput};
 use texturecraft_core::Project;
 use texturecraft_geom::{Mesh, UvGBuffer};
 use texturecraft_texel::srgb_to_linear;
@@ -11,7 +11,8 @@ use texturecraft_texel::srgb_to_linear;
 use crate::gpu_failure::GpuFailure;
 use crate::preview::Sample;
 
-/// Texture set `ts` of `project` on `mesh`, at `gbuf`'s size (the set's size)
+/// Texture set `ts` of `project` on `mesh`, with `gbuf` at the set's size, composited at the
+/// set's size halved `shift` times (every 2^shift-th texel)
 pub struct CompositeJob<'a> {
     pub project: &'a Project,
     pub ts: usize,
@@ -20,13 +21,23 @@ pub struct CompositeJob<'a> {
     pub gbuf: &'a Arc<UvGBuffer>,
     pub baked: &'a BakedMaps,
     pub images: &'a ImageStore,
+    pub shift: u32,
 }
 
+/// The display maps' size and each map's bytes
+pub type DisplayMaps = ((u32, u32), Vec<Vec<u8>>);
+
 pub trait CompositeDevice: Send + Sync {
-    /// The display maps `kinds` of `job`, row-major at the set's size and packed as
+    /// The display maps `kinds` of `job` and their size (the set's size halved by the job's
+    /// shift, or more where the device's textures cannot hold it), row-major and packed as
     /// [`texturecraft_compose::tile_bytes`] packs them. A refusal composites on the CPU; a
     /// device error is returned to the caller, not redone on the CPU.
-    fn display_maps(&self, job: &CompositeJob, kinds: &[DisplayKind]) -> Result<Vec<Vec<u8>>, GpuFailure>;
+    fn display_maps(&self, job: &CompositeJob, kinds: &[DisplayKind]) -> Result<DisplayMaps, GpuFailure>;
+
+    /// The layer thumbnail `output` of `job` (whose project is cut to the layer,
+    /// [`texturecraft_compose::ThumbPlan`]) at the job's display size, encoded as the CPU
+    /// thumbnails are ([`ThumbImage`]). Refusals and errors as in [`Self::display_maps`].
+    fn thumbnail(&self, job: &CompositeJob, output: ThumbOutput) -> Result<ThumbImage, GpuFailure>;
 }
 
 /// The material values at `texels` composited by `device`: None without a device or when it
@@ -36,7 +47,8 @@ pub trait CompositeDevice: Send + Sync {
 pub(crate) fn samples(device: Option<&dyn CompositeDevice>, job: &CompositeJob, texels: &[(u32, u32)]) -> Result<Option<Vec<Sample>>, String> {
     let Some(device) = device else { return Ok(None) };
     let maps = match device.display_maps(job, &[DisplayKind::BaseColor, DisplayKind::Orm, DisplayKind::Height]) {
-        Ok(maps) => maps,
+        Ok((size, _)) if size != (job.gbuf.width, job.gbuf.height) => return Err("the GPU returned display maps of the wrong size".into()),
+        Ok((_, maps)) => maps,
         Err(GpuFailure::Refused(_)) => return Ok(None),
         Err(GpuFailure::Device(error)) => return Err(error),
     };
@@ -73,22 +85,34 @@ mod tests {
     }
 
     impl CompositeDevice for FakeDevice {
-        fn display_maps(&self, job: &CompositeJob, kinds: &[DisplayKind]) -> Result<Vec<Vec<u8>>, GpuFailure> {
+        fn display_maps(&self, job: &CompositeJob, kinds: &[DisplayKind]) -> Result<DisplayMaps, GpuFailure> {
             self.composites.fetch_add(1, Ordering::Relaxed);
             if let Some(failure) = &self.failure {
                 return Err(failure.clone());
             }
 
-            let texels = (job.gbuf.width * job.gbuf.height) as usize;
+            let size = (job.gbuf.width >> job.shift, job.gbuf.height >> job.shift);
+            let texels = (size.0 * size.1) as usize;
             let height = half::f16::from_f32(0.25).to_le_bytes();
-            Ok(kinds
+            let maps = kinds
                 .iter()
                 .map(|kind| match kind {
                     DisplayKind::Orm => [255, 0, 255, 128].repeat(texels),
                     DisplayKind::Height => [height[0], height[1], 0, 0, 0, 0, 0, 0].repeat(texels),
                     _ => [188, 188, 188, 255].repeat(texels),
                 })
-                .collect())
+                .collect();
+            Ok((size, maps))
+        }
+
+        fn thumbnail(&self, job: &CompositeJob, _output: ThumbOutput) -> Result<ThumbImage, GpuFailure> {
+            self.composites.fetch_add(1, Ordering::Relaxed);
+            if let Some(failure) = &self.failure {
+                return Err(failure.clone());
+            }
+
+            let (width, height) = (job.gbuf.width >> job.shift, job.gbuf.height >> job.shift);
+            Ok(ThumbImage { width, height, rgba: [1, 2, 3, 4].repeat((width * height) as usize) })
         }
     }
 

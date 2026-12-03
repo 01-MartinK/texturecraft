@@ -2782,24 +2782,25 @@ pub(crate) mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn filter_previews_composite_on_the_gpu_as_on_the_cpu() {
+        use texturecraft_engine::compose::{ThumbImage, ThumbOutput};
         use texturecraft_engine::composite_device::{CompositeDevice, CompositeJob};
         use texturecraft_engine::gpu_failure::GpuFailure;
-        use texturecraft_render::gpu_preview::{PreviewCompositor, PreviewFailure, PreviewInputs};
+        use texturecraft_render::gpu_preview::PreviewCompositor;
 
         /// The preview compositor on the test GPU, counting the previews it composited
         struct HeadlessPreviews(Mutex<(Headless, PreviewCompositor)>, AtomicUsize);
 
         impl CompositeDevice for HeadlessPreviews {
-            fn display_maps(&self, job: &CompositeJob, kinds: &[DisplayKind]) -> Result<Vec<Vec<u8>>, GpuFailure> {
-                let CompositeJob { project, ts, pixels, mesh, gbuf, baked, images } = *job;
+            fn display_maps(&self, job: &CompositeJob, kinds: &[DisplayKind]) -> Result<texturecraft_engine::composite_device::DisplayMaps, GpuFailure> {
                 let (gpu, compositor) = &mut *self.0.lock().unwrap();
-                let inputs = PreviewInputs { project, ts, pixels, mesh, gbuf, baked, images };
-                let maps = compositor.display_maps(&gpu.device, &gpu.queue, &inputs, kinds).map_err(|failure| match failure {
-                    PreviewFailure::Refused(reason) => GpuFailure::Refused(reason),
-                    PreviewFailure::Device(error) => GpuFailure::Device(error),
-                })?;
+                let maps = preview_composite_device::display_maps(compositor, (&gpu.device, &gpu.queue), job, kinds)?;
                 self.1.fetch_add(1, Ordering::Relaxed);
                 Ok(maps)
+            }
+
+            fn thumbnail(&self, job: &CompositeJob, output: ThumbOutput) -> Result<ThumbImage, GpuFailure> {
+                let (gpu, compositor) = &mut *self.0.lock().unwrap();
+                preview_composite_device::thumbnail(compositor, (&gpu.device, &gpu.queue), job, output)
             }
         }
 

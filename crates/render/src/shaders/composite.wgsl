@@ -51,6 +51,8 @@ struct Params {
     whole_compact: vec4<u32>,
     // Mask-view slots are one-based so zero can mark an inactive view
     mask_view: vec4<u32>,
+    // A layer thumbnail's channel slot and display encoding (0 sRGB, 1 signed, 2 as stored)
+    thumb: vec4<u32>,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -825,6 +827,44 @@ fn padded_source(pixel: vec2<u32>) -> vec2<u32> {
 // Keep mask preview evaluation out of the material pipeline
 override composite_mask_preview: bool = false;
 
+// A layer thumbnail instead of the display maps: 1 the layer's content in one channel with its
+// coverage as alpha (layers composited over nothing), 2 the composited channel (a folder)
+override composite_thumb: u32 = 0u;
+
+// The value of destination `slot` (`channel_slot` in Rust) among the material values
+fn thumb_slot_value(values: MaterialValues, slot: u32) -> vec3<f32> {
+    var scalars = values.scalars;
+    var lobe_colors = values.lobe_colors;
+    var lobe_values = values.lobe_values;
+    if slot == 0u {
+        return values.base;
+    }
+    if slot == 7u {
+        return values.normal;
+    }
+    if slot >= 12u {
+        return vec3(lobe_values[min(slot - 12u, 8u)]);
+    }
+    if slot >= 8u {
+        return lobe_colors[slot - 8u];
+    }
+    return vec3(scalars[slot - 1u]);
+}
+
+// A thumbnail texel as the CPU's thumbnails encode it: colors to sRGB, signed values with 0 at
+// mid gray, the rest as stored; straight alpha
+fn thumb_texel(value: vec3<f32>, alpha: f32) -> u32 {
+    let a = u32(clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24u;
+    if params.thumb.y == 0u {
+        return (pack_srgb(value, 0.0) & 0x00ffffffu) | a;
+    }
+    var shown = value;
+    if params.thumb.y == 1u {
+        shown = value * 0.5 + 0.5;
+    }
+    return (pack4x8unorm(vec4(clamp(shown, vec3(0.0), vec3(1.0)), 0.0)) & 0x00ffffffu) | a;
+}
+
 @compute @workgroup_size(8, 8)
 fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= params.band.x || id.y >= params.band.y {
@@ -865,6 +905,10 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         output[index] = 0xff000000u;
         return;
     }
+    if composite_thumb != 0u && !covered {
+        output[index] = 0u;
+        return;
+    }
 
     var base = vec3(0.5);
     var normal = vec3(0.5, 0.5, 1.0);
@@ -897,6 +941,8 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         triangle = textureLoad(surface_uv, vec2<i32>(pixel), 0).x;
     }
     var group_depth = 0u;
+    var thumb_value = vec3(0.0);
+    var thumb_cover = 0.0;
 
     // Share the mask call site to avoid inlining a separate copy for each mask
     var first = 0u;
@@ -963,6 +1009,12 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         if weight <= 0.0 { continue; }
         let source = content.rgb;
         let destination = layer.ids.x;
+        if composite_thumb == 1u && destination == params.thumb.x {
+            // Over nothing: premultiplied value and coverage
+            let own = select(vec3(source.x), source, destination == 0u || destination == 7u || (destination >= 8u && destination < 12u));
+            thumb_value = mix(thumb_value, own, weight);
+            thumb_cover = mix(thumb_cover, 1.0, weight);
+        }
 
         // FXC tries to unroll the layer loop if its local array writes use dynamic indices
         if destination == 0u {
@@ -1006,6 +1058,14 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
                 default: { scalars[5] = value; }
             }
         }
+    }
+    if composite_thumb == 1u {
+        output[index] = thumb_texel(thumb_value / max(thumb_cover, 1e-6), thumb_cover);
+        return;
+    }
+    if composite_thumb == 2u {
+        output[index] = thumb_texel(thumb_slot_value(MaterialValues(base, normal, scalars, lobe_colors, lobe_values), params.thumb.x), 1.0);
+        return;
     }
     output[index] = pack_srgb(base, scalars[0]);
     let ao = clamp(display_ao * f32(to_u16(scalars[1])) / 65535.0, 0.0, 1.0);
