@@ -92,6 +92,18 @@ impl Headless {
         Headless { session, fs, gpu: None }
     }
 
+    /// The open window's `session` for one agent request, with file access only below the agent
+    /// folders in `workspace`. Unlike [`Self::new`] it leaves the session as the window has it (its
+    /// brush presets, the window's GPU baker); [`Self::into_session`] hands it back.
+    pub fn confined(session: Session, workspace: AuthorizedWorkspace) -> Headless {
+        Headless { session, fs: Filesystem::Workspace(workspace), gpu: None }
+    }
+
+    /// The session, for the window to keep after [`Self::confined`].
+    pub fn into_session(self) -> Session {
+        self.session
+    }
+
     /// The session a fresh server starts with: the material ball at 1024.
     pub fn default_session() -> Result<Session, AutomationError> {
         Ok(Session::new_project("Untitled", primitives::material_ball(), "builtin:material_ball", None, 1024)?)

@@ -22,11 +22,50 @@ pub const MAX_READ_BYTES: u64 = texturecraft_engine::formats::mesh_import::MAX_M
 pub struct AuthorizedWorkspace {
     read: Option<Arc<Dir>>,
     write: Option<Arc<Dir>>,
+    /// The roots as given, for the `agent_folders` answer.
+    read_path: Option<PathBuf>,
+    write_path: Option<PathBuf>,
+    /// The write root and a folder below it nothing may be written in, both canonical.
+    guard: Option<(PathBuf, PathBuf)>,
 }
 
 impl AuthorizedWorkspace {
     pub fn new(read_root: Option<&Path>, write_root: Option<&Path>) -> Result<Self, AutomationError> {
-        Ok(Self { read: open_root(read_root, "read")?, write: open_root(write_root, "write")? })
+        Ok(Self {
+            read: open_root(read_root, "read")?,
+            write: open_root(write_root, "write")?,
+            read_path: read_root.map(Path::to_path_buf),
+            write_path: write_root.map(Path::to_path_buf),
+            guard: None,
+        })
+    }
+
+    /// The read root, as given.
+    pub fn read_folder(&self) -> Option<&Path> {
+        self.read_path.as_deref()
+    }
+
+    /// The write root, as given.
+    pub fn write_folder(&self) -> Option<&Path> {
+        self.write_path.as_deref()
+    }
+
+    /// The same roots with nothing written in `dir` or below it (an app's settings folder, which a
+    /// write root chosen wide may hold). A write root inside `dir` can't be written at all.
+    pub fn denying_writes_in(mut self, dir: &Path) -> Self {
+        let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        self.guard = self.write_path.as_deref().map(|root| (canonical(root), canonical(dir)));
+        self
+    }
+
+    /// Refuses `rel` (already validated) when it lies in the guarded folder.
+    fn check_guard(&self, rel: &Path, path: &str) -> Result<(), AutomationError> {
+        match &self.guard {
+            Some((root, denied)) if root.join(rel).starts_with(denied) => {
+                Err(bad(format!("`{path}` is in the app's settings folder, which agents can't write to")))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Read one regular file below the read root.
@@ -51,6 +90,7 @@ impl AuthorizedWorkspace {
     pub fn write(&self, path: &str, bytes: &[u8]) -> Result<(), AutomationError> {
         let rel = relative_path(path)?;
         let root = self.write.as_ref().ok_or_else(|| denied("write"))?;
+        self.check_guard(&rel, path)?;
         let leaf = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let tmp = rel.with_file_name(format!(".{leaf}.{}.tmp", std::process::id()));
         let mut options = OpenOptions::new();
@@ -73,6 +113,7 @@ impl AuthorizedWorkspace {
     pub fn create_dir_all(&self, path: &str) -> Result<(), AutomationError> {
         let rel = relative_path(path)?;
         let root = self.write.as_ref().ok_or_else(|| denied("write"))?;
+        self.check_guard(&rel, path)?;
         root.create_dir_all(&rel).map_err(|e| file_error("create", path, e))
     }
 }
