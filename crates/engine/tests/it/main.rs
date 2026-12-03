@@ -76,6 +76,7 @@ mod resource_updater;
 mod resources_used;
 mod sample;
 mod set_allocation;
+mod shared_uv_parts;
 mod solo;
 mod swatches;
 mod symmetry;

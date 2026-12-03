@@ -58,6 +58,7 @@ mod slope_texel;
 mod slot_placement;
 mod soft_box;
 pub mod solo;
+pub mod stencil_samples;
 pub mod store;
 mod texel_edge;
 mod texture_layer;

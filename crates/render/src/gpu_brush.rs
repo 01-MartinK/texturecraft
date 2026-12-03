@@ -158,6 +158,7 @@ mod tests {
                 rotation: 0.37,
                 tile,
                 colors: true,
+                surface_samples: None,
             };
             let input = BrushInput {
                 mesh: mesh.clone(),
