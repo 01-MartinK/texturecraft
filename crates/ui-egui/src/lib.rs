@@ -242,6 +242,7 @@ pub use control::ControlRequest;
 pub use high_poly_job::HighPolyJob;
 pub use running_bake::RunningBake;
 pub use state::UiState;
+pub use texturecraft_render::gpu_memory;
 
 /// The app as the updater knows it: its releases, and the icon and color of its update prompt.
 #[cfg(not(target_arch = "wasm32"))]

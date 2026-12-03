@@ -6,7 +6,7 @@ use super::{
     Arc, BAKE_ROW_MAPS, BTreeMap, BakeCache, BakedInputs, COLOR_SELECTION_OPCODE, CompositePaintWindow, CompositePipelines, CompositeProgram, CompositeRegion,
     Cow, CurvatureCache, CurvatureGpu, CurvatureInput, CurvatureLevels, CurvatureResources, DECAL_PROJECTION, DeviceExt, DisplayKind, ENVIRONMENT_WORDS,
     FIELD_WORDS, GPU_PIPELINES_PENDING, GpuStencil, IMAGE_SOURCE_OPCODE, INPUT2, IdBake, IdBakeCache, IndexedParallelIterator, IntoParallelIterator,
-    IntoParallelRefIterator, LOOKUP_WORDS, LateEnvironment, MAX_BAKED_INPUT_BYTES, MAX_ID_BAKE_BYTES, MAX_ID_UPLOAD_BYTES, MAX_PAINT_WORDS,
+    IntoParallelRefIterator, LOOKUP_WORDS, LateEnvironment, MAX_ID_UPLOAD_BYTES, MAX_PAINT_WORDS,
     MAX_TILE_WORK_PER_SUBMISSION, Mesh, NeighbourhoodFilter, NeighbourhoodGpu, NeighbourhoodRegion, Operation, ParallelIterator, ParallelSlice, ROWS,
     SEPARATE_MAPS, SurfaceCache, TILE_GENERATOR_OPCODE, TileImageAtlas, UvGBuffer, Vec3, WORKGROUP, Weak, WholeSetPass, Zeroable, channel_slot,
     check_texel_work, chunk_paint, composite_band_size, coverage_word, encode_baked_normal, field_bounds, input_texture, packages, paint_windows, pipelines,
@@ -27,8 +27,12 @@ pub(crate) struct GpuCompositor {
     pub(super) coverage: Vec<(Weak<UvGBuffer>, wgpu::Buffer)>,
     pub(super) surfaces: Vec<SurfaceCache>,
     pub(super) baked: BTreeMap<usize, BakeCache>,
-    /// Most bytes one set's baked-map atlas may take (`MAX_BAKED_INPUT_BYTES`; tests lower it)
-    pub(super) baked_budget: u64,
+    /// Bytes the texture sets' cached inputs may hold before the least recently used are evicted
+    /// (`GpuMemoryBudget::bytes`; None: the system's budget applies through wgpu)
+    pub(crate) memory_budget: Option<u64>,
+    /// When each texture set's inputs were last composited, for least-recently-used eviction
+    pub(super) last_use: BTreeMap<usize, u64>,
+    pub(super) use_count: u64,
     pub(super) id_bakes: BTreeMap<usize, IdBakeCache>,
     pub(super) curvature: Option<CurvatureResources>,
     /// P3b: the whole-map generator fields at binding 17 (binding 16 is P2's micro maps), when the adapter has room for them
@@ -169,7 +173,9 @@ impl GpuCompositor {
             coverage: Vec::new(),
             surfaces: Vec::new(),
             baked: BTreeMap::new(),
-            baked_budget: MAX_BAKED_INPUT_BYTES,
+            memory_budget: None,
+            last_use: BTreeMap::new(),
+            use_count: 0,
             id_bakes: BTreeMap::new(),
             curvature: supports_curvature.then(|| CurvatureResources { gpu: None, empty: CurvatureLevels::empty(device), cache: BTreeMap::new() }),
             generator_fields: supports_fields.then(|| p3b::GeneratorFieldsGpu::new(device)),
@@ -302,7 +308,35 @@ impl GpuCompositor {
         Ok((view, vertices))
     }
 
+    /// Bytes texture set `ts`'s cached inputs hold
+    fn cached_bytes(&self, ts: usize) -> u64 {
+        let baked = self.baked.get(&ts).map_or(0, |cache| cache.bytes);
+        let id_bake = self.id_bakes.get(&ts).map_or(0, |cache| cache.bytes);
+        let atlas = self.tile_images.get(&ts).map_or(0, |atlas| atlas.bytes);
+        let micro = self.micro.as_ref().map_or(0, |micro| micro.cached_bytes(ts));
+        baked + id_bake + atlas + micro
+    }
+
+    /// Mark texture set `ts` as just composited, then evict the inputs of the least recently
+    /// composited other sets while all cached inputs exceed the memory budget
+    pub(crate) fn make_room(&mut self, ts: usize) {
+        self.use_count += 1;
+        self.last_use.insert(ts, self.use_count);
+        let Some(budget) = self.memory_budget else { return };
+
+        let mut held: u64 = self.last_use.keys().map(|&set| self.cached_bytes(set)).sum();
+        while held > budget {
+            let oldest = self.last_use.iter().filter(|&(&set, _)| set != ts).min_by_key(|&(_, &used)| used).map(|(&set, _)| set);
+            let Some(oldest) = oldest else { break };
+
+            held = held.saturating_sub(self.cached_bytes(oldest));
+            self.release_inputs(oldest);
+            self.last_use.remove(&oldest);
+        }
+    }
+
     pub(crate) fn retain_texture_sets(&mut self, count: usize) {
+        self.last_use.retain(|&ts, _| ts < count);
         self.release_unused_surfaces();
         self.baked.retain(|&ts, _| ts < count);
         self.id_bakes.retain(|&ts, _| ts < count);
@@ -394,8 +428,8 @@ impl GpuCompositor {
         // Pack four RGB words per texel so complete bake rows can upload directly
         let packed_height = (u64::from(height) * 3).div_ceil(4) as u32;
         let dimensions = device.limits().max_texture_dimension_2d;
-        if width.max(packed_height) > dimensions || u64::from(width) * u64::from(packed_height) * 16 > MAX_ID_BAKE_BYTES {
-            return Err("The ID map exceeds the adapter's GPU texture budget.".into());
+        if width.max(packed_height) > dimensions {
+            return Err("The ID map exceeds the adapter's GPU texture dimensions.".into());
         }
 
         self.id_bakes.remove(&ts);
@@ -429,7 +463,8 @@ impl GpuCompositor {
             }
         }
         let view = texture.create_view(&Default::default());
-        self.id_bakes.insert(ts, IdBakeCache { size: id_bake.size, data, view: view.clone() });
+        let bytes = u64::from(width) * u64::from(packed_height) * size_of::<[u32; 4]>() as u64;
+        self.id_bakes.insert(ts, IdBakeCache { size: id_bake.size, data, view: view.clone(), bytes });
         Ok(Some(view))
     }
 
@@ -469,18 +504,15 @@ impl GpuCompositor {
         if size.0.max(rows) > device.limits().max_texture_dimension_2d {
             return Err("Baked maps exceed the GPU texture dimensions".into());
         }
-        if u64::from(size.0) * u64::from(rows) * size_of::<[u32; 4]>() as u64 > self.baked_budget {
-            return Err("The baked maps exceed the GPU texture budget.".into());
-        }
-
         self.baked.remove(&ts);
+        let bytes = u64::from(size.0) * u64::from(rows) * size_of::<[u32; 4]>() as u64;
 
         // Three full-precision scalars and one packed normal fit in one atlas texel
         let texture = input_texture(device, "tc_composite_bakes", (size.0, rows), 1, wgpu::TextureFormat::Rgba32Uint);
         if let Some(layout) = separate {
             write_separate_bakes(queue, &texture, baked, layout);
             let view = texture.create_view(&Default::default());
-            self.baked.insert(ts, BakeCache { size, maps: refs, view: view.clone() });
+            self.baked.insert(ts, BakeCache { size, maps: refs, view: view.clone(), bytes });
             return Ok(view);
         }
 
@@ -516,7 +548,7 @@ impl GpuCompositor {
             }
         }
         let view = texture.create_view(&Default::default());
-        self.baked.insert(ts, BakeCache { size, maps: refs, view: view.clone() });
+        self.baked.insert(ts, BakeCache { size, maps: refs, view: view.clone(), bytes });
         Ok(view)
     }
 
@@ -1443,29 +1475,29 @@ mod tests {
     use texturecraft_core::TextureSet;
     use texturecraft_geom::primitives;
 
-    /// The baked-map atlas is refused above its byte budget (the caller then falls back to the CPU)
-    /// and accepted exactly at it, without caching anything for the refused set.
+    /// Over the memory budget, composing one set evicts the least recently composited set's
+    /// inputs instead of refusing the GPU, and keeps its own
     #[test]
-    fn baked_input_is_refused_above_its_byte_budget() {
+    fn over_budget_evicts_the_least_recently_used_set() {
         let Some(gpu) = Headless::for_required_tests() else { return };
         const SIDE: u32 = 64;
         let baked = BakedMaps { resolution: SIDE, maps: BTreeMap::from([(BakedMap::AmbientOcclusion, Arc::new(vec![0.5; (SIDE * SIDE) as usize]))]) };
-        let mut project = Project::new("Baked budget", "builtin:plane");
+        let mut project = Project::new("Memory budget", "builtin:plane");
         project.texture_sets.push(TextureSet::new("Plane", 0, SIDE));
         let mesh = Arc::new(primitives::plane(1.0, 1));
         let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, SIDE, SIDE));
         let mut program = CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
         program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
         let mut compositor = GpuCompositor::new(&gpu.device);
-        // One Rgba32Uint texel (16 bytes) per baked texel, one block of rows
-        let bytes = u64::from(SIDE) * u64::from(SIDE) * 16;
 
-        compositor.baked_budget = bytes - 1;
-        let refused = compositor.baked_input(&gpu.device, &gpu.queue, 0, program.baked.as_ref());
-        assert!(refused.as_ref().is_err_and(|error| error.contains("budget")), "one byte over the budget must be refused: {refused:?}");
-        assert!(compositor.baked.is_empty(), "a refused input must not be cached");
+        // Room for one set's baked atlas (16 bytes per texel), not two
+        compositor.memory_budget = Some(u64::from(SIDE) * u64::from(SIDE) * 16);
+        for ts in [0, 1] {
+            compositor.baked_input(&gpu.device, &gpu.queue, ts, program.baked.as_ref()).unwrap();
+            compositor.make_room(ts);
+        }
 
-        compositor.baked_budget = bytes;
-        assert!(compositor.baked_input(&gpu.device, &gpu.queue, 0, program.baked.as_ref()).is_ok(), "exactly the budget fits");
+        assert!(!compositor.baked.contains_key(&0), "the older set's inputs are evicted");
+        assert!(compositor.baked.contains_key(&1), "the set just composited keeps its inputs");
     }
 }

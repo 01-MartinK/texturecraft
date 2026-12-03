@@ -348,8 +348,8 @@ pub struct Tracer {
 
 impl Tracer {
     pub fn new(width: u32, height: u32) -> Tracer {
-        let (w, h) = (width.clamp(1, 8192), height.clamp(1, 8192));
-        Tracer { width: w, height: h, samples: 0, row: 0, acc: vec![Px::default(); (w * h) as usize] }
+        let (w, h) = (width.max(1), height.max(1));
+        Tracer { width: w, height: h, samples: 0, row: 0, acc: vec![Px::default(); w as usize * h as usize] }
     }
 
     /// Add one sample per pixel.

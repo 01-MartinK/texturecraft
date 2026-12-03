@@ -250,6 +250,9 @@ fn not_available(response: Response) -> Response {
     response.on_disabled_hover_text(tr(NOT_AVAILABLE))
 }
 
+/// The GPU memory budget a user starts from when turning Auto off
+const CHOSEN_GPU_MEMORY_START_MB: u32 = 4096;
+
 /// A row of a section: `label` on the left, `control` beside it.
 fn row<R>(ui: &mut Ui, label: &str, control: impl FnOnce(&mut Ui, egui::Id) -> R) -> R {
     ui.horizontal(|ui| {
@@ -412,6 +415,21 @@ fn general(
             .response
             .labelled_by(label)
             .on_hover_text(tr("GPU uses the CPU on unsupported devices or layer stacks. CPU forces software composition."));
+    });
+
+    row(ui, tr("GPU memory budget"), |ui, label| {
+        let mut automatic = prefs.gpu_memory_budget_mb == 0;
+        ui.checkbox(&mut automatic, tr("Auto")).labelled_by(label).on_hover_text(tr(
+            "Auto keeps cached layer inputs within the memory the system gives TextureCraft's GPU. Turn off to set your own limit in megabytes.",
+        ));
+        prefs.gpu_memory_budget_mb = match (automatic, prefs.gpu_memory_budget_mb) {
+            (true, _) => 0,
+            (false, 0) => CHOSEN_GPU_MEMORY_START_MB,
+            (false, chosen) => chosen,
+        };
+        if !automatic {
+            ui.add(egui::DragValue::new(&mut prefs.gpu_memory_budget_mb).range(1..=u32::MAX).suffix(" MB")).labelled_by(label);
+        }
     });
 
     row(ui, tr("Low-resolution material preview"), |ui, label| {

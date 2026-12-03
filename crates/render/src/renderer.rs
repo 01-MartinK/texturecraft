@@ -695,6 +695,11 @@ pub struct Renderer {
     dof_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     compositor: Option<GpuCompositor>,
+    /// How much GPU memory the compositor's cached inputs may hold (`set_memory_budget`)
+    memory_budget: crate::gpu_memory::GpuMemoryBudget,
+    /// Tests: the next composite runs out of GPU memory once
+    #[cfg(test)]
+    fail_next_composite_for_memory: bool,
     /// The compositor compiles new pipelines on worker threads (`set_asynchronous_compile`)
     asynchronous_compile: bool,
     /// The compositor takes the pipelines the tests on the shared device share
@@ -1011,8 +1016,8 @@ const CLEAR: wgpu::LoadOp<wgpu::Color> = wgpu::LoadOp::Clear(wgpu::Color::TRANSP
 /// Depth bias of the shadow map, per unit of surface slope: keeps lit surfaces from shadowing themselves
 const SHADOW_SLOPE_BIAS: f32 = 1.5;
 
-/// Anisotropic filtering of the texture sets' sampler
-const MAX_ANISOTROPY: u16 = 8;
+/// Anisotropic filtering of the texture sets' sampler: the most wgpu takes
+const MAX_ANISOTROPY: u16 = 16;
 
 /// Size of the environment texture before the first environment loads
 const PLACEHOLDER_ENV_SIZE: [u32; 2] = [512, 256];
@@ -1351,6 +1356,9 @@ impl Renderer {
             accum_pipeline,
             mip_pipelines: HashMap::new(),
             compositor: None,
+            memory_budget: Default::default(),
+            #[cfg(test)]
+            fail_next_composite_for_memory: false,
             asynchronous_compile: false,
             shared_test_pipelines: false,
             quick_mask: None,
@@ -1725,6 +1733,11 @@ impl Renderer {
         self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile)).pipelines_ready(device, program)
     }
 
+    /// How much GPU memory the compositor's cached inputs may hold: the setting, or automatic
+    pub fn set_memory_budget(&mut self, budget: crate::gpu_memory::GpuMemoryBudget) {
+        self.memory_budget = budget;
+    }
+
     /// Composite a supported layer stack or standalone mask into the viewport's textures.
     /// Scratch holds one band. The final maps stay on the adapter for shading and mip generation.
     pub fn composite_on_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ts: usize, program: &CompositeProgram) -> Result<(), String> {
@@ -1776,8 +1789,14 @@ impl Renderer {
         let mut submitted = None;
         let mut in_place = [false; DisplayKind::ALL.len()];
         let compile = (self.asynchronous_compile, self.shared_test_pipelines);
-        let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
-        let result = crate::gpu_trace::scoped(device, "viewport GPU composite", || {
+        let budget = self.memory_budget.bytes(device.adapter_info().backend);
+        let mut retried = false;
+        let textures = loop {
+            let set = self.sets.get(ts).ok_or("texture set does not exist")?;
+            let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
+            compositor.memory_budget = budget;
+            compositor.make_room(ts);
+            let result = crate::gpu_trace::scoped(device, "viewport GPU composite", || {
             let mut maps: Vec<_> = DisplayKind::ALL
                 .iter()
                 .zip(&self.default_texels)
@@ -1806,14 +1825,30 @@ impl Renderer {
                 &mut submitted,
             )?;
             maps.extend(set.tex.last().cloned());
+            compositor.make_room(ts);
             Ok::<_, String>(maps)
         });
-        let textures = match Self::keep_compositor_unless_gpu_failed(&mut self.compositor, compositor, result) {
-            Ok(textures) => textures,
-            Err(error) => {
-                let slots = in_place.into_iter().enumerate().filter_map(|(slot, reused)| reused.then_some(slot));
-                self.invalidate_gpu_writes(ts, submitted, slots);
-                return Err(error);
+            #[cfg(test)]
+            let result = match std::mem::take(&mut self.fail_next_composite_for_memory) {
+                true => Err(crate::gpu_memory::out_of_memory_error("a test composite", "simulated")),
+                false => result,
+            };
+            match Self::keep_compositor_unless_gpu_failed(&mut self.compositor, compositor, result) {
+                Ok(textures) => break textures,
+                Err(error) => {
+                    let slots = in_place.into_iter().enumerate().filter_map(|(slot, reused)| reused.then_some(slot));
+                    self.invalidate_gpu_writes(ts, submitted.take(), slots);
+
+                    // Free every cached input of every set and try once more before giving up
+                    if crate::gpu_memory::is_out_of_memory(&error) && !retried {
+                        retried = true;
+                        self.compositor = None;
+                        in_place = [false; DisplayKind::ALL.len()];
+                        continue;
+                    }
+
+                    return Err(error);
+                }
             }
         };
         if let Some(set) = self.sets.get_mut(ts) {
@@ -2518,7 +2553,8 @@ impl Renderer {
     }
 
     fn targets(&mut self, device: &wgpu::Device, id: u64, size: [u32; 2], bloom: bool, fx: bool, refraction: bool) -> Option<&mut ViewTargets> {
-        let size = [size[0].clamp(1, 8192), size[1].clamp(1, 8192)];
+        let side = device.limits().max_texture_dimension_2d;
+        let size = [size[0].clamp(1, side), size[1].clamp(1, side)];
         if self.views.get(&id).is_none_or(|v| v.size != size) {
             let v = self.create_targets(device, size);
             self.views.insert(id, v);
@@ -3223,6 +3259,28 @@ fn highlight_shift(size: [u32; 2]) -> [f32; 4] {
 mod tests {
     use super::*;
     use crate::headless::Headless;
+
+    /// A composite that runs out of GPU memory frees the compositor's caches and composites
+    /// again on the GPU instead of failing
+    #[test]
+    fn a_composite_out_of_gpu_memory_frees_caches_and_retries() {
+        let Some(mut h) = Headless::for_required_tests() else { return };
+        let mut project = texturecraft_core::Project::new("Memory retry", "builtin:plane");
+        project.texture_sets.push(texturecraft_core::TextureSet::new("Plane", 0, 64));
+        let id = project.alloc_id();
+        let color = texturecraft_core::Source::Uniform([0.6, 0.3, 0.2]);
+        let fill = texturecraft_core::Fill { sources: [(texturecraft_core::Channel::BaseColor, color)].into(), ..Default::default() };
+        let layer = texturecraft_core::Layer::new(id, "Fill", texturecraft_core::LayerKind::Fill(fill), &[texturecraft_core::Channel::BaseColor]);
+        project.insert_layer(0, layer, None, false).unwrap();
+        let program = crate::gpu_composite::CompositeProgram::try_compile_region(&project, &Default::default(), 0, None).unwrap();
+        h.renderer.set_texture_sets(&h.device, &h.queue, &[((64, 64), 0)], 1);
+
+        h.renderer.fail_next_composite_for_memory = true;
+        let result = h.renderer.composite_on_gpu(&h.device, &h.queue, 0, &program);
+
+        assert_eq!(result, Ok(()));
+        assert!(h.renderer.compositor.is_some(), "the retry composited with a new compositor");
+    }
 
     /// The mask view halves a set until its longer side fits 2048 texels, keeping its shape: a
     /// classic square set as before, a grid of UV tiles one square per block.

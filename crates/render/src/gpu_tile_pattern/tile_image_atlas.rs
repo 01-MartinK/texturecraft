@@ -1,5 +1,5 @@
 use super::{
-    Arc, AtlasMips, ColorPart, IMAGE_ROWS, ImageRegion, ImageRes, MAX_ATLAS_BYTES, MAX_COLOR_ATLAS_BYTES, MAX_PENDING_UPLOAD_BYTES, RawPlane, RgbaEncoding,
+    Arc, AtlasMips, ColorPart, IMAGE_ROWS, ImageRegion, ImageRes, MAX_PENDING_UPLOAD_BYTES, RawPlane, RgbaEncoding,
     RgbaLevel, RgbaRegion, Weak, arrange_images, atlas_texture, levels_of,
 };
 
@@ -10,6 +10,8 @@ pub(crate) struct TileImageAtlas {
     pub(super) color_mips: Vec<AtlasMips>,
     pub(super) raw: Vec<(Weak<Vec<f32>>, ImageRegion)>,
     pub(crate) view: wgpu::TextureView,
+    /// Bytes of its texture, counted against the memory budget
+    pub(crate) bytes: u64,
 }
 
 impl TileImageAtlas {
@@ -95,9 +97,7 @@ impl TileImageAtlas {
             .chain(color_parts.iter().flatten().flat_map(|&(_, size, encoding)| std::iter::repeat_n(size, encoding as usize)))
             .chain(raw.iter().map(|plane| plane.size.map(|side| side.max(1))))
             .collect();
-        let budget = if color.is_empty() && raw.is_empty() { MAX_ATLAS_BYTES } else { MAX_COLOR_ATLAS_BYTES };
-        let (extent, regions) =
-            arrange_images(&sizes, limits.max_texture_dimension_2d, limits.max_texture_array_layers, device.adapter_info().backend, budget)?;
+        let (extent, regions) = arrange_images(&sizes, limits.max_texture_dimension_2d, limits.max_texture_array_layers, device.adapter_info().backend)?;
         let texture = atlas_texture(device, extent[0], extent[1], extent[2]);
         let mut pixels = Vec::new();
         let mut pending = 0;
@@ -162,6 +162,7 @@ impl TileImageAtlas {
             color_mips: color.iter().map(|&(_, mips)| mips).collect(),
             raw: raw_layout,
             view,
+            bytes: extent.into_iter().map(u64::from).product::<u64>() * size_of::<u32>() as u64,
         })
     }
 }

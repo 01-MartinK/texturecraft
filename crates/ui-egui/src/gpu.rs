@@ -98,6 +98,8 @@ pub struct SceneSync {
     prewarm: Vec<CompositeProgram>,
     composite_work: Option<CompositeWork>,
     pub(crate) compositor_changed: bool,
+    /// The GPU memory budget setting
+    memory_budget: texturecraft_render::gpu_memory::GpuMemoryBudget,
     pub tiles: Vec<(usize, DisplayKind, u32, u32, Vec<u8>)>,
     released_dabs: Vec<ReleasedDab>,
     pub aux: Vec<(usize, (u32, u32), Vec<u8>)>,
@@ -130,6 +132,7 @@ impl SceneSync {
     /// The sets recreated, the errors, and whether a composite waits for its pipelines.
     fn apply_display(&self, renderer: &mut Renderer, device: &wgpu::Device, queue: &wgpu::Queue) -> (Vec<usize>, Vec<(usize, String)>, bool) {
         let mut reset = Vec::new();
+        renderer.set_memory_budget(self.memory_budget);
         if let Some((sets, material_count, shift)) = &self.sets {
             renderer.set_display_shift(*shift);
             reset = renderer.set_texture_sets(device, queue, sets, *material_count);
@@ -265,6 +268,8 @@ pub struct GpuLink {
     #[cfg(not(target_arch = "wasm32"))]
     brush_device: Option<Arc<dyn brush_device::BrushDevice>>,
     pub(crate) prefer_gpu_layers: bool,
+    /// Megabytes of the GPU memory budget setting (0: automatic)
+    pub(crate) memory_budget_mb: u32,
     pub(crate) material_start_preview: bool,
     compositors: Vec<SetCompositor>,
     underlay_budget: u64,
@@ -373,6 +378,7 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         #[cfg(not(target_arch = "wasm32"))]
         brush_device: Some(Arc::new(ViewportBrushDevice(rs.clone()))),
         prefer_gpu_layers: true,
+        memory_budget_mb: 0,
         material_start_preview: true,
         compositors: Vec::new(),
         underlay_budget: CompositeProgram::material_underlay_limit(&rs.device.limits()),
@@ -663,7 +669,12 @@ impl GpuLink {
         let time_left_ms = |queued: usize| FRAME_BUDGET_MS - spent_ms - (crate::now_ms() - start_ms) - queued as f64 * UPLOAD_MS_PER_TILE;
         let demand = session.tile_demand(visible_uv);
 
-        let mut out = SceneSync { mesh_id: session.mesh_id, tile_shift: shift.min(texturecraft_engine::texel::TILE.ilog2()), ..Default::default() };
+        let mut out = SceneSync {
+            mesh_id: session.mesh_id,
+            tile_shift: shift.min(texturecraft_engine::texel::TILE.ilog2()),
+            memory_budget: texturecraft_render::gpu_memory::GpuMemoryBudget::from_megabytes(self.memory_budget_mb),
+            ..Default::default()
+        };
         if self.lost.swap(false, Ordering::AcqRel) {
             self.mesh_id = 0;
             self.sets.clear();
@@ -1350,6 +1361,7 @@ pub(crate) mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             brush_device: None,
             prefer_gpu_layers: true,
+            memory_budget_mb: 0,
             material_start_preview: true,
             compositors: Vec::new(),
             underlay_budget: 0,
