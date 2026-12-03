@@ -51,8 +51,11 @@ impl GpuEyeDepth {
                 storage(5, false),
             ],
         });
-        let pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("tc_eye_depth"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("tc_eye_depth"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tc_eye_depth"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/eye_depth.wgsl").into()),
@@ -74,8 +77,7 @@ impl GpuEyeDepth {
     /// triangles `include` accepts, and the nearest triangle per pixel when `record_triangles`.
     pub fn render(
         &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
         mesh: &Mesh,
         camera: &OrbitCamera,
         (width, height): (u32, u32),
@@ -89,12 +91,8 @@ impl GpuEyeDepth {
             return Err(format!("A {}×{} depth buffer exceeds this GPU's buffer limit.", raster.width, raster.height));
         }
 
-        let vertices: Vec<[f32; 4]> = raster
-            .screen
-            .iter()
-            .zip(&raster.vertex_depth)
-            .map(|(point, &key)| point.map_or([0.0; 4], |point| [point.x, point.y, key, 1.0]))
-            .collect();
+        let vertices: Vec<[f32; 4]> =
+            raster.screen.iter().zip(&raster.vertex_depth).map(|(point, &key)| point.map_or([0.0; 4], |point| [point.x, point.y, key, 1.0])).collect();
         let triangles: Vec<[u32; 4]> = (0..mesh.triangle_count())
             .filter(|&triangle| include(triangle))
             .filter_map(|triangle| {
@@ -119,41 +117,44 @@ impl GpuEyeDepth {
 
         // Allocation failures (out of memory) come back as errors, not as wgpu's default panic
         let staging = crate::gpu_trace::scoped(device, "GPU paint visibility", || {
-        let init = |label: &str, contents: &[u8]| {
-            // A binding needs at least one element
-            let contents = if contents.is_empty() { &[0; 16][..] } else { contents };
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::STORAGE })
-        };
-        let scratch = |label: &str, usage: wgpu::BufferUsages| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes, usage, mapped_at_creation: false });
-        let readable = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
-        let (depth_keys, nearest, distance) = (scratch("tc_eye_depth_keys", readable), scratch("tc_eye_depth_nearest", readable), scratch("tc_eye_depth_distance", readable));
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tc_eye_depth_params"),
-            contents: bytemuck::cast_slice(&params),
-            usage: wgpu::BufferUsages::UNIFORM,
-        });
-        let vertex_buffer = init("tc_eye_depth_vertices", bytemuck::cast_slice(&vertices));
-        let triangle_buffer = init("tc_eye_depth_triangles", bytemuck::cast_slice(&triangles));
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("tc_eye_depth"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: vertex_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: triangle_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: depth_keys.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: nearest.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: distance.as_entire_binding() },
-            ],
-        });
+            let init = |label: &str, contents: &[u8]| {
+                // A binding needs at least one element
+                let contents = if contents.is_empty() { &[0; 16][..] } else { contents };
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::STORAGE })
+            };
+            let scratch = |label: &str, usage: wgpu::BufferUsages| {
+                device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes, usage, mapped_at_creation: false })
+            };
+            let readable = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+            let (depth_keys, nearest, distance) =
+                (scratch("tc_eye_depth_keys", readable), scratch("tc_eye_depth_nearest", readable), scratch("tc_eye_depth_distance", readable));
+            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tc_eye_depth_params"),
+                contents: bytemuck::cast_slice(&params),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let vertex_buffer = init("tc_eye_depth_vertices", bytemuck::cast_slice(&vertices));
+            let triangle_buffer = init("tc_eye_depth_triangles", bytemuck::cast_slice(&triangles));
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("tc_eye_depth"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: vertex_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: triangle_buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: depth_keys.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: nearest.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: distance.as_entire_binding() },
+                ],
+            });
 
-        let read_bytes = if record_triangles { bytes * 2 } else { bytes };
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tc_eye_depth_staging"),
-            size: read_bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+            let read_bytes = if record_triangles { bytes * 2 } else { bytes };
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("tc_eye_depth_staging"),
+                size: read_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_eye_depth") });
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tc_eye_depth"), timestamp_writes: None });
@@ -184,8 +185,8 @@ impl GpuEyeDepth {
         slice.map_async(wgpu::MapMode::Read, move |result| drop(sender.send(result)));
         device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).map_err(|error| error.to_string())?;
         receiver.recv().map_err(|error| error.to_string())?.map_err(|error| error.to_string())?;
-        let data = slice.get_mapped_range();
-        let words: &[u32] = bytemuck::try_cast_slice(&data).map_err(|error| error.to_string())?;
+        let data = slice.get_mapped_range().map_err(|error| error.to_string())?;
+        let words: &[u32] = bytemuck::try_cast_slice(&data[..]).map_err(|error| error.to_string())?;
         let (dist, triangle) = words.split_at(pixels as usize);
         let dist: Vec<f32> = dist.iter().copied().map(f32::from_bits).collect();
         let triangle = triangle.to_vec();
@@ -216,7 +217,7 @@ mod tests {
             camera.frame(Vec3::splat(-1.0), Vec3::splat(1.0));
             let include = |triangle: usize| triangle % 7 != 3;
             let cpu = EyeDepth::rasterize(&mesh, &camera, size.0, size.1, record, include);
-            let actual = eye_depth.render(&gpu.device, &gpu.queue, &mesh, &camera, size, record, include).unwrap();
+            let actual = eye_depth.render((&gpu.device, &gpu.queue), &mesh, &camera, size, record, include).unwrap();
             assert_eq!((actual.width, actual.height), size, "the GPU keeps the requested size");
             assert_eq!(actual.triangle.len(), cpu.triangle.len());
             let mut differing = 0;

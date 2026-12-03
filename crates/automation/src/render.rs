@@ -164,7 +164,10 @@ impl Gpu {
         let max_side = self.h.device.limits().max_texture_dimension_2d;
         for (index, set) in session.doc.project.texture_sets.iter().enumerate() {
             if set.visible && !matches!(kind, ViewKind::Uv { ts, .. } if ts != index) {
-                sets_by_resolution.entry(texturecraft_render::aux_size(set.size(), texturecraft_render::set_shift(set.size(), 0, max_side))).or_default().push(index);
+                sets_by_resolution
+                    .entry(texturecraft_render::aux_size(set.size(), texturecraft_render::set_shift(set.size(), 0, max_side)))
+                    .or_default()
+                    .push(index);
             }
         }
 

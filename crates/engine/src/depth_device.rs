@@ -6,7 +6,14 @@ use texturecraft_paint::EyeDepth;
 pub trait DepthDevice: Send + Sync {
     /// [`EyeDepth::rasterize`] of `mesh` seen by `camera` at `size` (width, height): only the
     /// triangles `include` accepts, and the nearest triangle per pixel when `record_triangles`.
-    fn eye_depth(&self, mesh: &Mesh, camera: &OrbitCamera, size: (u32, u32), record_triangles: bool, include: &dyn Fn(usize) -> bool) -> Result<EyeDepth, String>;
+    fn eye_depth(
+        &self,
+        mesh: &Mesh,
+        camera: &OrbitCamera,
+        size: (u32, u32),
+        record_triangles: bool,
+        include: &dyn Fn(usize) -> bool,
+    ) -> Result<EyeDepth, String>;
 }
 
 /// The camera's depth from `device`, or from the software raster without one (GPU compositing
@@ -40,7 +47,14 @@ mod tests {
     struct CountingDevice(AtomicUsize);
 
     impl DepthDevice for CountingDevice {
-        fn eye_depth(&self, mesh: &Mesh, camera: &OrbitCamera, size: (u32, u32), record_triangles: bool, include: &dyn Fn(usize) -> bool) -> Result<EyeDepth, String> {
+        fn eye_depth(
+            &self,
+            mesh: &Mesh,
+            camera: &OrbitCamera,
+            size: (u32, u32),
+            record_triangles: bool,
+            include: &dyn Fn(usize) -> bool,
+        ) -> Result<EyeDepth, String> {
             self.0.fetch_add(1, Ordering::Relaxed);
             Ok(EyeDepth::rasterize(mesh, camera, size.0, size.1, record_triangles, include))
         }

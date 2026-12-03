@@ -923,10 +923,9 @@ impl GpuLink {
                 if !gpu_mask && let Some((texture_set, _, _)) = session.doc.project.locate(id) {
                     let key = (format!("mask{}", id.0), session.revision);
                     if self.aux.get(&texture_set) != Some(&key) && !session.stroke_active() {
-                        let extent = session
-                            .caches
-                            .get(texture_set)
-                            .map_or((MASK_VIEW_FALLBACK_RESOLUTION, MASK_VIEW_FALLBACK_RESOLUTION), |cache| texturecraft_render::mask_view_extent(cache.size, self.set_shift(cache.size)));
+                        let extent = session.caches.get(texture_set).map_or((MASK_VIEW_FALLBACK_RESOLUTION, MASK_VIEW_FALLBACK_RESOLUTION), |cache| {
+                            texturecraft_render::mask_view_extent(cache.size, self.set_shift(cache.size))
+                        });
                         let rgba = session.mask_view_rgba(id, extent).unwrap_or_else(|| MASK_VIEW_BLANK.repeat((extent.0 * extent.1) as usize));
                         out.aux.push((texture_set, extent, rgba));
                         self.aux.insert(texture_set, key);
