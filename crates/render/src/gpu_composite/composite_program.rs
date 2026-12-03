@@ -272,6 +272,29 @@ impl CompositeProgram {
         brush: Option<LiveBrush>,
         remaining: &mut usize,
     ) -> Result<Self, &'static str> {
+        Self::compile_draws(project, pixels, ts, (first_layer, false), region, brush, remaining)
+    }
+
+    /// A layer thumbnail of `channel` ([`Self::set_thumbnail`]). A flat thumbnail draws fills
+    /// of the channel's default value too: over nothing they show it with full coverage.
+    pub fn try_compile_thumbnail(project: &Project, pixels: &PixelStore, ts: usize, channel: Channel, flat: bool) -> Result<Self, &'static str> {
+        let mut remaining = generator_p2::MAX_CAPTURE_PROGRAMS;
+        let mut program = Self::compile_draws(project, pixels, ts, (0, flat), None, None, &mut remaining)?;
+        program.set_thumbnail(channel, flat)?;
+        Ok(program)
+    }
+
+    /// The draws of the stack from `first_layer`; with `draw_neutral`, also fills that only
+    /// reset a channel to its default before anything wrote it
+    fn compile_draws(
+        project: &Project,
+        pixels: &PixelStore,
+        ts: usize,
+        (first_layer, draw_neutral): (usize, bool),
+        region: Option<CompositeRegion>,
+        brush: Option<LiveBrush>,
+        remaining: &mut usize,
+    ) -> Result<Self, &'static str> {
         let set = project.texture_sets.get(ts).ok_or("The texture set is missing.")?;
         let stack = set.stack.get(first_layer..).ok_or("The CPU material boundary is outside the layer stack.")?;
 
@@ -292,7 +315,7 @@ impl CompositeProgram {
         let mut groups = GroupPlan::default();
         let mut group_depth = 0;
         let mut mask_layers = Vec::new();
-        let mut non_default = [first_layer != 0; Channel::ALL.len()];
+        let mut non_default = [first_layer != 0 || draw_neutral; Channel::ALL.len()];
         let stencil_pigment = brush.as_ref().is_some_and(|brush| brush.stencil.is_some());
 
         // Each draw carries the Scale and Rotation of the folders holding it (an instanced folder's too)

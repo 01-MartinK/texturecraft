@@ -2516,12 +2516,12 @@ impl Renderer {
         }
     }
 
-    /// Width and height of the aux texture of a set ((1, 1) until a mesh map or mask was shown).
     /// The display size of texture set `ts`: its size halved by its display shift
     pub fn display_extent(&self, ts: usize) -> Option<(u32, u32)> {
         self.sets.get(ts).map(|set| display_dims(set.size, set.shift))
     }
 
+    /// Width and height of the aux texture of a set ((1, 1) until a mesh map or mask was shown).
     pub fn aux_extent(&self, ts: usize) -> Option<(u32, u32)> {
         self.aux_texture(ts).map(|texture| (texture.width(), texture.height()))
     }

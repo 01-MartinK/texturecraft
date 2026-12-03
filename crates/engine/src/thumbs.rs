@@ -286,6 +286,8 @@ pub struct ThumbService {
     device: Option<Arc<dyn CompositeDevice>>,
     /// GPU errors of finished jobs, for the app to report
     errors: Vec<String>,
+    /// The last error reported: the same error of the next pictures is not repeated
+    last_error: Option<String>,
 }
 
 impl Default for ThumbService {
@@ -312,6 +314,7 @@ impl Default for ThumbService {
             rendered: 0,
             device: None,
             errors: Vec::new(),
+            last_error: None,
         }
     }
 }
@@ -508,7 +511,11 @@ impl ThumbService {
 
             // A GPU error is reported once and leaves the picture empty until the document changes
             let image = result.image.unwrap_or_else(|error| {
-                self.errors.push(format!("The layer thumbnail failed on the GPU: {error}"));
+                let message = format!("The layer thumbnail failed on the GPU: {error}");
+                if self.last_error.as_ref() != Some(&message) {
+                    self.last_error = Some(message.clone());
+                    self.errors.push(message);
+                }
                 None
             });
             self.versions = self.versions.wrapping_add(1);

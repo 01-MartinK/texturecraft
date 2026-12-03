@@ -90,10 +90,8 @@ impl PreviewCompositor {
     ) -> Result<(u32, u32, Vec<u8>), PreviewFailure> {
         let mut program = match thumb {
             ThumbOutput::Mask(layer) => CompositeProgram::try_compile_mask_preview(inputs.project, inputs.pixels, inputs.ts, layer, None, None),
-            ThumbOutput::Flat(channel) | ThumbOutput::Composite(channel) => {
-                CompositeProgram::try_compile_region(inputs.project, inputs.pixels, inputs.ts, None)
-                    .and_then(|mut program| program.set_thumbnail(channel, matches!(thumb, ThumbOutput::Flat(_))).map(|()| program))
-            }
+            ThumbOutput::Flat(channel) => CompositeProgram::try_compile_thumbnail(inputs.project, inputs.pixels, inputs.ts, channel, true),
+            ThumbOutput::Composite(channel) => CompositeProgram::try_compile_thumbnail(inputs.project, inputs.pixels, inputs.ts, channel, false),
         }
         .map_err(refused)?;
         let renderer = self.composite(device, queue, inputs, &mut program)?;
@@ -251,7 +249,8 @@ mod tests {
 
     /// Layer thumbnails on the GPU at half the set's size match the CPU thumbnails evaluated on
     /// the set's G-buffer at the texels the GPU reads: a paint layer's content with its coverage
-    /// (color and scalar), its painted mask, and a folder composited over the channel defaults
+    /// (color and scalar), its painted mask, a folder composited over the channel defaults and a
+    /// fill of the channel's default value (opaque)
     #[test]
     fn layer_thumbnails_composite_on_the_gpu_as_the_cpu_does() {
         let Some(gpu) = crate::headless::Headless::for_required_tests() else { return };
@@ -273,6 +272,8 @@ mod tests {
         fill.sources.insert(Channel::BaseColor, clouds);
         let filled = project.alloc_id();
         project.insert_layer(0, Layer::new(filled, "Fill", LayerKind::Fill(fill), &channels), Some(folder), true).unwrap();
+        let neutral = project.alloc_id();
+        project.insert_layer(0, Layer::new(neutral, "Default fill", LayerKind::Fill(Fill::default()), &channels), None, false).unwrap();
 
         // Paint whose coverage ramps across the set, a mask painted on its left half
         let mut pixels = PixelStore::default();
@@ -309,6 +310,7 @@ mod tests {
             ThumbTarget::Content { layer: paint, channel: Channel::Roughness },
             ThumbTarget::Mask { layer: paint },
             ThumbTarget::Content { layer: folder, channel: Channel::BaseColor },
+            ThumbTarget::Content { layer: neutral, channel: Channel::Roughness },
         ];
         for target in targets {
             let plan = ThumbPlan::new(&project, 0, target).unwrap();
@@ -330,7 +332,9 @@ mod tests {
                 }
             }
             assert!(differing * 100 <= (width * height) as usize, "{target:?}: {differing} texels differ");
-            assert_eq!(partly_covered > 0, matches!(plan.output, ThumbOutput::Flat(_)), "{target:?}: coverage is the paint's alpha");
+            let paint_content = matches!(target, ThumbTarget::Content { layer, .. } if layer == paint);
+            assert_eq!(partly_covered > 0, paint_content, "{target:?}: coverage is the paint's alpha");
+            assert!(paint_content || rgba.as_chunks::<4>().0.iter().any(|texel| texel[3] == 255), "{target:?}: opaque where covered");
         }
     }
 

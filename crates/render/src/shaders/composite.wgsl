@@ -1060,7 +1060,8 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     if composite_thumb == 1u {
-        output[index] = thumb_texel(thumb_value / max(thumb_cover, 1e-6), thumb_cover);
+        // Nothing drawn: transparent black, as the CPU leaves it
+        output[index] = select(0u, thumb_texel(thumb_value / max(thumb_cover, 1e-6), thumb_cover), thumb_cover > 0.0);
         return;
     }
     if composite_thumb == 2u {
