@@ -177,7 +177,7 @@ impl CacheLedger {
             }
 
             let memory = (self.memory)();
-            let share = usize::try_from(memory.total / 100 * u64::from(state.ram_percent)).unwrap_or(usize::MAX);
+            let share = usize::try_from(memory.total.saturating_mul(u64::from(state.ram_percent)) / 100).unwrap_or(usize::MAX);
             let available = usize::try_from(memory.available).unwrap_or(usize::MAX);
             let mut freed = 0usize;
             let mut victims = Vec::new();
@@ -216,7 +216,7 @@ impl CacheLedger {
         let mut room = cap.map_or(usize::MAX, |cap| cap.saturating_sub(held));
         let memory = (self.memory)();
         if memory.total != 0 {
-            let share = usize::try_from(memory.total / 100 * u64::from(ram_percent)).unwrap_or(usize::MAX);
+            let share = usize::try_from(memory.total.saturating_mul(u64::from(ram_percent)) / 100).unwrap_or(usize::MAX);
             let available = usize::try_from(memory.available).unwrap_or(usize::MAX);
             room = room.min(share.saturating_sub(held)).min(available);
         }
