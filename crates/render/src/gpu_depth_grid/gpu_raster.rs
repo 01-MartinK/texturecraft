@@ -201,7 +201,7 @@ impl GpuProjectorDepth {
 
     /// The plane of `job` read back, row by row without padding (tests compare it with the CPU grid)
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) fn read(&self, (device, queue): (&wgpu::Device, &wgpu::Queue), job: &GridJob) -> Vec<f32> {
+    pub(crate) fn read(&self, (device, queue): (&wgpu::Device, &wgpu::Queue), job: &GridJob) -> Result<Vec<f32>, String> {
         let (mut encoder, front) = self.encode(device, job);
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tc_projector_depth_staging"),
@@ -213,10 +213,10 @@ impl GpuProjectorDepth {
         queue.submit([encoder.finish()]);
         let slice = staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
-        let words: Vec<f32> = bytemuck::cast_slice(&slice.get_mapped_range().unwrap()).to_vec();
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).map_err(|error| error.to_string())?;
+        let words: Vec<f32> = bytemuck::cast_slice(&slice.get_mapped_range().map_err(|error| error.to_string())?).to_vec();
         let (row, width) = (job.row_words() as usize, job.side as usize * 3);
-        words.chunks(row).flat_map(|line| line[..width].iter().copied()).collect()
+        Ok(words.chunks(row).flat_map(|line| line[..width].iter().copied()).collect())
     }
 }
 
@@ -267,7 +267,7 @@ mod tests {
         assert_eq!(grid.side as usize, GRID_SIDE, "the GPU route keeps the full grid");
 
         let passes = GpuProjectorDepth::new(&gpu.device).unwrap();
-        let actual = passes.read((&gpu.device, &gpu.queue), grid.plane.raster.as_deref().unwrap());
+        let actual = passes.read((&gpu.device, &gpu.queue), grid.plane.raster.as_deref().unwrap()).unwrap();
         let cpu = ProjectorDepth::build_for_copy(view, &mesh, None, GRID_SIDE, usize::MAX).unwrap();
         let expected = cpu.grid();
         assert_eq!((grid.origin, grid.cell, grid.unit), (expected.origin, expected.cell, expected.nearness_unit));
