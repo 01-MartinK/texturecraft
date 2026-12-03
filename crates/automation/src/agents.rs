@@ -201,6 +201,15 @@ mod tests {
         let _ = ws.write(&format!("SETTINGS/{SETTINGS_FILE}"), b"{}");
         let _ = ws.read("SETTINGS/agent-control.token").map(|bytes| assert_ne!(bytes, b"secret"));
         assert!(!settings.join(SETTINGS_FILE).exists(), "a differently cased path wrote into the settings folder");
+        // A link in the settings folder that points elsewhere is still an entry of the settings
+        // folder: a write would replace the link itself.
+        #[cfg(unix)]
+        {
+            std::fs::write(base.join("elsewhere.txt"), b"x").unwrap();
+            std::os::unix::fs::symlink(base.join("elsewhere.txt"), settings.join("linked.json")).unwrap();
+            assert!(ws.write("settings/linked.json", b"{}").is_err(), "a link in the settings folder was replaced");
+            assert!(std::fs::symlink_metadata(settings.join("linked.json")).unwrap().file_type().is_symlink());
+        }
         // With no read folder, the write folder is read: an agent reopens what it saved.
         assert_eq!(ws.read("made.txt").unwrap(), b"x");
         let answer = folders_answer(&ws);

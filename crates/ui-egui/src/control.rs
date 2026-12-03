@@ -187,6 +187,7 @@ pub fn handle_agent(app: &mut TextureCraftApp, ctx: &egui::Context, method: &str
             handle(app, ctx, method, params)
         }
         "ui.menu.invoke" if WRITES_LIBRARY.contains(&id) => library_refusal(id),
+        "ui.menu.invoke" if REPLACES_PROJECT.contains(&id) && app.session.modified => err(UNSAVED),
         "ui.menu.invoke" if WRITES_OWN_FILE.contains(&id) => {
             err(format!("`{id}` writes the project's own file, which may be outside the agent folders: use project_save (agent_folders names the folders)"))
         }
@@ -230,8 +231,8 @@ fn agent_files(app: &mut TextureCraftApp, method: &str, params: &Value, scope: &
     let result = headless.handle(method, &params);
     app.session = headless.into_session();
     // Workspace paths are relative; the window keeps the file's real path, so Save and the title
-    // name the file the agent opened or saved.
-    if app.session.path != path_before
+    // name the file the agent opened or saved, even when it has the name the old path had.
+    if (app.session.path != path_before || (result.is_ok() && matches!(method, "project.open" | "project.save")))
         && let Some(rel) = app.session.path.clone().filter(|p| std::path::Path::new(p).is_relative())
     {
         let folder = if method == "project.save" { workspace.write_folder() } else { workspace.read_folder() };

@@ -71,6 +71,8 @@ fn an_agent_opens_and_saves_only_in_its_folders() {
     assert_eq!(app.session.path.as_deref(), Some(path_text(&made).as_str()));
     // Without a path: the project's own file, which is in the folder now.
     assert_eq!(agent(app, "project.save", json!({}))["ok"], true);
+    // Even when the person's project had the same relative name (relative to the working folder).
+    app.session.path = Some("made.tcraft".into());
     let opened = agent(app, "project.open", json!({"path": "made.tcraft"}));
     assert_eq!(opened["ok"], true, "{opened}");
     assert_eq!(app.session.path.as_deref(), Some(path_text(&made).as_str()));
@@ -99,6 +101,7 @@ fn an_agent_keeps_the_project_with_unsaved_changes() {
         ("mesh.import", json!({"path": "other.glb"})),
         ("command.run", json!({"id": "file.close"})),
         ("command.run", json!({"id": "project.new"})),
+        ("ui.menu.invoke", json!({"id": "project.new"})),
     ] {
         let r = handle_agent(app, &ctx, method, &params, &scope);
         assert_eq!(r["ok"], false, "{method} {params}: {r}");

@@ -69,6 +69,13 @@ impl AuthorizedWorkspace {
         }
     }
 
+    /// [`Self::check_guard`] for a write: the folder that receives the entry counts too, since a
+    /// write replaces the entry itself, a link in the guarded folder included, wherever it points.
+    fn check_write_guard(&self, rel: &Path, path: &str) -> Result<(), AutomationError> {
+        self.check_guard(self.write_path.as_deref(), rel, path)?;
+        self.check_guard(self.write_path.as_deref(), rel.parent().unwrap_or(Path::new("")), path)
+    }
+
     /// Read one regular file below the read root.
     pub fn read(&self, path: &str) -> Result<Vec<u8>, AutomationError> {
         let rel = relative_path(path)?;
@@ -92,7 +99,7 @@ impl AuthorizedWorkspace {
     pub fn write(&self, path: &str, bytes: &[u8]) -> Result<(), AutomationError> {
         let rel = relative_path(path)?;
         let root = self.write.as_ref().ok_or_else(|| denied("write"))?;
-        self.check_guard(self.write_path.as_deref(), &rel, path)?;
+        self.check_write_guard(&rel, path)?;
         let leaf = rel.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let tmp = rel.with_file_name(format!(".{leaf}.{}.tmp", std::process::id()));
         let mut options = OpenOptions::new();
@@ -115,7 +122,7 @@ impl AuthorizedWorkspace {
     pub fn create_dir_all(&self, path: &str) -> Result<(), AutomationError> {
         let rel = relative_path(path)?;
         let root = self.write.as_ref().ok_or_else(|| denied("write"))?;
-        self.check_guard(self.write_path.as_deref(), &rel, path)?;
+        self.check_write_guard(&rel, path)?;
         root.create_dir_all(&rel).map_err(|e| file_error("create", path, e))
     }
 }
