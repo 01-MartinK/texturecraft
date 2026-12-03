@@ -64,6 +64,8 @@ mod mask_preview;
 mod set_compositor;
 #[cfg(not(target_arch = "wasm32"))]
 mod viewport_brush_device;
+#[cfg(not(target_arch = "wasm32"))]
+mod viewport_depth_device;
 
 use composite_key::CompositeKey;
 use composite_work::CompositeWork;
@@ -74,6 +76,8 @@ use mask_preview::MaskPreview;
 use set_compositor::SetCompositor;
 #[cfg(not(target_arch = "wasm32"))]
 use viewport_brush_device::ViewportBrushDevice;
+#[cfg(not(target_arch = "wasm32"))]
+use viewport_depth_device::ViewportDepthDevice;
 
 /// The low poly's hard edges without a UV seam (vertex pairs) per material
 pub type MissingSeamEdges = Vec<Vec<(u32, u32)>>;
@@ -267,6 +271,8 @@ pub struct GpuLink {
     composite_refusal: Option<&'static str>,
     #[cfg(not(target_arch = "wasm32"))]
     brush_device: Option<Arc<dyn brush_device::BrushDevice>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    depth_device: Option<Arc<dyn texturecraft_engine::depth_device::DepthDevice>>,
     pub(crate) prefer_gpu_layers: bool,
     /// Megabytes of the GPU memory budget setting (0: automatic)
     pub(crate) memory_budget_mb: u32,
@@ -377,6 +383,8 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         composite_refusal,
         #[cfg(not(target_arch = "wasm32"))]
         brush_device: Some(Arc::new(ViewportBrushDevice(rs.clone()))),
+        #[cfg(not(target_arch = "wasm32"))]
+        depth_device: Some(Arc::new(ViewportDepthDevice { render_state: rs.clone(), passes: Default::default() })),
         prefer_gpu_layers: true,
         memory_budget_mb: 0,
         material_start_preview: true,
@@ -395,6 +403,13 @@ impl GpuLink {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn supports_gpu_resize(&self) -> bool {
         self.gpu_composite_enabled
+    }
+
+    /// The device rasterizing the paint camera's depth: the GPU unless compositing is off or the
+    /// adapter composites on the CPU
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn depth_device(&self) -> Option<Arc<dyn texturecraft_engine::depth_device::DepthDevice>> {
+        self.depth_device.clone().filter(|_| self.gpu_composite_enabled && self.prefer_gpu_layers)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1360,6 +1375,8 @@ pub(crate) mod tests {
             composite_refusal: None,
             #[cfg(not(target_arch = "wasm32"))]
             brush_device: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            depth_device: None,
             prefer_gpu_layers: true,
             memory_budget_mb: 0,
             material_start_preview: true,

@@ -161,7 +161,9 @@ impl Session {
 
         let view_proj = self.camera.view_proj(size.x / size.y);
         let points = self.mesh.positions.iter().map(|position| screen_point(view_proj, *position, size)).collect();
-        let depth = self.tool.fill_visible_only.then(|| EyeDepth::render_with_triangles(&self.shown_mesh(), &self.camera, size.x as u32, size.y as u32));
+        let depth = self.tool.fill_visible_only.then(|| {
+            crate::depth_device::eye_depth(self.depth_device.as_deref(), &self.shown_mesh(), &self.camera, (size.x as u32, size.y as u32), true, &|_| true)
+        });
         (points, depth)
     }
 

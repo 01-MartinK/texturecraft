@@ -1,5 +1,7 @@
-//! Which surface points the paint camera can see: a software-rasterized eye-distance buffer,
-//! rendered once at the start of a stroke.
+//! Which surface points the paint camera can see: an eye-distance buffer rendered once at the
+//! start of a stroke, on the GPU (`texturecraft_render::gpu_eye_depth`) or here in software.
+
+use std::ops::RangeInclusive;
 
 use rayon::prelude::*;
 use texturecraft_geom::glam::{Mat4, Vec2, Vec3, Vec4};
@@ -7,14 +9,11 @@ use texturecraft_geom::{Mesh, NO_TRI, OrbitCamera};
 
 const BAND: usize = 16;
 
-/// Largest buffer side in pixels.
-const MAX_SIZE: u32 = 4096;
-
 /// Clip-space w below which a vertex counts as behind the camera.
 pub const MIN_CLIP_W: f32 = 1e-5;
 
 /// Screen area (pixels squared) below which a triangle is skipped as degenerate.
-const MIN_SCREEN_AREA: f32 = 1e-9;
+pub const MIN_SCREEN_AREA: f32 = 1e-9;
 
 /// How far outside a triangle (in barycentric weight) a pixel center may lie and still count, closing seams between neighbours.
 const EDGE_TOLERANCE: f32 = 1e-4;
@@ -50,8 +49,87 @@ pub fn screen_point(view_proj: Mat4, position: Vec3, size: Vec2) -> Option<Vec2>
     (clip.w > MIN_CLIP_W).then(|| Vec2::new(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5) * size)
 }
 
+/// What rasterizing a camera's depth starts from, shared by the software raster here and the
+/// GPU's (`texturecraft_render::gpu_eye_depth`), which must give the same buffer.
+pub struct DepthRaster {
+    pub width: u32,
+    pub height: u32,
+    /// Each vertex on screen (pixels, origin top-left), None behind the camera
+    pub screen: Vec<Option<Vec2>>,
+    /// Each vertex's depth key, smaller nearer: view depth in an orthographic view, minus the
+    /// inverse view depth in a perspective one (affine on screen, without the precision loss of
+    /// normalized clip depth)
+    pub vertex_depth: Vec<f32>,
+    /// The depth keys between the camera's near and far planes
+    pub depth_range: RangeInclusive<f32>,
+    /// How far outside a triangle (in barycentric weight) a pixel centre still counts: none when
+    /// recording triangles, where it could expose hidden faces at silhouettes
+    pub edge_tolerance: f32,
+    /// The projection's horizontal and vertical scale, for [`DepthRaster::distance`]
+    pub scale: Vec2,
+    pub ortho: bool,
+    view_proj: Mat4,
+    eye: Vec3,
+    orthographic_to_eye: Option<Vec3>,
+    bias: f32,
+}
+
+impl DepthRaster {
+    /// Rasterizing `mesh` seen by `camera` into a `width × height` buffer.
+    pub fn new(mesh: &Mesh, camera: &OrbitCamera, width: u32, height: u32, record_triangles: bool) -> Self {
+        let (width, height) = (width.max(1), height.max(1));
+        let projection = camera.proj(width as f32 / height as f32);
+        let view = camera.view();
+        let view_proj = projection * view;
+        let depth_key = |view_depth: f32| if camera.ortho { view_depth } else { -view_depth.recip() };
+        let inverse_projection = projection.inverse();
+        let clip_depth = |z: f32| {
+            let point = inverse_projection * Vec4::new(0.0, 0.0, z, 1.0);
+            depth_key(-point.z / point.w)
+        };
+        let size = Vec2::new(width as f32, height as f32);
+        DepthRaster {
+            width,
+            height,
+            screen: mesh.positions.iter().map(|position| screen_point(view_proj, *position, size)).collect(),
+            vertex_depth: mesh.positions.iter().map(|position| depth_key(-(view * position.extend(1.0)).z)).collect(),
+            depth_range: clip_depth(0.0)..=clip_depth(1.0),
+            edge_tolerance: if record_triangles { 0.0 } else { EDGE_TOLERANCE },
+            scale: Vec2::new(projection.x_axis.x, projection.y_axis.y),
+            ortho: camera.ortho,
+            view_proj,
+            eye: camera.eye(),
+            orthographic_to_eye: camera.ortho.then(|| -camera.forward()),
+            bias: mesh.radius() * BIAS_PER_RADIUS,
+        }
+    }
+
+    /// The eye distance of the surface whose depth key at pixel (`column`, `row`) is `depth`.
+    pub fn distance(&self, column: usize, row: usize, depth: f32) -> f32 {
+        let view_x = ((column as f32 + 0.5) / self.width as f32 * 2.0 - 1.0) / self.scale.x;
+        let view_y = (1.0 - (row as f32 + 0.5) / self.height as f32 * 2.0) / self.scale.y;
+        let radial_squared = view_x * view_x + view_y * view_y;
+        if self.ortho { (radial_squared + depth * depth).sqrt() } else { (radial_squared + 1.0).sqrt() / -depth }
+    }
+
+    /// The buffer from its eye distances (f32::MAX where empty) and nearest triangles (empty
+    /// unless recorded).
+    pub fn finish(self, dist: Vec<f32>, triangle: Vec<u32>) -> EyeDepth {
+        EyeDepth {
+            width: self.width,
+            height: self.height,
+            view_proj: self.view_proj,
+            eye: self.eye,
+            orthographic_to_eye: self.orthographic_to_eye,
+            dist,
+            triangle,
+            bias: self.bias,
+        }
+    }
+}
+
 impl EyeDepth {
-    /// Rasterize `mesh` seen by `camera` into a `width × height` buffer (sizes capped at [`MAX_SIZE`]), without [`EyeDepth::triangle`].
+    /// Rasterize `mesh` seen by `camera` into a `width × height` buffer in software, without [`EyeDepth::triangle`].
     pub fn render(mesh: &Mesh, camera: &OrbitCamera, width: u32, height: u32) -> EyeDepth {
         Self::render_filtered(mesh, camera, width, height, |_| true)
     }
@@ -67,29 +145,11 @@ impl EyeDepth {
     }
 
     /// The eye-distance buffer, plus the nearest triangle per pixel when `record_triangles` is set.
-    fn rasterize(mesh: &Mesh, camera: &OrbitCamera, width: u32, height: u32, record_triangles: bool, include: impl Fn(usize) -> bool) -> EyeDepth {
-        // Capping storage dimensions must not change the camera's projection
-        let projection = camera.proj(width.max(1) as f32 / height.max(1) as f32);
-        let view = camera.view();
-        let view_proj = projection * view;
-        let depth_key = |view_depth: f32| if camera.ortho { view_depth } else { -view_depth.recip() };
-        let inverse_projection = projection.inverse();
-        let clip_depth = |z: f32| {
-            let point = inverse_projection * Vec4::new(0.0, 0.0, z, 1.0);
-            depth_key(-point.z / point.w)
-        };
-        let depth_range = clip_depth(0.0)..=clip_depth(1.0);
-        let (width, height) = (width.clamp(1, MAX_SIZE), height.clamp(1, MAX_SIZE));
+    pub fn rasterize(mesh: &Mesh, camera: &OrbitCamera, width: u32, height: u32, record_triangles: bool, include: impl Fn(usize) -> bool) -> EyeDepth {
+        let raster = DepthRaster::new(mesh, camera, width, height, record_triangles);
+        let (width, height) = (raster.width, raster.height);
         let size = Vec2::new(width as f32, height as f32);
-        let eye = camera.eye();
-
-        // Brush depth closes seams, but expanding triangle IDs can expose hidden faces at silhouettes
-        let edge_tolerance = if record_triangles { 0.0 } else { EDGE_TOLERANCE };
-
-        let screen: Vec<Option<Vec2>> = mesh.positions.iter().map(|position| screen_point(view_proj, *position, size)).collect();
-
-        // Inverse view depth is affine in perspective and avoids the precision loss of normalized clip depth
-        let vertex_depth: Vec<f32> = mesh.positions.iter().map(|position| depth_key(-(view * position.extend(1.0)).z)).collect();
+        let (screen, vertex_depth, depth_range, edge_tolerance) = (&raster.screen, &raster.vertex_depth, &raster.depth_range, raster.edge_tolerance);
 
         // Bin each triangle into the bands of rows it covers
         let mut bands: Vec<Vec<u32>> = vec![Vec::new(); (height as usize).div_ceil(BAND)];
@@ -166,25 +226,13 @@ impl EyeDepth {
 
             // Convert only the winning depths to eye distances for brush visibility queries
             for (row, distances) in band_dist.chunks_mut(width as usize).enumerate() {
-                let view_y = (1.0 - (first_row as f32 + row as f32 + 0.5) / size.y * 2.0) / projection.y_axis.y;
                 for (column, distance) in distances.iter_mut().enumerate().filter(|(_, distance)| **distance != f32::MAX) {
-                    let view_x = ((column as f32 + 0.5) / size.x * 2.0 - 1.0) / projection.x_axis.x;
-                    let radial_squared = view_x * view_x + view_y * view_y;
-                    *distance = if camera.ortho { (radial_squared + *distance * *distance).sqrt() } else { (radial_squared + 1.0).sqrt() / -*distance };
+                    *distance = raster.distance(column, first_row + row, *distance);
                 }
             }
         });
 
-        EyeDepth {
-            width,
-            height,
-            view_proj,
-            eye,
-            orthographic_to_eye: camera.ortho.then(|| -camera.forward()),
-            dist,
-            triangle,
-            bias: mesh.radius() * BIAS_PER_RADIUS,
-        }
+        raster.finish(dist, triangle)
     }
 
     /// Whether a world point is visible (not hidden behind other geometry, inside the view).

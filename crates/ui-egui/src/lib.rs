@@ -1399,6 +1399,7 @@ impl eframe::App for TextureCraftApp {
             } else {
                 None
             };
+            self.session.depth_device = if self.ui.prefs.gpu_compositing { self.gpu.as_ref().and_then(gpu::GpuLink::depth_device) } else { None };
         }
         control::poll(self, ctx);
         shelf_updates::tick(self, ctx);

@@ -24,6 +24,8 @@ pub mod gpu_bake;
 pub mod gpu_brush;
 pub mod gpu_composite;
 mod gpu_curvature;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod gpu_eye_depth;
 mod gpu_image_source;
 pub mod gpu_memory;
 mod gpu_neighbourhood;

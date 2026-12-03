@@ -24,7 +24,7 @@ impl Session {
             return (scene.bvh.clone(), scene.depth.clone());
         }
 
-        let (bvh, depth) = view.visibility(&self.mesh, &self.bvh, cached.map(|scene| (&scene.view, &scene.bvh)));
+        let (bvh, depth) = view.visibility(&self.mesh, &self.bvh, cached.map(|scene| (&scene.view, &scene.bvh)), self.depth_device.as_deref());
         let depth = Arc::new(depth);
         self.stroke_visibility = Some(StrokeVisibility { mesh_id: self.mesh_id, view, bvh: bvh.clone(), depth: depth.clone() });
         (bvh, depth)
