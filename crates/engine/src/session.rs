@@ -568,6 +568,8 @@ pub struct Session {
     pub brush_device: Option<crate::brush_device::BrushBackend>,
     /// Rasterizes the paint camera's depth on the GPU (None: in software)
     pub depth_device: Option<Arc<dyn crate::depth_device::DepthDevice>>,
+    /// Composites the orb previews on the GPU (None: on the CPU)
+    pub composite_device: Option<Arc<dyn crate::composite_device::CompositeDevice>>,
     pub doc: Document,
     pub mesh: Arc<Mesh>,
     /// Unique per loaded mesh and UV layout (GPU caches compare it).
@@ -695,6 +697,7 @@ impl Session {
         Ok(Session {
             brush_device: None,
             depth_device: None,
+            composite_device: None,
             doc,
             mesh_id: next_mesh_id(),
             project_id: next_mesh_id(),

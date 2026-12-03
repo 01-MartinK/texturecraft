@@ -138,6 +138,7 @@ mod placement;
 mod pointer_lock;
 mod popup_drag;
 mod press_edit;
+mod preview_device;
 mod preview_dots;
 mod preview_image;
 mod preview_request;
@@ -1400,6 +1401,7 @@ impl eframe::App for TextureCraftApp {
                 None
             };
             self.session.depth_device = if self.ui.prefs.gpu_compositing { self.gpu.as_ref().and_then(gpu::GpuLink::depth_device) } else { None };
+            preview_device::set(if self.ui.prefs.gpu_compositing { self.gpu.as_ref().and_then(gpu::GpuLink::composite_device) } else { None });
         }
         control::poll(self, ctx);
         shelf_updates::tick(self, ctx);

@@ -30,6 +30,8 @@ pub mod gpu_eye_depth;
 mod gpu_image_source;
 pub mod gpu_memory;
 mod gpu_neighbourhood;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod gpu_preview;
 pub mod gpu_quick_mask;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpu_resize;

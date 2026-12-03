@@ -18,6 +18,7 @@ pub mod brush_preset_cmds;
 pub mod camera_cmds;
 pub mod color_selection_cmds;
 pub mod commands;
+pub mod composite_device;
 pub mod decal_cmds;
 pub mod depth_device;
 pub mod distance_params;

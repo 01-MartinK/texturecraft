@@ -62,6 +62,8 @@ mod composite_work;
 mod device_stroke;
 mod lit_environment;
 mod mask_preview;
+#[cfg(not(target_arch = "wasm32"))]
+mod preview_composite_device;
 mod set_compositor;
 #[cfg(not(target_arch = "wasm32"))]
 mod viewport_brush_device;
@@ -74,6 +76,8 @@ use composite_work::CompositeWork;
 use device_stroke::DeviceStroke;
 use lit_environment::LitEnvironment;
 use mask_preview::MaskPreview;
+#[cfg(not(target_arch = "wasm32"))]
+use preview_composite_device::PreviewCompositeDevice;
 use set_compositor::SetCompositor;
 #[cfg(not(target_arch = "wasm32"))]
 use viewport_brush_device::ViewportBrushDevice;
@@ -295,6 +299,9 @@ pub struct GpuLink {
     brush_device: Option<Arc<dyn brush_device::BrushDevice>>,
     #[cfg(not(target_arch = "wasm32"))]
     depth_device: Option<Arc<dyn texturecraft_engine::depth_device::DepthDevice>>,
+    /// Composites the shelf and orb material previews
+    #[cfg(not(target_arch = "wasm32"))]
+    composite_device: Option<Arc<dyn texturecraft_engine::composite_device::CompositeDevice>>,
     pub(crate) prefer_gpu_layers: bool,
     /// The device's largest texture side, which can halve a set's display beyond `shift`
     max_texture_side: u32,
@@ -410,6 +417,8 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         brush_device: Some(Arc::new(ViewportBrushDevice(rs.clone()))),
         #[cfg(not(target_arch = "wasm32"))]
         depth_device: Some(Arc::new(ViewportDepthDevice { render_state: rs.clone(), passes: Default::default() })),
+        #[cfg(not(target_arch = "wasm32"))]
+        composite_device: Some(Arc::new(PreviewCompositeDevice { render_state: rs.clone(), compositor: Default::default() })),
         prefer_gpu_layers: true,
         max_texture_side: rs.device.limits().max_texture_dimension_2d,
         memory_budget_mb: 0,
@@ -447,6 +456,13 @@ impl GpuLink {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn depth_device(&self) -> Option<Arc<dyn texturecraft_engine::depth_device::DepthDevice>> {
         self.depth_device.clone().filter(|_| self.gpu_composite_enabled && self.prefer_gpu_layers)
+    }
+
+    /// The device compositing the shelf and orb material previews: the GPU unless compositing is
+    /// off or the adapter composites on the CPU
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn composite_device(&self) -> Option<Arc<dyn texturecraft_engine::composite_device::CompositeDevice>> {
+        self.composite_device.clone().filter(|_| self.gpu_composite_enabled && self.prefer_gpu_layers)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1439,6 +1455,8 @@ pub(crate) mod tests {
             brush_device: None,
             #[cfg(not(target_arch = "wasm32"))]
             depth_device: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            composite_device: None,
             prefer_gpu_layers: true,
             max_texture_side: u32::MAX,
             memory_budget_mb: 0,
