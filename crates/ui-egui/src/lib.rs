@@ -1280,7 +1280,7 @@ impl TextureCraftApp {
         };
 
         self.next_autosave = now + period;
-        let dir = user_dir("autosave");
+        let dir = user_dir(autosave_name::AUTOSAVE_DIR);
         let path = self.autosave_path(&dir);
         let snapshot = self.session.project_snapshot();
         let reporter = self.autosave_notice.reporter(ctx);
