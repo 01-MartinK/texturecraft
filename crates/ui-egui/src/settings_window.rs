@@ -32,8 +32,6 @@ pub const GPU_RAYTRACING_UNAVAILABLE: &str = n_("GPU raytracing not available fo
 /// The footer's text while two shortcuts share a key combination.
 pub const SHORTCUT_ERRORS: &str = n_("One or several errors have been found in Shortcuts settings");
 
-/// The cache budget's − and + buttons change it by this many MiB
-const CACHE_BUDGET_STEP_MIB: u32 = 256;
 /// MiB per point of dragging the cache budget
 const CACHE_BUDGET_DRAG_SPEED: f64 = 8.0;
 
@@ -510,15 +508,33 @@ fn general(
 
     row(ui, tr("Local cache budget (in MB)"), |ui, label| {
         ui.spacing_mut().item_spacing.x = 2.0;
+        // − halves the cap and goes back to Auto below 1 MB; + doubles it, starting from what the caches hold now
         if ui.add(egui::Button::new("−").frame(false)).on_hover_text(tr("Smaller cache budget")).clicked() {
-            prefs.cache_budget_mib = prefs.cache_budget_mib.saturating_sub(CACHE_BUDGET_STEP_MIB);
+            prefs.cache_budget_mib = prefs.cache_budget_mib.map(|mib| mib / 2).filter(|&mib| mib > 0);
         }
         if ui.add(egui::Button::new("+").frame(false)).on_hover_text(tr("Larger cache budget")).clicked() {
-            prefs.cache_budget_mib = prefs.cache_budget_mib.saturating_add(CACHE_BUDGET_STEP_MIB);
+            let held_mib = texturecraft_engine::compose::cache_budget::ledger().held_bytes().div_ceil(1 << 20);
+            let held_mib = u32::try_from(held_mib).unwrap_or(u32::MAX).max(1);
+            prefs.cache_budget_mib = Some(prefs.cache_budget_mib.map_or(held_mib, |mib| mib.saturating_mul(2)));
         }
-        ui.add(egui::DragValue::new(&mut prefs.cache_budget_mib).range(0..=u32::MAX).speed(CACHE_BUDGET_DRAG_SPEED))
+
+        // 0 shows and types as Auto: no cap
+        let mut mib = prefs.cache_budget_mib.unwrap_or(0);
+        let auto = tr("Auto");
+        let changed = ui
+            .add(
+                egui::DragValue::new(&mut mib)
+                    .range(0..=u32::MAX)
+                    .speed(CACHE_BUDGET_DRAG_SPEED)
+                    .custom_formatter(move |value, _| if value < 1.0 { auto.to_owned() } else { format!("{value:.0}") })
+                    .custom_parser(move |text| if text.trim().eq_ignore_ascii_case(auto) { Some(0.0) } else { text.trim().parse().ok() }),
+            )
             .labelled_by(label)
-            .on_hover_text(tr("Memory for maps TextureCraft can rebuild: generator fields, curvature and micro details, layers below the painted one, path tiles and thumbnails. Each cache holds a share of it. More keeps 4K and 8K sets from rebuilding them."));
+            .on_hover_text(tr("Memory for maps TextureCraft can rebuild: generator fields, curvature and micro details, layers below the painted one, path tiles and thumbnails. On Auto they are kept while the system has memory to spare and the least recently used go first when it gets tight or they pass Max RAM for file work. A number caps them in MB as well."))
+            .changed();
+        if changed {
+            prefs.cache_budget_mib = (mib > 0).then_some(mib);
+        }
     });
     row(ui, tr("Material preview shader"), |ui, _| {
         let text = format!("{}\n{}", tr("Select a preview shader"), tr("(default)"));

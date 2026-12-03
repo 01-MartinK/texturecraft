@@ -170,6 +170,7 @@ pub(crate) fn source_line(app: &TextureCraftApp, source: &Source) -> String {
             Some(alpha) => format!("{} · {}", tr(&alpha.label), tr("alpha")),
             None => format!("{name} · {}", tr("image")),
         },
+        Source::ImageTiles { tiles, .. } => format!("{} · {}", tiles.values().next().map_or("", String::as_str), tr("image")),
         Source::Anchor { anchor, .. } => {
             let name = app.session.doc.project.effect(*anchor).map_or_else(|| tr("missing").to_owned(), |(_, effect)| effect.name.clone());
             format!("{} · {name}", tr("Anchor"))
@@ -277,7 +278,7 @@ pub(crate) fn source_card(
         Source::Anchor { anchor, channel, .. } if slot_of == SourceSlot::Grayscale && !crate::dock::anchor_in_mask(app, anchor) => {
             anchor_channel_row(app, sheet, base, reader, channel);
         }
-        Source::Image { .. } | Source::Anchor { .. } => {}
+        Source::Image { .. } | Source::ImageTiles { .. } | Source::Anchor { .. } => {}
     }
     sheet.close_card();
 }
@@ -322,6 +323,7 @@ pub(crate) fn source_choice(session: &Session, source: &Source) -> SourceChoice 
         Source::Image { name, .. } => {
             session.library_alpha(name).map_or_else(|| SourceChoice::Image(name.clone()), |alpha| SourceChoice::Alpha(alpha.id.as_str()))
         }
+        Source::ImageTiles { tiles, .. } => SourceChoice::Image(tiles.values().next().cloned().unwrap_or_default()),
         Source::Anchor { anchor, .. } => SourceChoice::Anchor(*anchor),
     }
 }

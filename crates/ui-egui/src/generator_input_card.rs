@@ -33,6 +33,10 @@ pub(crate) fn input_card(
         (None, _) => tr("Empty").to_string(),
         (Some(Source::Uniform(_)), _) => tr("Uniform value").to_string(),
         (Some(Source::Image { name, .. }), _) => trf("Image: {name}", &[("name", name)]),
+        (Some(Source::ImageTiles { tiles, .. }), _) => {
+            let first = tiles.values().next().cloned().unwrap_or_default();
+            trf("Image: {name}", &[("name", &first)])
+        }
         (Some(Source::Anchor { anchor, channel, .. }), _) => anchor_label(app, *anchor, *channel),
         (Some(Source::Procedural { .. }), _) => tr("Procedural").to_string(),
     };
@@ -48,7 +52,7 @@ pub(crate) fn input_card(
     let picture = |painter: &Painter, rect: Rect| {
         let gray = |value: f32| egui::Color32::from_gray((value.clamp(0.0, 1.0) * 255.0).round() as u8);
         match (source, slot) {
-            (Some(Source::Image { .. }), _) => match &image {
+            (Some(Source::Image { .. } | Source::ImageTiles { .. }), _) => match &image {
                 Some(texture) => {
                     painter.image(texture.id(), rect, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
                 }

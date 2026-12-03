@@ -3,21 +3,28 @@
 //! The document is read by [`texturecraft_formats::materialx_read`]; here its image files are
 //! loaded (only from the document's own folder and below: a document is untrusted, and its
 //! `file` values must not reach other files), added to the project as resources and set as the
-//! fill's sources, with constants as uniform sources. The whole import is one undo step. Channels
-//! the texture set doesn't have, images that can't be read and anything the reader skipped are
-//! reported in `warnings`; the import goes ahead with the rest.
+//! fill's sources, with constants as uniform sources. A `<UDIM>` image on a UV-tiled texture set
+//! loads one file per UV tile of the set; each tile then reads its own image. The whole import is
+//! one undo step. Channels the texture set doesn't have, images that can't be read and anything
+//! the reader skipped are reported in `warnings`; the import goes ahead with the rest.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use texturecraft_core::{Channel, Fill, Layer, LayerKind, Projection, Source};
+use texturecraft_core::{Channel, Fill, Layer, LayerKind, NormalFormat, Projection, Source, UDIM_RANGE};
 use texturecraft_formats::materialx_read::{Material, Value as Mtlx};
 
 use crate::commands::{CommandSpec, always};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::commands::{bad, strp};
 use crate::{EngineError, Result, Session, cmd};
+
+/// The tile number a MaterialX image file names with `<UDIM>`
+const UDIM_TOKEN: &str = "<UDIM>";
+
+/// The tile of a set without UV tiles
+const FIRST_UDIM_TILE: u32 = *UDIM_RANGE.start();
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
@@ -50,11 +57,34 @@ impl Session {
         let available = self.doc.project.texture_set(ts).map(|t| t.channel_list()).unwrap_or_default();
         let mut fill = Fill { projection: Projection::Uv { scale: material.uv_tiling, rotation: 0.0, offset: [0.0, 0.0] }, ..Fill::default() };
 
+        // A UV-tiled set reads each tile from its own file of a `<UDIM>` image
+        let uv_tiles = self.doc.project.texture_set(ts).map(|set| set.uv_tiles.clone()).unwrap_or_default();
         let mut added: Vec<(String, Arc<Vec<u8>>)> = Vec::new();
         let mut decoded = Vec::new();
         let mut sources = Vec::new();
         let mut names: BTreeMap<String, String> = BTreeMap::new();
         let mut channels: Vec<Channel> = Vec::new();
+
+        // The resource holding image file `file`: loaded once, however many channels name it
+        let mut resource_of = |file: &str| -> std::result::Result<String, String> {
+            if let Some(name) = names.get(file) {
+                return Ok(name.clone());
+            }
+
+            let (bytes, source) = load(file)?;
+            let image = texturecraft_formats::decode_image(&bytes).map_err(|e| e.to_string())?;
+            let leaf = file.rsplit(['/', '\\']).next().unwrap_or(file);
+            let base = texturecraft_formats::sanitize_resource_name(leaf);
+            let unique = crate::resource_cmds::unique_resource_name(base, |name| {
+                self.doc.resources.contains_key(name) || added.iter().any(|(added_name, _)| added_name == name)
+            });
+
+            sources.extend(source.map(|source| (unique.clone(), source)));
+            added.push((unique.clone(), Arc::new(bytes)));
+            decoded.push((unique.clone(), crate::resource_cmds::decoded(image)));
+            names.insert(file.to_string(), unique.clone());
+            Ok(unique)
+        };
         for (channel, value) in &material.channels {
             if !available.contains(channel) {
                 warnings.push(format!("{} was skipped: this texture set has no such channel", channel.id()));
@@ -63,34 +93,33 @@ impl Session {
 
             let source = match value {
                 Mtlx::Constant(c) => Source::Uniform(*c),
-                Mtlx::Image(file) => {
-                    let resource = match names.get(file) {
-                        Some(n) => n.clone(),
-                        None => {
-                            let loaded = load(file).and_then(|(bytes, source)| {
-                                texturecraft_formats::decode_image(&bytes).map(|image| (bytes, image, source)).map_err(|e| e.to_string())
-                            });
-                            let (bytes, image, source) = match loaded {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    warnings.push(format!("{} was skipped: {file}: {e}", channel.id()));
-                                    continue;
-                                }
-                            };
-                            let leaf = file.rsplit(['/', '\\']).next().unwrap_or(file);
-                            let base = texturecraft_formats::sanitize_resource_name(leaf);
-                            let unique = crate::resource_cmds::unique_resource_name(base, |name| {
-                                self.doc.resources.contains_key(name) || added.iter().any(|(added_name, _)| added_name == name)
-                            });
-
-                            sources.extend(source.map(|source| (unique.clone(), source)));
-                            added.push((unique.clone(), Arc::new(bytes)));
-                            decoded.push((unique.clone(), crate::resource_cmds::decoded(image)));
-                            names.insert(file.clone(), unique.clone());
-                            unique
+                Mtlx::Image(file) if file.contains(UDIM_TOKEN) && !uv_tiles.is_empty() => {
+                    let mut tiles = BTreeMap::new();
+                    for tile in &uv_tiles {
+                        let tile_file = file.replace(UDIM_TOKEN, &tile.to_string());
+                        match resource_of(&tile_file) {
+                            Ok(resource) => {
+                                tiles.insert(*tile, resource);
+                            }
+                            Err(e) => warnings.push(format!("{} tile {tile} was skipped: {tile_file}: {e}", channel.id())),
                         }
-                    };
-                    Source::image(resource)
+                    }
+                    if tiles.is_empty() {
+                        continue;
+                    }
+
+                    Source::ImageTiles { tiles, normal_format: NormalFormat::OpenGl }
+                }
+                Mtlx::Image(file) => {
+                    // A set without UV tiles is the one tile 1001
+                    let file = file.replace(UDIM_TOKEN, &FIRST_UDIM_TILE.to_string());
+                    match resource_of(&file) {
+                        Ok(resource) => Source::image(resource),
+                        Err(e) => {
+                            warnings.push(format!("{} was skipped: {file}: {e}", channel.id()));
+                            continue;
+                        }
+                    }
                 }
             };
             fill.sources.insert(*channel, source);
@@ -137,8 +166,6 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let folder = Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let dir = folder.canonicalize().map_err(|e| bad(cmd, format!("cannot read the folder of {path}: {e}")))?;
     let load = |file: &str| -> std::result::Result<LocatedImage, String> {
-        // Import the first tile of a UDIM image
-        let file = file.replace("<UDIM>", "1001");
         let rel = Path::new(&file);
         let outside = "the file is outside the material's folder";
         if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir)) {

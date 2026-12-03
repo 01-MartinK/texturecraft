@@ -5,11 +5,18 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+mod library_location;
+
+pub use library_location::LibraryLocation;
+
 /// The folder a Stable package wrapper keeps the app's settings in, as the desktop app reads it
 const DATA_DIR_ENV: &str = "TEXTURECRAFT_DATA_DIR";
 
 /// The name the desktop app keeps its settings under
 const APP_NAME: &str = "TextureCraft";
+
+/// The data folder's subfolder holding the user's saved smart materials and smart masks
+const LIBRARY_SUBFOLDER: &str = "library";
 
 /// The settings that decide what file work, caches, undo and renders may use, with the app's defaults
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -29,13 +36,15 @@ pub struct DesktopPrefs {
     pub gpu_raytracing: bool,
     /// Undo steps kept (0: every step)
     pub undo_history_steps: u32,
-    /// MiB the rebuildable caches may hold together
-    pub cache_budget_mib: u32,
+    /// Local cache budget (in MB): a cap on the rebuildable caches in MiB; None (Auto) keeps them while memory is free
+    pub cache_budget_mib: Option<u32>,
     /// The plain background of renders at Environment Opacity 0: top and bottom, linear RGB
     pub background: [[f32; 3]; 2],
     /// Settings › Preview options › Local cache directory: an absolute folder holds the large
     /// temporary files in its `work` folder (else they stay in the system's temporary folder)
     pub local_cache_directory: String,
+    /// Settings › Libraries: the locations added after the data folder's `library` folder
+    pub libraries: Vec<LibraryLocation>,
 }
 
 impl Default for DesktopPrefs {
@@ -48,9 +57,10 @@ impl Default for DesktopPrefs {
             work_threads: 0,
             gpu_raytracing: true,
             undo_history_steps: texturecraft_engine::history_limit::DEFAULT_HISTORY_STEPS,
-            cache_budget_mib: texturecraft_engine::compose::cache_budget::DEFAULT_CACHE_BUDGET_MIB,
+            cache_budget_mib: None,
             background: texturecraft_render::DEFAULT_BACKGROUND,
             local_cache_directory: String::new(),
+            libraries: Vec::new(),
         }
     }
 }
@@ -73,7 +83,7 @@ impl DesktopPrefs {
         texturecraft_engine::formats::set_save_resources(self.reserved_cores as usize, self.save_ram_percent);
         texturecraft_engine::bake::set_gpu_raytracing(self.gpu_raytracing);
         texturecraft_engine::history_limit::set_history_steps(self.undo_history_steps);
-        texturecraft_engine::compose::cache_budget::set_cache_budget_mib(self.cache_budget_mib);
+        texturecraft_engine::compose::cache_budget::set_cache_limits(self.cache_budget_mib, self.save_ram_percent);
 
         let cache = Path::new(self.local_cache_directory.trim());
         if cache.is_absolute() {
@@ -93,6 +103,13 @@ impl DesktopPrefs {
         rayon::ThreadPoolBuilder::new().num_threads(work_threads).build_global().is_ok()
     }
 
+    /// The folders the shelf reads saved smart materials and masks from: the data folder's `library`
+    /// folder, then each absolute location added in Settings › Libraries
+    pub fn library_folders(&self) -> Vec<PathBuf> {
+        let added = self.libraries.iter().map(|location| PathBuf::from(location.path.trim())).filter(|path| path.is_absolute());
+        std::iter::once(self.data_dir().join(LIBRARY_SUBFOLDER)).chain(added).collect()
+    }
+
     /// The data folder: the chosen one when it is absolute, else `Documents/TextureCraft` in the home folder
     pub fn data_dir(&self) -> PathBuf {
         let chosen = Path::new(self.data_folder.trim());
@@ -103,6 +120,37 @@ impl DesktopPrefs {
         let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into());
         Path::new(&home).join("Documents").join(APP_NAME)
     }
+}
+
+/// The saved smart materials and smart masks in `folders`, sorted by path without duplicates, as the shelf lists them
+pub(crate) fn saved_library_files(folders: &[PathBuf]) -> Vec<PathBuf> {
+    let is_saved_asset = |path: &PathBuf| {
+        path.extension().is_some_and(|extension| {
+            extension == texturecraft_engine::material_lib::SMART_MATERIAL_EXT
+                || extension == texturecraft_engine::formats::mcmat::MCMAT_EXT
+                || extension == texturecraft_engine::smart_masks::SMART_MASK_EXT
+        })
+    };
+
+    let mut files: Vec<PathBuf> = folders
+        .iter()
+        .filter_map(|folder| std::fs::read_dir(folder).ok())
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(is_saved_asset)
+        .collect();
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// The saved smart mask (`mask`) or smart material in `folders` whose file name without the extension is `name`
+pub(crate) fn find_saved_library_file(folders: &[PathBuf], name: &str, mask: bool) -> Option<PathBuf> {
+    saved_library_files(folders).into_iter().find(|path| {
+        let is_mask = path.extension().is_some_and(|extension| extension == texturecraft_engine::smart_masks::SMART_MASK_EXT);
+        is_mask == mask && path.file_stem().is_some_and(|stem| stem == name)
+    })
 }
 
 /// The desktop app's settings folder: a Stable wrapper's `TEXTURECRAFT_DATA_DIR`, else the

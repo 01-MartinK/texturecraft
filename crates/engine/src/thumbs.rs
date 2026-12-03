@@ -10,7 +10,8 @@
 //! * A **worker thread** evaluates one target at a time from a snapshot with
 //!   [`texturecraft_compose::thumb::render`]. On wasm32 (no threads) one job runs per
 //!   [`ThumbService::poll`] instead.
-//! * Results are kept in a small LRU **cache** ([`cache_entries`]). A result computed from an
+//! * Results are kept in a **cache** counted in the cache ledger, which empties it of rows out of
+//!   view when memory gets tight. A result computed from an
 //!   older snapshot than the current one is dropped, so a slow job can never overwrite a newer
 //!   thumbnail. An entry that is out of date keeps showing until its replacement arrives.
 //! * Only targets requested during the current frame are rendered: a row that scrolled away
@@ -19,18 +20,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use texturecraft_compose::cache_budget::LedgerShare;
 use texturecraft_compose::{BakedMaps, ImageStore, Inputs, PixelStore, THUMB_TEXELS, ThumbImage, ThumbTarget, thumb};
 use texturecraft_core::Project;
 use texturecraft_geom::glam::Vec3;
 use texturecraft_geom::{Mesh, UvGBuffer};
 
 use crate::Session;
-
-/// Thumbnails kept: as many as fit the cache budget's thumbnail share, at least one
-pub fn cache_entries() -> usize {
-    let thumbnail_bytes = (THUMB_TEXELS * THUMB_TEXELS) as usize * size_of::<[u8; 4]>();
-    (texturecraft_compose::cache_budget::thumbnail_bytes() / thumbnail_bytes).max(1)
-}
 
 /// Seconds between checks for a changed document while it keeps changing.
 pub const DEBOUNCE: f64 = 0.12;
@@ -144,7 +140,6 @@ struct Entry {
     generation: u64,
     /// Changes whenever `image` does (views key their GPU textures on it).
     version: u64,
-    used: u64,
 }
 
 /// What the panel draws for one target.
@@ -202,7 +197,6 @@ pub struct ThumbService {
     seen: Option<u64>,
     last_check: f64,
     cache: HashMap<ThumbTarget, Entry>,
-    tick: u64,
     versions: u64,
     queue: VecDeque<ThumbTarget>,
     in_flight: HashSet<(u64, ThumbTarget)>,
@@ -220,6 +214,8 @@ pub struct ThumbService {
     inline: VecDeque<Job>,
     /// Pictures computed (tests, benchmarks).
     pub rendered: u64,
+    /// The cached pictures' bytes in the cache ledger
+    ledger: LedgerShare,
 }
 
 impl Default for ThumbService {
@@ -230,7 +226,6 @@ impl Default for ThumbService {
             seen: None,
             last_check: f64::NEG_INFINITY,
             cache: HashMap::new(),
-            tick: 0,
             versions: 0,
             queue: VecDeque::new(),
             in_flight: HashSet::new(),
@@ -238,6 +233,7 @@ impl Default for ThumbService {
             late: HashSet::new(),
             polled: false,
             gbufs: GbufCache::default(),
+            ledger: LedgerShare::default(),
             #[cfg(not(target_arch = "wasm32"))]
             worker: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -307,7 +303,6 @@ impl ThumbService {
         if self.polled {
             self.late.insert(target);
         }
-        self.tick = self.tick.wrapping_add(1);
         let fresh = self.cache.get(&target).is_some_and(|entry| entry.generation == self.generation);
         let checked = self.checked(session);
 
@@ -321,9 +316,9 @@ impl ThumbService {
             self.queue.push_back(target);
         }
 
-        match self.cache.get_mut(&target) {
+        match self.cache.get(&target) {
             Some(entry) => {
-                entry.used = self.tick;
+                self.ledger.touch();
                 ThumbView { image: entry.image.clone(), version: entry.version, pending: !(fresh && checked) }
             }
             None => ThumbView { image: None, version: 0, pending: true },
@@ -419,7 +414,7 @@ impl ThumbService {
             }
 
             self.versions = self.versions.wrapping_add(1);
-            let entry = Entry { image: result.image.map(Arc::new), generation: result.generation, version: self.versions, used: self.tick };
+            let entry = Entry { image: result.image.map(Arc::new), generation: result.generation, version: self.versions };
             self.cache.insert(result.target, entry);
             changed = true;
         }
@@ -428,11 +423,14 @@ impl ThumbService {
     }
 
     fn trim(&mut self) {
-        let kept = cache_entries();
-        while self.cache.len() > kept {
-            let Some(oldest) = self.cache.iter().filter(|(t, _)| !self.wanted.contains(t)).min_by_key(|(_, e)| e.used).map(|(t, _)| *t) else { break };
-            self.cache.remove(&oldest);
+        // The cache ledger evicts the pictures when memory gets tight; the rows in view stay
+        if self.ledger.evicted() {
+            let wanted = &self.wanted;
+            self.cache.retain(|target, _| wanted.contains(target));
         }
+
+        let bytes = self.cache.values().filter_map(|entry| entry.image.as_ref()).map(|image| image.rgba.len()).fold(0usize, usize::saturating_add);
+        self.ledger.set_bytes(bytes);
     }
 
     /// Entries held (tests).

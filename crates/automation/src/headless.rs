@@ -1,7 +1,7 @@
 //! The headless backend: a [`Session`] plus file I/O and windowless renders. Synchronous and
 //! UI-free; the MCP server, the RPC server and the CLI all drive it.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use texturecraft_engine::core::PROJECT_EXT;
@@ -12,6 +12,7 @@ use texturecraft_render::ViewKind;
 use texturecraft_render::trace::{DEFAULT_BOUNCES, MAX_BOUNCES, MAX_TRACE_SAMPLES};
 
 use crate::budgets::{check_png, encode_png};
+use crate::desktop_prefs::find_saved_library_file;
 use crate::render::Gpu;
 use crate::workspace::{authorize_command, read_file};
 use crate::{AuthorizedWorkspace, AutomationError, DesktopPrefs, bad};
@@ -63,10 +64,36 @@ pub struct Headless {
     gpu: Option<Result<Gpu, String>>,
     /// The plain background of renders at Environment Opacity 0 (Settings > General > Background color)
     pub background: [[f32; 3]; 2],
+    /// The folders of the user's saved smart materials and masks (local sessions only)
+    library_folders: Vec<PathBuf>,
 }
 
 fn ext_of(path: &str) -> String {
     Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase()
+}
+
+/// Give `material.load` or `mask.smart.apply` the `path` of the saved asset its `name` names in the
+/// libraries, as a click on the shelf's row does; a built-in smart mask keeps its name
+fn name_library_file(folders: &[PathBuf], id: &str, params: &mut Value) {
+    let masks = match id {
+        "material.load" => false,
+        "mask.smart.apply" => true,
+        _ => return,
+    };
+    let Some(object) = params.as_object_mut() else { return };
+    if object.contains_key("path") {
+        return;
+    }
+
+    let Some(name) = object.get("name").and_then(Value::as_str) else { return };
+    if masks && texturecraft_engine::smart_masks::find(name).is_some() {
+        return;
+    }
+
+    if let Some(file) = find_saved_library_file(folders, name, masks) {
+        object.remove("name");
+        object.insert("path".into(), json!(file.display().to_string()));
+    }
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -80,7 +107,8 @@ impl Headless {
     }
 
     /// A session working like the desktop app with `prefs`: a local user's brushes, project
-    /// templates and export templates come from its data folder, renders use its background
+    /// templates and export templates come from its data folder, its library locations name saved
+    /// smart materials and masks, renders use its background
     pub fn with_prefs(session: Session, fs: Filesystem, prefs: &DesktopPrefs) -> Headless {
         let data_dir = prefs.data_dir();
         let mut headless = Self::new_with_brush_dir(session, fs, data_dir.join("brushes"));
@@ -88,6 +116,8 @@ impl Headless {
 
         // Agents reach only their roots, so the user's folders stay with local use
         if headless.trusted() {
+            headless.library_folders = prefs.library_folders();
+
             let session = &mut headless.session;
             if session.templates.dir.is_none() {
                 let skipped = session.load_templates(data_dir.join("templates"));
@@ -118,7 +148,7 @@ impl Headless {
 
         // CLI and MCP bakes use GPU rays when available
         texturecraft_engine::bake::install_gpu_tracer(std::sync::Arc::new(texturecraft_render::gpu_bake::GpuBaker::new()));
-        Headless { session, fs, gpu: None, background: texturecraft_render::DEFAULT_BACKGROUND }
+        Headless { session, fs, gpu: None, background: texturecraft_render::DEFAULT_BACKGROUND, library_folders: Vec::new() }
     }
 
     /// The session a fresh server starts with: the material ball at 1024.
@@ -186,9 +216,12 @@ impl Headless {
         commands::list(&self.session, filter)
     }
 
-    /// Run an engine command. Untrusted callers can't reach host paths through it.
-    pub fn command_run(&mut self, id: &str, params: Value) -> Result<Value, AutomationError> {
-        if !self.trusted() {
+    /// Run an engine command. Untrusted callers can't reach host paths through it. A local session
+    /// takes the name of a saved smart material or mask in the user's libraries for its `path`.
+    pub fn command_run(&mut self, id: &str, mut params: Value) -> Result<Value, AutomationError> {
+        if self.trusted() {
+            name_library_file(&self.library_folders, id, &mut params);
+        } else {
             authorize_command(id, &params)?;
         }
         Ok(texturecraft_engine::execute(&mut self.session, id, &params)?)
@@ -534,6 +567,31 @@ mod tests {
         assert!(restarted_client.command_run("export.preset.get", json!({"name": "Studio"})).is_ok(), "the saved template is there after a restart");
         assert!(agent_client.session.export_presets.list.is_empty(), "an agent session does not read the user's folders");
         let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn a_local_session_names_saved_materials_of_the_added_library_locations() {
+        let root = std::env::temp_dir().join(format!("tc-headless-libraries-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let location = root.join("studio");
+        let ui_json = json!({"prefs": {"data_folder": root.join("data").display().to_string(), "libraries": [{"name": "Studio", "path": location.display().to_string()}]}});
+        let prefs = DesktopPrefs::from_ui_json(ui_json.to_string().as_bytes()).unwrap();
+
+        // A material saved into the added location, as the desktop app's shelf finds it
+        let mut author = Headless::new_with_brush_dir(Headless::default_session().unwrap(), Filesystem::TrustedLocal, root.join("brushes"));
+        author.command_run("layer.add.fill", json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+        author.command_run("material.save", json!({"path": location.join("Plate.tcmat").display().to_string()})).unwrap();
+
+        let mut local_client = Headless::with_prefs(Headless::default_session().unwrap(), Filesystem::TrustedLocal, &prefs);
+        let mut no_prefs_client = Headless::with_prefs(Headless::default_session().unwrap(), Filesystem::TrustedLocal, &DesktopPrefs::default());
+        let mut agent_client = Headless::with_prefs(Headless::default_session().unwrap(), Filesystem::Denied, &prefs);
+
+        let loaded_layers = local_client.session.doc.project.layers.len();
+        local_client.command_run("material.load", json!({"name": "Plate"})).unwrap();
+        assert!(local_client.session.doc.project.layers.len() > loaded_layers, "the saved material was added");
+        assert!(no_prefs_client.command_run("material.load", json!({"name": "Plate"})).is_err(), "without the saved settings the location is unknown");
+        assert!(agent_client.command_run("material.load", json!({"name": "Plate"})).is_err(), "an agent session does not read the user's libraries");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

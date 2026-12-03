@@ -147,3 +147,39 @@ fn an_image_that_is_not_a_regular_file_is_skipped_with_a_warning() {
     assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("regular file")), "{r}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A `<UDIM>` image on a UV-tiled set loads one file per tile, and each tile shows its own file
+#[test]
+fn a_udim_image_gives_each_uv_tile_its_own_file() {
+    let dir = folder("udim");
+    png(&dir.join("tex/base.1001.png"), [255, 0, 0]);
+    png(&dir.join("tex/base.1002.png"), [0, 0, 255]);
+    let doc = r#"<?xml version="1.0"?>
+<materialx version="1.39" fileprefix="tex/">
+  <open_pbr_surface name="S" type="surfaceshader"><input name="base_color" type="color3" nodename="a" /></open_pbr_surface>
+  <tiledimage name="a" type="color3"><input name="file" type="filename" value="base.&lt;UDIM&gt;.png" /></tiledimage>
+  <surfacematerial name="M" type="material"><input name="surfaceshader" type="surfaceshader" nodename="S" /></surfacematerial>
+</materialx>"#;
+    let mtlx = dir.join("m.mtlx");
+    std::fs::write(&mtlx, doc).unwrap();
+    let mut s = Session::new_project("t", primitives::udim_plane(), "builtin:udim_plane", None, 128).unwrap();
+
+    let r = execute(&mut s, "file.importMaterialX", &json!({ "path": mtlx.display().to_string() })).unwrap();
+    s.update();
+
+    assert_eq!(r["resources"].as_array().unwrap().len(), 2, "one resource per tile file: {r}");
+    let fill = fill_of(&s, r["layer"].as_u64().unwrap());
+
+    assert!(matches!(fill.sources.get(&Channel::BaseColor), Some(Source::ImageTiles { tiles, .. }) if tiles.len() == 2), "{fill:?}");
+
+    // Block 0 is tile 1001 (red), block 1 is tile 1002 (blue)
+    let composite = &s.caches[0].composite;
+    let redness = |block: u32| -> f32 {
+        let texels = (0..128 * 128).map(|i| composite.value(Channel::BaseColor, block * 128 + i % 128, i / 128));
+        texels.map(|[red, _, blue]| red - blue).sum()
+    };
+
+    assert!(redness(0) > 0.0, "tile 1001 shows its red file");
+    assert!(redness(1) < 0.0, "tile 1002 shows its own blue file, not tile 1001's");
+    let _ = std::fs::remove_dir_all(&dir);
+}

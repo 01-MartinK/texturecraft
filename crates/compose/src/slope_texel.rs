@@ -30,8 +30,7 @@ pub(crate) fn slope_texel(
 
     let [dx, dy] = downhill.map(|rise| rise / steepness);
     let reach = slope.move_texels(res);
-    // One read per texel of reach, so wide slopes at 4K and 8K show no steps
-    let read_count = slope.samples((reach.ceil() as u32).max(1));
+    let read_count = slope.samples(crate::eval::line_reads(reach));
     let step = reach / read_count as f32;
     let along = (0..=read_count).map(|read| read as f32 * step);
     if slope.blending == SlopeBlending::Blur {

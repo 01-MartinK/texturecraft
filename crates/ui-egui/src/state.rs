@@ -181,8 +181,9 @@ pub struct Prefs {
     pub work_threads: u32,
     /// Undo steps a project keeps; the oldest go beyond them (0: every step).
     pub undo_history_steps: u32,
-    /// Settings > Preview options > Local cache budget: MiB the rebuildable caches may hold together.
-    pub cache_budget_mib: u32,
+    /// Settings > Preview options > Local cache budget (in MB): a cap on the rebuildable caches in
+    /// MiB. None (Auto) keeps them while the system has memory to spare.
+    pub cache_budget_mib: Option<u32>,
     /// 3D view orbit speed; [`DEFAULT_ROTATION_SPEED`] is the built-in speed.
     pub rotation_speed: f32,
     /// 3D view drag zoom speed (1 is the built-in speed) and whether it runs the other way.
@@ -240,7 +241,7 @@ impl Default for Prefs {
             save_ram_percent: 50,
             work_threads: 0,
             undo_history_steps: texturecraft_engine::history_limit::DEFAULT_HISTORY_STEPS,
-            cache_budget_mib: texturecraft_engine::compose::cache_budget::DEFAULT_CACHE_BUDGET_MIB,
+            cache_budget_mib: None,
             rotation_speed: DEFAULT_ROTATION_SPEED,
             zoom_speed: 1.0,
             zoom_inverse: false,
@@ -275,7 +276,7 @@ impl Prefs {
         }
         texturecraft_engine::bake::set_gpu_raytracing(self.gpu_raytracing);
         texturecraft_engine::history_limit::set_history_steps(self.undo_history_steps);
-        texturecraft_engine::compose::cache_budget::set_cache_budget_mib(self.cache_budget_mib);
+        texturecraft_engine::compose::cache_budget::set_cache_limits(self.cache_budget_mib, self.save_ram_percent);
     }
 
     /// Size the shared worker pool to `work_threads` (0 keeps one thread per logical CPU). Only

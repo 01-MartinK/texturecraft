@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use texturecraft_compose::cache_budget::LedgerShare;
 use texturecraft_compose::{ImageRes, PaintTarget, PixelStore};
 use texturecraft_core::{Channel, Effect, EffectKind, LayerId, LayerKind, Mask, MaskBackground, PathShape};
 use texturecraft_geom::glam::{Mat3, Vec2, Vec3};
@@ -165,6 +166,8 @@ pub(crate) struct PathCache {
     shapes: Vec<Painted>,
     snaps: Vec<Option<Snap>>,
     tiles: Vec<BTreeSet<(u32, u32)>>,
+    /// The snapshots' bytes in the cache ledger, which drops them when memory gets tight
+    pub(crate) ledger: LedgerShare,
 }
 
 /// The identities of the tile buffers and tile tables `snap` holds, added to `seen`; returns the
@@ -1107,7 +1110,7 @@ impl Session {
         let owner = project.effect(eid).and_then(|(o, _)| project.layer(o).ok()).map(|l| l.channels.keys().copied().collect()).unwrap_or_default();
         let set = project.texture_set(self.ts()).map(|t| t.channel_list()).unwrap_or_default();
         let key: CacheKey = (self.mesh_id, self.caches.get(self.ts()).map(|c| c.size), owner, set);
-        let old = self.path_cache.take().filter(|c| c.eid == eid && c.key == key);
+        let old = self.path_cache.take().filter(|c| c.eid == eid && c.key == key && !c.ledger.evicted());
         let (prefix, suffix) = old.as_ref().map_or((0, 0), |c| {
             let p = c.shapes.iter().zip(&new).take_while(|(a, b)| same_path(a, b)).count();
             (p, c.shapes[p..].iter().rev().zip(new[p..].iter().rev()).take_while(|(a, b)| same_path(a, b)).count())
@@ -1118,7 +1121,7 @@ impl Session {
         let mut snaps = old.as_ref().map_or_else(|| vec![Some(Snap::new())], |c| c.snaps[..=start].to_vec());
         let mut tiles = old.as_ref().map_or_else(Vec::new, |c| c.tiles[..start].to_vec());
         let mut state = snaps[start].clone().unwrap_or_default();
-        let mut pacer = EvictPacer::start(&mut snaps, prefix);
+        let mut pacer = EvictPacer::start(&mut snaps, prefix, old.as_ref().map_or(0, |c| c.ledger.bytes()));
         // Each path goes through the regular stroke and fill code with its own settings; their
         // own history entries are dropped (the caller records one step).
         let mut out = vec![Value::Null; start];
@@ -1155,8 +1158,12 @@ impl Session {
             s.put_snap(eid, &state);
             result
         });
+        // The previous snapshots leave the ledger before the new ones count
+        drop(old);
         if result.is_ok() {
-            self.path_cache = Some(PathCache { eid, key, shapes: new, snaps, tiles });
+            let mut ledger = LedgerShare::default();
+            ledger.set_bytes(pacer.held);
+            self.path_cache = Some(PathCache { eid, key, shapes: new, snaps, tiles, ledger });
         }
         result.map(|_| out)
     }
@@ -1603,7 +1610,9 @@ mod tests {
         let table = empty.values().map(texturecraft_texel::TileImage::table_bytes).sum::<usize>();
         let tile_bytes = texturecraft_texel::TILE_AREA * 4 * 2;
         let mut snaps = vec![Some(empty.clone()), Some(painted(&empty, &[(0, 0)]))];
-        let mut pacer = super::EvictPacer::start(&mut snaps, 0);
+        const BUDGET_TILES: usize = 64;
+        let budget = BUDGET_TILES * tile_bytes;
+        let mut pacer = super::EvictPacer::within(&mut snaps, 0, budget);
         assert_eq!(pacer.held, 0, "the first and last snapshots are free");
         // A few small paths add up to an estimate without a scan (a scan would reset it to the exact 0).
         for n in 1..=3 {
@@ -1611,7 +1620,6 @@ mod tests {
             assert_eq!(pacer.held, n * (tile_bytes + table), "after {n} paths");
         }
         // Past the budget the estimate gives way to an exact scan.
-        let budget = texturecraft_compose::cache_budget::tile_cache_bytes();
         pacer.appended(&mut snaps, 0, &empty, budget / tile_bytes + 1);
         assert!(pacer.held < budget, "scanned: {}", pacer.held);
     }
@@ -1743,8 +1751,14 @@ mod tests {
         let retained = Arc::downgrade(&tile);
         image.set_tile(0, 0, Some(tile));
         let snap: Snap = [(None, image)].into();
-        session.path_cache =
-            Some(PathCache { eid: LayerId(0), key: (0, None, Vec::new(), Vec::new()), shapes: Vec::new(), snaps: vec![Some(snap)], tiles: Vec::new() });
+        session.path_cache = Some(PathCache {
+            eid: LayerId(0),
+            key: (0, None, Vec::new(), Vec::new()),
+            shapes: Vec::new(),
+            snaps: vec![Some(snap)],
+            tiles: Vec::new(),
+            ledger: LedgerShare::default(),
+        });
 
         let result: Result<()> = session.edit("Rejected edit", |_| Err(EngineError::Other("rejected".into())));
 

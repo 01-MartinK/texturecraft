@@ -103,9 +103,9 @@ impl<'a> EvaluationInputs<'a> {
             return map.clone();
         }
 
-        // Hold the projector depth share through an evaluation; later views use the shared cache
+        // Hold views through an evaluation while the caches have room; later views use the shared cache
         let held_bytes = depth_maps.iter().filter_map(|(_, map)| map.as_ref()).map(|map| map.bytes()).fold(0usize, usize::saturating_add);
-        if !depth_maps.is_empty() && held_bytes >= crate::cache_budget::projector_depth_bytes() {
+        if !depth_maps.is_empty() && held_bytes >= crate::cache_budget::headroom() {
             // Keep overflow work out of the evaluation lock
             drop(depth_maps);
             return self.projectors.get(self.mesh, key);

@@ -63,6 +63,23 @@ impl<'a> MapRenderer<'a> {
         Ok((scale(w), scale(h)))
     }
 
+    /// The most bytes map `map_index`'s file of `tile` holds while it renders and encodes at
+    /// `bit_depth`: the render buffer beside the resized one, then the resized one beside the
+    /// encoder's integer samples and the file
+    pub(super) fn working_bytes(&self, map_index: usize, tile: Option<u32>, bit_depth: u8) -> Result<u64> {
+        let map = self.options.preset.maps.get(map_index).ok_or_else(|| FormatError::Invalid("planned map out of range".into()))?;
+        let component_count = layout(self.set, map).len() as u64;
+        let (_, _, width, height) = self.region(tile)?;
+        let (size_width, size_height) = self.size(map_index, tile)?;
+        let float_texel_bytes = component_count.saturating_mul(size_of::<f32>() as u64);
+        let resized_texels = u64::from(size_width).saturating_mul(u64::from(size_height));
+        let rendered_bytes = u64::from(width).saturating_mul(u64::from(height)).saturating_mul(float_texel_bytes);
+        let resized_bytes = resized_texels.saturating_mul(float_texel_bytes);
+        let encoded_bytes = resized_texels.saturating_mul(component_count).saturating_mul(u64::from(bit_depth.div_ceil(8)).max(1));
+
+        Ok(rendered_bytes.saturating_add(resized_bytes).max(resized_bytes.saturating_add(encoded_bytes.saturating_mul(2))))
+    }
+
     /// The composite texels a file of `tile` covers: one tile, or the whole set
     fn region(&self, tile: Option<u32>) -> Result<(u32, u32, u32, u32)> {
         match (tile, self.grid) {

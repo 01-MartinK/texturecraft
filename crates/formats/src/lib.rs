@@ -25,6 +25,8 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+#[cfg(not(target_arch = "wasm32"))]
+mod content_print;
 pub mod export;
 pub mod file_work;
 #[cfg(not(target_arch = "wasm32"))]
@@ -91,6 +93,9 @@ pub enum FormatError {
 }
 
 pub type Result<T> = std::result::Result<T, FormatError>;
+
+#[cfg(not(target_arch = "wasm32"))]
+use content_print::ContentPrint;
 
 pub(crate) fn malformed(kind: &'static str, msg: impl std::fmt::Display) -> FormatError {
     FormatError::Malformed { kind, msg: msg.to_string() }
@@ -207,11 +212,8 @@ impl BatchRoot<'_> {
         }
     }
 
-    fn target_matches_bytes(self, target_path: &std::path::Path, expected_bytes: &[u8]) -> bool {
-        use std::io::Read;
-
-        let mut buf = Vec::with_capacity(expected_bytes.len().min(4096));
-        let ok = match self {
+    fn target_matches(self, target_path: &std::path::Path, expected: ContentPrint) -> bool {
+        match self {
             Self::Ambient => {
                 let Ok(meta) = std::fs::symlink_metadata(target_path) else { return false };
                 if !meta.file_type().is_file() {
@@ -219,7 +221,7 @@ impl BatchRoot<'_> {
                 }
                 let Ok(file) = std::fs::File::open(target_path) else { return false };
                 let Ok(handle_meta) = file.metadata() else { return false };
-                handle_meta.file_type().is_file() && file.take(expected_bytes.len() as u64 + 1).read_to_end(&mut buf).is_ok()
+                handle_meta.file_type().is_file() && expected.matches(file)
             }
             Self::Dir(dir) => {
                 let Ok(meta) = dir.symlink_metadata(target_path) else { return false };
@@ -228,10 +230,9 @@ impl BatchRoot<'_> {
                 }
                 let Ok(file) = dir.open(target_path) else { return false };
                 let Ok(handle_meta) = file.metadata() else { return false };
-                handle_meta.file_type().is_file() && file.take(expected_bytes.len() as u64 + 1).read_to_end(&mut buf).is_ok()
+                handle_meta.file_type().is_file() && expected.matches(file)
             }
-        };
-        ok && buf.as_slice() == expected_bytes
+        }
     }
 
     fn prepare_backup(
@@ -366,8 +367,8 @@ pub fn write_batch_atomic<'a>(entries: impl IntoIterator<Item = (&'a std::path::
 }
 
 /// [`write_batch_atomic`] confined to `root` so nested targets and temporary files cannot follow
-/// symlink escapes out of the output directory.
-#[cfg(not(target_arch = "wasm32"))]
+/// symlink escapes out of the output directory (tests; exports stage through `StagedExport`).
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn write_batch_atomic_in_dir<'a>(root: &cap_std::fs::Dir, entries: impl IntoIterator<Item = (&'a std::path::Path, &'a [u8])>) -> Result<()> {
     write_batch_atomic_with_root(BatchRoot::Dir(root), entries, |_, _| Ok(()))
 }
@@ -396,14 +397,27 @@ pub(crate) fn write_batch_atomic_in_dir_with_hook<'a>(
     write_batch_atomic_with_root(BatchRoot::Dir(root), entries, before_rename)
 }
 
+/// Serialize in-process batch publications so concurrent tasks cannot interleave backups/rollbacks.
+#[cfg(not(target_arch = "wasm32"))]
+static BATCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// A file staged under a temporary name: the temporary path, the target it replaces and what the target must hold once published
+#[cfg(not(target_arch = "wasm32"))]
+type StagedFile<'a> = (std::path::PathBuf, &'a std::path::Path, ContentPrint);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn remove_staged(root: BatchRoot<'_>, staged: &[StagedFile<'_>]) {
+    for (temp_path, _, _) in staged {
+        let _ = root.remove_file(temp_path);
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn write_batch_atomic_with_root<'a>(
     root: BatchRoot<'_>,
     entries: impl IntoIterator<Item = (&'a std::path::Path, &'a [u8])>,
-    mut before_rename: impl FnMut(usize, &std::path::Path) -> std::io::Result<()>,
+    before_rename: impl FnMut(usize, &std::path::Path) -> std::io::Result<()>,
 ) -> Result<()> {
-    // Serialize in-process batch publications so concurrent tasks cannot interleave backups/rollbacks.
-    static BATCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = BATCH_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let entries: Vec<(&std::path::Path, &[u8])> = entries.into_iter().collect();
@@ -411,22 +425,17 @@ fn write_batch_atomic_with_root<'a>(
         return Ok(());
     }
     let mut reserved: std::collections::HashSet<std::path::PathBuf> = entries.iter().map(|(path, _)| path.to_path_buf()).collect();
-    let mut staged: Vec<(std::path::PathBuf, &std::path::Path, &[u8])> = Vec::with_capacity(entries.len());
-    let cleanup_staged = |staged: &[(std::path::PathBuf, &std::path::Path, &[u8])]| {
-        for (temp_path, _, _) in staged {
-            let _ = root.remove_file(temp_path);
-        }
-    };
+    let mut staged: Vec<StagedFile<'_>> = Vec::with_capacity(entries.len());
 
     for (path, bytes) in entries {
         if root.is_dir(path) {
-            cleanup_staged(&staged);
+            remove_staged(root, &staged);
             return Err(FormatError::Io(std::io::Error::other(format!("{} is a directory", path.display()))));
         }
         let (temporary_path, mut file) = match create_temp_with_mode(root, path, &reserved, None) {
             Ok(pair) => pair,
             Err(error) => {
-                cleanup_staged(&staged);
+                remove_staged(root, &staged);
                 return Err(error);
             }
         };
@@ -435,10 +444,26 @@ fn write_batch_atomic_with_root<'a>(
         drop(file);
         if let Err(error) = write_result {
             let _ = root.remove_file(&temporary_path);
-            cleanup_staged(&staged);
+            remove_staged(root, &staged);
             return Err(error.into());
         }
-        staged.push((temporary_path, path, bytes));
+        staged.push((temporary_path, path, ContentPrint::of(bytes)));
+    }
+
+    publish_staged(root, staged, reserved, before_rename)
+}
+
+/// Rename the staged files over their targets one at a time, rolling the earlier ones back when a
+/// later one fails; the caller holds [`BATCH_LOCK`]. `reserved` holds every name a backup must avoid.
+#[cfg(not(target_arch = "wasm32"))]
+fn publish_staged(
+    root: BatchRoot<'_>,
+    staged: Vec<StagedFile<'_>>,
+    mut reserved: std::collections::HashSet<std::path::PathBuf>,
+    mut before_rename: impl FnMut(usize, &std::path::Path) -> std::io::Result<()>,
+) -> Result<()> {
+    if staged.is_empty() {
+        return Ok(());
     }
 
     // Single-file writes have no earlier publications to roll back, so rename directly.
@@ -451,15 +476,15 @@ fn write_batch_atomic_with_root<'a>(
         return Ok(());
     }
 
-    let mut published: Vec<(&std::path::Path, &[u8], Option<RollbackBackup>)> = Vec::with_capacity(staged.len());
-    let rollback = |published: &mut Vec<(&std::path::Path, &[u8], Option<RollbackBackup>)>,
-                    remaining: &[(std::path::PathBuf, &std::path::Path, &[u8])],
+    let mut published: Vec<(&std::path::Path, ContentPrint, Option<RollbackBackup>)> = Vec::with_capacity(staged.len());
+    let rollback = |published: &mut Vec<(&std::path::Path, ContentPrint, Option<RollbackBackup>)>,
+                    remaining: &[(std::path::PathBuf, &std::path::Path, ContentPrint)],
                     cause: std::io::Error|
      -> FormatError {
         let mut incomplete = Vec::new();
-        for (target_path, expected_bytes, backup) in published.drain(..).rev() {
+        for (target_path, expected, backup) in published.drain(..).rev() {
             // Do not overwrite if an external writer modified the target after we published it.
-            if !root.target_matches_bytes(target_path, expected_bytes) {
+            if !root.target_matches(target_path, expected) {
                 if let Some(RollbackBackup::File(backup_path)) = backup {
                     incomplete.push(format!("{} (modified by another writer; backup at {})", target_path.display(), backup_path.display()));
                 } else {
@@ -486,7 +511,7 @@ fn write_batch_atomic_with_root<'a>(
                 }
             }
         }
-        cleanup_staged(remaining);
+        remove_staged(root, remaining);
         if incomplete.is_empty() {
             FormatError::Io(cause)
         } else {
@@ -496,7 +521,7 @@ fn write_batch_atomic_with_root<'a>(
 
     for index in 0..staged.len() {
         let target_path = staged[index].1;
-        let expected_bytes = staged[index].2;
+        let expected = staged[index].2;
         if let Err(error) = before_rename(index, target_path) {
             return Err(rollback(&mut published, &staged[index..], error));
         }
@@ -511,7 +536,7 @@ fn write_batch_atomic_with_root<'a>(
             }
             return Err(rollback(&mut published, &staged[index..], error));
         }
-        published.push((target_path, expected_bytes, backup));
+        published.push((target_path, expected, backup));
     }
 
     for (_, _, backup) in published {

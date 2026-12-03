@@ -253,7 +253,7 @@ impl ResizeTask {
         progress.done.store(3_000, std::sync::atomic::Ordering::Relaxed);
         let resampled = Instant::now();
         let set = doc.project.texture_set(ts)?;
-        let cache = (crate::session::uv_layout(&old) == crate::session::uv_layout(set)).then(|| SetCache::new(&mesh, set));
+        let cache = (crate::session::uv_layout(&old) == crate::session::uv_layout(set)).then(|| SetCache::new(&mesh, set)).transpose()?;
         let cache_built = Instant::now();
         if let Some(cache) = &cache {
             let replayed = replay.run(&mut doc.pixels, &mut doc.stroke_replays, &cache.gbuf, &scene, progress)?;
@@ -351,7 +351,7 @@ impl Session {
             drop(old);
         }
         self.log.append(log);
-        self.push_history("Texture set size", before);
+        self.try_push_history("Texture set size", before)?;
         Ok(json!({ "ts": ts, "resolution": resolution, "height": height }))
     }
 }

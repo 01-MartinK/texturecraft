@@ -15,6 +15,7 @@ use texturecraft_core::{BakedMap, Channel, EffectKind, Filter, Layer, LayerId, L
 use texturecraft_geom::Mesh;
 use texturecraft_texel::TileImage;
 
+use crate::cache_budget::LedgerShare;
 use crate::eval::{Inputs, PaintTarget, lights_material};
 use crate::held_fields::HeldFields;
 use crate::image_identity::ImageIdentity;
@@ -34,9 +35,11 @@ pub struct BelowCache {
     order: VecDeque<((u32, u32), u64)>,
     clock: u64,
     bytes: usize,
-    /// Byte budget per nesting level, or the cache budget's share when unset; the least recently
-    /// used tiles are dropped beyond [`BelowCache::limit`].
+    /// A fixed byte limit; unset, the cache may grow by what the cache ledger can still take
+    /// ([`BelowCache::limit`]), and the least recently used tiles are dropped beyond it.
     pub budget: Option<usize>,
+    /// The tiles' bytes counted in the cache ledger, which empties the cache when memory gets tight
+    ledger: LedgerShare,
     /// Nesting levels of the path to the hot layer (at least 1).
     levels: usize,
     /// Tiles of the whole pass a caller splits into several composites (0: each composite is a
@@ -61,6 +64,7 @@ impl Default for BelowCache {
             clock: 0,
             bytes: 0,
             budget: None,
+            ledger: LedgerShare::default(),
             levels: 1,
             pass: 0,
             ahead: Vec::new(),
@@ -362,8 +366,16 @@ impl BelowCache {
 
         self.order.clear();
         self.bytes = 0;
+        self.ledger.set_bytes(0);
         self.key = None;
         self.held = None;
+    }
+
+    /// Empty the cache when the cache ledger evicted it for memory; a cache in use does this itself
+    pub fn release_if_evicted(&mut self) {
+        if self.ledger.evicted() {
+            self.clear();
+        }
     }
 
     /// A parked material can reuse its bands later. Look-ahead fields belong to the old pass.
@@ -381,11 +393,14 @@ impl BelowCache {
         self.held.is_some()
     }
 
-    /// The byte limit: the budget for the top level and as much again for a hot layer nested in
-    /// folders (each tile then holds the stack at two or more levels).
+    /// The byte limit: the fixed budget (for the top level and as much again for a hot layer
+    /// nested in folders, whose tiles hold the stack at two or more levels), or what the cache
+    /// holds plus what the cache ledger can still take.
     pub fn limit(&self) -> usize {
-        let budget = self.budget.unwrap_or_else(crate::cache_budget::tile_cache_bytes);
-        budget.saturating_mul(self.levels.clamp(1, 2))
+        match self.budget {
+            Some(budget) => budget.saturating_mul(self.levels.clamp(1, 2)),
+            None => self.bytes.saturating_add(crate::cache_budget::headroom()),
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -408,6 +423,7 @@ impl BelowCache {
     /// Mark tile `t` used now (it is evicted last).
     pub(crate) fn touch(&mut self, t: (u32, u32)) {
         let Some((stamp, _)) = self.tiles.get_mut(&t) else { return };
+        self.ledger.touch();
         self.clock += 1;
         *stamp = self.clock;
         self.order.push_back((t, self.clock));
@@ -419,14 +435,17 @@ impl BelowCache {
     }
 
     pub(crate) fn insert(&mut self, t: (u32, u32), mut bands: Vec<Band>) {
+        self.release_if_evicted();
         for b in &mut bands {
             b.shrink_to_fit();
         }
         let size: usize = bands.iter().map(band_bytes).sum();
-        if size > self.limit() {
+        // The limit counts the tiles held now: dropping some makes room within it
+        let limit = self.limit();
+        if size > limit {
             return;
         }
-        while self.bytes + size > self.limit() {
+        while self.bytes + size > limit {
             let Some((old, stamp)) = self.order.pop_front() else { break };
             if self.tiles.get(&old).is_some_and(|(s, _)| *s == stamp)
                 && let Some((_, d)) = self.tiles.remove(&old)
@@ -440,6 +459,7 @@ impl BelowCache {
         }
         self.order.push_back((t, self.clock));
         self.bytes += size;
+        self.ledger.set_bytes(self.bytes);
     }
 
     /// The path to the hot layer for `inp`: everything off the path is served from the cache.
@@ -447,6 +467,7 @@ impl BelowCache {
     /// to cache, or when the cached part could change (anchors read the stack, or it holds the
     /// live stroke). Empties the cache when what the cached part reads changed.
     pub(crate) fn prepare(&mut self, inp: &Inputs) -> Option<Vec<Level>> {
+        self.release_if_evicted();
         let hot = self.hot?;
         let project = inp.project;
         let set = project.texture_set(inp.ts).ok()?;

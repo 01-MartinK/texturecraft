@@ -67,13 +67,7 @@ impl OrbMaterial {
         alone: Option<Channel>,
     ) -> OrbMaterial {
         let sources: BTreeMap<Channel, Source> = channels.into_iter().map(|channel| (channel, fill.source(channel))).collect();
-        let images = sources
-            .values()
-            .filter_map(|source| match source {
-                Source::Image { name, .. } => images.get(name).map(|image| (name.clone(), image.clone())),
-                _ => None,
-            })
-            .collect();
+        let images = sources.values().flat_map(Source::images).filter_map(|name| images.get(name).map(|image| (name.to_owned(), image.clone()))).collect();
         OrbMaterial { sources, projection: fill.projection.clone(), sampling: fill.sampling, images, alone }
     }
 
@@ -139,6 +133,12 @@ impl OrbMaterial {
             }
             Source::Image { name, normal_format } => {
                 let Some(image) = self.images.get(name) else { return channel.default_value() };
+                self.image_value(image, channel.kind(), *normal_format, coords, footprint)
+            }
+
+            // An orb has no UV tiles: the first tile's image shows
+            Source::ImageTiles { tiles, normal_format } => {
+                let Some(image) = tiles.values().find_map(|name| self.images.get(name)) else { return channel.default_value() };
                 self.image_value(image, channel.kind(), *normal_format, coords, footprint)
             }
 

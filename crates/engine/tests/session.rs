@@ -1189,7 +1189,7 @@ fn synchronizing_a_saved_channel_order_preserves_the_composite() {
     reopened.update();
     reopened.caches[0].upload.clear();
 
-    reopened.sync_caches();
+    reopened.sync_caches().unwrap();
 
     assert!(reopened.caches[0].dirty.is_empty(), "the unchanged set should keep its composited tiles");
     assert!(reopened.caches[0].upload.is_empty(), "the unchanged set should require no uploads");

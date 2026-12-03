@@ -409,21 +409,59 @@ impl Session {
         self.render_export_jobs(jobs, |_, plans| plans)
     }
 
+    /// Render the export files of `sets` and stage each batch in `dir` as soon as it is encoded, so
+    /// the encoded files never sit in memory together: only as many files render in parallel as the
+    /// "Max RAM for file work" share allows. The files are published together, and none if one fails.
+    /// Returns the published paths in export order and the files' warnings.
     #[cfg(not(target_arch = "wasm32"))]
-    fn render_export_files(
+    fn export_files_to_dir(
         &mut self,
         sets: &[usize],
         options: &ExportOptions,
+        dir: &std::path::Path,
         select: impl FnMut(usize, Vec<PlannedFile>) -> Vec<PlannedFile>,
-    ) -> Result<Vec<ExportedFile>> {
-        self.render_export_jobs(sets.iter().map(|&set| (set, options)), select)
+    ) -> Result<(Vec<std::path::PathBuf>, Vec<String>)> {
+        let mut export = texturecraft_formats::export::StagedExport::new(dir).map_err(fe)?;
+        let mut file_warnings = Vec::new();
+
+        self.render_export_jobs_to(sets.iter().map(|&set| (set, options)), select, texturecraft_formats::configured_ram_budget(), &mut |files| {
+            for file in files {
+                export.stage(&file)?;
+                file_warnings.extend(file.warnings);
+            }
+
+            Ok(())
+        })?;
+
+        let written = export.publish().map_err(fe)?;
+        Ok((written, file_warnings))
     }
 
     fn render_export_jobs<'a>(
         &mut self,
         jobs: impl IntoIterator<Item = (usize, &'a ExportOptions)>,
-        mut select: impl FnMut(usize, Vec<PlannedFile>) -> Vec<PlannedFile>,
+        select: impl FnMut(usize, Vec<PlannedFile>) -> Vec<PlannedFile>,
     ) -> Result<Vec<ExportedFile>> {
+        let mut rendered = Vec::new();
+
+        // The caller keeps every file, so there is no memory to share: one file at a time
+        self.render_export_jobs_to(jobs, select, 0, &mut |files| {
+            rendered.extend(files);
+            Ok(())
+        })?;
+
+        Ok(rendered)
+    }
+
+    /// Render the files of `jobs` and hand them to `sink` a batch at a time, in export order. A batch
+    /// holds as many files as render and encode together within `working_budget_bytes`.
+    fn render_export_jobs_to<'a>(
+        &mut self,
+        jobs: impl IntoIterator<Item = (usize, &'a ExportOptions)>,
+        mut select: impl FnMut(usize, Vec<PlannedFile>) -> Vec<PlannedFile>,
+        working_budget_bytes: u64,
+        sink: &mut dyn FnMut(Vec<ExportedFile>) -> texturecraft_formats::Result<()>,
+    ) -> Result<()> {
         let project = &self.doc.project;
         let mesh_name = stem_of(project.mesh.trim_start_matches("builtin:"));
         let mut pending = Vec::new();
@@ -457,19 +495,17 @@ impl Session {
             self.update();
         }
 
-        let mut out = Vec::new();
         for (set_index, options, plans) in pending {
-            let files = self.with_export_input(
+            self.with_export_input(
                 set_index,
                 &mesh_name,
                 options.padding != Padding::None,
                 |grid| Cow::Owned(grid.coverage_mask()),
-                |input| texturecraft_formats::export::render_planned_maps(input, options, plans).map_err(fe),
+                |input| texturecraft_formats::export::render_planned_maps_streaming(input, options, plans, working_budget_bytes, &mut *sink).map_err(fe),
             )?;
-            out.extend(files);
         }
 
-        Ok(out)
+        Ok(())
     }
 
     /// Run `with` on texture set `set_index`'s export input: its document composite, coverage and baked maps
@@ -951,18 +987,16 @@ fn export_texture_files(session: &mut Session, params: &Value) -> Result<Value> 
         let (fallback, selected_inputs, fallback_inputs) = material_map_options(&options, session.doc.project.normal_format)?;
         let mut textures = BTreeMap::new();
 
-        let selected = session.render_export_files(&sets, &options, |set, mut plans| {
+        let (mut written, selected_warnings) = session.export_files_to_dir(&sets, &options, dir, |set, mut plans| {
             let blocked = reserve_export_names(set, &mut plans, &mut taken_names, &reserved_patterns, &mut warnings, false);
             collect_material_maps(&options, &selected_inputs, &plans, &blocked, textures.entry(set).or_default(), &mut warnings);
             plans
         })?;
 
-        append_export_warnings(&mut warnings, &selected);
-        let mut written = texturecraft_formats::write_files(&selected, dir).map_err(fe)?;
-        drop(selected);
+        append_export_warnings(&mut warnings, selected_warnings);
 
         if !fallback_inputs.is_empty() {
-            let maps = session.render_export_files(&sets, &fallback, |set, mut plans| {
+            let (fallback_written, fallback_warnings) = session.export_files_to_dir(&sets, &fallback, dir, |set, mut plans| {
                 let blocked = reserve_export_names(set, &mut plans, &mut taken_names, &reserved_patterns, &mut warnings, true);
                 collect_material_maps(&fallback, &fallback_inputs, &plans, &blocked, textures.entry(set).or_default(), &mut warnings);
                 plans
@@ -979,23 +1013,23 @@ fn export_texture_files(session: &mut Session, params: &Value) -> Result<Value> 
                 );
             }
 
-            append_export_warnings(&mut warnings, &maps);
-            written.extend(texturecraft_formats::write_files(&maps, dir).map_err(fe)?);
+            append_export_warnings(&mut warnings, fallback_warnings);
+            written.extend(fallback_written);
         }
 
         written.extend(write_materialx(session, &sets, &mut textures, dir, &mut taken_names, &mut warnings, &mut udim_patterns)?);
         written
     } else if taken_names.is_empty() {
-        let files = session.export_files(&sets, &options)?;
-        warnings.extend(files.iter().flat_map(|file| file.warnings.iter().cloned()));
-        texturecraft_formats::write_files(&files, dir).map_err(fe)?
+        let (written, file_warnings) = session.export_files_to_dir(&sets, &options, dir, |_, plans| plans)?;
+        warnings.extend(file_warnings);
+        written
     } else {
-        let files = session.render_export_files(&sets, &options, |set, mut plans| {
+        let (written, file_warnings) = session.export_files_to_dir(&sets, &options, dir, |set, mut plans| {
             reserve_export_names(set, &mut plans, &mut taken_names, &reserved_patterns, &mut warnings, false);
             plans
         })?;
-        append_export_warnings(&mut warnings, &files);
-        texturecraft_formats::write_files(&files, dir).map_err(fe)?
+        append_export_warnings(&mut warnings, file_warnings);
+        written
     };
 
     if let Some(exports) = &usd_asset {
@@ -1192,10 +1226,10 @@ fn udim_matches(pattern: &str, filename: &str) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn append_export_warnings(warnings: &mut Vec<String>, files: &[ExportedFile]) {
-    for warning in files.iter().flat_map(|file| &file.warnings) {
-        if !warnings.contains(warning) {
-            warnings.push(warning.clone());
+fn append_export_warnings(warnings: &mut Vec<String>, file_warnings: Vec<String>) {
+    for warning in file_warnings {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
         }
     }
 }

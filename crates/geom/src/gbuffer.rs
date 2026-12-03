@@ -5,7 +5,7 @@
 use glam::{Vec2, Vec3, Vec4};
 use rayon::prelude::*;
 
-use crate::Mesh;
+use crate::{GeomError, Mesh};
 
 /// Texel not covered by any triangle.
 pub const NO_TRI: u32 = u32::MAX;
@@ -48,9 +48,34 @@ const MIN_DOUBLE_AREA: f32 = 1e-12;
 const EDGE_TOLERANCE: f32 = 1e-6;
 
 impl UvGBuffer {
-    /// Rasterize the triangles of material `material` at `width × height`
+    /// Rasterize the triangles of material `material` at `width × height`. Fixed small sizes only:
+    /// a size the user chooses goes through [`UvGBuffer::try_new`], which reports a lack of memory
     pub fn new(mesh: &Mesh, material: usize, width: u32, height: u32) -> UvGBuffer {
         let (width, height) = (width.max(1), height.max(1));
+        let texel_count = width as usize * height as usize;
+        Self::rasterize(mesh, material, width, height, vec![NO_TRI; texel_count], vec![[0.0f32; 2]; texel_count])
+    }
+
+    /// [`UvGBuffer::new`] that fails with [`GeomError::OutOfMemory`] instead of aborting when the
+    /// texel buffers do not fit in memory
+    pub fn try_new(mesh: &Mesh, material: usize, width: u32, height: u32) -> crate::Result<UvGBuffer> {
+        let (width, height) = (width.max(1), height.max(1));
+        let out_of_memory = || GeomError::OutOfMemory { width, height };
+
+        // The byte count is checked by `try_reserve_exact`; the texel count must not wrap (32-bit usize)
+        let texel_count = (width as usize).checked_mul(height as usize).ok_or_else(out_of_memory)?;
+        let mut tri = Vec::new();
+        tri.try_reserve_exact(texel_count).map_err(|_| out_of_memory())?;
+        tri.resize(texel_count, NO_TRI);
+        let mut bary = Vec::new();
+        bary.try_reserve_exact(texel_count).map_err(|_| out_of_memory())?;
+        bary.resize(texel_count, [0.0f32; 2]);
+
+        Ok(Self::rasterize(mesh, material, width, height, tri, bary))
+    }
+
+    /// Rasterize into `tri` and `bary`, which hold `width × height` cleared texels
+    fn rasterize(mesh: &Mesh, material: usize, width: u32, height: u32, mut tri: Vec<u32>, mut bary: Vec<[f32; 2]>) -> UvGBuffer {
         let size = Vec2::new(width as f32, height as f32);
         let corner_uvs = |triangle: usize| {
             let [first, second, third] = mesh.tri(triangle)?;
@@ -73,9 +98,6 @@ impl UvGBuffer {
             }
         }
 
-        let texel_count = width as usize * height as usize;
-        let mut tri = vec![NO_TRI; texel_count];
-        let mut bary = vec![[0.0f32; 2]; texel_count];
         let band_texels = (BAND * width) as usize;
         let overlaps: u32 = tri
             .par_chunks_mut(band_texels)

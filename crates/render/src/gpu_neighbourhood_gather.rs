@@ -421,8 +421,7 @@ fn source_warp(stage: StageInputs, warp: &SourceWarp) -> NeighbourhoodFilter {
 fn source_slope_blur(stage: StageInputs, slope: &SourceSlopeBlur) -> NeighbourhoodFilter {
     let resolution = stage.resolution;
     let reach = slope.move_texels(resolution);
-    // One read per texel of reach, as on the CPU (slope_texel.rs)
-    let reads = slope.samples((reach.ceil() as u32).max(1));
+    let reads = slope.samples(texturecraft_compose::eval::line_reads(reach));
     let blending = match slope.blending {
         SlopeBlending::Blur => 0,
         SlopeBlending::Min => 1,

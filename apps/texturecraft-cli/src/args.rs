@@ -9,6 +9,11 @@ use clap::error::ErrorKind;
 use clap::{Args, FromArgMatches, Parser, Subcommand};
 use serde_json::Value;
 
+#[path = "args/cache_cap.rs"]
+mod cache_cap;
+
+use cache_cap::CacheCap;
+
 /// The end of `--help` of every command.
 const EXIT_STATUS: &str = "Exit status:\n  0  success\n  1  a command failed\n  2  usage error\n\nA process ended by a signal exits 128 + the signal number (130 for Ctrl-C), as in the shell.";
 
@@ -46,15 +51,24 @@ pub(crate) struct PrefsArgs {
     /// Largest decompressed project accepted on open, in GiB
     #[arg(long, global = true, value_name = "GIB", value_parser = clap::value_parser!(u32).range(1..))]
     pub(crate) open_limit_gib: Option<u32>,
-    /// MiB the rebuildable caches may hold together
-    #[arg(long, global = true, value_name = "MIB")]
-    pub(crate) cache_budget_mib: Option<u32>,
+    /// A cap on the rebuildable caches in MiB, or `auto` to keep them while memory is free
+    #[arg(long, global = true, value_name = "MIB|auto", value_parser = cache_cap)]
+    pub(crate) cache_budget_mib: Option<CacheCap>,
     /// Undo steps kept (0: every step)
     #[arg(long, global = true, value_name = "N")]
     pub(crate) undo_steps: Option<u32>,
     /// Cast bake rays on the GPU when one is available
     #[arg(long, global = true, value_name = "BOOL")]
     pub(crate) gpu_raytracing: Option<bool>,
+}
+
+/// `--cache-budget-mib`: `auto` or a cap in MiB
+fn cache_cap(text: &str) -> Result<CacheCap, String> {
+    if text.trim().eq_ignore_ascii_case("auto") {
+        return Ok(CacheCap(None));
+    }
+
+    text.trim().parse::<u32>().map(|mib| CacheCap(Some(mib))).map_err(|_| format!("expected a number of MiB or auto, not {text}"))
 }
 
 impl PrefsArgs {
@@ -69,7 +83,7 @@ impl PrefsArgs {
         prefs.reserved_cores = self.reserved_cores.unwrap_or(prefs.reserved_cores);
         prefs.save_ram_percent = self.ram_percent.unwrap_or(prefs.save_ram_percent);
         prefs.project_open_limit_gib = self.open_limit_gib.unwrap_or(prefs.project_open_limit_gib);
-        prefs.cache_budget_mib = self.cache_budget_mib.unwrap_or(prefs.cache_budget_mib);
+        prefs.cache_budget_mib = self.cache_budget_mib.map_or(prefs.cache_budget_mib, |cap| cap.0);
         prefs.undo_history_steps = self.undo_steps.unwrap_or(prefs.undo_history_steps);
         prefs.gpu_raytracing = self.gpu_raytracing.unwrap_or(prefs.gpu_raytracing);
         prefs

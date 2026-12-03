@@ -74,6 +74,7 @@ mod rename_project;
 mod resource_updater;
 mod resources_used;
 mod sample;
+mod set_allocation;
 mod solo;
 mod swatches;
 mod symmetry;

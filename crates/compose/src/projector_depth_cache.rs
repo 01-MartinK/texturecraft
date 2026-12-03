@@ -1,26 +1,42 @@
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use texturecraft_geom::Mesh;
 
+use crate::cache_budget::{CacheLedger, CacheTicket, Evict, Ticketed};
 use crate::fill_depth::{FillDepth, FillDepthKey};
 use crate::micro_detail::AnchorHeightCache;
 
 pub(crate) type ViewDepth = (FillDepthKey, Option<Arc<FillDepth>>);
 
-/// Reuse projector depth maps for one mesh across tile batches.
+/// A depth view and its ledger ticket
+struct DepthEntry {
+    view: ViewDepth,
+    ticket: CacheTicket,
+}
+
+impl Ticketed for DepthEntry {
+    fn ticket(&self) -> &CacheTicket {
+        &self.ticket
+    }
+}
+
+/// Reuse projector depth maps for one mesh across tile batches; the cache ledger evicts them.
 #[derive(Default)]
 pub struct ProjectorDepthCache {
     mesh: Weak<Mesh>,
-    maps: Mutex<Vec<ViewDepth>>,
+    maps: Arc<Mutex<Vec<DepthEntry>>>,
+    /// Held while a view builds, so tile workers wait for a single build
+    building: Mutex<()>,
     pub(crate) micro_heights: AnchorHeightCache,
-    /// The bytes held, or the cache budget's share when unset (the newest view stays whatever its size)
-    byte_limit: Option<usize>,
+    /// The ledger the views count in, or the app's when unset
+    ledger: Option<Arc<CacheLedger>>,
 }
 
 impl ProjectorDepthCache {
     pub(crate) fn bind(&mut self, mesh: &Arc<Mesh>) {
         if !std::ptr::eq(self.mesh.as_ptr(), mesh.as_ref()) {
-            self.maps.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+            let maps = std::mem::take(&mut *self.maps.lock().unwrap_or_else(PoisonError::into_inner));
+            drop(maps);
             self.micro_heights = AnchorHeightCache::default();
             self.mesh = Arc::downgrade(mesh);
         }
@@ -32,29 +48,32 @@ impl ProjectorDepthCache {
     }
 
     pub(crate) fn get(&self, mesh: &Mesh, key: FillDepthKey) -> Option<Arc<FillDepth>> {
+        let cached = |maps: &Mutex<Vec<DepthEntry>>| {
+            let maps = maps.lock().unwrap_or_else(PoisonError::into_inner);
+            maps.iter().find(|entry| entry.view.0 == key).map(|entry| {
+                entry.ticket.touch();
+                entry.view.1.clone()
+            })
+        };
+        if let Some(depth) = cached(&self.maps) {
+            return depth;
+        }
+
         // Rasterization is serial so tile workers can wait for a single build
-        let mut maps = self.maps.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(index) = maps.iter().position(|(cached_key, _)| *cached_key == key) {
-            let entry = maps.remove(index);
-            let depth = entry.1.clone();
-            maps.insert(0, entry);
+        let _building = self.building.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(depth) = cached(&self.maps) {
             return depth;
         }
 
         let depth = FillDepth::build(mesh, key).map(Arc::new);
-        maps.insert(0, (key, depth.clone()));
-
-        // Newest first here, so the budget counts from the front
-        let limit = self.byte_limit.unwrap_or_else(crate::cache_budget::projector_depth_bytes);
-        let mut held = 0usize;
-        let fitting = maps
-            .iter()
-            .take_while(|(_, map)| {
-                held = held.saturating_add(map.as_ref().map_or(0, |map| map.bytes()));
-                held <= limit
-            })
-            .count();
-        maps.truncate(fitting.max(1));
+        let bytes = depth.as_ref().map_or(0, |map| map.bytes());
+        let owner: Weak<dyn Evict> = Arc::downgrade(&self.maps) as Weak<dyn Evict>;
+        let ledger = self.ledger.as_ref().unwrap_or_else(|| crate::cache_budget::ledger());
+        {
+            let mut maps = self.maps.lock().unwrap_or_else(PoisonError::into_inner);
+            maps.push(DepthEntry { view: (key, depth.clone()), ticket: ledger.register(owner, bytes) });
+        }
+        ledger.trim();
 
         depth
     }
@@ -78,13 +97,20 @@ mod tests {
 
         const VIEWS_IN_BUDGET: usize = 8;
         cache.bind(&mesh);
+
+        // Every view of the plane holds the same bytes; the system tells nothing, so only the cap evicts
+        let projection =
+            Projection::Planar { scale: 1.0, axis: 1, offset: [0.0; 3], uv: UvTransform::default(), projector: Projector::depth_culled(), placed: None };
+        let view_bytes = FillDepth::build(&mesh, (ProjectorView::of(&projection, bounds).unwrap(), None)).unwrap().bytes();
+        let ledger = CacheLedger::new(Box::new(|| crate::cache_budget::Memory { total: 0, available: 0 }));
+        ledger.set_cap_bytes(Some(VIEWS_IN_BUDGET * view_bytes));
+        cache.ledger = Some(ledger);
         for angle_degrees in 0..VIEWS_IN_BUDGET + 4 {
             let mut projector = Projector::depth_culled();
             projector.rotation[2] = angle_degrees as f32;
             let projection = Projection::Planar { scale: 1.0, axis: 1, offset: [0.0; 3], uv: UvTransform::default(), projector, placed: None };
             let view = ProjectorView::of(&projection, bounds).unwrap();
             let map = cache.get(&mesh, (view, None)).unwrap();
-            cache.byte_limit.get_or_insert(VIEWS_IN_BUDGET * map.bytes());
             let reused = cache.get(&mesh, (view, None)).unwrap();
 
             assert!(Arc::ptr_eq(&map, &reused));

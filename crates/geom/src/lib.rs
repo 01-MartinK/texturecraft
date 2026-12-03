@@ -29,6 +29,8 @@ pub use uv_seam_side::UvSeamSide;
 pub enum GeomError {
     #[error("invalid mesh: {0}")]
     Invalid(String),
+    #[error("Not enough memory for a {width} x {height} UV map")]
+    OutOfMemory { width: u32, height: u32 },
 }
 
 pub type Result<T> = std::result::Result<T, GeomError>;

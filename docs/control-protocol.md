@@ -459,8 +459,9 @@ available RAM; a save calculates its budget when it starts.
 Other preferences set through `ui.set {"prefs": {...}}`: `language` (`""` follows the system
 language), `work_threads` (worker threads for painting, baking and export; 0 uses every logical
 CPU; read at startup), `undo_history_steps` (undo steps kept, default 200, 0 keeps every step),
-`cache_budget_mib` (the rebuildable caches' budget in MiB, default 1536: each tile or field cache
-holds a sixth, projector depth views a 48th, thumbnails a 1024th), `rotation_speed` (default 2), `zoom_speed` and `wheel_speed` (default 1,
+`cache_budget_mib` (null, the default, is Auto: the rebuildable caches keep their maps while the
+system has memory to spare and drop the least recently used across all caches when it gets tight
+or they pass `save_ram_percent` of the system's memory; a number caps them in MiB as well), `rotation_speed` (default 2), `zoom_speed` and `wheel_speed` (default 1,
 each from 0.1 to 10) with `zoom_inverse` and `wheel_inverse`, `gpu_raytracing` (false keeps bake
 rays on the CPU), `show_world_axes` (the 3D view's X, Y and Z corner, default true) and `libraries`
 (the folders the shelf scans for saved smart materials and masks). `live_preview_baking` enables
@@ -911,7 +912,7 @@ cores and RAM share kept for file work, GPU raytracing for bakes, undo history s
 budget, the background color of renders and the local cache directory. A local run also loads the
 brushes, project templates and export templates of the data folder (`mcp` and `serve` with roots
 keep to their roots). `--no-prefs` starts from the defaults instead; `--data-folder`, `--threads`,
-`--reserved-cores`, `--ram-percent`, `--open-limit-gib`, `--cache-budget-mib`, `--undo-steps` and
+`--reserved-cores`, `--ram-percent`, `--open-limit-gib`, `--cache-budget-mib` (MiB or `auto`), `--undo-steps` and
 `--gpu-raytracing true|false` override single settings.
 
 The CLI is a console program and never opens a window; `render` needs a GPU or software adapter, unless it path

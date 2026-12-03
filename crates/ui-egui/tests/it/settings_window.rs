@@ -98,7 +98,9 @@ fn the_general_page_starts_at_the_reference_defaults() {
     let scaling = h.get_by_role_and_label(Role::ComboBox, "Viewport Scaling");
     assert_eq!(scaling.value().as_deref(), Some("Auto"));
     assert!(!scaling.accesskit_node().is_disabled(), "Viewport Scaling can be opened");
-    assert_eq!(h.get_by_role_and_label(Role::SpinButton, "Local cache budget (in MB)").accesskit_node().numeric_value(), Some(1536.0));
+    let cache_budget = h.get_by_role_and_label(Role::SpinButton, "Local cache budget (in MB)");
+    assert_eq!(cache_budget.value().as_deref(), Some("Auto"), "the caches have no size of their own by default");
+    assert_eq!(cache_budget.accesskit_node().numeric_value(), Some(0.0));
     for label in ["Show keyboard helper", "Show world axes", "Save preprocessed scene files", "Enable live preview baking process"] {
         assert!(toggled(&h, label), "{label} is ticked");
         assert!(!h.get_by_label(label).accesskit_node().is_disabled(), "{label} can be changed");

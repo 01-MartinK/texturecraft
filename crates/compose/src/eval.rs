@@ -687,6 +687,15 @@ const MAP_GAIN: f32 = 2.0;
 /// Gain per texel of a detail size: blurring spreads an edge over about twice its radius, so wider sizes need proportionally more to reach full strength.
 const GAIN_PER_DETAIL_TEXEL: f32 = 2.0 * std::f32::consts::SQRT_2;
 
+/// Texels between two reads along a directional or slope blur: the reads grow with the reach, so
+/// wide blurs at 4K and 8K show no steps (neighbourhood.wgsl `LINE_READ_STRIDE` matches it)
+pub const TEXELS_PER_LINE_READ: f32 = 2.0;
+
+/// Reads along a line of `reach` texels each side, at least one
+pub fn line_reads(reach: f32) -> u32 {
+    (reach / TEXELS_PER_LINE_READ).ceil().max(1.0) as u32
+}
+
 /// Fractal noise over texel position `(x, y)` (`res` texels per UV unit, `scale` features per
 /// UV unit), shifted by `d` in noise space.
 pub(crate) fn texel_noise(x: f32, y: f32, d: [f32; 2], res: u32, scale: f32, seed: u32) -> f32 {
@@ -778,13 +787,15 @@ fn gather(
 
             let (x, y) = ((x0 as usize + col) as f32, (y0 as usize + row) as f32);
             let mut acc = [0.0f32; 5];
-            // One sample per texel of reach, so wide blurs at 4K and 8K show no steps
-            let n = (r.ceil() as i32).max(1);
+            let n = line_reads(r) as i32;
             let step = r / n as f32;
             match op {
                 Op::Line(d) => {
+                    // Each read stands for the texels since the one before it: reading their middle
+                    // blends them, so a stride never skips whole texels along an axis
+                    let middle = (step - 1.0).max(0.0) / 2.0;
                     for s in -n..=n {
-                        let t = s as f32 * step;
+                        let t = s as f32 * step - s.signum() as f32 * middle;
                         sample(x + d[0] * t, y + d[1] * t, &mut acc);
                     }
                 }
@@ -2579,8 +2590,8 @@ fn prepare_generators(inp: &mut EvaluationInputs, requested_mask: Option<LayerId
     let mut retained_fields = HashSet::new();
     let field_bytes = (inp.gbuf.width as usize).saturating_mul(inp.gbuf.height as usize).saturating_mul(size_of::<f32>());
     let mut retained_bytes = 0usize;
-    // Whole-map fields retained while planning tiles stay within the cache budget's share
-    let retained_limit = crate::cache_budget::tile_cache_bytes();
+    // Whole-map fields retained while planning tiles stay within what the caches can still take
+    let retained_limit = crate::cache_budget::headroom();
 
     for (index, &(id, place)) in order.iter().enumerate() {
         let visible = inp.project.layers.get(&id).is_some_and(|layer| layer.visible);
@@ -3505,11 +3516,11 @@ impl<'a, 'b> Texel<'a, 'b> {
         let FillPlace { fill, projection, depth, covers_all } = place;
         let sampling = fill.sampling;
         let cover = if covers_all { 1.0 } else { self.cover(fill.sources.values(), projection, sampling, depth) };
-        if let Some(Source::Image { name, normal_format }) = source
+        if let Some((name, normal_format)) = source.and_then(|source| self.image_read(source))
             && sampling.alpha_coverage
             && cover > 0.0
         {
-            let (value, alpha) = self.image_value::<true>(name, *normal_format, projection, sampling, ch.kind());
+            let (value, alpha) = self.image_value::<true>(name, normal_format, projection, sampling, ch.kind());
             return (value, cover * alpha);
         }
 
@@ -3554,10 +3565,7 @@ impl<'a, 'b> Texel<'a, 'b> {
         }
 
         // Cropped to its shape, a framed projection takes the shape of its image too
-        let image = sources.find_map(|source| match source {
-            Source::Image { name, .. } => self.inp.images.get(name),
-            _ => None,
-        });
+        let image = sources.find_map(|source| self.image_read(source).and_then(|(name, _)| self.inp.images.get(name)));
         let samples = self.image_uvs(proj, &coords);
         let [(uv, _), ..] = samples;
 
@@ -3627,8 +3635,36 @@ impl<'a, 'b> Texel<'a, 'b> {
                 }
             }
             Source::Image { name, normal_format } => self.image_value::<false>(name, *normal_format, projection, sampling, kind).0,
+            Source::ImageTiles { tiles, normal_format } => {
+                let name = self.tile_image(tiles);
+                self.image_value::<false>(name, *normal_format, projection, sampling, kind).0
+            }
             Source::Anchor { anchor, channel, .. } => self.anchor_value(*anchor, *channel, kind),
         }
+    }
+
+    /// The image resource and normal map convention `source` reads at this texel, if it is an image source
+    fn image_read<'s>(&self, source: &'s Source) -> Option<(&'s str, NormalFormat)> {
+        match source {
+            Source::Image { name, normal_format } => Some((name, *normal_format)),
+            Source::ImageTiles { tiles, normal_format } => Some((self.tile_image(tiles), *normal_format)),
+            Source::Uniform(_) | Source::Procedural { .. } | Source::Anchor { .. } => None,
+        }
+    }
+
+    /// The image of `tiles` for the UV tile whose atlas block holds this texel (empty when that tile has none)
+    fn tile_image<'s>(&self, tiles: &'s BTreeMap<u32, String>) -> &'s str {
+        let found = match self.inp.tile_grid() {
+            Some(grid) => {
+                let block_column = (self.x / (self.inp.gbuf.width / grid.cols).max(1)).min(grid.cols - 1);
+                let block_row = (self.y / (self.inp.gbuf.height / grid.rows).max(1)).min(grid.rows - 1);
+                tiles.get(&grid.udim(block_column, block_row))
+            }
+
+            // A set without UV tiles is the one tile 1001
+            None => tiles.get(texturecraft_core::UDIM_RANGE.start()).or_else(|| tiles.values().next()),
+        };
+        found.map_or("", String::as_str)
     }
 
     /// Sample the image through the projection and interpret its color for the requested channel.
@@ -6022,7 +6058,20 @@ mod tests {
         let blurred = gather(Op::Line([1.0, 0.0]), (&gray, &coverage, &[]), 1, (0, 0, width, 1), RADIUS, (width, [width, 1], [width, 1]), 1.0);
 
         let reach = (width / 2 - RADIUS as u32 + 1) as usize..=(width / 2 + RADIUS as u32 - 1) as usize;
-        assert!(blurred[reach].iter().all(|value| *value > 0.0), "a sample gap leaves a dark texel inside the blur's reach");
+        assert!(blurred[reach].iter().all(|value| *value > 0.0), "a gap between reads leaves a dark texel inside the blur's reach");
+    }
+
+    #[test]
+    fn line_blur_reads_grow_with_the_reach() {
+        let reaches = [1.0, 48.0, 512.0, 4096.0];
+
+        let reads = reaches.map(line_reads);
+
+        assert_eq!(reads[0], 1, "at least one read each side");
+        for (reach, reads) in reaches.iter().zip(reads) {
+            assert!(reads as f32 * TEXELS_PER_LINE_READ >= *reach, "{reads} reads leave gaps wider than the stride along {reach} texels");
+        }
+        assert!(reads.windows(2).all(|pair| pair[1] > pair[0]), "a wider blur reads more: {reads:?}");
     }
 
     #[test]
@@ -8513,8 +8562,10 @@ soft {soft:?}"
     #[test]
     fn a_whole_map_field_read_again_outlives_fields_built_before_it() {
         const FIELDS_KEPT: u32 = 8;
-        // counted_build makes fields of four floats
-        let cache = crate::field_cache::FieldCache::with_byte_limit(FIELDS_KEPT as usize * 4 * size_of::<f32>());
+        // counted_build makes fields of four floats; the system tells nothing, so only the cap evicts
+        let ledger = crate::cache_budget::CacheLedger::new(Box::new(|| crate::cache_budget::Memory { total: 0, available: 0 }));
+        ledger.set_cap_bytes(Some(FIELDS_KEPT as usize * 4 * size_of::<f32>()));
+        let cache = crate::field_cache::FieldCache::with_ledger(ledger);
         let builds = std::cell::Cell::new(0);
         let fixture = fixture();
         let images = ImageStore::default();

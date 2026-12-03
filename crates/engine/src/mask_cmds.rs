@@ -1224,7 +1224,7 @@ pub(crate) fn set(session: &mut Session, params: &Value) -> Result<Value> {
                 } else if let Some(pattern) = fill_pattern(CMD, params, source)? {
                     *source = pattern;
                 } else if let Some(value) = f32p(params, "value")
-                    && matches!(source, Source::Uniform(_) | Source::Anchor { .. } | Source::Image { .. })
+                    && matches!(source, Source::Uniform(_) | Source::Anchor { .. } | Source::Image { .. } | Source::ImageTiles { .. })
                 {
                     *source = Source::Uniform([value.clamp(0.0, 1.0); 3]);
                 }
