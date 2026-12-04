@@ -247,6 +247,14 @@ mod tests {
                 roughness.set(x, y, &[to_u16(0.7), to_u16(0.8)]);
             }
         }
+
+        // Metallic less covered there: its own alpha stays below the stroke's
+        let metallic = pixels.layer_mut(layer_id, Channel::Metallic, size);
+        for y in 0..40 {
+            for x in 10..50 {
+                metallic.set(x, y, &[to_u16(0.2), to_u16(0.3)]);
+            }
+        }
         let mut source = Composite::with_size(&channels, SIZE, SIZE);
         for y in 0..SIZE {
             for x in 0..SIZE {
