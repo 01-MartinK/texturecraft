@@ -65,6 +65,10 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119
 
 TextureCraft is an open-source, native 3D texture painter in Rust: a native egui/eframe app on wgpu, a headless CLI and MCP server, and the same app in the browser (trunk, wasm-bindgen). The project extension is `.tcraft`. Crates are `texturecraft-*`; the product name is written TextureCraft. MaterialCraft's `.mcmat` portable materials are read here through the shared `craft-mcmat` format crate (craft-libs), with the app's own checks in `formats::mcmat`; each app keeps its own models and policy. Start with `docs/architecture.md`, `docs/control-protocol.md`, `ROADMAP.md` and `docs/parity.md`. `docs/parity.md` carries the [RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md) Headless column: `yes` only when the id is an engine command (`texturecraft_engine::find`), which `texturecraft-cli` and the MCP server reach. A `ui.*` id is live in the desktop app only and gets a `no`/`partial` mark with a `window`, `os` or `engine-gap` reach in `HEADLESS` (`crates/ui-egui/src/parity.rs`). Never write `yes` there. Regenerate with `TC_UPDATE_PARITY=1 cargo test -p texturecraft-ui-egui parity`.
 
+TextureCraft's [Rust style guide](CODE_STYLE.md) describes conventions for changed code. The [targeted verification guide](docs/testing-ci.md#targeted-verification) lists checks for execution paths, performance, resource lifetime and changes to user data.
+
+Layers use sparse copy-on-write 64x64 tiles. The CPU compositor is the reference. The native viewport can composite on the GPU, use the GPU over cached CPU material, or fall back to the CPU.
+
 ### Layout
 ```text
 crates/ core texel geom (L0) | compose bake (L1) | paint formats (L2) | engine render (L3) | automation (L4) | ui-egui (L5)
@@ -79,11 +83,7 @@ xtask/  layers | wasm | ci | version | ico | icns | parity
 - `unsafe`: the workspace forbids it (`unsafe_code = "forbid"`). The one exception is `crates/render/src/pipeline_cache.rs`: wgpu's pipeline cache constructor is unsafe, so `texturecraft-render` sets `unsafe_code = "deny"` and only that module's one block allows it, with a `// SAFETY:` comment. Every production crate root carries the `#![deny(clippy::unwrap_used, ...)]` attribute.
 - Attribution file: `ATTRIBUTION.md`. Brand files in `docs/brand/` are under `docs/brand/LICENSE-brand.txt`. Fonts come from storytold/craft-fonts.
 - `plan/` and `log/` are gitignored local notebooks; the dev log is `log/devlog.md`. There is no committed progress-log directory.
-- Layers use sparse copy-on-write 64x64 tiles. The CPU compositor is the reference. The native viewport can composite on the GPU, composite on the GPU over cached CPU material, or fall back to the CPU.
-- [`CODE_STYLE.md`](CODE_STYLE.md) describes TextureCraft's Rust conventions for new or modified code.
 - `project.inspect` / `session.inspect` list layers, masks, effects, fill sources and painted tile counts.
 
 ### Checks
 `cargo fmt --all`; `cargo test -p <crate> --release`; `cargo clippy -p <crate> --all-targets -- -D warnings`; `cargo xtask layers`; `cargo xtask wasm` for crates in L0-L5; `cargo test -p texturecraft-engine --test session panic_hunt` for commands (the crash-input sweep). UI snapshots: `TC_UI_SNAPSHOTS=<dir> cargo test -p texturecraft-ui-egui --release --test ui_snapshots -- --ignored` (add `CRAFT_FONTS_DIR=<craft-fonts checkout>` for the release fonts).
-
-[Targeted verification](docs/testing-ci.md#targeted-verification) covers GPU parity (`gpu-parity.sh`), release benchmarking (`bench_gather_filters`), the Linux ownership soak (`path_preview_memory_soak`), and checks for state and persistence changes.

@@ -50,11 +50,10 @@ does not use nextest.
 
 ## Targeted verification
 
-Start with the changed user operation. For a change that stores a result or
-hands it to a worker, trace who owns it and which code consumes it next.
-Choose a check that would expose the wrong result. In the PR's verification,
-record the workload, the path exercised, what you observed, and any coverage
-gaps.
+Start at the entry point people use and follow the changed result to its next
+consumer. What could appear to succeed there while producing the wrong result?
+Choose a check that distinguishes that failure from success. In the PR, record
+the workload, which path ran, what you observed and any coverage gaps.
 
 ### GPU routing and hot paths
 
@@ -84,16 +83,16 @@ composite stages used by the CLI and MCP.
 
 ### Resource lifetime
 
-For a cache, identify what keeps the source and its key valid. Could a new
-source reuse the old one's name, ID or address? Replace it with distinguishable
-content and check what the next consumer reads. For a fallible replacement,
-start with a working result, force the replacement to fail, then try to use
-the last valid result through the caller.
+For cached or pending data, identify its owner and what makes it current.
+Replace the source with distinguishable content that reuses its name, ID or
+storage. Check what the next consumer receives. If installing a replacement
+can fail, start with a working result, force that failure, then try to use the
+last valid result through the same caller.
 
-On a retry, trace which buffers the discarded result still owns when the next
-allocation starts. Measure peak use during that handoff as well as what is
-retained after repeated cancellation, resize, project close or eviction.
-Allow submitted GPU work to finish before sampling post-cleanup memory.
+Trace which allocations are still owned when a retry or replacement begins.
+Measure peak use during the handoff and what remains after repeated operations
+and cleanup. On GPU paths, let submitted work finish before taking the
+post-cleanup measurement.
 
 The Linux preview soak checks that canceled previews release their tile
 buffers and leave undo history intact. It also logs sampled process resident
@@ -105,11 +104,11 @@ cargo test -p texturecraft-engine --release --test it -- --ignored --exact path_
 
 ### User data and state transitions
 
-For a rejected batch, include a step with an observable side effect and
-inspect files or document state after the error. For deferred work, compare
-two orderings. Edit the original target while work is pending in one run.
-Replace the target in another. Let the old result finish in each run and
-check which document or object receives it, including after a retry.
+For a rejected operation, give it an observable side effect and inspect the
+document or filesystem after the error. For state carried across calls, compare
+editing the original target with replacing it before the next use. Complete
+the operation and inspect which object received the result, including on a
+retry.
 
 For an undo or redo fix, perform the next edit and check its target. For
 persistence, save distinctive data and reopen it in a fresh session. Where
