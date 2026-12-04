@@ -1557,6 +1557,7 @@ impl GpuCompositor {
 
     /// [`Self::compose`] whole, compiling new pipelines in place even when they otherwise compile
     /// on worker threads: for work that cannot wait for them (a brush's pickup source)
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn compose_now(
         &mut self,
         gpu: (&wgpu::Device, &wgpu::Queue),

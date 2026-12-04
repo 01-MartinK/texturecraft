@@ -14,6 +14,7 @@ static DEVICE: RwLock<Device> = RwLock::new(None);
 static REPORTED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// Composite the next previews on `device`
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn set(device: Device) {
     let same = |a: &Device, b: &Device| match (a, b) {
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
