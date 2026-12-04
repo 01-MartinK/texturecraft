@@ -23,10 +23,12 @@ pub use craft_control::agents::{LAUNCH_TIMEOUT, LaunchFn, WhenAppClosed};
 use serde_json::{Value, json};
 
 use crate::agents::{self, APP_NAME};
-use crate::{BridgeClient, Filesystem, Headless};
+use crate::{BridgeClient, DesktopPrefs, Filesystem, Headless};
 
 /// What plain `mcp` needs to find the window.
 pub struct LiveConfig {
+    /// Effective CLI settings for a session without a window.
+    pub prefs: DesktopPrefs,
     /// The app's settings folder: its connection file, token file and agent settings.
     pub config_dir: PathBuf,
     /// Overrides the app's closed-app choice (`--when-closed`).
@@ -49,6 +51,7 @@ impl LiveConfig {
     /// The settings in `config_dir`, the launcher's switch, the default agent folder.
     pub fn new(config_dir: PathBuf) -> Self {
         LiveConfig {
+            prefs: DesktopPrefs::default(),
             config_dir,
             when_closed: None,
             read_root: None,
@@ -92,7 +95,7 @@ pub struct Live {
 
 impl Live {
     pub fn new(cfg: LiveConfig) -> Self {
-        let LiveConfig { config_dir, when_closed, read_root, write_root, launch, launch_timeout, allowed, default_folder } = cfg;
+        let LiveConfig { prefs, config_dir, when_closed, read_root, write_root, launch, launch_timeout, allowed, default_folder } = cfg;
         let consent = move |dir: &Path| Consent::new(allowed(), agents::read_settings(dir));
         let connect = |w: &Window| Ok(Arc::new(BridgeClient::signed_in(w.port, w.token.clone())));
         let settings_dir = config_dir.clone();
@@ -101,7 +104,7 @@ impl Live {
             own.read = folders.read.first().cloned();
             own.write = folders.write.clone();
             let (fs, answer) = if own.read.is_none() && own.write.is_none() {
-                // No folder: nothing may be opened or saved, as `mcp` without roots never could.
+                // A session without roots has no file access
                 (Filesystem::Denied, json!({"read_folder": null, "write_folder": null, "confined": true}))
             } else {
                 let workspace = agents::workspace(&own, Some(&settings_dir)).map_err(|e| e.to_string())?;
@@ -109,7 +112,7 @@ impl Live {
                 (Filesystem::Workspace(workspace), answer)
             };
             let session = Headless::default_session().map_err(|e| e.to_string())?;
-            Ok(Arc::new(HeadlessRoute { session: Arc::new(Mutex::new(Headless::new(session, fs))), folders: answer }))
+            Ok(Arc::new(HeadlessRoute { session: Arc::new(Mutex::new(Headless::with_prefs(session, fs, &prefs))), folders: answer }))
         };
         let mut cfg = shared::LiveConfig::new(APP_NAME, config_dir, consent, connect, headless);
         cfg.when_closed = when_closed;

@@ -125,6 +125,13 @@ pub struct Stroke {
     pub stamps: Vec<Stamp>,
 }
 
+/// Distances along a segment of length `len` at which stamps sit: `first`, then every `step`, up to
+/// the end. Every stamp of a long segment is yielded; the walk only ends early where a step no
+/// longer moves the distance (far beyond any mesh) and could never reach the end.
+fn stamp_distances(first: f32, len: f32, step: f32) -> impl Iterator<Item = f32> {
+    std::iter::successors(Some(first), move |distance| Some(distance + step).filter(|next| next > distance)).take_while(move |distance| *distance <= len)
+}
+
 fn rand01(n: u32, k: u32) -> f32 {
     pcg3d(n, k, 0x5EED)[0] as f32 / u32::MAX as f32
 }
@@ -200,9 +207,14 @@ impl Stroke {
     }
 
     /// Add symmetry copies and retain the resulting stamps for the stroke.
-    fn finish(&mut self, out: Vec<Stamp>) -> Vec<Stamp> {
-        let mut stamps = Vec::with_capacity(out.len() * 2);
-        for stamp in out {
+    fn finish(&mut self, originals: Vec<Stamp>) -> Vec<Stamp> {
+        if !self.settings.symmetry.any() {
+            self.stamps.extend_from_slice(&originals);
+            return originals;
+        }
+
+        let mut stamps = Vec::with_capacity(originals.len() * 2);
+        for stamp in originals {
             stamps.push(stamp);
             stamps.extend(self.mirrors(&stamp));
         }
@@ -259,7 +271,6 @@ impl Stroke {
     /// Stamp every spacing step from the last hit to `hit`, each snapped to the surface by
     /// `snap`. Hidden runs orient camera-aligned stamps toward the sampled surface.
     fn advance(&mut self, ctx: &PickCtx, hit: SurfaceHit, radius: f32, out: &mut Vec<Stamp>, snap: impl Fn(Vec3) -> Option<SurfaceHit>, hidden: bool) {
-        const MAX_STAMPS_PER_STEP: usize = 4096;
         const MIN_STEP_WORLD: f32 = 1e-6;
         const MIN_MOVEMENT_WORLD: f32 = 1e-9;
 
@@ -279,22 +290,21 @@ impl Stroke {
         let step = (self.settings.spacing * 2.0 * radius).max(MIN_STEP_WORLD);
         self.last_direction = Some(segment / length);
 
-        // A capped run can carry more than one step of distance into the next segment
-        let mut offset = step - self.distance_since_stamp;
-        if offset < 0.0 {
-            offset = offset.rem_euclid(step);
+        // A walk that ended early can carry more than one step of distance into the next segment
+        let mut first = step - self.distance_since_stamp;
+        if first < 0.0 {
+            first = first.rem_euclid(step);
         }
 
-        let mut emitted = 0;
-        while offset <= length && emitted < MAX_STAMPS_PER_STEP {
+        let mut last_stamp = first - step;
+        for offset in stamp_distances(first, length, step) {
             let point = last.pos + segment * (offset / length);
             let surface = snap(point).unwrap_or(SurfaceHit { pos: point, ..hit });
             out.push(self.stamp(ctx, &surface, radius, hidden));
-            emitted += 1;
-            offset += step;
+            last_stamp = offset;
         }
 
-        self.distance_since_stamp = length - (offset - step);
+        self.distance_since_stamp = length - last_stamp;
         self.last = Some(hit);
     }
 
@@ -484,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn stamps_after_a_capped_run_start_on_the_next_segment() {
+    fn a_long_run_stamps_to_its_end_and_the_next_segment_goes_on_from_there() {
         let mesh = primitives::plane(2.0, 1);
         let bvh = Bvh::new(&mesh);
         let camera = OrbitCamera::default();
@@ -495,10 +505,12 @@ mod tests {
         let join = hit(0.2);
         stroke.add_surface(&context, hit(-0.6), 1.0);
 
-        let capped = stroke.add_surface(&context, join, 1.0);
+        let long = stroke.add_surface(&context, join, 1.0);
         let next = stroke.add_surface(&context, hit(0.25), 1.0);
 
-        assert!(capped.last().is_some_and(|stamp| stamp.center.x < 0.0), "the first segment hit the stamp cap");
+        let spacing = long.windows(2).map(|pair| pair[0].center.distance(pair[1].center)).fold(0.0, f32::max);
+
+        assert!(long.last().is_some_and(|stamp| join.pos.x - stamp.center.x <= spacing * 1.01), "the first segment is stamped all the way to its end");
         assert!(!next.is_empty(), "the next segment still paints");
         assert!(next.iter().all(|stamp| stamp.center.x >= join.pos.x - 1e-6), "the next segment never backtracks");
     }
@@ -534,6 +546,22 @@ mod tests {
         let visible = stroke.add(&context, Vec2::new(200.0, 200.0), 1.0);
 
         assert!(visible.first().is_some_and(|stamp| stamp.normal.dot(camera.forward()) < 0.0), "a visible stamp faces the camera");
+    }
+
+    #[test]
+    fn a_long_segment_is_stamped_all_the_way_to_its_end() {
+        let (len, step) = (10.0, 1e-4);
+
+        let distances: Vec<f32> = stamp_distances(step, len, step).collect();
+
+        assert!(distances.len() > 20_000, "far more stamps than a per-segment bound would allow");
+        assert!(len - distances.last().copied().unwrap_or(0.0) <= step * 2.0, "the last stamp sits at the end of the segment");
+        assert!(distances.windows(2).all(|pair| pair[1] > pair[0]));
+    }
+
+    #[test]
+    fn a_step_too_small_to_move_the_distance_ends_the_walk() {
+        assert_eq!(stamp_distances(1e8, 1e9, 1e-6).count(), 1);
     }
 
     #[test]

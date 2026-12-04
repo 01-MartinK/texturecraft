@@ -276,9 +276,12 @@ fn warp_offset(point: vec2<f32>, seed: u32, radius: f32) -> f32 {
     return clamp((height_noise(point, vec2(0.0), seed) - 0.5) * 3.0, -1.0, 1.0) * radius;
 }
 
+// Texels between two reads along a directional blur (eval.rs `TEXELS_PER_LINE_READ`)
+const LINE_READ_STRIDE: f32 = 2.0;
+
 fn gathered(point: vec2<f32>, original: vec4<f32>) -> vec4<f32> {
     let radius = f32(params.mode.x);
-    let n = i32(clamp(params.mode.x, 1u, 24u));
+    let n = max(i32(ceil(radius / LINE_READ_STRIDE)), 1);
     let step = radius / f32(n);
     let seed = params.mode.z;
 
@@ -288,8 +291,10 @@ fn gathered(point: vec2<f32>, original: vec4<f32>) -> vec4<f32> {
     var acc = EMPTY;
     switch params.mode.y {
         case 5u: {
+            // Each read takes the middle of the texels since the one before it (eval.rs gather)
+            let middle = max(step - 1.0, 0.0) / 2.0;
             for (var i = -n; i <= n; i++) {
-                acc = sample_field(acc, point + params.direction.xy * (f32(i) * step));
+                acc = sample_field(acc, point + params.direction.xy * (f32(i) * step - f32(sign(i)) * middle));
             }
         }
         case 6u: {

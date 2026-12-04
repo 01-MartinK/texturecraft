@@ -280,7 +280,14 @@ impl Session {
         let (bvh, depth) = if uv_mode {
             (self.bvh.clone(), None)
         } else {
-            let (bvh, depth) = self.stroke_visibility(viewport);
+            let (bvh, depth) = match self.stroke_visibility(viewport) {
+                Ok(visibility) => visibility,
+                Err(error) => {
+                    self.doc = before;
+                    return Err(error);
+                }
+            };
+
             (bvh, Some(depth))
         };
         let stroke = Stroke::new(&self.tool.brush, &self.mesh);
@@ -438,6 +445,7 @@ impl Session {
             device_uv_stamps: Vec::new(),
             replay,
         });
+
         Ok(())
     }
 
@@ -1128,6 +1136,7 @@ impl Session {
             PaintTarget::Layer(id) => commit_layer(&mut self.doc.pixels, id, size, &values, source, &mut Staging::default()),
             PaintTarget::Mask(effect) => commit_mask(&mut self.doc.pixels, effect, size, gray, source, &mut Staging::default()),
         }
+
         Ok(())
     }
 
