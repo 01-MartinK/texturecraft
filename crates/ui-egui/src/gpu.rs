@@ -339,6 +339,7 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         // The UI may be idle: draw a frame to show it
         wake.request_repaint();
     }));
+
     let mut renderer = Renderer::new(&rs.device, &rs.queue, rs.target_format);
 
     // New composite pipelines compile on worker threads; the viewport keeps its last result
@@ -351,6 +352,7 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
     if let Some(reason) = composite_refusal {
         log::info!("GPU compositing is off on {} ({:?}): {reason}", info.name, info.backend);
     }
+
     GpuLink {
         reset,
         recreated,

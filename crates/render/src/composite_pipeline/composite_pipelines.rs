@@ -15,8 +15,6 @@ pub(in crate::gpu_composite) struct CompositePipelines {
     pub(super) supports_id: bool,
     pub(super) supports_fields: bool,
     variants: BTreeMap<PipelineFeatures, PipelineVariants>,
-    /// The compile round the viewport reports and the pipeline cache new pipelines use
-    pub(in crate::gpu_composite) compiles: Arc<PipelineCompiles>,
 }
 
 /// The pipelines a compositor uses: its own, or when `shared` (a compositor on the device tests
@@ -53,12 +51,18 @@ fn compile_checked(device: &wgpu::Device, label: &str, compile: impl FnOnce() ->
 
 impl CompositePipelines {
     pub(in crate::gpu_composite) fn new(supports_curvature: bool, supports_id: bool, supports_fields: bool) -> Self {
-        Self { supports_curvature, supports_id, supports_fields, variants: BTreeMap::new(), compiles: Arc::default() }
+        Self { supports_curvature, supports_id, supports_fields, variants: BTreeMap::new() }
     }
 
     /// Start compiling `program`'s pipelines without waiting (`get` returns them once ready).
-    pub(in crate::gpu_composite) fn prewarm(&mut self, device: &wgpu::Device, layout: &wgpu::PipelineLayout, program: &CompositeProgram) {
-        let _ = self.get(device, layout, program, !cfg!(target_arch = "wasm32"));
+    pub(in crate::gpu_composite) fn prewarm(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        program: &CompositeProgram,
+        compiles: &Arc<PipelineCompiles>,
+    ) {
+        let _ = self.get(device, layout, program, !cfg!(target_arch = "wasm32"), compiles);
     }
 
     /// The program's compose and prepare pipelines; None while one still compiles (new ones
@@ -70,6 +74,7 @@ impl CompositePipelines {
         layout: &wgpu::PipelineLayout,
         program: &CompositeProgram,
         asynchronous: bool,
+        compiles: &Arc<PipelineCompiles>,
     ) -> Result<Option<(wgpu::ComputePipeline, Option<wgpu::ComputePipeline>)>, String> {
         let features = PipelineFeatures::of(program);
         let supports_curvature = self.supports_curvature;
@@ -83,8 +88,8 @@ impl CompositePipelines {
             render: [None, None],
             prepare: [None, None],
         });
-        let module = variants.module.clone();
-        let compiles = self.compiles.clone();
+
+        let module = &variants.module;
         let pipeline = |entry: &'static str, label: &'static str, grouped: bool| {
             let compile = {
                 let (device, layout, module, compiles) = (device.clone(), layout.clone(), module.clone(), compiles.clone());
@@ -99,7 +104,6 @@ impl CompositePipelines {
                         compilation_options: wgpu::PipelineCompilationOptions { constants: &features.constants(grouped), ..Default::default() },
                         cache: compiles.cache(),
                     });
-                    compiles.compiled();
                     #[cfg(not(target_arch = "wasm32"))]
                     log::debug!("GPU pipeline {label} compiled in {:.1} ms ({:?})", started.elapsed().as_secs_f64() * 1000.0, device.adapter_info().backend);
                     pipeline
@@ -112,17 +116,23 @@ impl CompositePipelines {
                 compiles.start();
                 rayon::spawn(move || {
                     let compiled = compile_checked(&device, label, compile);
+                    if compiled.is_ok() {
+                        compiles.compiled();
+                    }
 
-                    // The round's last pipeline writes the cache file, so the next start has them all
-                    if compiles.finish() {
+                    // The viewport can use the pipeline while the cache snapshot is written
+                    let round_finished = compiles.finish();
+                    let _ = sender.send(compiled);
+                    if round_finished {
                         compiles.save();
                     }
-                    let _ = sender.send(compiled);
                 });
                 return PipelineSlot::Compiling(compiled);
             }
 
-            PipelineSlot::Ready(compile())
+            let pipeline = compile();
+            compiles.compiled();
+            PipelineSlot::Ready(pipeline)
         };
 
         let grouped = program.groups.depth != 0;

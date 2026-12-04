@@ -46,6 +46,7 @@ pub mod overlay_quad;
 mod paint_window;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pipeline_cache;
+mod pipeline_compile_progress;
 pub mod pipeline_compiles;
 pub mod readback;
 pub mod renderer;
@@ -58,6 +59,7 @@ pub use bake_visualization::BakeVisualization;
 pub use cage_geometry::CageGeometry;
 pub use neutral_material::NeutralMaterial;
 pub use overlay_quad::OverlayQuad;
+pub use pipeline_compile_progress::PipelineCompileProgress;
 pub use pipeline_compiles::PipelineCompiles;
 pub use renderer::{
     COLOR_FORMAT, DEFAULT_BACKGROUND, Frame, MSAA, Renderer, Shade, UV_VIEW_MAX_ZOOM, UV_VIEW_MIN_ZOOM, ViewKind, aux_size, mask_view_extent, uv_view_scale,

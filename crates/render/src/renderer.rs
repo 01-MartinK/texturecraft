@@ -1656,7 +1656,7 @@ impl Renderer {
             return Err("adapter limits do not support the GPU brush".into());
         }
 
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines, self.compiles.clone());
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles);
         let (compositor, brush, stroke) = crate::gpu_trace::scoped(device, "GPU brush startup", || {
             let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
             let mut brush = self.brush.take().unwrap_or_else(|| crate::gpu_brush::BrushPipeline::new(device));
@@ -1683,10 +1683,9 @@ impl Renderer {
 
     /// A compositor compiling on worker threads when `asynchronous`, and taking the tests' shared
     /// pipelines when `shared`
-    fn new_compositor(device: &wgpu::Device, (asynchronous, shared, compiles): (bool, bool, Arc<crate::PipelineCompiles>)) -> GpuCompositor {
-        let mut compositor = GpuCompositor::new_with(device, shared);
+    fn new_compositor(device: &wgpu::Device, (asynchronous, shared, compiles): (bool, bool, &Arc<crate::PipelineCompiles>)) -> GpuCompositor {
+        let mut compositor = GpuCompositor::new_with(device, shared, compiles.clone());
         compositor.set_asynchronous_compile(asynchronous);
-        compositor.set_pipeline_compiles(compiles);
         compositor
     }
 
@@ -1728,7 +1727,7 @@ impl Renderer {
             return;
         }
 
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines, self.compiles.clone());
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles);
         self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile)).prewarm(device, program);
     }
 
@@ -1739,7 +1738,7 @@ impl Renderer {
             return Ok(true);
         }
 
-        let compile = (true, self.shared_test_pipelines, self.compiles.clone());
+        let compile = (true, self.shared_test_pipelines, &self.compiles);
         self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile)).pipelines_ready(device, program)
     }
 
@@ -1793,7 +1792,7 @@ impl Renderer {
         let region = if resized { None } else { program.region };
         let mut submitted = None;
         let mut in_place = [false; DisplayKind::ALL.len()];
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines, self.compiles.clone());
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles);
         let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
         let result = crate::gpu_trace::scoped(device, "viewport GPU composite", || {
             let mut maps: Vec<_> = DisplayKind::ALL
@@ -1876,7 +1875,7 @@ impl Renderer {
         let reuse = (old.texture.width(), old.texture.height()) == (width, height);
         let region = if reuse { program.region } else { None };
         let mut submitted = None;
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines, self.compiles.clone());
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles);
         let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
         let result = crate::gpu_trace::scoped(device, "viewport GPU mask preview", || {
             let tex = if reuse {

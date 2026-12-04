@@ -204,3 +204,23 @@ fn a_world_stencil_samples_the_hit_wall_for_preview_and_commit() {
         assert!(red_at_uv(&session, hit.uv), "committed stencil on the hit wall, projection={projection}");
     }
 }
+
+#[test]
+fn only_screen_space_path_strokes_start_the_brush_device() {
+    let mut session = session(primitives::sphere(1.0, 48, 24));
+    assert!(!session.caches[0].gbuf.shared_surfaces);
+    let device_starts = Arc::new(AtomicUsize::new(0));
+    session.brush_device = Some(BrushBackend { device: Arc::new(BrushStartCounter(device_starts.clone())), surface: Arc::downgrade(&session.caches[0].gbuf) });
+    execute(&mut session, "tool.path", &json!({"points": [[180, 200], [220, 200]], "commit": true})).unwrap();
+    let visible_starts = device_starts.load(Ordering::Relaxed);
+    assert!(visible_starts > 0, "an entirely visible path can use the brush device");
+
+    let far_point = Vec3::NEG_Z;
+    session.tool.path.points = vec![far_point];
+    execute(&mut session, "tool.path", &json!({"commit": true})).unwrap();
+
+    assert_eq!(device_starts.load(Ordering::Relaxed), visible_starts, "the device would cull the hidden point");
+    session.camera.set_angles(std::f32::consts::PI, 0.0);
+    let hit = session.pick(screen(&session, far_point), session.viewport).unwrap();
+    assert!(red_at_uv(&session, hit.uv), "the CPU stroke paints the far point");
+}

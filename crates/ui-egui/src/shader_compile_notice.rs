@@ -17,10 +17,12 @@ pub(crate) struct ShaderCompileNotice {
     pub(crate) done: usize,
     pub(crate) total: usize,
     pub(crate) hint: bool,
+    #[serde(skip)]
+    round_id: u64,
 }
 
 /// How often the notice looks again while pipelines compile
-const POLL: std::time::Duration = std::time::Duration::from_millis(30);
+const COMPILE_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(30);
 /// The notice's gap above the viewport's bottom edge, the room around its text and its border (points)
 const BOTTOM_GAP: f32 = 16.0;
 const PADDING: f32 = 6.0;
@@ -33,13 +35,13 @@ fn notice_id() -> egui::Id {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl TextureCraftApp {
-    /// Read the compiled composite pipelines an earlier start kept in the app's cache folder, and
-    /// keep the new ones there (Vulkan; other backends rely on their driver's cache)
-    pub fn open_shader_cache(&mut self) {
+    /// Keep compiled composite pipelines in the app's Vulkan cache for this binary's version.
+    pub fn open_shader_cache(&mut self, app_version: &str) {
         let Some(render_state) = &self.render_state else { return };
+
         let folder = crate::shader_cache_folder();
         if let Some(gpu) = render_state.renderer.write().callback_resources.get_mut::<crate::gpu::GpuState>()
-            && gpu.renderer.open_pipeline_cache(&render_state.device, &folder, texturecraft_engine::VERSION)
+            && gpu.renderer.open_pipeline_cache(&render_state.device, &folder, app_version)
         {
             log::info!("GPU pipeline cache in {}", folder.display());
         }
@@ -56,9 +58,15 @@ impl TextureCraftApp {
 /// Follow the compiles of this frame: the line on what compiling is shows through the first round
 /// the viewport draws, ever
 pub(crate) fn update(app: &mut TextureCraftApp) {
-    let progress = app.gpu.as_ref().and_then(|gpu| gpu.compiles.progress());
-    let hint = app.shader_compile.map_or(!app.ui.shader_compile_hint_shown, |shown| shown.hint);
-    app.shader_compile = progress.map(|(done, total)| ShaderCompileNotice { done, total, hint });
+    if !app.session.project_open {
+        app.shader_compile = None;
+        return;
+    }
+
+    app.shader_compile = app.gpu.as_ref().and_then(|gpu| gpu.compiles.progress()).map(|progress| {
+        let hint = !app.ui.shader_compile_hint_shown || app.shader_compile.is_some_and(|shown| shown.round_id == progress.round_id && shown.hint);
+        ShaderCompileNotice { done: progress.done, total: progress.total, round_id: progress.round_id, hint }
+    });
 }
 
 fn text(notice: ShaderCompileNotice) -> String {
@@ -69,8 +77,9 @@ fn text(notice: ShaderCompileNotice) -> String {
 /// The notice at the bottom of the viewport `view`, while pipelines compile
 pub(crate) fn show(app: &mut TextureCraftApp, ui: &Ui, view: Rect) {
     let Some(notice) = app.shader_compile else { return };
+
     app.ui.shader_compile_hint_shown |= notice.hint;
-    ui.ctx().request_repaint_after(POLL);
+    ui.ctx().request_repaint_after(COMPILE_PROGRESS_INTERVAL);
     let tokens = Tokens::get(ui.ctx());
     let painter = ui.painter_at(view);
     let text = text(notice);
@@ -78,7 +87,7 @@ pub(crate) fn show(app: &mut TextureCraftApp, ui: &Ui, view: Rect) {
     let galley = painter.layout_job(egui::text::LayoutJob::simple(text.clone(), egui::TextStyle::Small.resolve(ui.style()), tokens.text, wrap));
     let size = (galley.size() + vec2(2.0 * PADDING, 2.0 * PADDING)).min(view.size());
     let frame = Rect::from_min_size(pos2(view.center().x - size.x * 0.5, (view.bottom() - BOTTOM_GAP - size.y).max(view.top())), size);
-    let corner = egui::CornerRadius::same(PADDING as u8);
+    let corner = tokens.cr();
     painter.rect_filled(frame, corner, tokens.panel);
     painter.rect_stroke(frame, corner, egui::Stroke::new(BORDER_WIDTH, tokens.separator), egui::StrokeKind::Inside);
     painter.galley(frame.min + vec2(PADDING, PADDING), galley, tokens.text);
@@ -129,15 +138,17 @@ mod tests {
 
         compiles.finish();
         compiles.finish();
-        harness.run_steps(2);
-
-        assert!(harness.query_by_label_contains("Compiling GPU shaders").is_none(), "the notice goes with the round");
-        assert_eq!(inspect(&mut harness), serde_json::Value::Null);
-
         compiles.start();
         harness.run_steps(2);
 
         let notice = harness.get_by_label_contains("Compiling GPU shaders… 0 of 1");
         assert!(notice.accesskit_node().value().is_some_and(|text| !text.contains("once per material")), "later rounds only count");
+        assert_eq!(inspect(&mut harness), serde_json::json!({"done": 0, "total": 1, "hint": false}));
+
+        compiles.finish();
+        harness.run_steps(2);
+
+        assert!(harness.query_by_label_contains("Compiling GPU shaders").is_none(), "the notice goes with the round");
+        assert_eq!(inspect(&mut harness), serde_json::Value::Null);
     }
 }

@@ -114,6 +114,7 @@ impl RecordedPaint {
                 erase: self.erase,
                 per_texel: None,
                 carried: None,
+                carried_alpha: None,
                 carried_mask: None,
             };
             match target {

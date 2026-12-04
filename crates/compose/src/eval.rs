@@ -183,6 +183,9 @@ pub struct StrokePreview {
     pub stencil: Option<Stencil>,
     /// Clone and smudge: straight values per channel carried by the stroke (replace `values`).
     pub carried: BTreeMap<Channel, TileImage>,
+    /// Smudge of one layer: per channel, the stroke alpha that replaces `alpha` (empty: every
+    /// channel uses `alpha`).
+    pub carried_alpha: BTreeMap<Channel, TileImage>,
     /// Mask coverage sampled by a mask pickup.
     pub carried_mask: Option<TileImage>,
 }
@@ -4476,9 +4479,13 @@ impl<'a, 'b> Texel<'a, 'b> {
         const MIN_COVERAGE: f32 = 1e-5;
 
         let stroke_preview = if preview { self.inp.preview } else { None };
-        let mut stroke_alpha = stroke_preview.map(|stroke| (self.stroke * stroke.opacity).clamp(0.0, 1.0)).unwrap_or(0.0);
+        let channel = Channel::ALL.get(chan_plan.ch);
+        let mut stroke_alpha = stroke_preview.map_or(0.0, |stroke| {
+            let strength = channel.and_then(|channel| stroke.carried_alpha.get(channel)).map_or(self.stroke, |alpha| from_u16(alpha.get(self.x, self.y)[0]));
+            (strength * stroke.opacity).clamp(0.0, 1.0)
+        });
 
-        // The stencil shapes the stroke; on the Projection tool its color is the base color
+        // Projection also uses the stencil color as base color
         let stencil_color = match stroke_preview.and_then(|stroke| stroke.stencil.as_ref()) {
             Some(stencil) if stroke_alpha > 0.0 => {
                 let stencil_paint = self.stencil_paint(stencil);
@@ -4503,11 +4510,11 @@ impl<'a, 'b> Texel<'a, 'b> {
         {
             if stroke.erase {
                 // Match the commit, which erases every painted channel when none are listed
-                if stroke.values.is_empty() || Channel::ALL.get(chan_plan.ch).is_some_and(|channel| stroke.values.contains_key(channel)) {
+                if stroke.values.is_empty() || channel.is_some_and(|channel| stroke.values.contains_key(channel)) {
                     value = value.map(|component| component * (1.0 - stroke_alpha));
                     coverage *= 1.0 - stroke_alpha;
                 }
-            } else if let Some(channel) = Channel::ALL.get(chan_plan.ch)
+            } else if let Some(channel) = channel
                 && let Some(stroke_value) = stroke.values.get(channel)
             {
                 let stroke_value = match stencil_color {
@@ -4526,6 +4533,7 @@ impl<'a, 'b> Texel<'a, 'b> {
                 coverage = stroke_alpha + coverage * (1.0 - stroke_alpha);
             }
         }
+
         if coverage <= 0.0 {
             return ([0.0; 3], 0.0);
         }
@@ -6438,6 +6446,7 @@ mod tests {
             mask_gray: MaskGray::Value(1.0),
             stencil: None,
             carried: BTreeMap::new(),
+            carried_alpha: BTreeMap::new(),
             carried_mask: None,
         };
         let out = run(&f, Some(&preview));
@@ -6468,6 +6477,7 @@ mod tests {
             mask_gray: MaskGray::Value(1.0),
             stencil: None,
             carried: BTreeMap::new(),
+            carried_alpha: BTreeMap::new(),
             carried_mask: None,
         };
         let before = run(&f, None);
@@ -8267,6 +8277,7 @@ soft {soft:?}"
             mask_gray: MaskGray::Value(1.0),
             stencil: None,
             carried: BTreeMap::new(),
+            carried_alpha: BTreeMap::new(),
             carried_mask: None,
         };
         let mut projectors = ProjectorDepthCache::default();

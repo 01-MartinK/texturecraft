@@ -1404,21 +1404,27 @@ fn write_materialx(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn export_mesh(s: &mut Session, p: &Value) -> Result<Value> {
-    let path = native::path_param(p, "path", "file.exportMesh")?;
-    let out = s.mesh_export_with_normals(path, strp(p, "format"), crate::commands::boolp(p, "recomputeNormals").unwrap_or(false))?;
-    let dir = std::path::Path::new(&out.path).parent().unwrap_or(std::path::Path::new(""));
-    let texture_paths: Vec<std::path::PathBuf> = out.textures.iter().map(|(name, _)| dir.join(name)).collect();
-    let main_path = std::path::PathBuf::from(&out.path);
+fn export_mesh(session: &mut Session, params: &Value) -> Result<Value> {
+    let path = native::path_param(params, "path", "file.exportMesh")?;
+    let recompute_normals = match params.get("recomputeNormals") {
+        None | Some(Value::Null) => false,
+        Some(value) => value.as_bool().ok_or_else(|| bad("file.exportMesh", "`recomputeNormals` must be true or false"))?,
+    };
+
+    let output = session.mesh_export_with_normals(path, strp(params, "format"), recompute_normals)?;
+    let directory = std::path::Path::new(&output.path).parent().unwrap_or(std::path::Path::new(""));
+    let texture_paths: Vec<std::path::PathBuf> = output.textures.iter().map(|(name, _)| directory.join(name)).collect();
+    let main_path = std::path::PathBuf::from(&output.path);
     let entries = texture_paths
         .iter()
-        .zip(&out.textures)
+        .zip(&output.textures)
         .map(|(file, (_, bytes))| (file.as_path(), bytes.as_slice()))
-        .chain(std::iter::once((main_path.as_path(), out.bytes.as_slice())));
-    texturecraft_formats::write_batch_atomic(entries).map_err(|e| bad("file.exportMesh", format!("cannot write {}: {e}", out.path)))?;
+        .chain(std::iter::once((main_path.as_path(), output.bytes.as_slice())));
+    texturecraft_formats::write_batch_atomic(entries).map_err(|e| bad("file.exportMesh", format!("cannot write {}: {e}", output.path)))?;
+
     let textures = texture_paths.into_iter().map(|file| file.display().to_string()).collect();
-    s.log.info("Exporter", format!("Exported mesh to {}", out.path));
-    Ok(out.reply(textures))
+    session.log.info("Exporter", format!("Exported mesh to {}", output.path));
+    Ok(output.reply(textures))
 }
 
 /// The mesh formats `file.exportMesh` writes.
@@ -1736,6 +1742,28 @@ f 1/1 2/2 3/3
             assert!(normals.len() >= 2, "{point:?}: the UV seam must still have two exported vertices");
             assert!(normals.windows(2).all(|pair| (pair[0] - pair[1]).length() < 1e-5), "{point:?}: UV split normals disagree: {normals:?}");
         }
+    }
+
+    #[test]
+    fn mesh_export_rejects_non_boolean_recompute_normals() {
+        use texturecraft_geom::glam::Vec3;
+
+        let mut session = Session::new_project("t", primitives::cube(1.0), "builtin:cube", None, 128).unwrap();
+        std::sync::Arc::make_mut(&mut session.mesh).normals.fill(Vec3::Y);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cube.glb");
+
+        for invalid_value in [json!("true"), json!(1)] {
+            let error = crate::execute(&mut session, "file.exportMesh", &json!({ "path": path, "recomputeNormals": invalid_value })).unwrap_err();
+
+            assert!(error.to_string().contains("`recomputeNormals` must be true or false"), "{error}");
+            assert!(!path.exists(), "invalid option must not write a file");
+        }
+
+        crate::execute(&mut session, "file.exportMesh", &json!({ "path": path, "recomputeNormals": Value::Null })).unwrap();
+        let stored = texturecraft_formats::import_mesh_bytes("cube.glb", &std::fs::read(&path).unwrap()).unwrap().mesh;
+
+        assert!(stored.normals.iter().all(|normal| normal.dot(Vec3::Y) > 0.999), "null keeps the project's stored normals");
     }
 
     #[test]

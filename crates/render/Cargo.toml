@@ -39,6 +39,7 @@ serde = { workspace = true }
 texturecraft-bake = { workspace = true }
 texturecraft-paint = { workspace = true }
 pollster = "0.4"
+tempfile = "3"
 
 # The browser's WebGPU resolves error scopes later: their results are awaited on the page.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -49,7 +50,6 @@ image = { workspace = true }
 texturecraft-formats = { workspace = true }
 # The version wgpu uses: checks the composite and neighbourhood WGSL and its GLSL output without an adapter
 naga = { version = "30.0.1", features = ["wgsl-in", "glsl-out"] }
-tempfile = "3"
 
 # The noop backend stands in for an adapter without compute shaders in the headless tests.
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

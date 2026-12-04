@@ -138,19 +138,25 @@ mod tests {
         gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((64, 64), 0)], 1);
         gpu.renderer.set_asynchronous_compile(true);
 
-        // Where the adapter keeps a pipeline cache (Vulkan), the worker compiles fill the app's cache file
+        // Keep the workers queued until the initial progress has been observed
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         let folder = tempfile::tempdir().unwrap();
         let cached = gpu.renderer.open_pipeline_cache(&gpu.device, folder.path(), "test");
         let first = program(&project(8.0));
-        assert_eq!(gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &first), Err(GPU_PIPELINES_PENDING.to_string()));
         let compiles = gpu.renderer.pipeline_compiles();
-        assert!(compiles.progress().is_some_and(|(done, total)| done < total), "the viewport's notice counts the compiles");
+        pool.install(|| {
+            assert_eq!(gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &first), Err(GPU_PIPELINES_PENDING.to_string()));
+            let progress = compiles.progress().unwrap();
+            assert_eq!(progress.done, 0);
+            assert!(progress.total > progress.done, "the viewport's notice counts the queued compiles");
+        });
+
         let started = std::time::Instant::now();
         loop {
             match gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &first) {
                 Err(error) if error == GPU_PIPELINES_PENDING => {
                     assert!(started.elapsed() < std::time::Duration::from_secs(300), "the pipelines never finished");
-                    std::thread::yield_now();
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 result => {
                     assert_eq!(result, Ok(()));
@@ -161,11 +167,14 @@ mod tests {
         }
         if cached {
             let path = folder.path().join(crate::pipeline_cache::file_name(&gpu.device.adapter_info(), "test").unwrap());
-            let size = std::fs::metadata(path).map_or(0, |metadata| metadata.len() as usize);
-            let other = tempfile::tempdir().unwrap();
-            let empty = crate::pipeline_cache::DiskPipelineCache::open(&gpu.device, other.path(), "test").unwrap();
-            let empty_size = empty.cache.get_data().map_or(0, |data| data.len());
-            assert!(size > empty_size, "the round's last worker wrote its pipelines to the cache file: {size} bytes, empty {empty_size}");
+            while !path.is_file() {
+                assert!(started.elapsed() < std::time::Duration::from_secs(300), "the cache was never written");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+
+            let size = std::fs::metadata(path).unwrap().len() as usize;
+            let live_size = compiles.cache().unwrap().get_data().unwrap().len();
+            assert_eq!(size, live_size, "the round's last worker wrote the driver snapshot");
         }
 
         // The same features again: ready at once
@@ -226,6 +235,8 @@ mod tests {
             occlusion: 0.4,
             stylized: Some(Box::new(StylizedLighting::library())),
         };
+
+        // Include three resolution scales in one atlas
         let uv_tiles = |mut project: Project| {
             let set = &mut project.texture_sets[0];
             set.uv_tiles = vec![1001, 1002, 1011, 1012];
@@ -255,7 +266,6 @@ mod tests {
             ),
             ("mask comparing Layers Below and This Layer", project(Vec::new(), vec![compare(CompareSource::LayersBelow), compare(CompareSource::ThisLayer)])),
             ("plain fill", project(Vec::new(), Vec::new())),
-            // P8: the same material on a UV tile atlas with three tile scales
             (
                 "UV tile atlas: Blur, Levels, lighting, generator mask",
                 uv_tiles(project(
@@ -269,20 +279,22 @@ mod tests {
             ),
             ("UV tile atlas: plain fill", uv_tiles(project(Vec::new(), Vec::new()))),
         ];
+
         let compositor = GpuCompositor::new(&gpu.device);
         let (curvature, id, fields) = {
             let pipelines = compositor.pipelines();
             (pipelines.supports_curvature, pipelines.supports_id, pipelines.supports_fields)
         };
         let disk = std::env::var_os("TC_BENCH_PIPELINE_CACHE")
-            .map(|folder| crate::pipeline_cache::DiskPipelineCache::open(&gpu.device, std::path::Path::new(&folder), "bench").unwrap());
+            .and_then(|folder| crate::pipeline_cache::DiskPipelineCache::open(&gpu.device, std::path::Path::new(&folder), "bench"));
         let info = gpu.device.adapter_info();
         eprintln!("ADAPTER {} ({:?}, driver {} {}), app pipeline cache: {}", info.name, info.backend, info.driver, info.driver_info, disk.is_some());
-        let mut total = std::time::Duration::ZERO;
+
         let programs = cases
             .map(|(label, project)| (label, PipelineFeatures::of(&CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap())));
         let everything =
             variants().into_iter().filter(|features| features.mask_preview || (features.spatial && !features.generators)).map(|features| ("variant", features));
+        let mut total = std::time::Duration::ZERO;
         for (label, features) in programs.into_iter().chain(everything) {
             let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("tc_bench"),
@@ -298,12 +310,15 @@ mod tests {
                     compilation_options: wgpu::PipelineCompilationOptions { constants: &features.constants(false), ..Default::default() },
                     cache: disk.as_ref().map(|disk| &disk.cache),
                 });
-                total += started.elapsed();
+                let compile_time = started.elapsed();
+                total += compile_time;
+
                 let memory = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
                 let peak = memory.lines().filter(|line| line.starts_with("VmHWM") || line.starts_with("VmRSS")).collect::<Vec<_>>().join(" ");
-                eprintln!("COMPILE {label} {:?} preview {}, {entry}: {:?} {peak}", features.packages, features.mask_preview, started.elapsed());
+                eprintln!("COMPILE {label} {:?} preview {}, {entry}: {compile_time:?} {peak}", features.packages, features.mask_preview);
             }
         }
+
         eprintln!("TOTAL pipeline compiles: {total:?}");
         if let Some(disk) = disk {
             disk.mark_changed();
