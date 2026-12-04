@@ -50,10 +50,21 @@ does not use nextest.
 
 ## Targeted verification
 
-Start at the entry point people use and follow the changed result to its next
-consumer. What could appear to succeed there while producing the wrong result?
-Choose a check that distinguishes that failure from success. In the PR, record
-the workload, which path ran, what you observed and any coverage gaps.
+Trace the changed operation across complete functions, including branches
+the diff still relies on. Start with public operations that replace live
+state or split work across calls. Check the contract at that boundary and
+then trace its callers. A GUI may cancel work that an engine or automation
+caller can still deliver. Classify a defect already present on the base
+when the proposed feature depends on it.
+
+Before ranking findings, work through each applicable ownership check below.
+Give priority to writes into the wrong document, loss of a working resource
+and overlapping document-sized allocations. For a regression test, run
+each distinct input path independently against the old behavior and the
+fix. One failing assertion can hide a later case that passes on both.
+Check the actual platform and entry point behind each claim. Review changed
+code against the repository style guide. In the PR, identify the workload,
+path exercised, observed result and remaining gaps.
 
 ### GPU routing and hot paths
 
@@ -83,16 +94,44 @@ composite stages used by the CLI and MCP.
 
 ### Resource lifetime
 
-For cached or pending data, identify its owner and what makes it current.
-Replace the source with distinguishable content that reuses its name, ID or
-storage. Check what the next consumer receives. If installing a replacement
-can fail, start with a working result, force that failure, then try to use the
-last valid result through the same caller.
+Follow ownership separately from timing. For each changed path that installs,
+caches or replaces a result, check the boundaries it crosses.
 
-Trace which allocations are still owned when a retry or replacement begins.
-Measure peak use during the handoff and what remains after repeated operations
-and cleanup. On GPU paths, let submitted work finish before taking the
-post-cleanup measurement.
+- **Fallible replacement.** Start with a working resource. Find a normal
+  input that the replacement must reject, such as an unsupported size or
+  option. Submit it, then use the previous resource again through its
+  caller. Check its contents, bindings and ability to keep working.
+  Trace each early return against the first mutation of live state. This
+  check also applies when the requested change is a performance improvement.
+- **Cache identity.** Show what keeps the key unique until eviction. Drop
+  the last external owner and look up distinguishable replacement data with
+  the same visible identity. An address, slot or local ID can be reused.
+  Exercise the cache lookup itself so another invalidation cannot mask a
+  false hit. When live clients share a cache, interleave work from a second
+  client while the first still needs its entry. Check that advancing or
+  releasing one leaves the other's result intact. A reference-lifetime
+  probe can demonstrate the risk when reuse is nondeterministic.
+- **Work completed later.** Start work through its public producer and keep
+  its result. First edit the same owner and deliver the result. Then repeat
+  with a fresh owner using the same local key, and deliver the old result
+  through the public consumer. Give the owners distinguishable data and
+  inspect both outcomes, including any retry. A revision tells whether one
+  owner changed. Identify what proves it is still the owner that started
+  the work.
+- **Peak during replacement or retry.** At the call that builds the next
+  result, account for every large input, discarded output and cache from
+  the first attempt. Follow their actual release points. In Rust, the
+  returned expression runs before still-owned arguments and locals drop.
+  Exercise a stale result and observe live allocations or use a drop probe
+  at the next build. Separately check what survives cleanup, waiting for
+  submitted GPU work on GPU paths.
+
+Check ordinary success paths too, even for a small edit inside a larger
+operation. Follow each large intermediate from its last use to its release.
+When the next stage allocates, which older inputs or outputs still occupy
+memory, and who still needs them? For work repeated on each update, trace
+what happens when distinct inputs resolve to the same work. Count costly
+calls and copies. Compare equivalent inputs and confirm the output agrees.
 
 The Linux preview soak checks that canceled previews release their tile
 buffers and leave undo history intact. It also logs sampled process resident
@@ -104,22 +143,19 @@ cargo test -p texturecraft-engine --release --test it -- --ignored --exact path_
 
 ### User data and state transitions
 
-For a rejected operation, give it an observable side effect and inspect the
-document or filesystem after the error. For state carried across calls, compare
-editing the original target with replacing it before the next use. Complete
-the operation and inspect which object received the result, including on a
-retry.
+Give a rejected operation an observable side effect. Check that a valid
+control produces it and that the rejected call leaves the original document
+or file intact.
 
-For an undo or redo fix, perform the next edit and check its target. For
-persistence, save distinctive data and reopen it in a fresh session. Where
-GUI and automation promise the same result, compare their observable outputs.
+For state kept by a view, trace cleanup through model changes made while the
+view is absent. Hold an uncommitted edit, remove its target through another
+entry point, restore it through history, then show the view and perform the
+next action. Observe the restored value and undo history. Repeat across
+document replacement when identifiers are local to a document.
 
-These tests cover rejection before a write, late resize after project
-replacement, and preservation of a saved UV layout, respectively.
-
-```sh
-cargo test -p texturecraft-cli --test cli -- --exact batch_rejects_non_string_paths
-cargo test -p texturecraft-engine --test session -- --exact a_pending_resize_cannot_change_a_replacement_project
-cargo test -p texturecraft-engine --test it -- --exact \
-  rebuilt_uv_layout::a_rebuilt_project_reopens_with_its_saved_uv_layout_not_a_new_unwrap
-```
+For saved data, reopen distinctive content in a fresh session. Where GUI and
+automation promise the same result, compare their observable outputs.
+The [CLI integration tests](../apps/texturecraft-cli/tests/cli.rs),
+[engine session tests](../crates/engine/tests/session.rs) and
+[UI integration tests](../crates/ui-egui/tests/it) exercise the normal entry
+points.
