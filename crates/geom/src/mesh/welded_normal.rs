@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use glam::Vec3;
 
 use super::{
@@ -64,7 +66,9 @@ pub(super) fn smooth_welded_normals(
     let mut welded_normals = vec![WeldedNormal::default(); welded_count];
 
     for (indices, area) in triangles.iter().copied().filter_map(&face_at) {
-        let Some(direction) = area_direction(area) else { continue };
+        let Some(direction) = area_direction(area) else {
+            continue;
+        };
 
         for index in indices {
             let weld = welded_vertices[index] as usize;
@@ -93,6 +97,9 @@ fn resolve_connected_sides(
     welded_normals: &mut [WeldedNormal],
     incident_sides: &mut [[bool; 2]],
 ) {
+    // Small fans are cheaper to walk directly than to index for duplicate faces
+    const MAX_DIRECT_FACE_COUNT: usize = 16;
+
     let source_indices = triangles.as_flattened();
     let weld_at = |index: u32| {
         let weld = *welded_vertices.get(index as usize)? as usize;
@@ -114,7 +121,9 @@ fn resolve_connected_sides(
     // Fill each range backwards so face sums follow the mesh's input order
     let mut corners = vec![0; corner_count];
     for (corner, &index) in source_indices.iter().enumerate().rev() {
-        let Some(weld) = weld_at(index) else { continue };
+        let Some(weld) = weld_at(index) else {
+            continue;
+        };
 
         offsets[weld] -= 1;
         corners[offsets[weld]] = corner;
@@ -122,8 +131,12 @@ fn resolve_connected_sides(
     }
 
     let mut faces = Vec::new();
+    let mut representatives = Vec::new();
+    let mut representative_by_face = HashMap::new();
     let mut edges = Vec::new();
     let mut pending = Vec::new();
+    let mut connected = Vec::new();
+
     for (welded_normal, range) in welded_normals.iter_mut().zip(offsets.windows(2)) {
         let group = &corners[range[0]..range[1]];
         if group.is_empty() {
@@ -131,64 +144,137 @@ fn resolve_connected_sides(
         }
 
         faces.clear();
+        representatives.clear();
+        let find_duplicates = group.len() > MAX_DIRECT_FACE_COUNT;
+        if find_duplicates {
+            representative_by_face.clear();
+        }
+
         for &corner in group {
             let triangle = triangles[corner / 3];
             let corner_in_triangle = corner % 3;
 
-            let Some((indices, area)) = face_at(triangle) else { continue };
-            let Some(direction) = area_direction(area) else { continue };
+            let Some((indices, area)) = face_at(triangle) else {
+                continue;
+            };
+
+            let Some(direction) = area_direction(area) else {
+                continue;
+            };
 
             let source_index = indices[corner_in_triangle];
             let neighbours = [indices[(corner_in_triangle + 1) % 3], indices[(corner_in_triangle + 2) % 3]].map(|index| welded_vertices[index]);
-            faces.push(WeldedFace { source_index, neighbours, area, direction, opposite_side: None });
+
+            let face_index = faces.len();
+            let representative = if find_duplicates {
+                // Snapped neighbours can match even when the face directions differ
+                let direction_bits = direction.to_array().map(|component| if component == 0.0 { 0 } else { component.to_bits() });
+                *representative_by_face.entry((neighbours, direction_bits)).or_insert(face_index)
+            } else {
+                face_index
+            };
+
+            if representative == face_index {
+                representatives.push(face_index);
+            }
+
+            faces.push(WeldedFace { source_index, neighbours, area, direction, representative, opposite_side: None });
         }
 
-        welded_normal.has_opposing_face |= classify_sides(&mut faces, &mut edges, &mut pending);
+        welded_normal.has_opposing_face |= classify_sides(&mut faces, &representatives, &mut edges, &mut pending, &mut connected);
         if !welded_normal.has_opposing_face {
             continue;
         }
 
+        // Sum every source corner even when several share one classification
         welded_normal.sums = [Vec3::ZERO; 2];
         for face in &faces {
-            let side = usize::from(face.opposite_side == Some(true));
+            let side = usize::from(faces[face.representative].opposite_side == Some(true));
             welded_normal.sums[side] += face.area;
             incident_sides[face.source_index][side] = true;
         }
     }
 }
 
-fn classify_sides(faces: &mut [WeldedFace], edges: &mut Vec<(u32, usize)>, pending: &mut Vec<usize>) -> bool {
-    let mut has_opposing_face = false;
+fn classify_sides(
+    faces: &mut [WeldedFace],
+    representatives: &[usize],
+    edges: &mut Vec<(u32, usize)>,
+    pending: &mut Vec<usize>,
+    connected: &mut Vec<usize>,
+) -> bool {
     edges.clear();
-    edges.extend(faces.iter().enumerate().flat_map(|(index, face)| face.neighbours.map(|neighbour| (neighbour, index))));
+    edges.extend(representatives.iter().flat_map(|&index| faces[index].neighbours.map(|neighbour| (neighbour, index))));
     edges.sort_unstable();
 
-    // Propagate side membership along welded edges so a remote face stays with its sheet
-    for seed in 0..faces.len() {
+    let mut has_opposing_face = false;
+    let mut remaining = representatives.len();
+    for &seed in representatives {
         if faces[seed].opposite_side.is_some() {
             continue;
         }
 
-        // Use direction only to orient a component disconnected from classified faces
+        // Use the direction fallback after earlier components have exhausted their plane matches
         faces[seed].opposite_side = Some(disconnected_side(faces[0].direction, faces[seed].direction));
-        pending.push(seed);
+        connected.clear();
+        has_opposing_face |= propagate_edges(faces, edges, pending, connected, seed);
 
-        while let Some(index) = pending.pop() {
-            let side = faces[index].opposite_side == Some(true);
-            for neighbour in faces[index].neighbours {
-                let first_edge = edges.partition_point(|&(edge, _)| edge < neighbour);
-                for &(_, adjacent) in edges[first_edge..].iter().take_while(|&&(edge, _)| edge == neighbour) {
-                    if index == adjacent {
-                        continue;
-                    }
+        // Any member can match a disconnected sheet even when the seeds are perpendicular
+        let mut cursor = 0;
+        while connected.len() < remaining && cursor < connected.len() {
+            let face = &faces[connected[cursor]];
+            let (direction, side) = (face.direction, face.opposite_side == Some(true));
+            cursor += 1;
 
-                    let Some(opposite) = faces[index].side_across_edge(&faces[adjacent]) else { continue };
+            for &candidate in representatives {
+                if faces[candidate].opposite_side.is_some() {
+                    continue;
+                }
 
-                    has_opposing_face |= opposite;
-                    if faces[adjacent].opposite_side.is_none() {
-                        faces[adjacent].opposite_side = Some(side ^ opposite);
-                        pending.push(adjacent);
-                    }
+                let candidate_direction = faces[candidate].direction;
+                let cosine = direction.dot(candidate_direction);
+                if !directions_are_coplanar(direction, candidate_direction, cosine) {
+                    continue;
+                }
+
+                let opposite = cosine < 0.0;
+                faces[candidate].opposite_side = Some(side ^ opposite);
+                has_opposing_face |= opposite;
+                has_opposing_face |= propagate_edges(faces, edges, pending, connected, candidate);
+                if connected.len() == remaining {
+                    break;
+                }
+            }
+        }
+
+        remaining -= connected.len();
+    }
+
+    has_opposing_face
+}
+
+fn propagate_edges(faces: &mut [WeldedFace], edges: &[(u32, usize)], pending: &mut Vec<usize>, connected: &mut Vec<usize>, seed: usize) -> bool {
+    let mut has_opposing_face = false;
+    pending.push(seed);
+
+    while let Some(index) = pending.pop() {
+        connected.push(index);
+        let side = faces[index].opposite_side == Some(true);
+        for neighbour in faces[index].neighbours {
+            let first_edge = edges.partition_point(|&(edge, _)| edge < neighbour);
+            for &(_, adjacent) in edges[first_edge..].iter().take_while(|&&(edge, _)| edge == neighbour) {
+                if index == adjacent {
+                    continue;
+                }
+
+                let Some(opposite) = faces[index].side_across_edge(&faces[adjacent]) else {
+                    continue;
+                };
+
+                has_opposing_face |= opposite;
+                if faces[adjacent].opposite_side.is_none() {
+                    faces[adjacent].opposite_side = Some(side ^ opposite);
+                    pending.push(adjacent);
                 }
             }
         }

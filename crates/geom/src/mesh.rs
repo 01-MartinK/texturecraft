@@ -278,22 +278,24 @@ impl Mesh {
         let welded_vertices = crate::unwrap::weld_ids(&self.positions);
         let welded_count = welded_vertices.iter().max().map_or(0, |&last| last as usize + 1);
 
-        let face_at = |triangle: [u32; 3]| {
+        let corners_at = |triangle: [u32; 3]| {
             let corners = triangle.map(|index| index as usize);
             let [Some(a), Some(b), Some(c)] = corners.map(|index| self.positions.get(index)) else { return None };
 
-            let face = (*b - *a).cross(*c - *a);
-            Some((corners, face))
+            Some((corners, [*a, *b, *c]))
         };
+
         let triangles = self.indices.as_chunks::<3>().0;
 
         if welded_count != self.vertex_count() {
+            let face_at = |triangle| corners_at(triangle).map(|(corners, positions)| (corners, welded_face::triangle_area(positions)));
             return welded_normal::smooth_welded_normals(&welded_vertices, welded_count, triangles, face_at);
         }
 
         // With one source index per weld, the normal only needs its own incident faces
         let mut vertex_normals = vec![Vec3::ZERO; self.vertex_count()];
-        for (corners, face) in triangles.iter().copied().filter_map(face_at) {
+        for (corners, [a, b, c]) in triangles.iter().copied().filter_map(corners_at) {
+            let face = (b - a).cross(c - a);
             if !face.is_finite() {
                 continue;
             }
@@ -1053,6 +1055,111 @@ mod tests {
             for normal in &card.normals[4..] {
                 assert!((*normal + Vec3::Z).length() < 1e-5, "back side should face -Z: {normal:?}");
             }
+        }
+    }
+
+    #[test]
+    fn smooth_normals_keep_a_thin_card_split_across_different_diagonals() {
+        let u = Vec3::new(4096.0, 4097.0, 0.0);
+        let v = Vec3::new(4095.0, 4096.0, 1.0);
+        let mesh = Mesh { positions: [Vec3::ZERO, u, u + v, v].repeat(2), indices: vec![0, 1, 2, 0, 2, 3, 4, 7, 5, 5, 7, 6], ..Mesh::default() };
+        let front = Vec3::new(u.y, -u.x, 1.0).normalize();
+
+        let normals = mesh.smooth_normals();
+
+        for (corner, &normal) in normals.iter().enumerate() {
+            let expected = if corner < 4 { front } else { -front };
+            assert!(normal.abs_diff_eq(expected, 1e-5), "corner {corner}: {normal:?}");
+        }
+    }
+
+    #[test]
+    fn smooth_normals_keep_card_sides_split_when_a_third_panel_comes_first() {
+        let mut mesh = Mesh {
+            positions: vec![
+                Vec3::ZERO,
+                Vec3::Y / 8.0,
+                Vec3::Z / 2.0,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Vec3::ZERO,
+                Vec3::Y / 2.0,
+                Vec3::X / 2.0,
+                (Vec3::X + Vec3::Y) / 2.0,
+            ],
+            indices: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 7, 5, 9, 8, 9, 4, 7, 9, 8],
+            ..Mesh::default()
+        };
+
+        for _ in 0..3 {
+            let normals = mesh.smooth_normals();
+
+            assert!(normals[3].dot(Vec3::Z) > 0.99, "front corner: {:?}", normals[3]);
+            assert!(normals[6].dot(-Vec3::Z) > 0.99, "back corner: {:?}", normals[6]);
+
+            mesh.indices[..9].rotate_left(3);
+        }
+    }
+
+    #[test]
+    fn smooth_normals_orient_a_disconnected_fold_using_both_panels() {
+        let mut mesh = Mesh {
+            positions: vec![
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Vec3::ZERO,
+                Vec3::Y,
+                -Vec3::Z,
+                Vec3::ZERO,
+                -Vec3::Z / 2.0,
+                Vec3::Y / 2.0,
+                Vec3::ZERO,
+                Vec3::Y / 2.0,
+                Vec3::X / 2.0,
+            ],
+            indices: (0..12).collect(),
+            ..Mesh::default()
+        };
+        let front = (Vec3::Z - Vec3::X).normalize();
+
+        for _ in 0..4 {
+            let normals = mesh.smooth_normals();
+
+            for corner in [0, 3] {
+                assert!(normals[corner].abs_diff_eq(front, 1e-5), "front corner {corner}: {:?}", normals[corner]);
+            }
+            for corner in [6, 9] {
+                assert!(normals[corner].abs_diff_eq(-front, 1e-5), "back corner {corner}: {:?}", normals[corner]);
+            }
+
+            mesh.indices.rotate_left(3);
+        }
+    }
+
+    #[test]
+    fn smooth_normals_count_each_copy_of_a_welded_face() {
+        let copies = 24;
+        let panel = copies * 3;
+        let back = panel + 3;
+        let mut positions = [Vec3::ZERO, Vec3::X, Vec3::Y].repeat(copies);
+        positions.extend([Vec3::ZERO, Vec3::Y, Vec3::Z, Vec3::ZERO, Vec3::Y, Vec3::X]);
+        let mesh = Mesh { indices: (0..positions.len() as u32).collect(), positions, ..Mesh::default() };
+        let front = (Vec3::Z * copies as f32 + Vec3::X).normalize();
+
+        let normals = mesh.smooth_normals();
+
+        for copy in 0..copies {
+            for corner in [copy * 3, copy * 3 + 2] {
+                assert!(normals[corner].abs_diff_eq(front, 1e-5), "copy corner {corner}: {:?}", normals[corner]);
+            }
+        }
+        for corner in [panel, panel + 1] {
+            assert!(normals[corner].abs_diff_eq(front, 1e-5), "panel corner {corner}: {:?}", normals[corner]);
+        }
+        for corner in [back, back + 1] {
+            assert!(normals[corner].abs_diff_eq(-Vec3::Z, 1e-5), "back corner {corner}: {:?}", normals[corner]);
         }
     }
 

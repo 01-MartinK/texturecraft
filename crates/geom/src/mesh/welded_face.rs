@@ -7,6 +7,7 @@ pub(super) struct WeldedFace {
     pub(super) neighbours: [u32; 2],
     pub(super) area: Vec3,
     pub(super) direction: Vec3,
+    pub(super) representative: usize,
     pub(super) opposite_side: Option<bool>,
 }
 
@@ -33,6 +34,12 @@ impl WeldedFace {
 
         (cosine <= OPPOSITE_SIDE_COSINE).then_some(true)
     }
+}
+
+pub(super) fn triangle_area(positions: [Vec3; 3]) -> Vec3 {
+    // Preserve the direction through cancellation on thin faces
+    let [a, b, c] = positions.map(|position| position.as_dvec3());
+    (b - a).cross(c - a).as_vec3()
 }
 
 pub(super) fn directions_are_coplanar(anchor: Vec3, direction: Vec3, cosine: f32) -> bool {
