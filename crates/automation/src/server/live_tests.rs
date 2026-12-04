@@ -148,6 +148,23 @@ async fn live_without_the_switch_works_without_a_window() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A session without a window renders with the saved background, as `mcp --headless` does
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_without_a_window_uses_the_saved_settings() {
+    const SAVED_BACKGROUND: [[f32; 3]; 2] = [[0.25, 0.5, 0.75], [0.75, 0.5, 0.25]];
+    let dir = folder("prefs");
+    save_agent_settings(&dir, json!({"whenAppClosed": "error"}));
+    let mut config = LiveConfig::new(dir.to_path_buf());
+    config.allowed = || false;
+    config.default_folder = Some(agent_folder(&dir));
+    config.prefs.background = SAVED_BACKGROUND;
+
+    let crate::live::Target::Headless(route) = crate::live::Live::new(config).resolve().await.unwrap() else { panic!("expected a session without a window") };
+
+    assert_eq!(route.session.lock().unwrap().background, SAVED_BACKGROUND);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Switch on but the app closed (a connection file a crashed launch left, nothing listening): the
 /// closed-app choice saved in Edit › Settings › AI Agents decides.
 #[tokio::test(flavor = "multi_thread")]
@@ -165,6 +182,24 @@ async fn live_with_the_app_closed_follows_the_saved_choice() {
     let r = live(&dir, || true).command_list(Parameters(FilterParams::default())).await.unwrap();
     assert_ne!(r.is_error, Some(true), "{r:?}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn closed_window_session_keeps_the_effective_render_background() {
+    use crate::live::{Live, Target};
+
+    let dir = folder("closed-background");
+    save_agent_settings(&dir, json!({"whenAppClosed": "headless"}));
+    let mut config = LiveConfig::new(dir.clone());
+    config.allowed = || true;
+    config.default_folder = Some(agent_folder(&dir));
+    config.prefs.background = [[0.25; 3], [0.75; 3]];
+    let expected = config.prefs.background;
+
+    let Target::Headless(route) = Live::new(config).resolve().await.unwrap() else { panic!("expected a headless session") };
+
+    assert_eq!(route.session.lock().unwrap().background, expected);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Without a window and with agents let in, the session works in the app's agent folders (the

@@ -606,6 +606,7 @@ mod tests {
         assert!(pickup.stamp(&mut alpha, &[(58, 8, 1.0)], [58.0, 8.0], None, StampBlending::Normal));
 
         let height = get(&pickup.values[&Channel::Height], Channel::Height, 58, 8)[0];
+
         assert!(height < -0.7, "the resampled source retains negative height: {height}");
         assert!(alpha.get(58, 8)[0] > 0);
     }

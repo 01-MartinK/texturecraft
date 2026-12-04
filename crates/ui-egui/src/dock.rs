@@ -284,8 +284,8 @@ const EFFECT_OPACITY_WIDTH: f32 = 36.0;
 const EFFECT_REMOVE_WIDTH: f32 = 17.0;
 /// Hover tint of alternating layer rows
 const ALTERNATE_LAYER_SHADE: f32 = 0.45;
-/// Maximum layer-tree nesting shown by the dock
-const MAX_LAYER_TREE_DEPTH: usize = 12;
+/// Layer-tree nesting shown by the dock: every level a project can hold
+const MAX_LAYER_TREE_DEPTH: usize = texturecraft_engine::core::project::MAX_DEPTH;
 
 /// Width of the drop indicators: the line above a row and the outline round it or its mask
 const DROP_STROKE: f32 = 2.0;
@@ -814,7 +814,7 @@ fn content_glyph(p: &egui::Painter, tk: &Tokens, thumb: Rect, layer: &Layer) {
             let c = match f.source(Channel::BaseColor) {
                 Source::Uniform(v) => v,
                 Source::Procedural { low, high, .. } => [(low[0] + high[0]) * 0.5, (low[1] + high[1]) * 0.5, (low[2] + high[2]) * 0.5],
-                Source::Image { .. } | Source::Anchor { .. } => [0.5; 3],
+                Source::Image { .. } | Source::ImageTiles { .. } | Source::Anchor { .. } => [0.5; 3],
             };
             crate::thumbs::paint_sphere(p, thumb.center(), thumb.width() * 0.34, c);
         }
@@ -2573,6 +2573,10 @@ fn effect_properties(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, effe
                 Source::Uniform(_) => tr("Uniform value").to_string(),
                 Source::Procedural { pattern, .. } => tr(pattern.kind.label()).to_string(),
                 Source::Image { name, .. } => trf("Image: {name}", &[("name", name)]),
+                Source::ImageTiles { tiles, .. } => {
+                    let first = tiles.values().next().cloned().unwrap_or_default();
+                    trf("Image: {name}", &[("name", &first)])
+                }
             };
 
             let (rect, source_response) = ui.allocate_exact_size(vec2(ui.available_width(), crate::placed_fill_slot::SLOT_HEIGHT), Sense::click());
@@ -2590,7 +2594,7 @@ fn effect_properties(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, effe
             let tabs = || crate::fill_material_panel::source_tabs(&app.session, &anchors, Color32::from_gray(204), false);
             let picked = crate::resource_picker::show(&source_response, popup, &mut app.thumbs, Some(&current), current != SourceChoice::Uniform, tabs);
             let anchor_channel = if let Source::Anchor { channel, .. } = source { *channel } else { Channel::Height };
-            let params = match picked.filter(|choice| *choice != current) {
+            let params = match picked.filter(|choice| crate::fill_material_panel::replaces_source(source, &current, choice)) {
                 Some(SourceChoice::Procedural(kind)) => Some(json!({"effect": id, "procedural": kind.label()})),
                 Some(SourceChoice::Image(image)) => Some(json!({"effect": id, "image": image})),
                 Some(SourceChoice::Uniform) => Some(json!({"effect": id, "value": 1.0})),
@@ -2632,7 +2636,7 @@ fn effect_properties(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, effe
                     });
                     ui.label(RichText::new(tr("Colors read as gray. Add a levels or blur effect above to shape the result.")).color(tokens.text_dim));
                 }
-                Source::Image { .. } => {
+                Source::Image { .. } | Source::ImageTiles { .. } => {
                     projection_editor(app, ui, projection, "effect.set", &json!({"effect": id}), &format!("maskfill{id}"));
                 }
                 Source::Procedural { pattern, .. } => {

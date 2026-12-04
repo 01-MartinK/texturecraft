@@ -1972,6 +1972,41 @@ fn write_files_accepts_a_long_nested_folder_and_stem() {
 }
 
 #[test]
+fn a_small_memory_budget_encodes_one_file_at_a_time_and_a_big_one_all_at_once() {
+    // The plan covers every file in order; a batch of several files fits the budget, a file over it still gets a batch
+    let file_bytes = [40, 30, 20, 500, 10];
+    for budget in [0, 60, 100, u64::MAX] {
+        let batches = plan_encode_batches(&file_bytes, budget);
+
+        assert_eq!(batches.iter().flat_map(|batch| batch.clone()).collect::<Vec<_>>(), (0..file_bytes.len()).collect::<Vec<_>>());
+        assert!(batches.iter().filter(|batch| batch.len() > 1).all(|batch| file_bytes[batch.clone()].iter().sum::<u64>() <= budget));
+    }
+    assert!(plan_encode_batches(&file_bytes, 0).iter().all(|batch| batch.len() == 1));
+    assert_eq!(plan_encode_batches(&file_bytes, u64::MAX).len(), 1);
+
+    // The files reach the sink in those batches and are the same files either way
+    let fx = Fx::new(&default_channels());
+    let options = ExportOptions::new(builtin_preset("Unreal Engine (Packed)").unwrap());
+    let stream = |budget_bytes: u64| {
+        let planned = list_outputs(&fx.project, 0, "sphere", &options).unwrap();
+        let mut batches = Vec::new();
+        render_planned_maps_streaming(&fx.input(), &options, planned, budget_bytes, &mut |files| {
+            batches.push(files);
+            Ok(())
+        })
+        .unwrap();
+        batches
+    };
+    let one_at_a_time = stream(0);
+    let all_at_once = stream(u64::MAX);
+
+    assert!(one_at_a_time.len() > 1 && one_at_a_time.iter().all(|batch| batch.len() == 1), "each file is handed over before the next renders");
+    assert_eq!(all_at_once.len(), 1);
+    assert_eq!(one_at_a_time.concat(), all_at_once.concat());
+    assert_eq!(one_at_a_time.concat(), fx.render(&options));
+}
+
+#[test]
 fn map_preview_bounds_the_longer_side_of_a_tall_atlas() {
     let mut fx = Fx::new(&default_channels());
     fx.project.texture_sets[0].uv_tiles = vec![1001, 1031];
@@ -2670,4 +2705,31 @@ fn greek_sigmas_that_a_file_system_may_merge_are_one_file() {
 
         assert_eq!(files.len(), 1, "{first} and {second}");
     }
+}
+
+#[test]
+fn the_working_memory_estimate_counts_diffusion_scratch_and_widened_float_gray() {
+    let fx = Fx::new(&default_channels());
+    let texels = u64::from(RES) * u64::from(RES);
+    let estimate = |options: &ExportOptions, format| {
+        let planned = list_outputs(&fx.project, 0, "sphere", options).unwrap();
+        MapRenderer::new(&fx.input(), options, &planned).unwrap().working_bytes(0, None, format, 32).unwrap()
+    };
+
+    // The uncompressed TIFF writer reserves directory space alongside its three sample buffers
+    let directory_reserve = 1 << 20;
+    let mut tiff = one_map(FileFormat::Tiff, 32, roughness());
+    tiff.padding = Padding::Dilation(4);
+    assert!(estimate(&tiff, FileFormat::Tiff) >= directory_reserve + 3 * size_of::<[f32; 3]>() as u64 * texels, "gray widens to RGB");
+
+    tiff.preset.maps[0].channels.push((Dest::A, SourceRef::Constant(1.0)));
+    assert!(estimate(&tiff, FileFormat::Tiff) >= directory_reserve + 3 * size_of::<[f32; 4]>() as u64 * texels, "gray with alpha widens to RGBA");
+
+    // Diffusion holds the full-size render, its weights and the coarser levels at once, however small the file
+    let mut diffused = one_map(FileFormat::Exr, 32, roughness());
+    diffused.padding = Padding::DilationDiffusion(4);
+    diffused.maps.insert(0, MapOverride { size: Some(RES / 8), ..MapOverride::default() });
+    let rendered = 4 * texels;
+    let weights = 4 * texels;
+    assert!(estimate(&diffused, FileFormat::Exr) >= rendered + weights + (rendered + weights) / 3);
 }

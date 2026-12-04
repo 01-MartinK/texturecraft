@@ -10,6 +10,7 @@
 pub mod axis_frame;
 mod baked_maps;
 pub mod below;
+pub mod cache_budget;
 mod channel_store;
 mod curvature_size_level;
 pub mod curvature_sizes;

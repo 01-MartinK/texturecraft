@@ -74,8 +74,6 @@ pub struct Mesh {
 const QUAD_FIRST_MARK: u8 = 0b100;
 const QUAD_SECOND_MARK: u8 = 0b001;
 
-/// Hard cap on mesh size accepted from files (triangles).
-pub const MAX_TRIANGLES: usize = 20_000_000;
 /// Largest UV coordinate a mesh may carry (UDIM tiles stop at 10 columns; this is far beyond any
 /// real layout). Texel lookups turn UVs into integers, which a UV like 1e30 would overflow.
 pub const MAX_UV: f32 = 1.0e6;
@@ -205,13 +203,14 @@ impl Mesh {
 
     /// Material of triangle `t`.
     pub fn material_of(&self, t: usize) -> Option<usize> {
-        let idx = (t * 3) as u32;
-        self.submeshes.iter().find(|s| idx >= s.start && idx < s.start.saturating_add(s.count)).map(|s| s.material)
+        // Compared as usize like `triangles_of`, so a range that ends past u32::MAX keeps its triangles
+        let offset = t.checked_mul(3)?;
+        self.submeshes.iter().find(|s| offset >= s.start as usize && offset - (s.start as usize) < s.count as usize).map(|s| s.material)
     }
 
     /// Triangle index range belonging to material `m` (all submeshes of that material).
     pub fn triangles_of(&self, m: usize) -> impl Iterator<Item = usize> + '_ {
-        self.submeshes.iter().filter(move |s| s.material == m).flat_map(|s| (s.start / 3) as usize..((s.start + s.count) / 3) as usize)
+        self.submeshes.iter().filter(move |s| s.material == m).flat_map(|s| s.start as usize / 3..(s.start as usize + s.count as usize) / 3)
     }
 
     /// Check that attribute arrays agree and every index is in range.
@@ -229,29 +228,38 @@ impl Mesh {
         if !self.colors.is_empty() && self.colors.len() != n {
             return Err(GeomError::Invalid(format!("{} vertex colors for {n} vertices", self.colors.len())));
         }
+
         if !self.indices.len().is_multiple_of(3) {
             return Err(GeomError::Invalid("index count is not a multiple of 3".into()));
         }
-        if self.triangle_count() > MAX_TRIANGLES {
-            return Err(GeomError::Invalid(format!("mesh has more than {MAX_TRIANGLES} triangles")));
+
+        // Triangle numbers are u32 with the largest marking "no triangle"
+        if self.triangle_count() >= crate::NO_TRI as usize {
+            return Err(GeomError::Invalid(format!("mesh has {} triangles, more than a triangle number can hold", self.triangle_count())));
         }
+
         if let Some(bad) = self.indices.iter().find(|i| **i as usize >= n) {
             return Err(GeomError::Invalid(format!("index {bad} out of range ({n} vertices)")));
         }
+
         if self.positions.iter().any(|p| !p.is_finite()) {
             return Err(GeomError::Invalid("mesh has non-finite positions".into()));
         }
+
         if self.normals.iter().any(|n| !n.is_finite()) {
             return Err(GeomError::Invalid("mesh has non-finite normals".into()));
         }
+
         if self.uvs.iter().any(|uv| !uv.is_finite() || uv.x.abs() > MAX_UV || uv.y.abs() > MAX_UV) {
             return Err(GeomError::Invalid(format!("mesh has non-finite UVs or UVs beyond ±{MAX_UV}")));
         }
+
         for s in &self.submeshes {
             if s.start as usize + s.count as usize > self.indices.len() || s.material >= self.materials.len().max(1) {
                 return Err(GeomError::Invalid(format!("submesh {} is out of range", s.name)));
             }
         }
+
         Ok(())
     }
 
@@ -529,8 +537,25 @@ impl Mesh {
         i
     }
 
+    /// [`Mesh::append`] that refuses, changing nothing, when the vertices or indices together are
+    /// more than `u32` indices and submesh offsets can address
+    pub fn try_append(&mut self, other: &Mesh) -> Result<()> {
+        let addressable = |held: usize, added: usize| held.checked_add(added).is_some_and(|total| u32::try_from(total).is_ok());
+        if !addressable(self.positions.len(), other.positions.len()) || !addressable(self.indices.len(), other.indices.len()) {
+            return Err(GeomError::Invalid(format!(
+                "{} more vertices and {} more indices are more than one mesh can address",
+                other.positions.len(),
+                other.indices.len()
+            )));
+        }
+
+        self.append(other);
+        Ok(())
+    }
+
     /// Append `other`, offsetting indices; its submeshes keep their material indices shifted by
-    /// this mesh's material count.
+    /// this mesh's material count. Both together must stay addressable by `u32` (see
+    /// [`Mesh::try_append`] for meshes from files).
     pub fn append(&mut self, other: &Mesh) {
         let base = self.positions.len() as u32;
         let ibase = self.indices.len() as u32;
@@ -573,7 +598,8 @@ impl Mesh {
         if let Some(bad) = indices.iter().find(|&&i| i as usize >= positions.len()) {
             return Err(GeomError::Invalid(format!("index {bad} out of range ({} vertices)", positions.len())));
         }
-        let count = indices.len() as u32;
+
+        let count = u32::try_from(indices.len()).map_err(|_| GeomError::Invalid(format!("{} indices, more than a submesh can hold", indices.len())))?;
         let mut m = Mesh {
             normals: normals.unwrap_or_default(),
             uvs,
@@ -590,6 +616,7 @@ impl Mesh {
         }
         m.compute_tangents();
         m.validate()?;
+
         Ok(m)
     }
 }
@@ -680,8 +707,23 @@ mod tests {
         for t in &m.tangents {
             assert!((t.truncate() - Vec3::X).length() < 1e-4, "{t:?}");
         }
+
         assert_eq!(m.material_of(1), Some(0));
         assert_eq!(m.triangles_of(0).collect::<Vec<_>>(), vec![0, 1]);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn material_of_finds_triangles_of_a_range_that_ends_past_u32_max() {
+        let submesh = |material, start, count| SubMesh { name: String::new(), material, start, count };
+        let near_end = u32::MAX - 3;
+        let mesh = Mesh { submeshes: vec![submesh(1, 0, 3), submesh(5, near_end, 9)], ..Mesh::default() };
+        let first_triangle = near_end as usize / 3;
+
+        // The third triangle starts past u32::MAX and must not wrap onto the first submesh
+        assert_eq!([0, 1, 2].map(|i| mesh.material_of(first_triangle + i)), [Some(5); 3]);
+        assert_eq!(mesh.material_of(first_triangle + 3), None);
+        assert_eq!(mesh.material_of(0), Some(1));
     }
 
     #[test]

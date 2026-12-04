@@ -583,24 +583,23 @@ pub(crate) fn viewport_of(s: &Session, p: &Value) -> Vec2 {
     }
 }
 
-/// A `[[x, y], ...]` param of at most 100000 finite points, None when the key is absent.
-pub(crate) fn points_param(cmd: &str, p: &Value, key: &str) -> Result<Option<Vec<Vec2>>> {
-    let Some(v) = p.get(key) else { return Ok(None) };
-    let pts = v.as_array().ok_or_else(|| bad(cmd, format!("`{key}` must be an array of [x, y]")))?;
-    if pts.len() > 100_000 {
-        return Err(bad(cmd, "at most 100000 points"));
-    }
-    let points: Vec<Vec2> = pts
+/// A `[[x, y], ...]` param of finite points, None when the key is absent.
+pub(crate) fn points_param(command: &str, params: &Value, key: &str) -> Result<Option<Vec<Vec2>>> {
+    let Some(value) = params.get(key) else { return Ok(None) };
+    let entries = value.as_array().ok_or_else(|| bad(command, format!("`{key}` must be an array of [x, y]")))?;
+
+    let points: Vec<Vec2> = entries
         .iter()
-        .filter_map(|v| {
-            let a = v.as_array()?;
-            let (x, y) = (a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32);
+        .filter_map(|value| {
+            let pair = value.as_array()?;
+            let (x, y) = (pair.first()?.as_f64()? as f32, pair.get(1)?.as_f64()? as f32);
             (x.is_finite() && y.is_finite()).then_some(Vec2::new(x, y))
         })
         .collect();
     if points.is_empty() {
-        return Err(bad(cmd, "no valid points"));
+        return Err(bad(command, "no valid points"));
     }
+
     Ok(Some(points))
 }
 

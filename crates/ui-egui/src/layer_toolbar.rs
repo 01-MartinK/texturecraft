@@ -102,7 +102,7 @@ pub(crate) const NEW_FILTER: &str = texturecraft_engine::mask_cmds::EMPTY_FILTER
 pub(crate) fn show(app: &mut TextureCraftApp, ui: &mut Ui) {
     let tokens = Tokens::get(ui.ctx());
 
-    // A panel narrower than one row puts the add-layer buttons and Remove on a second row, where they stay inside it
+    // Wrap the add and remove controls to keep them inside narrow panels
     let width = ui.available_width();
     let two_rows = width < ONE_ROW_WIDTH;
     let (area, _) = ui.allocate_exact_size(vec2(width, if two_rows { 2.0 * BAR_HEIGHT } else { BAR_HEIGHT }), Sense::hover());
@@ -425,7 +425,8 @@ fn effect_items(app: &TextureCraftApp, layer: Option<&Layer>, content_thumbnail:
         item(ic::FUNNEL, n_("Filter"), n_("Add filter"), "effect.add.filter", json!({"target": target, "filter": NEW_FILTER}), anywhere),
         item(ic::SELECTION, n_("Color selection"), n_("Add color selection"), "effect.add.colorSelection", json!({}), mask_only),
     ];
-    // An anchor point records layer content, so the mask thumbnail menu leaves it out.
+
+    // An anchor point records layer content, so the mask thumbnail menu leaves it out
     if !force_mask {
         items.push(item(ic::ANCHOR, n_("Anchor point"), n_("Add anchor point"), "effect.add.anchor", json!({"target": target}), anywhere));
     }

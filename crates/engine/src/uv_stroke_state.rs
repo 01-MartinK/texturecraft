@@ -9,9 +9,6 @@ const MIN_UV_STAMP_STEP: f32 = 1e-5;
 /// Bound working memory during sampling, rasterization and GPU readback recovery.
 pub(crate) const UV_STAMP_BATCH: usize = 4096;
 
-/// Cover a UV diagonal at the minimum step without letting hostile coordinates stall painting.
-const MAX_UV_STAMPS_PER_SAMPLE: usize = 150_000;
-
 fn stamp_step(settings: &BrushSettings, radius: f32) -> f32 {
     (settings.spacing * 2.0 * radius).max(MIN_UV_STAMP_STEP)
 }
@@ -45,21 +42,51 @@ impl UvStrokeState {
         let length = segment.length();
         let mut batch = Vec::new();
         let mut stamped = 0;
-        while distance <= length && stamped < MAX_UV_STAMPS_PER_SAMPLE {
-            let batch_size = UV_STAMP_BATCH.min(MAX_UV_STAMPS_PER_SAMPLE - stamped);
+        let mut stalled = false;
+        while distance <= length && !stalled {
             batch.clear();
-            while distance <= length && batch.len() < batch_size {
+            while distance <= length && batch.len() < UV_STAMP_BATCH {
                 let center = start + segment * (distance / length.max(f32::MIN_POSITIVE));
                 let seed = self.stamps.wrapping_add((stamped + batch.len()) as u32);
                 batch.push(UvStamp { center, radius, angle, flow: settings.flow, hardness: settings.hardness, seed, source: None });
+
+                // Far from the origin a step no longer moves the distance, so the end is never reached
+                stalled = distance + step <= distance;
+                if stalled {
+                    break;
+                }
+
                 distance += step;
             }
             stamped += batch.len();
             consume(&mut batch);
         }
 
-        // A segment cut off at the stamp limit cannot send later dabs behind the next sample
+        // The carry stays within one step even when the segment ended early
         self.carry = (length - (distance - step)).min(step);
         self.stamps = self.stamps.wrapping_add(stamped as u32);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_segment_is_stamped_all_the_way_to_its_end() {
+        // A zero radius gives the shortest step, so a long segment needs the most stamps
+        let settings = BrushSettings { size: 0.0, ..BrushSettings::default() };
+        let end = Vec2::new(3.0, 0.0);
+        let mut state = UvStrokeState::default();
+        state.sample(&settings, Vec2::ZERO, 1.0, |batch| batch.clear());
+
+        let (mut count, mut last_x) = (0usize, 0.0f32);
+        state.sample(&settings, end, 1.0, |batch| {
+            count += batch.len();
+            last_x = batch.last().map_or(last_x, |stamp| stamp.center.x);
+        });
+
+        assert!(count > 2 * UV_STAMP_BATCH, "many batches");
+        assert!(end.x - last_x <= 2.0 * MIN_UV_STAMP_STEP, "the last stamp sits at the end of the segment, not part way");
     }
 }
