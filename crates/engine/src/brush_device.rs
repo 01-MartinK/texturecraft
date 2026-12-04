@@ -34,7 +34,7 @@ pub trait DeviceStroke: Send + Sync {
     fn append_uv(&mut self, stamps: &[UvStamp]) -> std::result::Result<BrushTiles, String>;
     fn read_alpha(&self, tiles: &BrushTiles) -> std::result::Result<TileImage, String>;
     fn read_projection(&self, tiles: &BrushTiles) -> std::result::Result<ProjectedTiles, String>;
-    /// A smudge's stroke alpha and carried values (straight, encoded) of `tiles`
+    /// A clone's or smudge's stroke alpha and carried values (straight, encoded) of `tiles`
     fn read_carried(&self, _tiles: &BrushTiles) -> std::result::Result<(TileImage, BTreeMap<Channel, TileImage>), String> {
         Err("This brush device carries no values.".into())
     }

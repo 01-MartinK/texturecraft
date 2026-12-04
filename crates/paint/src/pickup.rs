@@ -19,8 +19,8 @@ mod pickup_snapshot;
 
 pub use pickup_snapshot::PickupSnapshot;
 
-/// How a refusal to composite a smudge source on the GPU starts (the CPU then evaluates it)
-pub const SMUDGE_SOURCE_REFUSED: &str = "The GPU compositor cannot write the smudge source: ";
+/// How a refusal to composite a clone or smudge source on the GPU starts (the CPU then evaluates it)
+pub const PICKUP_SOURCE_REFUSED: &str = "The GPU compositor cannot write the clone or smudge source: ";
 
 use lane::Lane;
 
@@ -34,12 +34,20 @@ pub enum PickupMode {
     Smudge { strength: f32 },
 }
 
-/// Where a clone stroke reads, for a GPU brush that weighs each dab by it: the texel offset and,
-/// when the stroke clones one layer, that layer's coverage (None reads every covered texel fully).
+/// Where a clone stroke reads, for a GPU brush that weighs each dab by it and carries the source's
+/// values at the offset: the texel offset and, when the stroke clones one layer, that layer's
+/// coverage (None reads every covered texel fully).
 #[derive(Clone, Debug)]
 pub struct CloneSource {
     pub offset: [i64; 2],
     pub coverage: Option<TileImage>,
+    /// Per carried channel (in the order of [`Pickup::values`]) the source as encoded values,
+    /// every tile with covered texels present (absent ones hold the channel's default)
+    pub channels: Vec<(Channel, TileImage)>,
+    /// A source the GPU composites itself from these inputs (the document's composite, a mask's
+    /// values or the brush material's fill): `channels` then only name the channels, their images
+    /// hold no tiles
+    pub composited: Option<Arc<PickupSnapshot>>,
 }
 
 /// What a smudge stroke reads, for a GPU brush that drags it stamp by stamp: the strength, whether
@@ -90,8 +98,8 @@ pub struct Pickup {
     /// Per-stamp scratch: texels that receive values, and the values read for them.
     reads: Vec<(u32, u32, f32)>,
     read_values: Vec<[f32; 3]>,
-    /// A GPU clone stroke's carried values as paint (values plus full coverage where the source
-    /// is read), for the live compositor; see [`Pickup::fill_clone`].
+    /// A GPU stroke's carried values as paint (values plus full coverage where the stroke has
+    /// alpha), for the live compositor; see [`Pickup::carry_device_values`].
     carried_paint: BTreeMap<Channel, TileImage>,
 }
 
@@ -194,7 +202,10 @@ impl Pickup {
     }
 
     fn load_tiles(&mut self, texels: &[(u32, u32, f32)], shift: [i64; 2]) {
-        let Some(snapshot) = &self.snapshot else { return };
+        if self.snapshot.is_none() {
+            return;
+        }
+
         let mut missing = Vec::new();
         let mut previous = None;
         for &(x, y, alpha) in texels {
@@ -210,6 +221,12 @@ impl Pickup {
                 missing.push(tile);
             }
         }
+        self.evaluate(&missing);
+    }
+
+    /// Evaluate the source tiles `missing` from the snapshot
+    fn evaluate(&mut self, missing: &[(u32, u32)]) {
+        let Some(snapshot) = &self.snapshot else { return };
         if missing.is_empty() {
             return;
         }
@@ -217,16 +234,16 @@ impl Pickup {
         let Some(inputs) = snapshot.inputs(&self.gbuf) else { return };
         match snapshot.target {
             Some(PaintTarget::Layer(id)) => {
-                if let Some(flat) = texturecraft_compose::flatten_layer(&inputs, id, &missing) {
+                if let Some(flat) = texturecraft_compose::flatten_layer(&inputs, id, missing) {
                     self.add_layer_tiles(&flat);
                 }
             }
             Some(PaintTarget::Mask(owner)) => {
                 if let Some(output) = self.source.channels.get_mut(&MASK_CHANNEL) {
-                    texturecraft_compose::eval::mask_values_into(&inputs, owner, &missing, output);
+                    texturecraft_compose::eval::mask_values_into(&inputs, owner, missing, output);
                 }
             }
-            None => texturecraft_compose::composite_tiles(&inputs, &mut self.source, &missing),
+            None => texturecraft_compose::composite_tiles(&inputs, &mut self.source, missing),
         }
     }
 
@@ -312,67 +329,15 @@ impl Pickup {
     }
 
     /// A clone stroke's source for a GPU brush (None for smudge). A pickup evaluating its source
-    /// lazily (a mask, or the brush material's fill, which covers every texel it reaches) reads
-    /// every covered texel fully; a cloned layer weighs by its coverage.
+    /// lazily (the document's composite, a mask, or the brush material's fill, which covers every
+    /// texel it reaches) leaves it to the GPU compositor and reads every covered texel fully; a
+    /// cloned layer supplies its flattened values and weighs by its coverage.
     pub fn clone_source(&self) -> Option<CloneSource> {
         let PickupMode::Clone { offset } = self.mode else { return None };
-        let coverage = if self.snapshot.is_some() { None } else { self.coverage.clone() };
-        Some(CloneSource { offset, coverage })
-    }
-
-    /// Clone on a GPU brush: the device paints the stroke alpha (weighed by [`Pickup::clone_source`]),
-    /// and the carried values of the destination `tiles` are the source's values at the offset,
-    /// what [`Pickup::stamp`] deposits wherever it reads. The same values go to
-    /// [`Pickup::carried_paint`] for the live compositor. Smudge carries nothing here.
-    pub fn fill_clone(&mut self, tiles: impl IntoIterator<Item = (u32, u32)>) {
-        let PickupMode::Clone { offset } = self.mode else { return };
-        let (w, h) = (i64::from(self.source.resolution), i64::from(self.source.height));
-        let mut texels = Vec::with_capacity(TILE_AREA);
-        let mut reads = Vec::with_capacity(TILE_AREA);
-        for (tile_x, tile_y) in tiles {
-            if self.carried_paint.values().next().is_some_and(|paint| paint.is_allocated(tile_x, tile_y)) {
-                continue;
-            }
-
-            texels.clear();
-            texels.extend((0..TILE_AREA as u32).map(|index| (tile_x * TILE + index % TILE, tile_y * TILE + index / TILE, 1.0)));
-            self.load_tiles(&texels, offset);
-
-            // The texels of the tile whose source is read, with their source texel
-            reads.clear();
-            for (index, &(x, y, _)) in texels.iter().enumerate() {
-                let (sx, sy) = (i64::from(x).saturating_add(offset[0]), i64::from(y).saturating_add(offset[1]));
-                if !((0..w).contains(&sx) && (0..h).contains(&sy) && covered(&self.gbuf, sx as u32, sy as u32)) {
-                    continue;
-                }
-
-                let (sx, sy) = (sx as u32, sy as u32);
-                if self.coverage.as_ref().is_none_or(|coverage| coverage.get(sx, sy)[0] != 0) {
-                    reads.push((index, sx, sy));
-                }
-            }
-
-            // One tile per channel; a tile whose source has nothing to read is still done
-            for (channel, image) in &mut self.values {
-                let (components, kind) = (channel.components(), channel.kind());
-                let paint = self.carried_paint.entry(*channel).or_insert_with(|| TileImage::new(image.width(), image.height(), components + 1));
-                let Some(paint_tile) = paint.tile_mut(tile_x, tile_y, &[]) else { continue };
-                if reads.is_empty() {
-                    continue;
-                }
-
-                let Some(value_tile) = image.tile_mut(tile_x, tile_y, &[]) else { continue };
-                for &(index, sx, sy) in &reads {
-                    let value = self.source.value(*channel, sx, sy);
-                    for (component, &v) in value.iter().take(components).enumerate() {
-                        let encoded = enc(kind, v);
-                        value_tile[index * components + component] = encoded;
-                        paint_tile[index * (components + 1) + component] = encoded;
-                    }
-                    paint_tile[index * (components + 1) + components] = u16::MAX;
-                }
-            }
-        }
+        Some(match &self.snapshot {
+            Some(snapshot) => CloneSource { offset, coverage: None, channels: self.channel_names(), composited: Some(snapshot.clone()) },
+            None => CloneSource { offset, coverage: self.coverage.clone(), channels: self.loaded_channels(), composited: None },
+        })
     }
 
     /// A smudge stroke's source for a GPU brush; None for a clone. The document's composite or a
@@ -384,8 +349,12 @@ impl Pickup {
             return None;
         }
 
-        let channels = self.values.iter().map(|(channel, image)| (*channel, TileImage::new(image.width(), image.height(), channel.components()))).collect();
-        Some(SmudgeSource { strength: strength.clamp(0.0, 1.0), isolated: self.isolated, channels, composited: Some(snapshot.clone()) })
+        Some(SmudgeSource { strength: strength.clamp(0.0, 1.0), isolated: self.isolated, channels: self.channel_names(), composited: Some(snapshot.clone()) })
+    }
+
+    /// The carried channels, each with an image holding no tiles
+    fn channel_names(&self) -> Vec<(Channel, TileImage)> {
+        self.values.iter().map(|(channel, image)| (*channel, TileImage::new(image.width(), image.height(), channel.components()))).collect()
     }
 
     /// Whether the pickup evaluates the document's composite lazily from its snapshot
@@ -403,27 +372,29 @@ impl Pickup {
         }
     }
 
-    /// A pickup evaluating a mask's values lazily evaluates every covered tile now: a smudge whose
-    /// source the GPU compositor does not write reads them whole.
-    pub fn evaluate_mask_whole(&mut self) {
-        let Some(snapshot) = &self.snapshot else { return };
-        let Some(PaintTarget::Mask(owner)) = snapshot.target else { return };
-        let missing: Vec<(u32, u32)> = covered_tiles(&self.gbuf).into_iter().filter(|tile| !self.loaded.contains(tile)).collect();
-        if !missing.is_empty()
-            && let Some(inputs) = snapshot.inputs(&self.gbuf)
-            && let Some(output) = self.source.channels.get_mut(&MASK_CHANNEL)
-        {
-            texturecraft_compose::eval::mask_values_into(&inputs, owner, &missing, output);
+    /// A pickup evaluating a mask's values or a layer lazily evaluates every covered tile now: a
+    /// clone or smudge whose source the GPU compositor does not write reads them whole. The
+    /// document's composite is read whole from the cache instead ([`Pickup::read_whole`]).
+    pub fn evaluate_whole(&mut self) {
+        if !self.snapshot.as_ref().is_some_and(|snapshot| snapshot.target.is_some()) {
+            return;
         }
+
+        let missing: Vec<(u32, u32)> = covered_tiles(&self.gbuf).into_iter().filter(|tile| !self.loaded.contains(tile)).collect();
+        self.evaluate(&missing);
         self.snapshot = None;
         self.loaded.clear();
     }
 
-    /// The smudge source from the values loaded so far, every tile with covered texels present
+    /// The smudge source from the values loaded so far
     fn loaded_smudge_source(&self, strength: f32) -> Option<SmudgeSource> {
+        Some(SmudgeSource { strength: strength.clamp(0.0, 1.0), isolated: self.isolated, channels: self.loaded_channels(), composited: None })
+    }
+
+    /// The source values loaded so far per carried channel, every tile with covered texels present
+    fn loaded_channels(&self) -> Vec<(Channel, TileImage)> {
         let tiles = covered_tiles(&self.gbuf);
-        let channels = self
-            .values
+        self.values
             .keys()
             .map(|channel| {
                 let (components, kind) = (channel.components(), channel.kind());
@@ -443,13 +414,12 @@ impl Pickup {
                 }
                 (*channel, image)
             })
-            .collect();
-        Some(SmudgeSource { strength: strength.clamp(0.0, 1.0), isolated: self.isolated, channels, composited: None })
+            .collect()
     }
 
-    /// A GPU smudge's carried values of some tiles (straight, encoded) with the stroke `alpha`
-    /// there: kept in [`Pickup::values`] for the commit and, with full coverage wherever the
-    /// stroke has alpha, in [`Pickup::carried_paint`] for the live compositor.
+    /// A GPU clone's or smudge's carried values of some tiles (straight, encoded) with the stroke
+    /// `alpha` there: kept in [`Pickup::values`] for the commit and, with full coverage wherever
+    /// the stroke has alpha, in [`Pickup::carried_paint`] for the live compositor.
     pub fn carry_device_values(&mut self, alpha: &TileImage, values: BTreeMap<Channel, TileImage>) {
         for (channel, carried) in values {
             let Some(image) = self.values.get_mut(&channel) else { continue };
@@ -499,8 +469,8 @@ impl Pickup {
             .collect();
     }
 
-    /// The values [`Pickup::fill_clone`] carried, as paint images (straight values, then a full
-    /// coverage component where the source is read).
+    /// The values [`Pickup::carry_device_values`] carried, as paint images (straight values, then
+    /// a full coverage component where the stroke has alpha).
     pub fn carried_paint(&self) -> &BTreeMap<Channel, TileImage> {
         &self.carried_paint
     }

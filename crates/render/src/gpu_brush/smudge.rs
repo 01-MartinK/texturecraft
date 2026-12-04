@@ -114,11 +114,11 @@ fn array_view(texture: &wgpu::Texture) -> wgpu::TextureView {
     texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
 }
 
-fn layer_copy(texture: &wgpu::Texture, (x, y): (u32, u32), layer: u32) -> wgpu::TexelCopyTextureInfo<'_> {
+pub(super) fn layer_copy(texture: &wgpu::Texture, (x, y): (u32, u32), layer: u32) -> wgpu::TexelCopyTextureInfo<'_> {
     wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x: x * TILE, y: y * TILE, z: layer }, ..texture.as_image_copy() }
 }
 
-fn rows(buffer: &wgpu::Buffer, offset: u64, bytes_per_row: u32) -> wgpu::TexelCopyBufferInfo<'_> {
+pub(super) fn rows(buffer: &wgpu::Buffer, offset: u64, bytes_per_row: u32) -> wgpu::TexelCopyBufferInfo<'_> {
     wgpu::TexelCopyBufferInfo { buffer, layout: wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(bytes_per_row), rows_per_image: None } }
 }
 
@@ -130,23 +130,23 @@ pub(crate) fn check_limits(device: &wgpu::Device) -> Result<(), String> {
     Ok(())
 }
 
-/// A smudge's source values: scalar channels four per RGBA16 layer, channels of three
-/// components one per RGBA16 layer
+/// A smudge's or a clone's source values: scalar channels four per RGBA16 layer, channels of
+/// three components one per RGBA16 layer
 pub(crate) type SourceMaps = (wgpu::Texture, wgpu::Texture);
 
-/// The carried channels of `source` with whether they have three components and their layer
-/// (the index among the scalar or the color channels)
-pub(crate) fn source_layout(device: &wgpu::Device, size: [u32; 2], source: &SmudgeSource) -> Result<Vec<(Channel, bool, u32)>, String> {
+/// The carried channels of a source (`channels`, [`SmudgeSource::channels`]) with whether they
+/// have three components and their layer (the index among the scalar or the color channels)
+pub(crate) fn source_layout(device: &wgpu::Device, size: [u32; 2], source: &[(Channel, TileImage)]) -> Result<Vec<(Channel, bool, u32)>, String> {
     let mut channels = Vec::new();
     let (mut scalars, mut colors) = (0, 0);
-    for (channel, image) in &source.channels {
+    for (channel, image) in source {
         let color = match image.comps() {
             1 => false,
             3 => true,
-            _ => return Err("The GPU smudge carries one or three components per channel.".into()),
+            _ => return Err("The GPU brush carries one or three components per channel.".into()),
         };
         if [image.width(), image.height()] != size {
-            return Err("The smudge source does not match the GPU brush texture size.".into());
+            return Err("The clone or smudge source does not match the GPU brush texture size.".into());
         }
 
         let layer = if color { &mut colors } else { &mut scalars };
@@ -154,7 +154,7 @@ pub(crate) fn source_layout(device: &wgpu::Device, size: [u32; 2], source: &Smud
         *layer += 1;
     }
     if scalars.max(colors) > device.limits().max_texture_array_layers {
-        return Err("The smudged channels exceed the adapter's texture array layers.".into());
+        return Err("The carried channels exceed the adapter's texture array layers.".into());
     }
     Ok(channels)
 }
@@ -166,10 +166,16 @@ pub(crate) fn source_maps(device: &wgpu::Device, size: [u32; 2], layout: &[(Chan
     (array_texture(device, size, scalars.div_ceil(4), wgpu::TextureFormat::Rgba16Uint), array_texture(device, size, colors, wgpu::TextureFormat::Rgba16Uint))
 }
 
-/// The source of a smudge whose values the CPU composited
-fn upload_source(device: &wgpu::Device, queue: &wgpu::Queue, size: [u32; 2], source: &SmudgeSource, layout: &[(Channel, bool, u32)]) -> SourceMaps {
+/// The source of a clone or smudge whose values the CPU evaluated (`source`, laid out as `layout`)
+pub(super) fn upload_source(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    size: [u32; 2],
+    source: &[(Channel, TileImage)],
+    layout: &[(Channel, bool, u32)],
+) -> SourceMaps {
     let maps = source_maps(device, size, layout);
-    let images: Vec<(bool, u32, &TileImage)> = layout.iter().zip(&source.channels).map(|((_, color, layer), (_, image))| (*color, *layer, image)).collect();
+    let images: Vec<(bool, u32, &TileImage)> = layout.iter().zip(source).map(|((_, color, layer), (_, image))| (*color, *layer, image)).collect();
     for &(_, layer, image) in images.iter().filter(|(color, ..)| *color) {
         for tile in image.allocated() {
             let Some(data) = image.tile(tile.0, tile.1) else { continue };
@@ -212,12 +218,12 @@ impl GpuSmudge {
         maps: Option<SourceMaps>,
     ) -> Result<GpuSmudge, String> {
         check_limits(device)?;
-        let channels = source_layout(device, size, source)?;
+        let channels = source_layout(device, size, &source.channels)?;
         let scalars = channels.iter().filter(|(_, color, _)| !*color).count() as u32;
         let colors = channels.len() as u32 - scalars;
         let source_maps = match maps {
             Some(maps) => maps,
-            None => upload_source(device, queue, size, source, &channels),
+            None => upload_source(device, queue, size, &source.channels, &channels),
         };
         let lanes_per_tile = 1 + u32::from(source.isolated);
         let tile_words = lanes_per_tile * (SCALAR_TILE_WORDS * (1 + scalars) + COLOR_TILE_WORDS * colors);
@@ -493,8 +499,12 @@ impl GpuBrushStroke {
         Ok(())
     }
 
-    /// The stroke alpha and a smudge's carried values (straight, encoded) of `tiles`.
+    /// The stroke alpha and a clone's or smudge's carried values (straight, encoded) of `tiles`.
     pub fn read_carried(&self, tiles: &Tiles) -> Result<(TileImage, BTreeMap<Channel, TileImage>), String> {
+        if let Some(clone) = &self.clone_source {
+            return self.read_clone(clone, tiles);
+        }
+
         let Some(smudge) = &self.smudge else { return Err("The stroke carries no values on the GPU.".into()) };
         self.read_maps(smudge, (&self.alpha, &smudge.carried.0, &smudge.carried.1), tiles)
     }

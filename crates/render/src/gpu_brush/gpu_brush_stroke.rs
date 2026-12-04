@@ -24,6 +24,8 @@ pub struct GpuBrushStroke {
     pub(super) spare_alpha: SpareAlpha,
     /// A smudge stroke's source, carried values and lanes
     pub(super) smudge: Option<super::smudge::GpuSmudge>,
+    /// A clone stroke's source, read at the clone offset
+    pub(super) clone_source: Option<super::clone_source::GpuClone>,
 }
 
 impl Drop for GpuBrushStroke {

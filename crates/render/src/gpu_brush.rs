@@ -31,6 +31,7 @@ const PROJECTION_READBACK_TILES: usize = 64;
 
 mod brush_input;
 mod brush_pipeline;
+mod clone_source;
 mod dab;
 mod gpu_brush_stroke;
 mod parameters;
@@ -44,7 +45,7 @@ use brush_pipeline::SurfaceCovers;
 use dab::Dab;
 pub use gpu_brush_stroke::GpuBrushStroke;
 use parameters::Parameters;
-pub(crate) use smudge_source::composite_smudge_source;
+pub(crate) use smudge_source::composite_pickup_source;
 use visibility::Visibility;
 
 // Clip the triangle to the dab's enclosing volume before binning its projected texels

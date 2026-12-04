@@ -312,14 +312,14 @@ impl Session {
                 images: self.images.clone(),
             };
 
-            // A smudge for the GPU brush leaves its source to the GPU compositor: the CPU
+            // A smudge or clone for the GPU brush leaves its source to the GPU compositor: the CPU
             // evaluates source tiles only if the stroke paints on the CPU
-            let device_smudge = tool == Tool::Smudge && allow_device && self.brush_device.is_some();
+            let device_pickup = matches!(tool, Tool::Smudge | Tool::Clone) && allow_device && self.brush_device.is_some();
             let mut pickup = match (&layer_source, mask_owner) {
                 // On a mask the stroke reads the mask's own values
                 (_, Some(owner)) => Pickup::from_snapshot(mode, snapshot(Some(PaintTarget::Mask(owner))), cache.gbuf.clone(), []),
                 (Some(flat), None) => Pickup::from_layer(mode, flat, size, cache.gbuf.clone(), values.keys().copied()),
-                (None, None) if device_smudge => Pickup::from_snapshot(mode, snapshot(None), cache.gbuf.clone(), values.keys().copied()),
+                (None, None) if device_pickup => Pickup::from_snapshot(mode, snapshot(None), cache.gbuf.clone(), values.keys().copied()),
                 (None, None) => Pickup::new(
                     mode,
                     self.document_composite(ts, &cache.covered_tiles).ok_or_else(|| EngineError::Other("texture set not ready".into()))?.into_owned(),
@@ -380,8 +380,8 @@ impl Session {
         let gpu_tool = matches!(tool, Tool::Paint | Tool::Eraser | Tool::Projection | Tool::Path | Tool::Clone | Tool::Smudge);
 
         // A clone's carried values are the source's at a fixed offset (the brush material's
-        // pattern at none): the device paints the alpha, the pickup carries the values. A smudge
-        // drags its source on the device stamp by stamp and the pickup keeps what it read back.
+        // pattern at none): the device paints the alpha and reads the source there. A smudge
+        // drags its source on the device stamp by stamp. The pickup keeps what it read back.
         let clone = canvas.pickup.as_ref().and_then(Pickup::clone_source);
         let smudge = canvas.pickup.as_ref().filter(|_| allow_device && self.brush_device.is_some()).and_then(Pickup::smudge_source);
 
@@ -409,20 +409,21 @@ impl Session {
                 smudge,
             };
             let brush = backend.device.clone();
-            let composited = surface.smudge.as_ref().is_some_and(|source| source.composited.is_some());
+            let composited = surface.smudge.as_ref().is_some_and(|source| source.composited.is_some())
+                || surface.clone.as_ref().is_some_and(|source| source.composited.is_some());
             let mut started = brush.start(surface.clone());
 
-            // A material the GPU compositor refuses: the CPU composite (or the mask's values) is
-            // the smudge's source, the GPU brush still drags it
+            // A material the GPU compositor refuses: the CPU composite (or the mask's values, or
+            // the brush material's fill) is the source, the GPU brush still paints the stroke
             if composited
                 && let Err(crate::gpu_failure::GpuFailure::Refused(reason)) = &started
-                && reason.starts_with(texturecraft_paint::SMUDGE_SOURCE_REFUSED)
+                && reason.starts_with(texturecraft_paint::PICKUP_SOURCE_REFUSED)
                 && let Some(pickup) = canvas.pickup.as_mut()
             {
-                self.log.performance(format!("GPU smudge source composited on the CPU: {reason}"));
+                self.log.performance(format!("GPU clone or smudge source composited on the CPU: {reason}"));
                 self.read_whole_smudge_source(ts, pickup)?;
-                pickup.evaluate_mask_whole();
-                started = brush.start(crate::brush_device::BrushSurface { smudge: pickup.smudge_source(), ..surface });
+                pickup.evaluate_whole();
+                started = brush.start(crate::brush_device::BrushSurface { smudge: pickup.smudge_source(), clone: pickup.clone_source(), ..surface });
             }
             match started {
                 Ok(device) => Some(device),
@@ -440,7 +441,7 @@ impl Session {
         } else {
             None
         };
-        // A CPU smudge reads the document's composite whole (the cache's, when it is current)
+        // A CPU clone or smudge reads the document's composite whole (the cache's, when it is current)
         if device.is_none()
             && let Some(pickup) = canvas.pickup.as_mut()
         {
@@ -482,7 +483,7 @@ impl Session {
         Ok(())
     }
 
-    /// A smudge evaluating the document's composite lazily reads it whole instead
+    /// A clone or smudge evaluating the document's composite lazily reads it whole instead
     fn read_whole_smudge_source(&self, ts: usize, pickup: &mut Pickup) -> Result<()> {
         if pickup.composites_lazily() {
             let cache = self.caches.get(ts).ok_or_else(|| EngineError::Other("texture set not ready".into()))?;
@@ -1221,16 +1222,12 @@ impl Session {
 }
 
 /// Check that some rasterized paint survives the stencil before writing tiles or history.
-/// After a device stroke painted `tiles`: a clone's carried values are the source's there, a
-/// smudge's are read back from the device, so the commit and the live preview read them.
+/// After a device stroke painted `tiles`: a clone's or smudge's carried values there are read
+/// back from the device, so the commit and the live preview read them.
 fn carry_device_values(device: &dyn DeviceStroke, canvas: &mut StrokeCanvas, tiles: BrushTiles) -> std::result::Result<BrushTiles, String> {
     let Some(pickup) = &mut canvas.pickup else { return Ok(tiles) };
-    if matches!(pickup.mode, PickupMode::Smudge { .. }) {
-        let (alpha, values) = device.read_carried(&tiles)?;
-        pickup.carry_device_values(&alpha, values);
-    } else {
-        pickup.fill_clone(tiles.iter().copied());
-    }
+    let (alpha, values) = device.read_carried(&tiles)?;
+    pickup.carry_device_values(&alpha, values);
     Ok(tiles)
 }
 
@@ -1328,8 +1325,8 @@ mod tests {
         }
     }
 
-    /// Starts an idle stroke and notes whether each start's smudge source was left to the GPU
-    /// compositor; refuses those when `refuse` (a material the GPU compositor cannot take)
+    /// Starts an idle stroke and notes whether each start's clone or smudge source was left to the
+    /// GPU compositor; refuses those when `refuse` (a material the GPU compositor cannot take)
     struct SmudgeSourceRecorder {
         refuse: bool,
         composited: std::sync::Mutex<Vec<bool>>,
@@ -1337,29 +1334,43 @@ mod tests {
 
     impl crate::brush_device::BrushDevice for SmudgeSourceRecorder {
         fn start(&self, surface: crate::brush_device::BrushSurface) -> Result<Box<dyn crate::brush_device::DeviceStroke>, crate::gpu_failure::GpuFailure> {
-            let composited = surface.smudge.as_ref().is_some_and(|source| source.composited.is_some());
+            let composited = surface.smudge.as_ref().is_some_and(|source| source.composited.is_some())
+                || surface.clone.as_ref().is_some_and(|source| source.composited.is_some());
             self.composited.lock().unwrap().push(composited);
             if composited && self.refuse {
-                return Err(crate::gpu_failure::GpuFailure::Refused(format!("{}a test material", texturecraft_paint::SMUDGE_SOURCE_REFUSED)));
+                return Err(crate::gpu_failure::GpuFailure::Refused(format!("{}a test material", texturecraft_paint::PICKUP_SOURCE_REFUSED)));
             }
             Ok(Box::new(IdleStroke))
         }
     }
 
-    /// A GPU smudge leaves its source to the GPU compositor (the CPU composites none of it), on
-    /// a layer and on a mask; when the device refuses to composite the material, the CPU
-    /// evaluates the source and the GPU brush still drags it
+    /// A GPU smudge or clone leaves its source to the GPU compositor (the CPU composites none of
+    /// it): a smudge on a layer and on a mask, a clone of the composite and a brush material's
+    /// pattern; when the device refuses to composite the material, the CPU evaluates the source
+    /// and the GPU brush still paints the stroke
     #[test]
-    fn a_gpu_smudge_leaves_its_source_to_the_gpu_compositor() {
-        for mask in [false, true] {
+    fn a_gpu_pickup_leaves_its_source_to_the_gpu_compositor() {
+        for kind in ["smudge", "mask smudge", "clone", "pattern"] {
             let mut s = Session::new_project("t", texturecraft_geom::primitives::plane(1.0, 1), "builtin:plane", None, 256).unwrap();
-            if mask {
+            if kind == "mask smudge" {
                 execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
                 execute(&mut s, "mask.add.black", &json!({})).unwrap();
             } else {
                 execute(&mut s, "layer.add.paint", &Value::Null).unwrap();
             }
-            execute(&mut s, "tool.smudge", &json!({})).unwrap();
+            match kind {
+                "clone" => {
+                    execute(&mut s, "tool.clone", &json!({})).unwrap();
+                    s.tool.clone_source = Some(crate::session::CloneSource { uv: [0.3, 0.5], offset: None });
+                }
+                "pattern" => {
+                    execute(&mut s, "tool.paint", &json!({})).unwrap();
+                    execute(&mut s, "tool.material", &json!({"material": "cobblestone"})).unwrap();
+                }
+                _ => {
+                    execute(&mut s, "tool.smudge", &json!({})).unwrap();
+                }
+            }
             s.update();
 
             for refuse in [false, true] {
@@ -1367,9 +1378,9 @@ mod tests {
                 s.brush_device = Some(crate::brush_device::BrushBackend { device: recorder.clone(), surface: std::sync::Arc::downgrade(&s.caches[0].gbuf) });
                 s.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
                 let expected = if refuse { vec![true, false] } else { vec![true] };
-                assert_eq!(*recorder.composited.lock().unwrap(), expected, "mask {mask}, refused {refuse}");
+                assert_eq!(*recorder.composited.lock().unwrap(), expected, "{kind}, refused {refuse}");
                 let refused = s.log.entries().iter().any(|entry| entry.message.starts_with("GPU brush could not start"));
-                assert!(!refused, "mask {mask}, refused {refuse}: the GPU brush drags it");
+                assert!(!refused, "{kind}, refused {refuse}: the GPU brush paints it");
                 s.cancel_stroke();
             }
         }

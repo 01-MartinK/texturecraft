@@ -1670,8 +1670,8 @@ impl Renderer {
         let mut brush = self.brush.take().unwrap_or_else(|| crate::gpu_brush::BrushPipeline::new(device));
         let stroke = crate::gpu_trace::scoped(device, "GPU brush startup", || {
             let surface = compositor.uv_surface(device, queue, &input.mesh, &input.uv)?;
-            let smudge_maps = crate::gpu_brush::composite_smudge_source(&mut compositor, (device, queue), &input)?;
-            brush.begin(device, queue, input, surface, smudge_maps)
+            let source_maps = crate::gpu_brush::composite_pickup_source(&mut compositor, (device, queue), &input)?;
+            brush.begin(device, queue, input, surface, source_maps)
         });
 
         // Tests: the simulated failure drops the stroke that did start

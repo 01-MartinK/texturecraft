@@ -1,45 +1,57 @@
-//! A smudge's source composited on the GPU compositor straight into the brush's source arrays:
-//! the CPU neither composites nor uploads it.
+//! A smudge's or a clone's source composited on the GPU compositor straight into the brush's
+//! source arrays: the CPU neither composites nor uploads it.
+
+use std::sync::Arc;
 
 use texturecraft_compose::PaintTarget;
 use texturecraft_core::Channel;
-use texturecraft_paint::SMUDGE_SOURCE_REFUSED;
+use texturecraft_paint::PICKUP_SOURCE_REFUSED;
+use texturecraft_paint::pickup::PickupSnapshot;
 
 use super::smudge::{SourceMaps, source_layout, source_maps};
 use super::{BrushInput, extent, texture};
 use crate::gpu_composite::{CompositeProgram, GpuCompositor};
 
-/// The source maps of `input`'s smudge when the GPU composites it (the document's composite or a
-/// mask's values, [`texturecraft_paint::SmudgeSource::composited`]): one pass per color channel
-/// and per four scalar channels. None for a source the CPU supplies. A material the compositor
-/// refuses is refused with [`SMUDGE_SOURCE_REFUSED`] first (the CPU then composites the source);
-/// adapter limits the smudge itself needs are refused before compositing anything.
-pub(crate) fn composite_smudge_source(
+/// The source maps of `input`'s smudge or clone when the GPU composites it (the document's
+/// composite, a mask's values or the brush material's fill, [`texturecraft_paint::SmudgeSource::composited`]):
+/// one pass per color channel and per four scalar channels. None for a source the CPU supplies. A
+/// material the compositor refuses is refused with [`PICKUP_SOURCE_REFUSED`] first (the CPU then
+/// evaluates the source); adapter limits the smudge itself needs are refused before compositing
+/// anything.
+pub(crate) fn composite_pickup_source(
     compositor: &mut GpuCompositor,
     gpu: (&wgpu::Device, &wgpu::Queue),
     input: &BrushInput,
 ) -> Result<Option<SourceMaps>, String> {
-    let Some(source) = &input.smudge else { return Ok(None) };
-    if source.composited.is_none() {
-        return Ok(None);
-    }
-    super::smudge::check_limits(gpu.0)?;
-    source_layout(gpu.0, [input.uv.width, input.uv.height], source)?;
-    compose_source(compositor, gpu, input).map(Some).map_err(|error| {
+    let (channels, snapshot) = match (&input.smudge, &input.clone) {
+        (Some(source), _) => {
+            super::smudge::check_limits(gpu.0)?;
+            (&source.channels, source.composited.as_ref())
+        }
+        (None, Some(clone)) => (&clone.channels, clone.composited.as_ref()),
+        (None, None) => return Ok(None),
+    };
+    let Some(snapshot) = snapshot else { return Ok(None) };
+    let size = [input.uv.width, input.uv.height];
+    let layout = source_layout(gpu.0, size, channels)?;
+    compose_source(compositor, gpu, input, snapshot, &layout).map(Some).map_err(|error| {
         if crate::gpu_memory::is_device_error(&error) || crate::gpu_memory::is_out_of_memory(&error) {
             error
         } else {
-            format!("{SMUDGE_SOURCE_REFUSED}{error}")
+            format!("{PICKUP_SOURCE_REFUSED}{error}")
         }
     })
 }
 
-fn compose_source(compositor: &mut GpuCompositor, (device, queue): (&wgpu::Device, &wgpu::Queue), input: &BrushInput) -> Result<SourceMaps, String> {
-    let source = input.smudge.as_ref().ok_or("The stroke has no smudge source.")?;
-    let snapshot = source.composited.as_ref().ok_or("The smudge source is not composited on the GPU.")?;
+fn compose_source(
+    compositor: &mut GpuCompositor,
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    input: &BrushInput,
+    snapshot: &Arc<PickupSnapshot>,
+    layout: &[(Channel, bool, u32)],
+) -> Result<SourceMaps, String> {
     let size = [input.uv.width, input.uv.height];
-    let layout = source_layout(device, size, source)?;
-    let maps = source_maps(device, size, &layout);
+    let maps = source_maps(device, size, layout);
     let scalars: Vec<Channel> = layout.iter().filter(|(_, color, _)| !*color).map(|(channel, ..)| *channel).collect();
     let passes = scalars
         .chunks(4)
@@ -49,11 +61,12 @@ fn compose_source(compositor: &mut GpuCompositor, (device, queue): (&wgpu::Devic
 
     let target = texture(device, size, wgpu::TextureFormat::Rgba16Uint);
     for (channels, maps, layer) in passes {
-        let first = *channels.first().ok_or("A smudge source pass has no channel.")?;
+        let first = *channels.first().ok_or("A pickup source pass has no channel.")?;
         let mut program = match snapshot.target {
-            None => CompositeProgram::try_compile_thumbnail(&snapshot.project, &snapshot.pixels, snapshot.ts, first, false),
+            // A layer target is the brush material's fill alone in its own document: its
+            // composite is the fill's values, which cover every texel they reach
+            None | Some(PaintTarget::Layer(_)) => CompositeProgram::try_compile_thumbnail(&snapshot.project, &snapshot.pixels, snapshot.ts, first, false),
             Some(PaintTarget::Mask(owner)) => CompositeProgram::try_compile_mask_preview(&snapshot.project, &snapshot.pixels, snapshot.ts, owner, None, None),
-            Some(PaintTarget::Layer(_)) => Err("A layer pickup is not a smudge source."),
         }?;
         program.set_pickup_output(&channels)?;
         program.set_surface_inputs(&input.mesh, &input.uv, Some(&snapshot.baked))?;
@@ -62,7 +75,7 @@ fn compose_source(compositor: &mut GpuCompositor, (device, queue): (&wgpu::Devic
         // The output is the Normal map's slot (`set_pickup_output`)
         compositor.make_room(snapshot.ts);
         compositor.compose_now((device, queue), &program, (snapshot.ts, (size[0], size[1])), &[&target, &target, &target])?;
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_smudge_source") });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_pickup_source") });
         encoder.copy_texture_to_texture(
             target.as_image_copy(),
             wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x: 0, y: 0, z: layer }, ..maps.as_image_copy() },
@@ -187,7 +200,7 @@ mod tests {
                 clone: None,
                 smudge: Some(source),
             };
-            let maps = composite_smudge_source(&mut compositor, (&gpu.device, &gpu.queue), &input).unwrap().unwrap();
+            let maps = composite_pickup_source(&mut compositor, (&gpu.device, &gpu.queue), &input).unwrap().unwrap();
 
             // Scalars four per layer in their order, colors one per layer
             let (mut scalars, mut colors) = (0, 0);

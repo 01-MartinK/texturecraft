@@ -292,7 +292,7 @@ impl BrushPipeline {
         queue: &wgpu::Queue,
         input: BrushInput,
         surface: (wgpu::TextureView, wgpu::Buffer),
-        smudge_maps: Option<super::smudge::SourceMaps>,
+        mut source_maps: Option<super::smudge::SourceMaps>,
     ) -> Result<GpuBrushStroke, String> {
         let size = [input.uv.width, input.uv.height];
         if size.into_iter().any(|edge| !edge.is_multiple_of(TILE) || edge > device.limits().max_texture_dimension_2d) {
@@ -347,8 +347,12 @@ impl BrushPipeline {
                     .entry((kind, input.uv.shared_surfaces))
                     .or_insert_with(|| SmudgePipelines::new(device, &self.shader, &self.inputs, kind, input.uv.shared_surfaces))
                     .clone();
-                Some(GpuSmudge::new(device, queue, pipelines, size, source, smudge_maps)?)
+                Some(GpuSmudge::new(device, queue, pipelines, size, source, source_maps.take())?)
             }
+            None => None,
+        };
+        let clone_source = match &input.clone {
+            Some(clone) => Some(super::clone_source::GpuClone::new(device, queue, size, clone, source_maps.take())?),
             None => None,
         };
         let (sin, cos) = settings.alpha_params.rotation.to_radians().sin_cos();
@@ -396,6 +400,7 @@ impl BrushPipeline {
             written: Tiles::new(),
             spare_alpha: self.spare_alpha.clone(),
             smudge,
+            clone_source,
         })
     }
 }
