@@ -479,6 +479,9 @@ struct SetGpu {
     pending: Vec<Option<PendingTex>>,
     /// The overview we are waiting to bind, and detail tiles to apply over it.
     pending_seed: Option<PendingDisplaySeed>,
+    /// A composite or a display tile wrote the textures since the set was created: a late
+    /// overview ([`Renderer::seed_display_unless_written`]) would only hide it
+    written: bool,
 }
 
 /// A full-size texture waiting for WebGPU's verdict on its allocation.
@@ -1629,6 +1632,7 @@ impl Renderer {
                 failed: vec![false; n],
                 pending: (0..n).map(|_| None).collect(),
                 pending_seed: None,
+                written: false,
             };
             if i < self.sets.len() {
                 self.sets[i] = gpu;
@@ -1777,6 +1781,7 @@ impl Renderer {
             })?;
             let set = &mut self.sets[ts];
             set.pending_seed = None;
+            set.written = true;
 
             // A replaced slot's earlier allocation failure no longer holds: later tiles may grow it
             for (i, texture) in textures.into_iter().enumerate() {
@@ -1888,6 +1893,7 @@ impl Renderer {
             set.pending.iter_mut().take(DisplayKind::ALL.len()).for_each(|slot| *slot = None);
             set.failed.iter_mut().take(DisplayKind::ALL.len()).for_each(|failed| *failed = false);
             set.pending_seed = None;
+            set.written = true;
             set.bind_group = set_bind_group(device, &self.set_bgl, &self.sampler, &set.tex);
             self.content_rev += 1;
         }
@@ -2062,6 +2068,14 @@ impl Renderer {
         self.replace_display_seed(device, queue, ts, Some(textures));
     }
 
+    /// [`Self::seed_display`] for an overview made off the UI thread: only while no composite
+    /// or display tile has written the set's textures since it was created (newer content wins)
+    pub fn seed_display_unless_written(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ts: usize, size: (u32, u32), maps: &[(DisplayKind, Vec<u8>)]) {
+        if self.sets.get(ts).is_some_and(|set| !set.written) {
+            self.seed_display(device, queue, ts, size, maps);
+        }
+    }
+
     fn replace_display_seed(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ts: usize, textures: Option<Checked<Vec<Tex>>>) {
         let Some(set) = self.sets.get_mut(ts) else { return };
         let pending = match textures {
@@ -2219,6 +2233,7 @@ impl Renderer {
         drop(validation_scope);
         drop(out_of_memory_scope);
         self.content_rev += 1;
+        set.written = true;
         if let Some(d) = set.mips_dirty.get_mut(kind_index) {
             d.add(origin_x, origin_y, origin_x + w, origin_y + h);
         }

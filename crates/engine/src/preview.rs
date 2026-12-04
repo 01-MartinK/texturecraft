@@ -159,7 +159,7 @@ fn render_filter_preview(
     }
     let (pixels, baked, images) = (Default::default(), Default::default(), Default::default());
     let texels: Vec<(u32, u32)> = (0..res).flat_map(|y| (0..res).map(move |x| (x, y))).collect();
-    let job = CompositeJob { project: &p, ts: 0, pixels: &pixels, mesh: &mesh, gbuf: &gbuf, baked: &baked, images: &images, shift: 0 };
+    let job = CompositeJob { project: &p, ts: 0, pixels: &pixels, mesh: &mesh, gbuf: &gbuf, baked: &baked, images: &images, shift: 0, padding: None };
     let samples = match crate::composite_device::samples(device, &job, &texels)? {
         Some(samples) => samples,
         None => cpu_samples(&p, &mesh, &gbuf, (&pixels, &baked, &images), res),

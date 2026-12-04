@@ -100,6 +100,9 @@ pub struct SceneSync {
     /// Reduction applied when preparing each display tile.
     pub tile_shift: u32,
     pub overview: Option<(usize, texturecraft_engine::MaterialOverview)>,
+    /// The overview was composited off the UI thread: it seeds the set only while nothing
+    /// newer (a composite or a tile) has reached the set's textures
+    late_overview: bool,
     cleared_overviews: Vec<usize>,
     cpu_texture_sets: Vec<usize>,
     composites: Vec<CompositeSubmission>,
@@ -185,7 +188,11 @@ impl SceneSync {
             }
         }
         if let Some((ts, overview)) = &self.overview {
-            renderer.seed_display(device, queue, *ts, overview.size, &overview.maps);
+            if self.late_overview {
+                renderer.seed_display_unless_written(device, queue, *ts, overview.size, &overview.maps);
+            } else {
+                renderer.seed_display(device, queue, *ts, overview.size, &overview.maps);
+            }
         }
         for (texture_set, kind, tile_x, tile_y, bytes) in &self.tiles {
             renderer.upload_display_tile(device, queue, *texture_set, *kind, *tile_x, *tile_y, bytes, self.tile_shift);
@@ -289,6 +296,9 @@ pub struct GpuLink {
     upload_cursor: Option<usize>,
     pending_overviews: BTreeSet<usize>,
     active_overviews: BTreeSet<usize>,
+    /// The material overview the composite device makes on a worker thread
+    #[cfg(not(target_arch = "wasm32"))]
+    overview_job: Option<OverviewJob>,
     gpu_composite_enabled: bool,
     /// Why the adapter never composites on the GPU (None: it may), shown as the status reason
     composite_refusal: Option<&'static str>,
@@ -328,6 +338,56 @@ const FRAME_BUDGET_MS: f64 = 35.0;
 const MIN_SLICE_MS: f64 = 4.0;
 /// Display tiles converted between budget checks.
 const UPLOAD_CHUNK: usize = 64;
+
+/// A material overview the composite device makes on a worker thread
+#[cfg(not(target_arch = "wasm32"))]
+struct OverviewJob {
+    ts: usize,
+    result: std::sync::mpsc::Receiver<Result<texturecraft_engine::MaterialOverview, String>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OverviewJob {
+    /// Render `snapshot` of set `ts` on `device` on a new worker thread
+    fn start(
+        ts: usize,
+        snapshot: texturecraft_engine::OverviewSnapshot,
+        device: Arc<dyn texturecraft_engine::composite_device::CompositeDevice>,
+    ) -> Option<OverviewJob> {
+        let (sender, result) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("material-overview".into()).spawn(move || {
+            // The receiver is gone when the set was reset meanwhile: nothing waits for this one
+            let _ = sender.send(snapshot.render(Some(device.as_ref())));
+        });
+        match spawned {
+            Ok(_) => Some(OverviewJob { ts, result }),
+            Err(error) => {
+                log::error!("The material overview could not start: {error}");
+                None
+            }
+        }
+    }
+
+    /// The finished overview of `job` and its set, while the set still waits for its material;
+    /// a GPU error is logged (no CPU overview stands in for it)
+    fn take(job: &mut Option<OverviewJob>, session: &Session) -> Option<(usize, texturecraft_engine::MaterialOverview)> {
+        let ts = job.as_ref()?.ts;
+        let result = match job.as_ref()?.result.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("the overview worker stopped".into()),
+        };
+        *job = None;
+        match result {
+            Ok(overview) if session.caches.get(ts).is_some_and(|cache| !cache.dirty.is_empty() || !cache.upload.is_empty()) => Some((ts, overview)),
+            Ok(_) => None,
+            Err(error) => {
+                log::error!("The material overview failed on the GPU: {error}");
+                None
+            }
+        }
+    }
+}
 /// Estimated GPU upload cost of one display tile (write_texture of one 64×64 tile of one
 /// display kind, measured at ~5.5 µs on a desktop GPU), counted against the frame budget.
 const UPLOAD_MS_PER_TILE: f64 = 0.006;
@@ -408,6 +468,8 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         upload_cursor: None,
         pending_overviews: BTreeSet::new(),
         active_overviews: BTreeSet::new(),
+        #[cfg(not(target_arch = "wasm32"))]
+        overview_job: None,
         gpu_composite_enabled: !cfg!(target_arch = "wasm32")
             && composite_refusal.is_none()
             && std::env::var("TEXTURECRAFT_GPU_COMPOSITE").as_deref() != Ok("0"),
@@ -418,7 +480,7 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         #[cfg(not(target_arch = "wasm32"))]
         depth_device: Some(Arc::new(ViewportDepthDevice { render_state: rs.clone(), passes: Default::default() })),
         #[cfg(not(target_arch = "wasm32"))]
-        composite_device: Some(Arc::new(PreviewCompositeDevice { render_state: rs.clone(), compositor: Default::default() })),
+        composite_device: Some(Arc::new(PreviewCompositeDevice::new(rs.clone()))),
         prefer_gpu_layers: true,
         max_texture_side: rs.device.limits().max_texture_dimension_2d,
         memory_budget_mb: 0,
@@ -456,6 +518,18 @@ impl GpuLink {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn depth_device(&self) -> Option<Arc<dyn texturecraft_engine::depth_device::DepthDevice>> {
         self.depth_device.clone().filter(|_| self.gpu_composite_enabled && self.prefer_gpu_layers)
+    }
+
+    /// Whether the material overview of `ts` is still being made on a worker thread (its tiles
+    /// wait for it)
+    #[cfg(not(target_arch = "wasm32"))]
+    fn overview_pending_for(&self, ts: usize) -> bool {
+        self.overview_job.as_ref().is_some_and(|job| job.ts == ts)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn overview_pending_for(&self, _ts: usize) -> bool {
+        false
     }
 
     /// The device compositing the shelf and orb material previews: the GPU unless compositing is
@@ -771,6 +845,10 @@ impl GpuLink {
                     // Replaced textures can receive dirty tiles only after recomposition
                     cache.queue_ready_uploads();
                     self.pending_overviews.remove(&ts);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.overview_job.as_ref().is_some_and(|job| job.ts == ts) {
+                        self.overview_job = None;
+                    }
                     if self.material_start_preview && cache.dirty.len() >= UPLOAD_CHUNK {
                         self.pending_overviews.insert(ts);
                     }
@@ -808,6 +886,10 @@ impl GpuLink {
 
         if !self.material_start_preview {
             self.pending_overviews.clear();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.overview_job = None;
+            }
             for ts in std::mem::take(&mut self.active_overviews) {
                 if let Some(cache) = session.caches.get_mut(ts) {
                     out.cleared_overviews.push(ts);
@@ -877,6 +959,34 @@ impl GpuLink {
         } else {
             self.pending_overviews.pop_first()
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let next_overview = {
+            if !gpu_mask && let Some((ts, overview)) = OverviewJob::take(&mut self.overview_job, session) {
+                self.sent.entry(ts).or_default().extend(overview.maps.iter().map(|(kind, _)| *kind));
+                self.active_overviews.insert(ts);
+                out.overview = Some((ts, overview));
+                out.late_overview = true;
+            }
+
+            // With a composite device the overview composites on it on a worker thread (its
+            // pipelines may compile first; a material it refuses composites on the CPU there): the
+            // UI thread never waits for it, and the set's tiles wait for the overview
+            match (next_overview, self.composite_device()) {
+                (Some(ts), _) if out.overview.is_some() => {
+                    self.pending_overviews.insert(ts);
+                    None
+                }
+                (Some(ts), Some(device)) if !(ts == active && demand.has_brush()) && !session.caches[ts].dirty.is_empty() => {
+                    if self.overview_job.is_some() || out.overview.is_some() {
+                        self.pending_overviews.insert(ts);
+                    } else if let Some(snapshot) = session.overview_snapshot(ts, 128) {
+                        self.overview_job = OverviewJob::start(ts, snapshot, device);
+                    }
+                    None
+                }
+                (next, _) => next,
+            }
+        };
         if let Some(ts) = next_overview
             && !(ts == active && demand.has_brush())
             && !session.caches[ts].dirty.is_empty()
@@ -903,7 +1013,7 @@ impl GpuLink {
         let order = boost.then_some((active, true)).into_iter().chain(rotation.map(|set| (set, false)));
         'uploads: for (texture_set, boosted) in order.filter(|(ts, _)| uses_cpu(*ts)) {
             let cache = &mut session.caches[texture_set];
-            if cache.upload.is_empty() || self.pending_overviews.contains(&texture_set) {
+            if cache.upload.is_empty() || self.pending_overviews.contains(&texture_set) || self.overview_pending_for(texture_set) {
                 continue;
             }
 
@@ -1448,6 +1558,8 @@ pub(crate) mod tests {
             upload_cursor: None,
             pending_overviews: BTreeSet::new(),
             active_overviews: BTreeSet::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            overview_job: None,
             gpu_composite_enabled: false,
             composite_refusal: None,
             real_gpu: false,
@@ -2777,35 +2889,146 @@ pub(crate) mod tests {
         assert_eq!(link.compositor_status().0, "Layers: GPU", "a stale completion cannot reject the updated material");
     }
 
+    /// A set the GPU composites gets its material overview from the composite device on a
+    /// worker thread: the frame that asks for it does not wait, the overview that arrives
+    /// matches the CPU composite at the texels the GPU reads (UV islands padded as on the CPU),
+    /// and it never replaces a composite that reached the set first
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_gpu_set_overview_composites_on_the_device_off_the_ui_thread() {
+        use texturecraft_engine::compose::tile_bytes;
+        use texturecraft_engine::texel::TILE;
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let device = Arc::new(HeadlessPreviews::new(&gpu));
+        let size = 1024;
+        let build = || {
+            let mut mesh = primitives::plane(1.0, 1);
+            for uv in &mut mesh.uvs {
+                *uv = *uv * 0.5 + Vec2::splat(0.25);
+            }
+            let mut session = Session::new_project("overview", mesh, "builtin:plane", None, size).unwrap();
+            execute(&mut session, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+            execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+            let layer = session.selected_layer().unwrap();
+            let paint = session.doc.pixels.layer_mut(layer, Channel::BaseColor, (size, size));
+            for y in 0..size {
+                for x in 0..size {
+                    let value = ((x * 131 + y * 61) % size * 65535 / size) as u16;
+                    paint.set(x, y, &[value, 65535 - value, 20000, 65535]);
+                }
+            }
+            session
+        };
+        let mut session = build();
+        let mut overviews = link();
+        overviews.gpu_composite_enabled = true;
+        overviews.composite_device = Some(device.clone());
+
+        // A view that composites no layers on the GPU (the mesh map) keeps the set on the CPU
+        let view = Some(AuxView::MeshMap(BakedMap::AmbientOcclusion));
+        let first = overviews.sync(&mut session, view, None, 0, 0.0);
+        assert!(first.overview.is_none() && first.tiles.is_empty(), "the frame that asks for the overview does not wait for it, its tiles do");
+        assert!(overviews.overview_job.is_some());
+        let mut late = None;
+        for _ in 0..6000 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let scene = overviews.sync(&mut session, view, None, 0, 0.0);
+            if scene.overview.is_some() {
+                late = Some(scene);
+                break;
+            }
+        }
+        let late = late.expect("the overview arrives");
+        assert!(late.late_overview && device.composited.load(Ordering::Relaxed) > 0, "the overview comes from the device");
+
+        // The CPU composite at full size, at every overview texel's set texel
+        let (ts, overview) = late.overview.as_ref().unwrap();
+        assert_eq!((*ts, overview.size), (0, (size / 8, size / 8)));
+        let mut cpu = build();
+        cpu.update();
+        let cache = &cpu.caches[0];
+        let empty = Default::default();
+        let ao_mixing = cpu.doc.project.texture_sets[0].ao_mixing;
+        let padding = texturecraft_engine::session::DISPLAY_PADDING;
+        let island = size / 4 - padding..size * 3 / 4 + padding;
+        for (kind, map) in &overview.maps {
+            let stride = kind.bytes_per_texel();
+            let (mut differing, mut compared) = (0, 0);
+            for y in 0..size / 8 {
+                for x in 0..size / 8 {
+                    let (sx, sy) = (x * 8, y * 8);
+
+                    // The island and its padding: the CPU leaves the texels past it uncomposited
+                    if !(island.contains(&sx) && island.contains(&sy)) {
+                        continue;
+                    }
+                    compared += 1;
+                    let tile = tile_bytes(&cache.composite, &empty, ao_mixing, *kind, sx / TILE, sy / TILE);
+                    let at = (((sy % TILE) * TILE + sx % TILE) as usize) * stride;
+                    let gpu_texel = &map[((y * size / 8 + x) as usize) * stride..][..stride];
+                    differing += usize::from(gpu_texel.iter().zip(&tile[at..at + stride]).any(|(g, c)| g.abs_diff(*c) > 2));
+                }
+            }
+            assert!(differing * 100 <= compared, "{kind:?}: {differing} of {compared} texels differ");
+        }
+
+        // A composite that reached the set first keeps its full-size textures
+        let mut late = late;
+        late.tiles.clear();
+        let mut on_gpu = link();
+        on_gpu.gpu_composite_enabled = true;
+        on_gpu.sync(&mut session, None, None, 0, 0.0).apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
+        late.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
+        let base = &gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize];
+        assert_eq!((base.width(), base.height()), (size, size), "the late overview does not replace the composite");
+    }
+
+    /// The preview compositor on the test GPU (asynchronous, as the app's), counting the display
+    /// maps it composited
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) struct HeadlessPreviews {
+        gpu: (wgpu::Device, wgpu::Queue),
+        compositor: Mutex<texturecraft_render::gpu_preview::PreviewCompositor>,
+        pub(crate) composited: AtomicUsize,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl HeadlessPreviews {
+        pub(crate) fn new(gpu: &Headless) -> HeadlessPreviews {
+            let compositor = Mutex::new(texturecraft_render::gpu_preview::PreviewCompositor::asynchronous());
+            HeadlessPreviews { gpu: (gpu.device.clone(), gpu.queue.clone()), compositor, composited: AtomicUsize::new(0) }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl texturecraft_engine::composite_device::CompositeDevice for HeadlessPreviews {
+        fn display_maps(
+            &self,
+            job: &texturecraft_engine::composite_device::CompositeJob,
+            kinds: &[DisplayKind],
+        ) -> Result<texturecraft_engine::composite_device::DisplayMaps, texturecraft_engine::gpu_failure::GpuFailure> {
+            let maps = preview_composite_device::display_maps(&self.compositor, (&self.gpu.0, &self.gpu.1), job, kinds)?;
+            self.composited.fetch_add(1, Ordering::Relaxed);
+            Ok(maps)
+        }
+
+        fn thumbnail(
+            &self,
+            job: &texturecraft_engine::composite_device::CompositeJob,
+            output: texturecraft_engine::compose::ThumbOutput,
+        ) -> Result<texturecraft_engine::compose::ThumbImage, texturecraft_engine::gpu_failure::GpuFailure> {
+            preview_composite_device::thumbnail(&self.compositor, (&self.gpu.0, &self.gpu.1), job, output)
+        }
+    }
+
     /// Every library filter's shelf preview composites on the GPU as on the CPU, at a size of
     /// partial tiles; a refused filter composites on the CPU
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn filter_previews_composite_on_the_gpu_as_on_the_cpu() {
-        use texturecraft_engine::compose::{ThumbImage, ThumbOutput};
-        use texturecraft_engine::composite_device::{CompositeDevice, CompositeJob};
-        use texturecraft_engine::gpu_failure::GpuFailure;
-        use texturecraft_render::gpu_preview::PreviewCompositor;
-
-        /// The preview compositor on the test GPU, counting the previews it composited
-        struct HeadlessPreviews(Mutex<(Headless, PreviewCompositor)>, AtomicUsize);
-
-        impl CompositeDevice for HeadlessPreviews {
-            fn display_maps(&self, job: &CompositeJob, kinds: &[DisplayKind]) -> Result<texturecraft_engine::composite_device::DisplayMaps, GpuFailure> {
-                let (gpu, compositor) = &mut *self.0.lock().unwrap();
-                let maps = preview_composite_device::display_maps(compositor, (&gpu.device, &gpu.queue), job, kinds)?;
-                self.1.fetch_add(1, Ordering::Relaxed);
-                Ok(maps)
-            }
-
-            fn thumbnail(&self, job: &CompositeJob, output: ThumbOutput) -> Result<ThumbImage, GpuFailure> {
-                let (gpu, compositor) = &mut *self.0.lock().unwrap();
-                preview_composite_device::thumbnail(compositor, (&gpu.device, &gpu.queue), job, output)
-            }
-        }
-
         let Some(gpu) = Headless::for_required_tests() else { return };
-        let device = HeadlessPreviews(Mutex::new((gpu, PreviewCompositor::default())), AtomicUsize::new(0));
+        let device = HeadlessPreviews::new(&gpu);
         let size = 72;
         for library_filter in texturecraft_engine::filter_lib::FILTERS {
             let id = library_filter.id;
@@ -2826,7 +3049,7 @@ pub(crate) mod tests {
                 .count();
             assert!(differing * 100 <= on_cpu.len(), "{id}: {differing} of {} pixels differ", on_cpu.len());
         }
-        let composited = device.1.load(Ordering::Relaxed);
+        let composited = device.composited.load(Ordering::Relaxed);
         eprintln!("{composited} of {} filter previews composited on the GPU", texturecraft_engine::filter_lib::FILTERS.len());
         assert!(composited > 0);
     }

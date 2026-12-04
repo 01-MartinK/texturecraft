@@ -1,6 +1,12 @@
 //! Small material pictures (shelf and orb previews, layer thumbnails, the material overview)
 //! composited on the GPU by a renderer of their own, so they never touch the viewport's texture
 //! sets.
+//!
+//! A preview is prepared first ([`PreparedPreview`]: the layer program compiled on the CPU, no
+//! renderer needed) and then run on the preview renderer ([`PreviewCompositor::run`]). An
+//! asynchronous compositor compiles new pipelines on worker threads and answers "not yet" until
+//! they are ready, so a caller sharing the compositor behind a lock holds it only while it
+//! composites, never while the CPU compiles the program or the GPU compiles pipelines.
 
 use std::sync::Arc;
 
@@ -8,13 +14,14 @@ use texturecraft_compose::{BakedMaps, DisplayKind, ImageStore, PixelStore, Thumb
 use texturecraft_core::Project;
 use texturecraft_geom::{Mesh, UvGBuffer};
 
-use crate::gpu_composite::CompositeProgram;
+use crate::gpu_composite::{CompositeProgram, GPU_PIPELINES_PENDING};
 use crate::readback::Readback;
 use crate::renderer::Renderer;
 
 /// What a preview composites: texture set `ts` of `project` on `mesh`, with `gbuf` at the set's
 /// size, into maps of the set's size halved `shift` times (the compositor reads every
-/// 2^shift-th texel)
+/// 2^shift-th texel); `padding` is the coverage and radius (set texels) the display maps pad
+/// UV islands with
 pub struct PreviewInputs<'a> {
     pub project: &'a Project,
     pub ts: usize,
@@ -24,6 +31,7 @@ pub struct PreviewInputs<'a> {
     pub baked: &'a BakedMaps,
     pub images: &'a ImageStore,
     pub shift: u32,
+    pub padding: Option<(&'a Arc<UvGBuffer>, u32)>,
 }
 
 /// The display maps' size and each map's bytes
@@ -38,17 +46,102 @@ pub enum PreviewFailure {
     Device(String),
 }
 
+/// What a prepared preview reads back
+enum Output {
+    Maps(Vec<DisplayKind>),
+    Thumbnail { mask: bool },
+}
+
+/// A preview's layer program, compiled on the CPU with its surface inputs: what
+/// [`PreviewCompositor::run`] composites
+pub struct PreparedPreview {
+    program: CompositeProgram,
+    ts: usize,
+    shift: u32,
+    sets: Vec<((u32, u32), usize)>,
+    materials: usize,
+    gbuf: Arc<UvGBuffer>,
+    output: Output,
+}
+
+/// A finished preview: display maps, or a thumbnail as (width, height, straight RGBA8)
+pub enum PreviewResult {
+    Maps(DisplayMaps),
+    Thumbnail(u32, u32, Vec<u8>),
+}
+
+impl PreparedPreview {
+    /// The display maps `kinds` of `inputs`
+    pub fn maps(inputs: &PreviewInputs, kinds: &[DisplayKind]) -> Result<PreparedPreview, PreviewFailure> {
+        let mut program = CompositeProgram::try_compile_region(inputs.project, inputs.pixels, inputs.ts, None).map_err(refused)?;
+        if let Some((coverage, radius)) = inputs.padding {
+            program.set_coverage(coverage.clone(), radius);
+        }
+        Self::with(inputs, program, Output::Maps(kinds.to_vec()))
+    }
+
+    /// The layer thumbnail `thumb` of `inputs` (whose project is already cut to the layer)
+    pub fn thumbnail(inputs: &PreviewInputs, thumb: ThumbOutput) -> Result<PreparedPreview, PreviewFailure> {
+        let program = match thumb {
+            ThumbOutput::Mask(layer) => CompositeProgram::try_compile_mask_preview(inputs.project, inputs.pixels, inputs.ts, layer, None, None),
+            ThumbOutput::Flat(channel) => CompositeProgram::try_compile_thumbnail(inputs.project, inputs.pixels, inputs.ts, channel, true),
+            ThumbOutput::Composite(channel) => CompositeProgram::try_compile_thumbnail(inputs.project, inputs.pixels, inputs.ts, channel, false),
+        }
+        .map_err(refused)?;
+        Self::with(inputs, program, Output::Thumbnail { mask: matches!(thumb, ThumbOutput::Mask(_)) })
+    }
+
+    fn with(inputs: &PreviewInputs, mut program: CompositeProgram, output: Output) -> Result<PreparedPreview, PreviewFailure> {
+        let set = inputs.project.texture_set(inputs.ts).map_err(|error| refused(&error.to_string()))?;
+        if (inputs.gbuf.width, inputs.gbuf.height) != set.size() {
+            return Err(refused("the preview's surface is not the texture set's size"));
+        }
+
+        program.set_surface_inputs(inputs.mesh, inputs.gbuf, Some(inputs.baked)).map_err(refused)?;
+        program.set_tile_images(inputs.images);
+        Ok(PreparedPreview {
+            program,
+            ts: inputs.ts,
+            shift: inputs.shift,
+            sets: inputs.project.texture_sets.iter().map(|set| (set.size(), set.material)).collect(),
+            materials: inputs.project.texture_sets.iter().map(|set| set.material + 1).max().unwrap_or(1),
+            gbuf: inputs.gbuf.clone(),
+            output,
+        })
+    }
+}
+
+/// Run `prepared` until its pipelines are ready: `run` composites once (taking the caller's
+/// lock only for that) and answers None while the pipelines still compile
+pub fn run_until_ready(
+    prepared: &PreparedPreview,
+    mut run: impl FnMut(&PreparedPreview) -> Result<Option<PreviewResult>, PreviewFailure>,
+) -> Result<PreviewResult, PreviewFailure> {
+    loop {
+        if let Some(result) = run(prepared)? {
+            return Ok(result);
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
 /// A renderer for previews, created on first use
 #[derive(Default)]
 pub struct PreviewCompositor {
     renderer: Option<Renderer>,
+    asynchronous: bool,
 }
 
 impl PreviewCompositor {
+    /// A compositor whose new pipelines compile on worker threads ([`Self::run`] answers None
+    /// meanwhile); synchronous on wasm
+    pub fn asynchronous() -> PreviewCompositor {
+        PreviewCompositor { renderer: None, asynchronous: !cfg!(target_arch = "wasm32") }
+    }
+
     /// The display maps `kinds` of `inputs` (row-major at the display size, packed as
-    /// `texturecraft_compose::tile_bytes` packs them) and that size, composited on the GPU. New
-    /// pipelines compile before the composite returns (previews wait for them, the viewport
-    /// does not).
+    /// `texturecraft_compose::tile_bytes` packs them) and that size, composited on the GPU
     pub fn display_maps(
         &mut self,
         device: &wgpu::Device,
@@ -56,26 +149,11 @@ impl PreviewCompositor {
         inputs: &PreviewInputs,
         kinds: &[DisplayKind],
     ) -> Result<DisplayMaps, PreviewFailure> {
-        let mut program = CompositeProgram::try_compile_region(inputs.project, inputs.pixels, inputs.ts, None).map_err(refused)?;
-        let renderer = self.composite(device, queue, inputs, &mut program)?;
-        let (width, height) = renderer.display_extent(inputs.ts).ok_or_else(|| refused("texture set does not exist"))?;
-        let textures = renderer.display_textures();
-        let textures = textures.get(inputs.ts).ok_or_else(|| refused("texture set does not exist"))?;
-        let maps = kinds
-            .iter()
-            .map(|&kind| {
-                let texture = textures.get(kind as usize).ok_or_else(|| refused("display map does not exist"))?;
-                let (w, h, bytes) = read(device, queue, texture)?;
-
-                // A map the material does not write is one neutral texel
-                match (w, h) {
-                    (1, 1) => Ok(bytes.repeat((width * height) as usize)),
-                    size if size == (width, height) => Ok(bytes),
-                    _ => Err(refused("the GPU display map is not the display size")),
-                }
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(((width, height), maps))
+        let prepared = PreparedPreview::maps(inputs, kinds)?;
+        match run_until_ready(&prepared, |prepared| self.run(device, queue, prepared))? {
+            PreviewResult::Maps(maps) => Ok(maps),
+            PreviewResult::Thumbnail(..) => Err(refused("the preview is not display maps")),
+        }
     }
 
     /// The layer thumbnail `thumb` of `inputs` (whose project is already cut to the layer) as
@@ -88,62 +166,82 @@ impl PreviewCompositor {
         inputs: &PreviewInputs,
         thumb: ThumbOutput,
     ) -> Result<(u32, u32, Vec<u8>), PreviewFailure> {
-        let mut program = match thumb {
-            ThumbOutput::Mask(layer) => CompositeProgram::try_compile_mask_preview(inputs.project, inputs.pixels, inputs.ts, layer, None, None),
-            ThumbOutput::Flat(channel) => CompositeProgram::try_compile_thumbnail(inputs.project, inputs.pixels, inputs.ts, channel, true),
-            ThumbOutput::Composite(channel) => CompositeProgram::try_compile_thumbnail(inputs.project, inputs.pixels, inputs.ts, channel, false),
+        let prepared = PreparedPreview::thumbnail(inputs, thumb)?;
+        match run_until_ready(&prepared, |prepared| self.run(device, queue, prepared))? {
+            PreviewResult::Thumbnail(width, height, rgba) => Ok((width, height, rgba)),
+            PreviewResult::Maps(_) => Err(refused("the preview is not a thumbnail")),
         }
-        .map_err(refused)?;
-        let renderer = self.composite(device, queue, inputs, &mut program)?;
-        let extent = renderer.display_extent(inputs.ts);
-        let texture = renderer.aux_texture(inputs.ts).ok_or_else(|| refused("texture set does not exist"))?;
-        let (width, height, mut rgba) = read(device, queue, texture)?;
-        if Some((width, height)) != extent {
-            return Err(refused("the GPU thumbnail is not the display size"));
-        }
-
-        // The mask view leaves uncovered texels opaque black; thumbnails show them transparent
-        if let ThumbOutput::Mask(_) = thumb {
-            let step = inputs.gbuf.width.checked_div(width).unwrap_or(1).max(1);
-            for (offset, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let (x, y) = (offset as u32 % width, offset as u32 / width);
-                if !inputs.gbuf.covered((y * step * inputs.gbuf.width + x * step) as usize) {
-                    *pixel = [0; 4];
-                }
-            }
-        }
-        Ok((width, height, rgba))
     }
 
-    /// Compile and composite `program` for `inputs` on the preview renderer
-    fn composite(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        inputs: &PreviewInputs,
-        program: &mut CompositeProgram,
-    ) -> Result<&mut Renderer, PreviewFailure> {
-        let set = inputs.project.texture_set(inputs.ts).map_err(|error| refused(&error.to_string()))?;
-        if (inputs.gbuf.width, inputs.gbuf.height) != set.size() {
-            return Err(refused("the preview's surface is not the texture set's size"));
+    /// Composite `prepared` on the preview renderer and read it back; None while an
+    /// asynchronous compositor still compiles its pipelines (run it again later)
+    pub fn run(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, prepared: &PreparedPreview) -> Result<Option<PreviewResult>, PreviewFailure> {
+        let Some(renderer) = self.composite(device, queue, prepared)? else { return Ok(None) };
+        let ts = prepared.ts;
+        match &prepared.output {
+            Output::Maps(kinds) => {
+                let (width, height) = renderer.display_extent(ts).ok_or_else(|| refused("texture set does not exist"))?;
+                let textures = renderer.display_textures();
+                let textures = textures.get(ts).ok_or_else(|| refused("texture set does not exist"))?;
+                let maps = kinds
+                    .iter()
+                    .map(|&kind| {
+                        let texture = textures.get(kind as usize).ok_or_else(|| refused("display map does not exist"))?;
+                        let (w, h, bytes) = read(device, queue, texture)?;
+
+                        // A map the material does not write is one neutral texel
+                        match (w, h) {
+                            (1, 1) => Ok(bytes.repeat((width * height) as usize)),
+                            size if size == (width, height) => Ok(bytes),
+                            _ => Err(refused("the GPU display map is not the display size")),
+                        }
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok(Some(PreviewResult::Maps(((width, height), maps))))
+            }
+            &Output::Thumbnail { mask } => {
+                let extent = renderer.display_extent(ts);
+                let texture = renderer.aux_texture(ts).ok_or_else(|| refused("texture set does not exist"))?;
+                let (width, height, mut rgba) = read(device, queue, texture)?;
+                if Some((width, height)) != extent {
+                    return Err(refused("the GPU thumbnail is not the display size"));
+                }
+
+                // The mask view leaves uncovered texels opaque black; thumbnails show them transparent
+                if mask {
+                    let gbuf = &prepared.gbuf;
+                    let step = gbuf.width.checked_div(width).unwrap_or(1).max(1);
+                    for (offset, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        let (x, y) = (offset as u32 % width, offset as u32 / width);
+                        if !gbuf.covered((y * step * gbuf.width + x * step) as usize) {
+                            *pixel = [0; 4];
+                        }
+                    }
+                }
+                Ok(Some(PreviewResult::Thumbnail(width, height, rgba)))
+            }
         }
+    }
 
-        program.set_surface_inputs(inputs.mesh, inputs.gbuf, Some(inputs.baked)).map_err(refused)?;
-        program.set_tile_images(inputs.images);
-
+    /// Composite `prepared` on the preview renderer; None while its pipelines compile
+    fn composite(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, prepared: &PreparedPreview) -> Result<Option<&mut Renderer>, PreviewFailure> {
         // Display textures stay one texel until a composite writes them at the display size
-        let renderer = self.renderer.get_or_insert_with(|| Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm));
-        renderer.set_display_shift(inputs.shift);
-        let sets: Vec<_> = inputs.project.texture_sets.iter().map(|set| (set.size(), set.material)).collect();
-        let materials = inputs.project.texture_sets.iter().map(|set| set.material + 1).max().unwrap_or(1);
-        renderer.set_texture_sets(device, queue, &sets, materials);
+        let asynchronous = self.asynchronous;
+        let renderer = self.renderer.get_or_insert_with(|| {
+            let mut renderer = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
+            renderer.set_asynchronous_compile(asynchronous);
+            renderer
+        });
+        renderer.set_display_shift(prepared.shift);
+        renderer.set_texture_sets(device, queue, &prepared.sets, prepared.materials);
 
         // The composite frees its cached inputs and retries once when the GPU runs out of memory
-        let classify = |error: String| {
-            if crate::gpu_memory::is_device_error(&error) { PreviewFailure::Device(error) } else { PreviewFailure::Refused(error) }
-        };
-        renderer.composite_on_gpu(device, queue, inputs.ts, program).map_err(classify)?;
-        Ok(renderer)
+        match renderer.composite_on_gpu(device, queue, prepared.ts, &prepared.program) {
+            Ok(()) => Ok(Some(renderer)),
+            Err(error) if error == GPU_PIPELINES_PENDING => Ok(None),
+            Err(error) if crate::gpu_memory::is_device_error(&error) => Err(PreviewFailure::Device(error)),
+            Err(error) => Err(PreviewFailure::Refused(error)),
+        }
     }
 
     /// Tests: make the next `attempts` composites run out of GPU memory
@@ -204,7 +302,8 @@ mod tests {
         let mesh = Arc::new(primitives::sphere(1.0, 32, 16));
         let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, size, size));
         let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());
-        let inputs = PreviewInputs { project: &project, ts: 0, pixels: &pixels, mesh: &mesh, gbuf: &gbuf, baked: &baked, images: &images, shift: 0 };
+        let inputs =
+            PreviewInputs { project: &project, ts: 0, pixels: &pixels, mesh: &mesh, gbuf: &gbuf, baked: &baked, images: &images, shift: 0, padding: None };
         let kinds = [DisplayKind::BaseColor, DisplayKind::Orm, DisplayKind::Height];
 
         let mut compositor = PreviewCompositor::default();
@@ -314,7 +413,17 @@ mod tests {
         ];
         for target in targets {
             let plan = ThumbPlan::new(&project, 0, target).unwrap();
-            let inputs = PreviewInputs { project: &plan.project, ts: 0, pixels: &pixels, mesh: &mesh, gbuf: &gbuf, baked: &baked, images: &images, shift: 1 };
+            let inputs = PreviewInputs {
+                project: &plan.project,
+                ts: 0,
+                pixels: &pixels,
+                mesh: &mesh,
+                gbuf: &gbuf,
+                baked: &baked,
+                images: &images,
+                shift: 1,
+                padding: None,
+            };
             let (width, height, rgba) = compositor.thumbnail(&gpu.device, &gpu.queue, &inputs, plan.output).unwrap();
             let cpu = thumb::render(&cpu_inputs, target).unwrap();
 
@@ -347,7 +456,8 @@ mod tests {
         let mesh = Arc::new(primitives::sphere(1.0, 16, 8));
         let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, size, size));
         let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());
-        let inputs = PreviewInputs { project: &project, ts: 0, pixels: &pixels, mesh: &mesh, gbuf: &gbuf, baked: &baked, images: &images, shift: 0 };
+        let inputs =
+            PreviewInputs { project: &project, ts: 0, pixels: &pixels, mesh: &mesh, gbuf: &gbuf, baked: &baked, images: &images, shift: 0, padding: None };
 
         let mut compositor = PreviewCompositor::default();
         compositor.fail_next_gpu_attempts(&gpu.device, &gpu.queue, 2);
