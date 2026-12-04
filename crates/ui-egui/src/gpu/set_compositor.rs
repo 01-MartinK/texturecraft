@@ -223,13 +223,16 @@ impl SetCompositor {
                     LiveBrushTarget::Layer { layer, values: channels.into_iter().map(|channel| (channel, [0.0; 3])).collect() }
                 }
                 PaintTarget::Layer(layer) => LiveBrushTarget::Layer { layer, values: brush.values.clone() },
-                // A clone paints its carried values, not the tool's mask image
+                // A clone or smudge paints its carried values, not the tool's mask image
                 PaintTarget::Mask(effect) => {
-                    let image = brush.mask_image.filter(|_| brush.carried.is_none()).map(str::to_owned);
+                    let image = brush.mask_image.filter(|_| !brush.pickup).map(str::to_owned);
                     LiveBrushTarget::Mask { effect, value: brush.mask_value, image }
                 }
             };
-            let carried = brush.carried.cloned().unwrap_or_default();
+            let carried = coverage.carried();
+            if brush.pickup && carried.is_none() {
+                return Err(n_("This painting tool uses CPU compositing."));
+            }
             Some(LiveBrush { target, opacity: brush.opacity, erase: brush.erase, alpha: coverage.view(), stencil: coverage.stencil(), carried })
         } else {
             None

@@ -9,6 +9,7 @@ use texturecraft_texel::{TILE, TILE_AREA, TileImage};
 use wgpu::util::DeviceExt;
 
 use super::{Dab, GpuBrushStroke, ROW_BYTES, TILE_BYTES, Tiles, buffer, extent, storage, tile_copy};
+use crate::gpu_composite::{CarriedSlot, LiveCarried};
 
 /// u32 words of one R16 tile (rows of 256 bytes) and of one RGBA16 tile (rows of 512 bytes)
 const SCALAR_TILE_WORDS: u32 = TILE * ROW_BYTES / 4;
@@ -110,7 +111,7 @@ fn array_texture(device: &wgpu::Device, size: [u32; 2], layers: u32, format: wgp
     })
 }
 
-fn array_view(texture: &wgpu::Texture) -> wgpu::TextureView {
+pub(super) fn array_view(texture: &wgpu::Texture) -> wgpu::TextureView {
     texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
 }
 
@@ -286,6 +287,13 @@ impl GpuSmudge {
             });
         }
         index as u32
+    }
+
+    /// The carried values for the live compositor: one R16 layer per scalar channel, one RGBA16
+    /// layer per color channel, read in place
+    pub(super) fn live(&self) -> LiveCarried {
+        let channels = self.channels.iter().map(|&(channel, color, layer)| (channel, CarriedSlot { color, layer, component: 0 })).collect();
+        LiveCarried { scalars: array_view(&self.carried.0), colors: array_view(&self.carried.1), offset: [0; 2], channels }
     }
 
     fn layers(&self) -> (u32, u32) {

@@ -608,7 +608,7 @@ impl Session {
                 }
             }
             if let Some(device) = &mut active.device {
-                match device.append_uv(batch).and_then(|tiles| carry_device_values(device.as_ref(), &mut active.canvas, tiles)) {
+                match device.append_uv(batch) {
                     Ok(tiles) => {
                         active.display_tiles.extend(&tiles);
                         active.canvas.dirty.extend(tiles);
@@ -661,7 +661,7 @@ impl Session {
         };
 
         if let Some(device) = &mut active.device {
-            match device.append_world(&stamps).and_then(|tiles| carry_device_values(device.as_ref(), &mut active.canvas, tiles)) {
+            match device.append_world(&stamps) {
                 Ok(tiles) => {
                     active.display_tiles.extend(&tiles);
                     active.canvas.dirty.extend(tiles);
@@ -745,7 +745,7 @@ impl Session {
             mask_image: stroke.mask_gray.image_name(),
             opacity: stroke.stroke.settings.opacity,
             erase: stroke.erase,
-            carried: stroke.canvas.pickup.as_ref().map(Pickup::carried_paint),
+            pickup: stroke.canvas.pickup.is_some(),
             stroke: stroke.device.as_deref()?,
         })
     }
@@ -758,7 +758,16 @@ impl Session {
     fn take_device_stroke(&mut self, preview_fallback: Option<&str>) -> Option<Box<dyn DeviceStroke>> {
         let stroke = self.stroke.as_mut()?;
         let device = stroke.device.take()?;
-        let valid = match device.read_alpha(&stroke.canvas.dirty) {
+        // A clone's or smudge's carried values come back once, with the alpha, for the commit or
+        // the CPU that continues the stroke
+        let read = match stroke.canvas.pickup.as_mut() {
+            Some(pickup) => device.read_carried(&stroke.canvas.dirty).map(|(alpha, values)| {
+                pickup.carry_device_values(values);
+                alpha
+            }),
+            None => device.read_alpha(&stroke.canvas.dirty),
+        };
+        let valid = match read {
             Ok(alpha) => {
                 stroke.canvas.dirty = alpha.allocated().collect();
                 stroke.canvas.alpha = alpha;
@@ -1222,15 +1231,6 @@ impl Session {
 }
 
 /// Check that some rasterized paint survives the stencil before writing tiles or history.
-/// After a device stroke painted `tiles`: a clone's or smudge's carried values there are read
-/// back from the device, so the commit and the live preview read them.
-fn carry_device_values(device: &dyn DeviceStroke, canvas: &mut StrokeCanvas, tiles: BrushTiles) -> std::result::Result<BrushTiles, String> {
-    let Some(pickup) = &mut canvas.pickup else { return Ok(tiles) };
-    let (alpha, values) = device.read_carried(&tiles)?;
-    pickup.carry_device_values(&alpha, values);
-    Ok(tiles)
-}
-
 fn stencil_allows_stroke(source: CommitSource) -> bool {
     use texturecraft_texel::{TILE, from_u16};
 
@@ -1383,6 +1383,79 @@ mod tests {
                 assert!(!refused, "{kind}, refused {refuse}: the GPU brush paints it");
                 s.cancel_stroke();
             }
+        }
+    }
+
+    /// Paints one tile per batch and counts the readbacks of its carried values
+    struct CountingStroke {
+        appends: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    struct CountingBrush(std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl crate::brush_device::BrushDevice for CountingBrush {
+        fn start(&self, _: crate::brush_device::BrushSurface) -> Result<Box<dyn crate::brush_device::DeviceStroke>, crate::gpu_failure::GpuFailure> {
+            Ok(Box::new(CountingStroke { appends: self.0.clone(), reads: self.1.clone() }))
+        }
+    }
+
+    impl crate::brush_device::DeviceStroke for CountingStroke {
+        fn append_world(&mut self, _: &[texturecraft_paint::Stamp]) -> Result<crate::brush_device::BrushTiles, String> {
+            self.appends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok([(0, 0)].into())
+        }
+
+        fn append_uv(&mut self, _: &[texturecraft_paint::UvStamp]) -> Result<crate::brush_device::BrushTiles, String> {
+            self.appends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok([(0, 0)].into())
+        }
+
+        fn read_alpha(&self, _: &crate::brush_device::BrushTiles) -> Result<texturecraft_texel::TileImage, String> {
+            Err("a pickup reads its alpha with its values".into())
+        }
+
+        fn read_projection(&self, _: &crate::brush_device::BrushTiles) -> Result<crate::brush_device::ProjectedTiles, String> {
+            Err("nothing projected".into())
+        }
+
+        fn read_carried(
+            &self,
+            _: &crate::brush_device::BrushTiles,
+        ) -> Result<(texturecraft_texel::TileImage, std::collections::BTreeMap<Channel, texturecraft_texel::TileImage>), String> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut alpha = texturecraft_texel::TileImage::new(256, 256, 1);
+            alpha.set(1, 1, &[u16::MAX]);
+            Ok((alpha, Default::default()))
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A GPU smudge or clone reads its carried values back once, when it commits, not after
+    /// every batch of dabs (the live compositor reads them on the device)
+    #[test]
+    fn a_device_pickup_reads_its_values_back_only_at_the_commit() {
+        for tool in ["tool.smudge", "tool.clone"] {
+            let mut s = Session::new_project("t", texturecraft_geom::primitives::plane(1.0, 1), "builtin:plane", None, 256).unwrap();
+            execute(&mut s, "layer.add.paint", &Value::Null).unwrap();
+            execute(&mut s, tool, &json!({})).unwrap();
+            s.tool.clone_source = Some(crate::session::CloneSource { uv: [0.3, 0.5], offset: None });
+            s.update();
+            let (appends, reads) = (std::sync::Arc::default(), std::sync::Arc::<std::sync::atomic::AtomicUsize>::default());
+            let device = std::sync::Arc::new(CountingBrush(std::sync::Arc::clone(&appends), std::sync::Arc::clone(&reads)));
+            s.brush_device = Some(crate::brush_device::BrushBackend { device, surface: std::sync::Arc::downgrade(&s.caches[0].gbuf) });
+            s.begin_stroke_uv(Vec2::new(0.5, 0.5), 1.0).unwrap();
+            for step in 1..8 {
+                s.continue_stroke_uv(Vec2::new(0.5 + step as f32 * 0.03, 0.5), 1.0);
+            }
+            let load = |count: &std::sync::atomic::AtomicUsize| count.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(load(&appends) > 1, "{tool}: the stroke paints several batches on the device");
+            assert_eq!(load(&reads), 0, "{tool}: no readback while the stroke paints");
+            s.end_stroke().unwrap();
+            assert_eq!(load(&reads), 1, "{tool}: one readback at the commit");
         }
     }
 

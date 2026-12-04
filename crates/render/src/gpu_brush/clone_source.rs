@@ -8,8 +8,9 @@ use texturecraft_core::Channel;
 use texturecraft_paint::CloneSource;
 use texturecraft_texel::{TILE, TileImage};
 
-use super::smudge::{SourceMaps, layer_copy, rows, source_layout, upload_source};
+use super::smudge::{SourceMaps, array_view, layer_copy, rows, source_layout, upload_source};
 use super::{GpuBrushStroke, ROW_BYTES, Tiles, buffer, extent, tile_copy};
+use crate::gpu_composite::{CarriedSlot, LiveCarried};
 
 /// Bytes of one tile of a source layer (RGBA16 rows)
 const LAYER_ROW_BYTES: u32 = TILE * 8;
@@ -32,6 +33,20 @@ impl GpuClone {
             None => upload_source(device, queue, size, &clone.channels, &channels),
         };
         Ok(GpuClone { channels, source })
+    }
+
+    /// The source maps for the live compositor, read at the clone `offset`: scalar channels four
+    /// per RGBA16 layer, color channels one layer each
+    pub(super) fn live(&self, offset: [i32; 2]) -> LiveCarried {
+        let channels = self
+            .channels
+            .iter()
+            .map(|&(channel, color, layer)| {
+                let slot = if color { CarriedSlot { color, layer, component: 0 } } else { CarriedSlot { color, layer: layer / 4, component: layer % 4 } };
+                (channel, slot)
+            })
+            .collect();
+        LiveCarried { scalars: array_view(&self.source.0), colors: array_view(&self.source.1), offset, channels }
     }
 
     /// The source layers (scalar groups of four, then colors)

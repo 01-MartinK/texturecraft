@@ -98,9 +98,6 @@ pub struct Pickup {
     /// Per-stamp scratch: texels that receive values, and the values read for them.
     reads: Vec<(u32, u32, f32)>,
     read_values: Vec<[f32; 3]>,
-    /// A GPU stroke's carried values as paint (values plus full coverage where the stroke has
-    /// alpha), for the live compositor; see [`Pickup::carry_device_values`].
-    carried_paint: BTreeMap<Channel, TileImage>,
 }
 
 fn get(img: &TileImage, c: Channel, x: u32, y: u32) -> [f32; 3] {
@@ -130,7 +127,6 @@ impl Pickup {
             lanes: Vec::new(),
             reads: Vec::new(),
             read_values: Vec::new(),
-            carried_paint: BTreeMap::new(),
         }
     }
 
@@ -417,29 +413,18 @@ impl Pickup {
             .collect()
     }
 
-    /// A GPU clone's or smudge's carried values of some tiles (straight, encoded) with the stroke
-    /// `alpha` there: kept in [`Pickup::values`] for the commit and, with full coverage wherever
-    /// the stroke has alpha, in [`Pickup::carried_paint`] for the live compositor.
-    pub fn carry_device_values(&mut self, alpha: &TileImage, values: BTreeMap<Channel, TileImage>) {
+    /// A GPU clone's or smudge's carried values (straight, encoded), read back once when the
+    /// device stroke ends or the CPU takes it over: kept in [`Pickup::values`] for the commit.
+    /// The live compositor reads them on the device.
+    pub fn carry_device_values(&mut self, values: BTreeMap<Channel, TileImage>) {
         for (channel, carried) in values {
             let Some(image) = self.values.get_mut(&channel) else { continue };
-            let components = channel.components();
-            if carried.comps() != components {
+            if carried.comps() != channel.components() {
                 continue;
             }
 
-            let paint = self.carried_paint.entry(channel).or_insert_with(|| TileImage::new(image.width(), image.height(), components + 1));
             for (tile_x, tile_y) in carried.allocated() {
-                let Some(data) = carried.tile_handle(tile_x, tile_y) else { continue };
-                image.set_tile(tile_x, tile_y, Some(data.clone()));
-                let coverage = alpha.tile(tile_x, tile_y);
-                let Some(paint_tile) = paint.tile_mut(tile_x, tile_y, &[]) else { continue };
-                for (index, texel) in data.chunks_exact(components).enumerate() {
-                    let covered = coverage.and_then(|tile| tile.get(index)).is_some_and(|a| *a != 0);
-                    let out = &mut paint_tile[index * (components + 1)..][..components + 1];
-                    out[..components].copy_from_slice(texel);
-                    out[components] = if covered { u16::MAX } else { 0 };
-                }
+                image.set_tile(tile_x, tile_y, carried.tile_handle(tile_x, tile_y).cloned());
             }
         }
     }
@@ -467,12 +452,6 @@ impl Pickup {
                 Lane { source: lane.source, prev: lane.previous, alpha, values }
             })
             .collect();
-    }
-
-    /// The values [`Pickup::carry_device_values`] carried, as paint images (straight values, then
-    /// a full coverage component where the stroke has alpha).
-    pub fn carried_paint(&self) -> &BTreeMap<Channel, TileImage> {
-        &self.carried_paint
     }
 
     /// Actual deposits of the last successful stamp, in footprint order.

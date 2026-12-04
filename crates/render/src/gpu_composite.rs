@@ -141,7 +141,7 @@ pub(crate) use gpu_compositor::GpuCompositor;
 use id_bake::IdBake;
 use id_bake_cache::IdBakeCache;
 use late_environment::LateEnvironment;
-pub use live_brush::LiveBrush;
+pub use live_brush::{CarriedSlot, LiveBrush, LiveCarried};
 pub use live_brush_target::LiveBrushTarget;
 use operation::Operation;
 use paint_inputs::PaintInputs;
@@ -409,7 +409,7 @@ fn content_paint(
     image: Option<&TileImage>,
     brush_value: Option<([f32; 3], f32, bool)>,
     stencil_pigment: bool,
-    carried: Option<&TileImage>,
+    carried: Option<CarriedSlot>,
     paint: &mut PaintInputs,
 ) -> Operation {
     let image_index = image.map_or(NO_PAINT_IMAGE, |image| paint.register(id, Some(channel), image));
@@ -418,8 +418,8 @@ fn content_paint(
         op.projection[3] = if stencil_pigment && channel == Channel::BaseColor { 2.0 } else { 1.0 };
         op.uv = [r, g, b, opacity];
         op.ext[2] = brush::live_paint_bits(erase, false);
-        if let Some(carried) = carried {
-            op.ext[3] = paint.register_carried(channel, carried) + 1;
+        if let Some(slot) = carried {
+            op.ext[3] = slot.descriptor();
         }
     }
     op
@@ -514,7 +514,7 @@ fn content_deposit(
         }
 
         let stencil_pigment = brush.is_some_and(|brush| brush.stencil.as_ref().is_some_and(|stencil| stencil.colors));
-        content_paint(effect.id, channel, image, value, stencil_pigment, brush.and_then(|brush| brush.carried.get(&channel)), paint)
+        content_paint(effect.id, channel, image, value, stencil_pigment, brush.and_then(|brush| brush.carried_slot(channel)), paint)
     };
     op.low[3] = blend.opacity.min(1.0);
     op.balance[2] = blend_code(blend.mode) as f32;
@@ -563,8 +563,8 @@ fn compile_mask(
                 if let Some((value, opacity, erase, mask_image)) = live {
                     op.projection[3] = 1.0;
                     op.uv = [value, value, value, opacity];
-                    if let Some(carried) = brush.and_then(|brush| brush.carried.get(&texturecraft_compose::MASK_CHANNEL)) {
-                        op.ext[3] = paint.register_carried(texturecraft_compose::MASK_CHANNEL, carried) + 1;
+                    if let Some(slot) = brush.and_then(|brush| brush.carried_slot(texturecraft_compose::MASK_CHANNEL)) {
+                        op.ext[3] = slot.descriptor();
                     }
                     let mask_image = mask_image.filter(|_| !erase);
                     op.ext[2] = brush::live_paint_bits(erase, mask_image.is_some());
@@ -3147,6 +3147,7 @@ mod paint_window_tests {
             material_images: MaterialImages::default(),
             brush_alpha: None,
             brush_stencil: None,
+            brush_carried: None,
             region: None,
             coverage: None,
             surface: None,

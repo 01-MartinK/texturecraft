@@ -45,3 +45,30 @@ fn erased_paint(layer: Operation, stored: vec4<f32>, m: f32) -> vec4<f32> {
     let coverage = f32(to_u16(stored.a * remaining)) / 65535.0;
     return vec4(rgb, coverage);
 }
+
+// A live clone's or smudge's carried values (gpu_composite/live_brush.rs LiveCarried)
+@group(0) @binding(20) var carried_scalars: texture_2d_array<u32>;
+@group(0) @binding(21) var carried_colors: texture_2d_array<u32>;
+
+// The straight value a clone or smudge carries to `pixel`, with 1 in alpha, or 0 where its
+// source lies beyond the set. `ext.w` is CarriedSlot::descriptor: bit 1 color, bits 2-3 the
+// component, the layer above; the clone offset is the brush's band uniform.
+fn carried_value(layer: Operation, pixel: vec2<u32>) -> vec4<f32> {
+    let at = vec2<i32>(pixel) + bitcast<vec2<i32>>(params.packages[6].xy);
+    if any(at < vec2(0)) || any(at >= vec2<i32>(params.source.xy)) {
+        return vec4(0.0);
+    }
+
+    let descriptor = layer.ext.w;
+    let index = i32(descriptor >> 4u);
+    var raw = vec3(0.0);
+    if (descriptor & 2u) != 0u {
+        raw = vec3<f32>(textureLoad(carried_colors, at, index, 0).rgb);
+    } else {
+        raw = vec3(f32(textureLoad(carried_scalars, at, index, 0)[(descriptor >> 2u) & 3u]));
+    }
+
+    // Encoded as the paint layers store them (signed: v * 0.5 + 0.5)
+    let p = raw / 65535.0;
+    return vec4(select(p, p * 2.0 - 1.0, layer.ids.x == 6u), 1.0);
+}

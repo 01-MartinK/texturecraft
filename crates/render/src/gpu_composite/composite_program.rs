@@ -27,6 +27,8 @@ pub struct CompositeProgram {
     pub(super) material_images: MaterialImages,
     pub(super) brush_alpha: Option<wgpu::TextureView>,
     pub(super) brush_stencil: Option<GpuStencil>,
+    /// A live clone's or smudge's carried values on the device
+    pub(super) brush_carried: Option<super::LiveCarried>,
     pub(crate) region: Option<CompositeRegion>,
     pub(super) coverage: Option<(Arc<UvGBuffer>, u32)>,
     pub(super) surface: Option<(Arc<Mesh>, Arc<UvGBuffer>)>,
@@ -598,7 +600,7 @@ impl CompositeProgram {
 
                 non_default[slot as usize] = true;
                 let mut op = if fill.is_none() {
-                    let carried = brush.as_ref().filter(|_| brush_value.is_some()).and_then(|brush| brush.carried.get(&channel));
+                    let carried = brush.as_ref().filter(|_| brush_value.is_some()).and_then(|brush| brush.carried_slot(channel));
                     content_paint(layer.id, channel, painted, brush_value, stencil_pigment, carried, &mut paint)
                 } else {
                     fill.and_then(|fill| source_operation(source, &placed(around, &fill.projection), fill.sampling, default, channel.kind(), &mut procedural))
@@ -690,7 +692,7 @@ impl CompositeProgram {
             display_outputs |= display_bit(DisplayKind::Extra);
         }
         let region = filters.expand(region, project.texture_sets.get(ts).map_or((0, 0), texturecraft_core::TextureSet::size));
-        let (brush_alpha, brush_stencil) = brush.map_or((None, None), |brush| (Some(brush.alpha), brush.stencil));
+        let (brush_alpha, brush_stencil, brush_carried) = brush.map_or((None, None, None), |brush| (Some(brush.alpha), brush.stencil, brush.carried));
         let needs_surface = brush_stencil.is_some() || needs_surface(&operations);
 
         generator_p2::compile_captures(&mut procedural.micro, project, pixels, ts, remaining, brush_alpha.is_some())?;
@@ -709,6 +711,7 @@ impl CompositeProgram {
             material_images: procedural.materials,
             brush_alpha,
             brush_stencil,
+            brush_carried,
             region,
             coverage: None,
             surface: None,
@@ -786,7 +789,7 @@ impl CompositeProgram {
         filters.bind_anchors(&mut operations);
         let udim = udim::bind(layout.as_ref(), &mut filters, &mut procedural).ok_or("The UV tile layout exceeds the GPU parameter table.")?;
         let region = filters.expand(region, project.texture_sets.get(ts).map_or((0, 0), texturecraft_core::TextureSet::size));
-        let (brush_alpha, brush_stencil) = brush.map_or((None, None), |brush| (Some(brush.alpha), brush.stencil));
+        let (brush_alpha, brush_stencil, brush_carried) = brush.map_or((None, None, None), |brush| (Some(brush.alpha), brush.stencil, brush.carried));
         let needs_surface = brush_stencil.is_some() || needs_surface(&operations);
 
         let mut remaining = generator_p2::MAX_CAPTURE_PROGRAMS;
@@ -806,6 +809,7 @@ impl CompositeProgram {
             material_images: procedural.materials,
             brush_alpha,
             brush_stencil,
+            brush_carried,
             region,
             coverage: None,
             surface: None,

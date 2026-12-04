@@ -45,6 +45,14 @@ impl GpuBrushStroke {
         self.projection.as_ref().map(|(stencil, _)| stencil.clone())
     }
 
+    /// A clone's or smudge's carried values where the live compositor reads them (no readback)
+    pub fn carried(&self) -> Option<crate::gpu_composite::LiveCarried> {
+        if let Some(clone) = &self.clone_source {
+            return Some(clone.live(self.params.clone_offset));
+        }
+        self.smudge.as_ref().map(super::smudge::GpuSmudge::live)
+    }
+
     pub fn append_world(&mut self, stamps: &[Stamp]) -> Result<Tiles, String> {
         let mut bins = TileDabs::new();
         let input = &self.input;

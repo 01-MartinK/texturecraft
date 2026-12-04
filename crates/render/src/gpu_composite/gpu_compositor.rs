@@ -46,6 +46,8 @@ pub(crate) struct GpuCompositor {
     pub(super) default_baked: wgpu::TextureView,
     pub(super) default_id_bake: Option<wgpu::TextureView>,
     pub(super) default_brush_alpha: wgpu::TextureView,
+    /// Bound in place of a live stroke's carried values
+    pub(super) default_carried: wgpu::TextureView,
     pub(super) default_brush_stencil: GpuStencil,
     pub(super) default_tile_images: wgpu::TextureView,
     pub(super) tile_images: BTreeMap<usize, TileImageAtlas>,
@@ -69,9 +71,9 @@ impl GpuCompositor {
     pub(crate) fn supports(device: &wgpu::Device) -> bool {
         let limits = device.limits();
         limits.max_storage_buffers_per_shader_stage >= 6
-            && limits.max_sampled_textures_per_shader_stage >= 5
+            && limits.max_sampled_textures_per_shader_stage >= 7
             && limits.max_uniform_buffers_per_shader_stage >= 2
-            && limits.max_bindings_per_bind_group >= 13
+            && limits.max_bindings_per_bind_group >= 22
             && limits.max_compute_invocations_per_workgroup >= WORKGROUP * WORKGROUP
             && limits.max_compute_workgroup_size_x >= WORKGROUP
             && limits.max_compute_workgroup_size_y >= WORKGROUP
@@ -97,12 +99,12 @@ impl GpuCompositor {
         let limits = device.limits();
 
         // Micro maps and detail sizes share the curvature pipeline
-        let supports_curvature = limits.max_sampled_textures_per_shader_stage >= 8
+        let supports_curvature = limits.max_sampled_textures_per_shader_stage >= 10
             && limits.max_uniform_buffers_per_shader_stage >= 3
             && limits.max_bindings_per_bind_group >= 19
             && limits.max_storage_textures_per_shader_stage >= 1
             && limits.max_compute_workgroup_size_x >= 64;
-        let supports_id = limits.max_sampled_textures_per_shader_stage >= 6 + 3 * u32::from(supports_curvature) && limits.max_bindings_per_bind_group >= 16;
+        let supports_id = limits.max_sampled_textures_per_shader_stage >= 8 + 3 * u32::from(supports_curvature) && limits.max_bindings_per_bind_group >= 16;
         let mut entries = vec![
             binding(0, uniform),
             binding(1, read),
@@ -117,6 +119,9 @@ impl GpuCompositor {
             binding(10, array),
             binding(11, float),
             binding(12, uniform),
+            // A live clone's or smudge's carried values (scalar and color layers)
+            binding(20, array),
+            binding(21, array),
         ];
         if supports_curvature {
             entries.extend([binding(13, uint), binding(14, uniform)]);
@@ -132,7 +137,7 @@ impl GpuCompositor {
         // Whole-map fields require another sampled texture alongside the curvature and ID inputs
         let supports_fields = supports_curvature
             && supports_id
-            && limits.max_sampled_textures_per_shader_stage >= 10
+            && limits.max_sampled_textures_per_shader_stage >= 12
             && limits.max_bindings_per_bind_group >= 19
             && limits.max_storage_buffers_per_shader_stage >= 2;
         if supports_fields {
@@ -194,6 +199,7 @@ impl GpuCompositor {
             default_id_bake: supports_id
                 .then(|| input_texture(device, "tc_composite_empty_id_bake", (1, 1), 1, wgpu::TextureFormat::Rgba32Uint).create_view(&Default::default())),
             default_brush_alpha,
+            default_carried: TileImageAtlas::empty_view(device),
             default_brush_stencil: GpuStencil::empty(device),
             default_tile_images: TileImageAtlas::empty_view(device),
             tile_images: BTreeMap::new(),
@@ -1125,6 +1131,10 @@ impl GpuCompositor {
                 let buffer = underlay.as_ref().unwrap_or(&lookup);
                 entries.push(wgpu::BindGroupEntry { binding: 19, resource: buffer.as_entire_binding() });
             }
+            let (carried_scalars, carried_colors) =
+                program.brush_carried.as_ref().map_or((&self.default_carried, &self.default_carried), |carried| (&carried.scalars, &carried.colors));
+            entries.push(wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(carried_scalars) });
+            entries.push(wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(carried_colors) });
             device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("tc_composite_band"), layout: &self.bindings, entries: &entries })
         };
         let mut packed = Vec::new();
