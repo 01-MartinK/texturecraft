@@ -324,6 +324,12 @@ impl GpuCompositor {
         Ok((view, vertices))
     }
 
+    /// Tests: whether the baked inputs cached under `ts` include `map`
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn caches_baked_map(&self, ts: usize, map: &Arc<Vec<f32>>) -> bool {
+        self.baked.get(&ts).is_some_and(|cache| cache.maps.iter().flatten().any(|cached| cached.upgrade().is_some_and(|cached| Arc::ptr_eq(&cached, map))))
+    }
+
     /// Bytes texture set `ts`'s cached inputs hold, its micro height captures' (`usize::MAX - ts`) included
     fn cached_bytes(&self, ts: usize) -> u64 {
         let key_bytes = |key: usize| {

@@ -12,6 +12,11 @@ use super::smudge::{SourceMaps, source_layout, source_maps};
 use super::{BrushInput, extent, texture};
 use crate::gpu_composite::{CompositeProgram, GpuCompositor};
 
+/// The compositor's cache key for a brush material's own one-set document: no texture set index
+/// reaches it, nor its micro captures' key (`usize::MAX - key`), so a pattern stroke leaves the
+/// document's cached inputs alone
+const BRUSH_MATERIAL_INPUTS: usize = usize::MAX / 2;
+
 /// The source maps of `input`'s smudge or clone when the GPU composites it (the document's
 /// composite, a mask's values or the brush material's fill, [`texturecraft_paint::SmudgeSource::composited`]
 /// and [`texturecraft_paint::CloneSource::composited`]):
@@ -60,6 +65,11 @@ fn compose_source(
         .map(|(layer, channels)| (channels.to_vec(), &maps.0, layer as u32))
         .chain(layout.iter().filter(|(_, color, _)| *color).map(|&(channel, _, layer)| (vec![channel], &maps.1, layer)));
 
+    // The brush material's own document keeps its cached inputs apart from the document's set
+    let key = match snapshot.target {
+        Some(PaintTarget::Layer(_)) => BRUSH_MATERIAL_INPUTS,
+        None | Some(PaintTarget::Mask(_)) => snapshot.ts,
+    };
     let target = texture(device, size, wgpu::TextureFormat::Rgba16Uint);
     for (channels, maps, layer) in passes {
         let first = *channels.first().ok_or("A pickup source pass has no channel.")?;
@@ -74,8 +84,8 @@ fn compose_source(
         program.set_tile_images(&snapshot.images);
 
         // The output is the Normal map's slot (`set_pickup_output`)
-        compositor.make_room(snapshot.ts);
-        compositor.compose_now((device, queue), &program, (snapshot.ts, (size[0], size[1])), &[&target, &target, &target])?;
+        compositor.make_room(key);
+        compositor.compose_now((device, queue), &program, (key, (size[0], size[1])), &[&target, &target, &target])?;
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_pickup_source") });
         encoder.copy_texture_to_texture(
             target.as_image_copy(),
@@ -84,7 +94,7 @@ fn compose_source(
         );
         queue.submit([encoder.finish()]);
     }
-    compositor.make_room(snapshot.ts);
+    compositor.make_room(key);
     Ok(maps)
 }
 
@@ -226,6 +236,60 @@ mod tests {
                 }
                 assert!(differ == 0, "{target:?} {channel:?}: {differ} texels differ");
             }
+        }
+    }
+
+    /// A brush material's source composites under its own cache key: the document's cached
+    /// inputs of the same texture set index (its baked maps here) survive a pattern stroke start
+    #[test]
+    fn a_brush_material_source_keeps_the_documents_cached_inputs() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let mut project = Project::new("source", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("set", 0, SIZE));
+        let mut fill = Fill::default();
+        fill.sources.insert(Channel::BaseColor, clouds(2.0, [0.9, 0.7, 0.4]));
+        let id = project.alloc_id();
+        project.insert_layer(0, Layer::new(id, "clouds", LayerKind::Fill(fill), &[Channel::BaseColor]), None, false).unwrap();
+        let mesh = Arc::new(primitives::plane(2.0, 4));
+        let uv = Arc::new(UvGBuffer::new(&mesh, 0, SIZE, SIZE));
+        let occlusion = Arc::new(vec![0.5; (SIZE * SIZE) as usize]);
+        let document_baked = texturecraft_compose::BakedMaps {
+            resolution: SIZE,
+            maps: std::collections::BTreeMap::from([(texturecraft_core::BakedMap::AmbientOcclusion, occlusion.clone())]),
+        };
+        let mut compositor = GpuCompositor::new(&gpu.device);
+        for (target, baked) in [(None, document_baked), (Some(PaintTarget::Layer(id)), Default::default())] {
+            let snapshot = PickupSnapshot {
+                project: project.clone(),
+                ts: 0,
+                target,
+                mesh: mesh.clone(),
+                bounds: mesh.bounds(),
+                pixels: Default::default(),
+                baked,
+                images: Default::default(),
+            };
+            let clone = texturecraft_paint::CloneSource {
+                offset: [0; 2],
+                coverage: None,
+                channels: vec![(Channel::BaseColor, TileImage::new(SIZE, SIZE, 3))],
+                composited: Some(Arc::new(snapshot)),
+            };
+            let input = BrushInput {
+                mesh: mesh.clone(),
+                bvh: Arc::new(Bvh::new(&mesh)),
+                uv: uv.clone(),
+                material: 0,
+                depth: None,
+                settings: BrushSettings::default(),
+                alpha_image: None,
+                stencil: None,
+                limit: None,
+                clone: Some(clone),
+                smudge: None,
+            };
+            composite_pickup_source(&mut compositor, (&gpu.device, &gpu.queue), &input).unwrap().unwrap();
+            assert!(compositor.caches_baked_map(0, &occlusion), "{target:?}: the document's baked inputs stay cached");
         }
     }
 }
