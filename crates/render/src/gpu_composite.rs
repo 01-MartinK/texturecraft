@@ -509,7 +509,7 @@ fn content_deposit(
             return Ok(None);
         }
 
-        content_paint(effect.id, channel, image, value, brush.is_some_and(|brush| brush.stencil.is_some()), paint)
+        content_paint(effect.id, channel, image, value, brush.is_some_and(|brush| brush.stencil.as_ref().is_some_and(|stencil| stencil.colors)), paint)
     };
     op.low[3] = blend.opacity.min(1.0);
     op.balance[2] = blend_code(blend.mode) as f32;

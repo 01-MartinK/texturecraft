@@ -3741,7 +3741,7 @@ pub(crate) mod tests {
     fn a_2d_view_projection_stroke_previews_its_stencil_on_the_gpu() {
         let Ok(gpu) = Headless::for_tests() else { return };
         let brush = Arc::new(HeadlessBrush(Mutex::new(gpu)));
-        let (mut session, layer) = projection_session(128, false);
+        let (mut session, layer) = projection_session(128, false, "tool.projection");
         let uvs = [144.0, 200.0, 256.0].map(|x| session.pick(Vec2::new(x, 200.0), session.viewport).unwrap().uv);
         let mut link = link();
         link.gpu_composite_enabled = true;
@@ -3994,7 +3994,7 @@ pub(crate) mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn projection_session(size: u32, mask_view: bool) -> (Session, LayerId) {
+    fn projection_session(size: u32, mask_view: bool, tool: &str) -> (Session, LayerId) {
         let mut session = Session::new_project("GPU projection", primitives::plane(1.0, 1), "builtin:plane", None, size).unwrap();
         session.camera.set_angles(0.0, 1.45);
         session.camera.ortho = true;
@@ -4021,7 +4021,7 @@ pub(crate) mod tests {
         stencil.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
         let name = session.import_resource_bytes("projection-bands.png", png).unwrap();
         assert!(session.images[&name].srgb);
-        execute(&mut session, "tool.projection", &json!({})).unwrap();
+        execute(&mut session, tool, &json!({})).unwrap();
         execute(&mut session, "tool.stencil", &json!({"image": name, "scale": 0.48, "rotation": 15, "center": [0.04, -0.02]})).unwrap();
         execute(&mut session, "tool.material", &json!({"channel": "baseColor", "solo": true, "color": [0.25, 0.8, 1.0], "maskValue": 0.65})).unwrap();
         execute(&mut session, "tool.brush", &json!({"size": 12, "hardness": 100, "opacity": 83, "spacing": 20})).unwrap();
@@ -4029,7 +4029,9 @@ pub(crate) mod tests {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn check_gpu_projection_stroke(size: u32, gpu: Headless, cpu_oracle: bool) {
+    /// `tool` paints through the stencil: the Projection tool paints its colors, the Paint tool
+    /// its own color scaled by the stencil's stored gray times alpha.
+    fn check_gpu_projection_stroke(size: u32, gpu: Headless, cpu_oracle: bool, tool: &str) {
         use texturecraft_engine::texel::TILE;
 
         let brush = Arc::new(HeadlessBrush(Mutex::new(gpu)));
@@ -4045,7 +4047,7 @@ pub(crate) mod tests {
             (pixel.x.min(extent - 1), pixel.y.min(extent - 1))
         };
         for mask_view in [false, true] {
-            let (mut session, layer) = projection_session(size, mask_view);
+            let (mut session, layer) = projection_session(size, mask_view, tool);
             let uvs = screen.map(|point| session.pick(point, session.viewport).unwrap().uv);
             let aux = mask_view.then_some(AuxView::Mask(layer));
             let mut link = link();
@@ -4085,8 +4087,10 @@ pub(crate) mod tests {
             if mask_view {
                 assert!(live[2][0] > live[1][0] && live[1][0] > live[0][0], "mask coverage follows stencil alpha");
                 assert!(live.into_iter().all(|[r, g, b, _]| r == g && r == b));
-            } else {
+            } else if tool == "tool.projection" {
                 assert!(live[1][0] > live[1][1] && live[2][1] > live[2][0], "the material takes the stencil's two ink colors");
+            } else {
+                assert!(live[2] != baseline[2] && live[2][2] > live[2][0], "the tool's color shows through the stencil: {live:?}");
             }
 
             session.cancel_stroke();
@@ -4108,7 +4112,7 @@ pub(crate) mod tests {
             compare_pixels(committed, live);
 
             if cpu_oracle {
-                let (mut cpu, layer) = projection_session(size, mask_view);
+                let (mut cpu, layer) = projection_session(size, mask_view, tool);
                 dab(&mut cpu);
                 assert!(cpu.device_stroke().is_none());
                 cpu.end_stroke().unwrap();
@@ -4149,7 +4153,15 @@ pub(crate) mod tests {
     #[test]
     fn gpu_projection_previews_cancels_commits_and_undoes_in_both_views() {
         let Ok(gpu) = Headless::for_tests() else { return };
-        check_gpu_projection_stroke(128, gpu, true);
+        check_gpu_projection_stroke(128, gpu, true, "tool.projection");
+    }
+
+    /// Any other brush tool paints through the stencil's gray on the GPU brush, as on the CPU.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gpu_mask_stencil_strokes_match_the_cpu_in_both_views() {
+        let Ok(gpu) = Headless::for_tests() else { return };
+        check_gpu_projection_stroke(128, gpu, true, "tool.paint");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -4157,7 +4169,7 @@ pub(crate) mod tests {
     #[ignore = "native 4K/8K GPU regression; requires an adapter with sufficient VRAM"]
     fn smoke_gpu_projection_at_4k_and_8k() {
         for size in [4096, 8192] {
-            check_gpu_projection_stroke(size, Headless::for_tests().unwrap(), false);
+            check_gpu_projection_stroke(size, Headless::for_tests().unwrap(), false, "tool.projection");
         }
     }
 

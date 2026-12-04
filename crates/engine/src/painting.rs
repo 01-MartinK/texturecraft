@@ -376,12 +376,11 @@ impl Session {
         // Paths rasterize their outlines through the brush backend
         let gpu_tool = matches!(tool, Tool::Paint | Tool::Eraser | Tool::Projection | Tool::Path);
 
-        // On shared UVs the world shader paints every surface of a texel, but a projection
-        // samples its stencil at the owner only (the CPU keeps the strongest surface's sample)
+        // On shared UVs the world shader paints every surface of a texel, but a stencil is
+        // sampled at the owner only (the CPU keeps the strongest surface's sample)
         let device = if allow_device
             && gpu_tool
             && canvas.pickup.is_none()
-            && stencil.as_ref().is_none_or(|stencil| stencil.colors)
             && let Some(backend) = &self.brush_device
             && let Some(cache) = self.caches.get(ts)
             && (uv_mode || !cache.gbuf.shared_surfaces || stencil.is_none())
@@ -1204,7 +1203,10 @@ fn with_commit_source<R>(
             let tile = projection.get(&(x / TILE, y / TILE))?;
             let offset = ((y % TILE) * TILE + x % TILE) as usize;
             let &[red, green, blue, alpha] = tile.get(offset)?;
-            return Some((Some([red, green, blue]), alpha));
+
+            // A mask stencil's sample carries its factor in alpha and no pigment
+            let colors = stroke.stencil.as_ref().is_some_and(|stencil| stencil.colors);
+            return Some((colors.then_some([red, green, blue]), alpha));
         }
 
         stroke.stencil.as_ref()?.paint_texel(x, y, || {

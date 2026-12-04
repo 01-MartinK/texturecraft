@@ -316,7 +316,7 @@ impl CompositeProgram {
         let mut group_depth = 0;
         let mut mask_layers = Vec::new();
         let mut non_default = [first_layer != 0 || draw_neutral; Channel::ALL.len()];
-        let stencil_pigment = brush.as_ref().is_some_and(|brush| brush.stencil.is_some());
+        let stencil_pigment = brush.as_ref().is_some_and(|brush| brush.stencil.as_ref().is_some_and(|stencil| stencil.colors));
 
         // Each draw carries the Scale and Rotation of the folders holding it (an instanced folder's too)
         let mut layers: Vec<_> = stack.iter().rev().map(|&id| (StackWork::Layer(id, 0, 0), ContentsOffset::NONE)).collect();
