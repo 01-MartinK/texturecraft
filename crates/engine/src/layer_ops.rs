@@ -278,7 +278,7 @@ fn flatten_instances(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The instances drawing `source`, in every texture set, through another instance too, in stack
-/// order, that a flatten has not replaced yet
+/// order, that a flatten has not replaced yet (a flattened instance shown again is a live instance once more)
 pub fn instances_of(project: &Project, source: LayerId) -> Vec<LayerId> {
     let replaced: BTreeSet<LayerId> = project.layers.values().filter_map(|layer| layer.flattened_from).collect();
     (0..project.texture_sets.len())
@@ -286,7 +286,7 @@ pub fn instances_of(project: &Project, source: LayerId) -> Vec<LayerId> {
         .map(|(id, _)| id)
         .filter(|id| *id != source && project.layers.get(id).is_some_and(|layer| layer.instance_source().is_some()))
         .filter(|id| project.content_layer(*id).is_some_and(|content| content.id == source))
-        .filter(|id| !replaced.contains(id))
+        .filter(|id| !replaced.contains(id) || project.layers.get(id).is_some_and(|layer| layer.visible))
         .collect()
 }
 

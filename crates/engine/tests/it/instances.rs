@@ -238,6 +238,23 @@ fn flatten_all_instances_remembers_a_flattened_folder_after_renames_and_reopen()
     assert_eq!(s.doc.project.layer(copy).unwrap().flattened_from, None);
 }
 
+/// Showing a flattened instance again and hiding its fill makes it a live instance: the next Flatten all instances takes it
+#[test]
+fn flatten_all_instances_flattens_a_flattened_instance_shown_again() {
+    let mut s = session();
+    let folder = id(execute(&mut s, "layer.add.group", &Value::Null).unwrap(), "layer");
+    execute(&mut s, "layer.add.fill", &json!({"roughness": 0.3})).unwrap();
+    let instance = id(execute(&mut s, "layer.instance", &json!({"layer": folder.0, "ts": 1})).unwrap(), "layer");
+    let flattened = execute(&mut s, "layer.flattenInstances", &json!({"layer": folder.0})).unwrap();
+    let fill = flattened["layers"][0].as_u64().unwrap();
+    execute(&mut s, "layer.visible", &json!({"layer": fill, "visible": false})).unwrap();
+    execute(&mut s, "layer.visible", &json!({"layer": instance.0, "visible": true})).unwrap();
+
+    let again = execute(&mut s, "layer.flattenInstances", &json!({"layer": folder.0})).unwrap();
+
+    assert_eq!(again["layers"].as_array().unwrap().len(), 1, "the instance shown again is flattened again");
+}
+
 /// An unrelated image fill named like a flatten's fill does not make a hidden instance count as flattened
 #[test]
 fn flatten_all_instances_flattens_a_hidden_instance_beside_a_look_alike_fill() {
