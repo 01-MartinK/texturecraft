@@ -1020,10 +1020,14 @@ impl GpuCompositor {
         // The memory retry's halved window; a texel whose paint it cannot hold takes what the device binds
         let device_words = max_paint_words(&limits);
         let mut max_words = device_words.min(self.paint_word_limit.unwrap_or(usize::MAX));
-        let windows = match paint_windows(program, region, source_size, shift, halo, max_words) {
+        // Without UV padding (a coverage of radius 0 only hides uncovered texels) or filter
+        // fields the composite reads paint only at its display texels: a reduced composite (a
+        // thumbnail) uploads only those
+        let sampled = (shift, shift > 0 && halo == 0 && program.filters.stages.is_empty());
+        let windows = match paint_windows(program, region, source_size, sampled, halo, max_words) {
             Err(_) if max_words < device_words => {
                 max_words = device_words;
-                paint_windows(program, region, source_size, shift, halo, max_words)?
+                paint_windows(program, region, source_size, sampled, halo, max_words)?
             }
             windows => windows?,
         };

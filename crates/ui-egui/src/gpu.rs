@@ -3101,6 +3101,97 @@ pub(crate) mod tests {
         assert!(!composited && device.0.composited.load(Ordering::Relaxed) == 0, "the dropped job does not composite");
     }
 
+    /// Layer-panel thumbnails of a 4K stack composited on the test GPU (the engine's
+    /// `bench_layer_thumbs_4k` with a device): each kind of picture after a warm-up pass
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    #[ignore]
+    fn bench_gpu_layer_thumbs_4k() {
+        use texturecraft_engine::compose::ThumbTarget;
+        use texturecraft_engine::thumbs::{GbufCache, ThumbSnapshot};
+
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let mut s = Session::new_project("perf", primitives::sphere(1.0, 64, 32), "builtin:sphere", None, 4096).unwrap();
+        s.viewport = Vec2::new(800.0, 800.0);
+        let run = |s: &mut Session, id: &str, params: serde_json::Value| execute(s, id, &params).unwrap();
+        run(&mut s, "layer.add.fill", json!({"color": [0.6, 0.5, 0.4], "roughness": 0.6}));
+        run(&mut s, "layer.fill.set", json!({"channel": "baseColor", "procedural": "clouds", "low": [0.2, 0.2, 0.2], "high": [0.8, 0.7, 0.6]}));
+        run(&mut s, "layer.fill.set", json!({"channel": "height", "procedural": "cells", "low": [-0.2, -0.2, -0.2], "high": [0.2, 0.2, 0.2]}));
+        run(&mut s, "layer.add.fill", json!({"color": [0.1, 0.3, 0.6]}));
+        run(&mut s, "layer.fill.set", json!({"channel": "roughness", "procedural": "grunge"}));
+        run(&mut s, "mask.add.black", json!(null));
+        run(&mut s, "effect.add.generator", json!({"generator": "position", "level": 0.5}));
+        run(&mut s, "effect.add.filter", json!({"filter": "blur", "radius": 8}));
+        run(&mut s, "layer.add.fill", json!({"roughness": 0.3}));
+        run(&mut s, "layer.fill.set", json!({"channel": "baseColor", "procedural": "wood"}));
+        run(&mut s, "layer.fill.projection", json!({"projection": "triplanar", "scale": 2}));
+        run(&mut s, "mask.add.black", json!(null));
+        run(&mut s, "effect.add.fill", json!({"procedural": "scratches", "scale": 6}));
+        run(&mut s, "layer.add.fill", json!({"color": [0.2, 0.2, 0.2], "metallic": 1.0}));
+        run(&mut s, "mask.add.black", json!(null));
+        run(&mut s, "effect.add.generator", json!({"generator": "dirt"}));
+        run(&mut s, "layer.add.fill", json!({"roughness": 0.8}));
+        run(&mut s, "layer.fill.set", json!({"channel": "roughness", "procedural": "marble"}));
+        run(&mut s, "layer.add.group", json!(null));
+        run(&mut s, "layer.add.fill", json!({"color": [0.9, 0.9, 0.2]}));
+        run(&mut s, "mask.add.black", json!(null));
+        run(&mut s, "effect.add.generator", json!({"generator": "direction"}));
+        run(&mut s, "effect.add.levels", json!({"inLow": 0.3, "inHigh": 0.7}));
+        let top_layer = s.doc.project.texture_sets[0].stack.last().copied().unwrap();
+        run(&mut s, "layer.select", json!({"layer": top_layer.0}));
+        run(&mut s, "layer.add.paint", json!(null));
+        run(&mut s, "tool.brush", json!({"size": 6, "hardness": 80}));
+        run(&mut s, "tool.stroke", json!({"points": [[200, 300], [600, 500]]}));
+        run(&mut s, "layer.add.paint", json!(null));
+
+        // A layer painted over the whole set in two channels (the stroke above covers little)
+        let painted = s.selected_layer().unwrap();
+        for channel in [Channel::BaseColor, Channel::Roughness] {
+            let paint = s.doc.pixels.layer_mut(painted, channel, (4096, 4096));
+            let components = if channel == Channel::BaseColor { 4 } else { 2 };
+            for y in 0..4096 {
+                for x in 0..4096 {
+                    let value = ((x * 131 + y * 61) % 4096 * 16) as u16;
+                    paint.set(x, y, &[value, 65535, value, 65535][..components]);
+                }
+            }
+        }
+        s.update();
+
+        let device: Arc<dyn texturecraft_engine::composite_device::CompositeDevice> = Arc::new(HeadlessPreviews::new(&gpu));
+        let snap = ThumbSnapshot::new(&s, s.ts(), &mut GbufCache::default(), Some(device)).unwrap();
+        let p = &s.doc.project;
+        let mut targets = Vec::new();
+        for l in p.layers.values() {
+            let kind = if l.id == painted { "painted" } else { "content" };
+            targets.push((kind, ThumbTarget::Content { layer: l.id, channel: Channel::BaseColor }));
+            if l.mask.is_some() {
+                targets.push(("mask", ThumbTarget::Mask { layer: l.id }));
+            }
+            for e in l.mask.iter().flat_map(|m| m.effects.iter()).chain(l.content_effects.iter()) {
+                targets.push(("stage", ThumbTarget::Stage { effect: e.id, channel: Channel::BaseColor }));
+            }
+        }
+        let warm = std::time::Instant::now();
+        for (_, target) in &targets {
+            snap.render(*target).unwrap();
+        }
+        eprintln!("GPU layer thumbnails, 4096 set, {} layers: warm-up (pipelines) {:.0} ms", p.layers.len(), warm.elapsed().as_secs_f64() * 1e3);
+        let mut per: BTreeMap<&str, (f64, usize, f64)> = BTreeMap::new();
+        let all = std::time::Instant::now();
+        for (kind, target) in &targets {
+            let t = std::time::Instant::now();
+            snap.render(*target).unwrap();
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            let entry = per.entry(kind).or_default();
+            *entry = (entry.0 + ms, entry.1 + 1, entry.2.max(ms));
+        }
+        for (kind, (sum, n, max)) in per {
+            eprintln!("  {kind:8} {n:3} x avg {:.2} ms, max {max:.2} ms", sum / n as f64);
+        }
+        eprintln!("  every target once: {:.1} ms ({} pictures)", all.elapsed().as_secs_f64() * 1e3, targets.len());
+    }
+
     /// The preview compositor on the test GPU (asynchronous, as the app's), counting the display
     /// maps it composited
     #[cfg(not(target_arch = "wasm32"))]

@@ -303,7 +303,11 @@ fn fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> {
     return decal_fill_value(placed, uv, surface);
 }
 
-fn stored_sample(layer: Operation, table: u32, origin: vec2<u32>, size: vec2<u32>, pixel: vec2<u32>, empty: vec4<f32>) -> vec4<f32> {
+// A sampled window (flag in `params.paint_window.z`) holds per tile only the texels at
+// multiples of the display step, row-major (CompositePaintWindow::Sampled)
+const SAMPLED_PAINT = 0x80000000u;
+
+fn stored_sample(layer: Operation, table: u32, origin: vec2<u32>, size: vec2<u32>, pixel: vec2<u32>, empty: vec4<f32>, sampled: bool) -> vec4<f32> {
     let atlas_tile = pixel / 64u;
     if any(atlas_tile < origin) {
         return empty;
@@ -320,7 +324,12 @@ fn stored_sample(layer: Operation, table: u32, origin: vec2<u32>, size: vec2<u32
         return empty;
     }
 
-    let texel = offset + (local.y * 64u + local.x) * (layer.ids.w / 2u);
+    var at = local.y * 64u + local.x;
+    if sampled {
+        let sub = min(params.source.z, 64u);
+        at = (local.y / sub) * (64u / sub) + local.x / sub;
+    }
+    let texel = offset + at * (layer.ids.w / 2u);
     let first = paint[texel];
     if layer.ids.w == 4u {
         let second = paint[texel + 1u];
@@ -336,7 +345,7 @@ fn resampled_sample(layer: Operation, image: u32, pixel: vec2<u32>, empty: vec4<
     let window = vec2(paint[image + 4u], paint[image + 5u]);
     let table = image + 6u;
     if all(texels == params.source.xy) {
-        return stored_sample(layer, table, origin, window, pixel, empty);
+        return stored_sample(layer, table, origin, window, pixel, empty, false);
     }
 
     let pos = max((vec2<f32>(pixel) + 0.5) * vec2<f32>(texels) / vec2<f32>(params.source.xy) - 0.5, vec2(0.0));
@@ -346,10 +355,10 @@ fn resampled_sample(layer: Operation, image: u32, pixel: vec2<u32>, empty: vec4<
     let base = vec2<u32>(cell);
     let weights = clamp(pos - cell, vec2(0.0), vec2(1.0));
     let last = texels - 1u;
-    let a = stored_sample(layer, table, origin, window, min(base, last), empty);
-    let b = stored_sample(layer, table, origin, window, min(base + vec2(1u, 0u), last), empty);
-    let c = stored_sample(layer, table, origin, window, min(base + vec2(0u, 1u), last), empty);
-    let d = stored_sample(layer, table, origin, window, min(base + 1u, last), empty);
+    let a = stored_sample(layer, table, origin, window, min(base, last), empty, false);
+    let b = stored_sample(layer, table, origin, window, min(base + vec2(1u, 0u), last), empty, false);
+    let c = stored_sample(layer, table, origin, window, min(base + vec2(0u, 1u), last), empty, false);
+    let d = stored_sample(layer, table, origin, window, min(base + 1u, last), empty, false);
     let top = a * (1.0 - weights.x) + b * weights.x;
     let bottom = c * (1.0 - weights.x) + d * weights.x;
     return min(floor(top * (1.0 - weights.y) + bottom * weights.y + 0.5), vec4(65535.0));
@@ -366,7 +375,8 @@ fn stored_paint(layer: Operation, pixel: vec2<u32>) -> vec4<f32> {
         if params.paint_window.x == 0xffffffffu {
             raw = resampled_sample(layer, image, pixel, empty);
         } else {
-            raw = stored_sample(layer, image, params.paint_window.xy, params.paint_window.zw, pixel, empty);
+            let window = vec2(params.paint_window.z & ~SAMPLED_PAINT, params.paint_window.w);
+            raw = stored_sample(layer, image, params.paint_window.xy, window, pixel, empty, (params.paint_window.z & SAMPLED_PAINT) != 0u);
         }
     }
     let p = raw / 65535.0;

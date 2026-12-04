@@ -420,7 +420,8 @@ mod tests {
             ThumbTarget::Content { layer: folder, channel: Channel::BaseColor },
             ThumbTarget::Content { layer: neutral, channel: Channel::Roughness },
         ];
-        for target in targets {
+        // Every 2nd texel, and one texel per tile (a 4K set's thumbnail): sampled paint windows
+        for (shift, target) in [1, 6].into_iter().flat_map(|shift| targets.map(|target| (shift, target))) {
             let plan = ThumbPlan::new(&project, 0, target).unwrap();
             let inputs = PreviewInputs {
                 project: &plan.project,
@@ -430,26 +431,26 @@ mod tests {
                 gbuf: &gbuf,
                 baked: &baked,
                 images: &images,
-                shift: 1,
+                shift,
                 padding: None,
             };
             let (width, height, rgba) = compositor.thumbnail(&gpu.device, &gpu.queue, &inputs, plan.output).unwrap();
             let cpu = thumb::render(&cpu_inputs, target).unwrap();
 
-            assert_eq!((width, height), (size / 2, size / 2), "{target:?}");
+            assert_eq!((width, height), (size >> shift, size >> shift), "{target:?}");
             let mut differing = 0;
             let mut partly_covered = 0;
             for y in 0..height {
                 for x in 0..width {
                     let gpu_texel = &rgba[((y * width + x) * 4) as usize..][..4];
-                    let cpu_texel = &cpu.rgba[((2 * y * size + 2 * x) * 4) as usize..][..4];
+                    let cpu_texel = &cpu.rgba[(((y * size + x) << shift) * 4) as usize..][..4];
                     let same =
                         gpu_texel[3].abs_diff(cpu_texel[3]) <= 2 && (cpu_texel[3] == 0 || gpu_texel.iter().zip(cpu_texel).all(|(g, c)| g.abs_diff(*c) <= 2));
                     differing += usize::from(!same);
                     partly_covered += usize::from(gpu_texel[3] > 0 && gpu_texel[3] < 255);
                 }
             }
-            assert!(differing * 100 <= (width * height) as usize, "{target:?}: {differing} texels differ");
+            assert!(differing * 100 <= (width * height) as usize, "{target:?} at shift {shift}: {differing} texels differ");
             let paint_content = matches!(target, ThumbTarget::Content { layer, .. } if layer == paint);
             assert_eq!(partly_covered > 0, paint_content, "{target:?}: coverage is the paint's alpha");
             assert!(paint_content || rgba.as_chunks::<4>().0.iter().any(|texel| texel[3] == 255), "{target:?}: opaque where covered");

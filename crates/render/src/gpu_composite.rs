@@ -1131,11 +1131,13 @@ fn composite_band_size(width: u32, tile_work_per_pixel: u64) -> (u32, u32) {
 
 /// Split only when the paint for this viewport window exceeds the device budget. Include a
 /// source halo because the UV padding shader can choose a texel from an adjoining window.
+/// `sampled`: the composite reads paint only at its display texels (every 2^shift-th texel), so
+/// the windows hold only those texels.
 fn paint_windows(
     program: &CompositeProgram,
     region: CompositeRegion,
     size: (u32, u32),
-    shift: u32,
+    (shift, sampled): (u32, bool),
     radius: u32,
     limit: usize,
 ) -> Result<Vec<(CompositeRegion, CompositePaintWindow, usize)>, String> {
@@ -1151,7 +1153,10 @@ fn paint_windows(
                 }
             }
         }
-        let window = CompositePaintWindow::covering(source.min, source.max, [size.0, size.1], &program.paint);
+        let mut window = CompositePaintWindow::covering(source.min, source.max, [size.0, size.1], &program.paint);
+        if sampled {
+            window = window.sampled(1 << shift);
+        }
         if let Some(words) = window.words(&program.paint, limit) {
             windows.push((chunk, window, words));
             continue;
@@ -3186,10 +3191,50 @@ mod paint_window_tests {
         let region = CompositeRegion { min: [0, 0], max: [4096, 4096] };
         let limits = wgpu::Limits { max_storage_buffer_binding_size: 1 << 30, max_buffer_size: 1 << 30, ..wgpu::Limits::default() };
 
-        let windows = paint_windows(&program, region, (4096, 4096), 0, 0, max_paint_words(&limits)).unwrap();
+        let windows = paint_windows(&program, region, (4096, 4096), (0, false), 0, max_paint_words(&limits)).unwrap();
 
         assert_eq!(windows.len(), 1, "the whole set's paint fits one upload");
         assert!(windows[0].2 * 4 > 64 << 20, "the window holds more than 64 MB");
+    }
+
+    /// A composite reading every 8th or every 128th texel uploads only those texels, packed where
+    /// the shader's sampled lookup finds them
+    #[test]
+    fn a_reduced_composite_uploads_only_its_sampled_paint() {
+        let mut paint = TileImage::new(256, 256, 4);
+        for y in 0..256 {
+            for x in 0..256 {
+                paint.set(x, y, &[x as u16, y as u16, 7, 9]);
+            }
+        }
+        let program = program_of(paint);
+        let region = CompositeRegion { min: [0, 0], max: [32, 32] };
+        let full = paint_windows(&program, region, (256, 256), (3, false), 0, usize::MAX).unwrap();
+        let sampled = paint_windows(&program, region, (256, 256), (3, true), 0, usize::MAX).unwrap();
+        assert!(sampled[0].2 * 32 < full[0].2, "{} of {} words", sampled[0].2, full[0].2);
+
+        // The shader's lookup (composite.wgsl stored_sample) of a sampled texel, as packed
+        for (step, region) in [(8u32, region), (128, CompositeRegion { min: [0, 0], max: [2, 2] })] {
+            let shift = step.ilog2();
+            let windows = paint_windows(&program, region, (256, 256), (shift, true), 0, usize::MAX).unwrap();
+            let (_, window, words) = &windows[0];
+            let [origin_x, origin_y, columns, _] = window.params();
+            assert_ne!(columns & (1 << 31), 0, "the window is flagged sampled");
+            let columns = columns & !(1 << 31);
+            let mut packed = Vec::new();
+            window.pack(&program.paint, *words, &mut packed);
+            assert_eq!(packed.len(), *words);
+            for (x, y) in [(0, 0), (1, 1), (region.max[0] - 1, 0), (region.max[0] - 1, region.max[1] - 1)] {
+                let pixel = [x * step, y * step];
+                let tile = [pixel[0] / TILE - origin_x, pixel[1] / TILE - origin_y];
+                let offset = packed[(packed[0] + tile[1] * columns + tile[0]) as usize];
+                let sub = step.min(TILE);
+                let local = [pixel[0] % TILE, pixel[1] % TILE];
+                let at = (local[1] / sub) * (TILE / sub) + local[0] / sub;
+                let texel = (offset + at * 2) as usize;
+                assert_eq!([packed[texel], packed[texel + 1]], [pixel[0] | (pixel[1] << 16), 7 | (9 << 16)], "texel {pixel:?} at step {step}");
+            }
+        }
     }
 
     #[test]
@@ -3204,7 +3249,7 @@ mod paint_window_tests {
         let program = program_of(paint);
         let region = CompositeRegion { min: [0, 0], max: [128, 128] };
         let limit = 6 * 64 * 64 * 2 + 32;
-        let windows = paint_windows(&program, region, (256, 256), 1, 8, limit).unwrap();
+        let windows = paint_windows(&program, region, (256, 256), (1, false), 8, limit).unwrap();
         assert!(windows.len() > 1);
         let mut coverage = vec![0; 128 * 128];
         for (chunk, window, words) in windows {
