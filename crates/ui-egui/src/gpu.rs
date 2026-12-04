@@ -3699,8 +3699,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// A stroke carrying picked-up values (here the brush material's pattern) rasterises on the
-    /// CPU, and the GPU compositor shows it live from the pixels its release commits.
+    /// A stroke carrying picked-up values (here the brush material's pattern) paints its alpha on
+    /// the GPU brush, and the GPU compositor shows the carried values live as its release commits.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_pickup_stroke_composites_live_on_the_gpu() {
@@ -3724,7 +3724,7 @@ pub(crate) mod tests {
 
         s.brush_device = link.brush_device(&s);
         s.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
-        assert!(s.device_stroke().is_none(), "a pickup rasterises on the CPU");
+        assert!(s.device_stroke().is_some(), "the brush material's pattern paints on the GPU brush");
         let live = display(&mut link, &mut s);
         assert_eq!(link.compositor_status().0, "Layers: GPU", "the live pickup stroke composites on the GPU");
         s.end_stroke().unwrap();
