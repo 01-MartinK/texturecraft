@@ -79,8 +79,11 @@ xtask/  layers | wasm | ci | version | ico | icns | parity
 - `unsafe`: the workspace forbids it (`unsafe_code = "forbid"`). The one exception is `crates/render/src/pipeline_cache.rs`: wgpu's pipeline cache constructor is unsafe, so `texturecraft-render` sets `unsafe_code = "deny"` and only that module's one block allows it, with a `// SAFETY:` comment. Every production crate root carries the `#![deny(clippy::unwrap_used, ...)]` attribute.
 - Attribution file: `ATTRIBUTION.md`. Brand files in `docs/brand/` are under `docs/brand/LICENSE-brand.txt`. Fonts come from storytold/craft-fonts.
 - `plan/` and `log/` are gitignored local notebooks; the dev log is `log/devlog.md`. There is no committed progress-log directory.
-- Layers are sparse copy-on-write 64x64 tiles; compositing, painting and baking run on the CPU per dirty tile, and dirty tiles upload to wgpu textures for the viewport.
+- Layers use sparse copy-on-write 64x64 tiles. The CPU compositor is the reference. The native viewport can composite on the GPU, composite on the GPU over cached CPU material, or fall back to the CPU.
+- [`CODE_STYLE.md`](CODE_STYLE.md) describes TextureCraft's Rust conventions for new or modified code.
 - `project.inspect` / `session.inspect` list layers, masks, effects, fill sources and painted tile counts.
 
 ### Checks
 `cargo fmt --all`; `cargo test -p <crate> --release`; `cargo clippy -p <crate> --all-targets -- -D warnings`; `cargo xtask layers`; `cargo xtask wasm` for crates in L0-L5; `cargo test -p texturecraft-engine --test session panic_hunt` for commands (the crash-input sweep). UI snapshots: `TC_UI_SNAPSHOTS=<dir> cargo test -p texturecraft-ui-egui --release --test ui_snapshots -- --ignored` (add `CRAFT_FONTS_DIR=<craft-fonts checkout>` for the release fonts).
+
+[Targeted verification](docs/testing-ci.md#targeted-verification) covers GPU parity (`gpu-parity.sh`), release benchmarking (`bench_gather_filters`), the Linux ownership soak (`path_preview_memory_soak`), and checks for state and persistence changes.
