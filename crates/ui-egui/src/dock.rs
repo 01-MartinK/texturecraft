@@ -1389,7 +1389,7 @@ fn layer_context_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer, con
     };
     run(app, ui, tr("Paste effect"), "effect.paste", params, paste_effect);
     let paste_instance = crate::menus::enabled(app, "layer.pasteInstance");
-    run(app, ui, tr("Paste as instance"), "layer.pasteInstance", json!({}), paste_instance);
+    run(app, ui, tr("Paste layer as instance"), "layer.pasteInstance", json!({}), paste_instance);
     run(app, ui, tr("Duplicate layer(s)"), "layer.duplicate", json!({"layer": layer_id}), true);
     let many_sets = app.session.set_count() > 1;
     run(app, ui, tr("Instantiate across texture sets"), "layer.instantiateAll", json!({"layer": layer_id}), many_sets);

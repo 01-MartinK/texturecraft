@@ -8,6 +8,7 @@ use std::str::FromStr;
 use clap::error::ErrorKind;
 use clap::{Args, FromArgMatches, Parser, Subcommand};
 use serde_json::Value;
+use texturecraft_automation::agents::WhenAppClosed;
 
 /// The end of `--help` of every command.
 const EXIT_STATUS: &str = "Exit status:\n  0  success\n  1  a command failed\n  2  usage error\n\nA process ended by a signal exits 128 + the signal number (130 for Ctrl-C), as in the shell.";
@@ -58,9 +59,16 @@ pub(crate) enum Command {
     /// as large as a 1024 one.
     #[command(after_help = INPUTS)]
     New(NewArgs),
-    /// MCP server on stdio: headless, or bridged to `texturecraft --control <port>`
+    /// MCP server on stdio: the open window, or a session without one
     ///
-    /// Headless, file access is only below the roots.
+    /// While ArtCraft Launcher › Settings › AI agents lets agents use TextureCraft (the suite's AI-MCP
+    /// flag), each tool call goes to the open window, found by itself: no port or token to configure.
+    /// Its files are opened and saved only in the agent folders of Edit › Settings › AI Agents
+    /// (Documents/ArtCraft/Agents/TextureCraft by default; the roots, when given, replace them).
+    /// Otherwise, and with --headless, a session without a window, with file access only below the
+    /// roots, which it then needs. While TextureCraft is closed, Edit › Settings › AI Agents › When
+    /// TextureCraft Is Closed decides (--when-closed overrides it): open it, work without a window, or
+    /// report an error. `--bridge` is deprecated.
     Mcp(McpArgs),
     /// JSON lines ({"id","method","params"}) on stdio, or on 127.0.0.1:<port> with a token
     Serve(ServeArgs),
@@ -213,7 +221,13 @@ pub(crate) struct RootArgs {
 
 #[derive(Args, Debug)]
 pub(crate) struct McpArgs {
-    /// Bridge to a running app's control port instead of a headless session
+    /// Work without a window, even while agents may use the open app
+    #[arg(long)]
+    pub(crate) headless: bool,
+    /// While TextureCraft is closed: open it, work without a window, or report an error
+    #[arg(long, value_name = "CHOICE", value_parser = when_closed)]
+    pub(crate) when_closed: Option<WhenAppClosed>,
+    /// Deprecated: bridge to an app started with `texturecraft --control <PORT>`
     #[arg(long, value_name = "PORT", value_parser = port)]
     pub(crate) bridge: Option<u16>,
     /// The app's control token (TEXTURECRAFT_CONTROL_TOKEN; else the file the app wrote)
@@ -253,6 +267,14 @@ fn finite(s: &str) -> Result<f32, NotFinite> {
 pub(crate) struct BadPort(String);
 
 /// A port, as `7878`, `127.0.0.1:7878` or `localhost:7878`.
+#[derive(Debug, PartialEq, thiserror::Error)]
+#[error("`{0}` is not launch, headless or error")]
+pub(crate) struct BadChoice(String);
+
+fn when_closed(s: &str) -> Result<WhenAppClosed, BadChoice> {
+    WhenAppClosed::parse(s).ok_or_else(|| BadChoice(s.to_string()))
+}
+
 fn port(s: &str) -> Result<u16, BadPort> {
     let digits = s.strip_prefix("127.0.0.1:").or_else(|| s.strip_prefix("localhost:")).unwrap_or(s);
     digits.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| BadPort(s.to_string()))
@@ -298,6 +320,12 @@ pub(crate) enum UsageError {
     TokenNeedsBridge,
     #[error("mcp needs --read-root and --write-root (or their --automation-*-root aliases)")]
     McpNeedsRoots,
+    #[error("--bridge drives one app started with --control; it takes neither --headless nor --when-closed")]
+    WindowFlagsWithBridge,
+    #[error(
+        "--when-closed decides what happens while TextureCraft is closed, and this session works without a window (--headless, or no AI-MCP flag in ArtCraft's flags)"
+    )]
+    WhenClosedWithoutWindow,
 }
 
 impl UsageError {
@@ -371,9 +399,17 @@ fn batch_would_replace(a: &BatchArgs) -> Result<(), UsageError> {
     }
 }
 
+impl McpArgs {
+    /// Whether this `mcp` may use the open window: plain `mcp` where agents can reach one (`window`).
+    pub(crate) fn live(&self, window: bool) -> bool {
+        window && self.bridge.is_none() && !self.headless
+    }
+}
+
 impl Command {
     /// What clap can't check: the files a command would replace, and flags for another mode.
-    fn check(&self) -> Result<(), (&'static str, UsageError)> {
+    /// `window` says whether `mcp` can find the open window (the suite's AI-MCP flag and a settings folder).
+    fn check(&self, window: &dyn Fn() -> bool) -> Result<(), (&'static str, UsageError)> {
         match self {
             Command::Run(a) => match (&a.output, a.in_place) {
                 (Some(out), false) => would_replace_project("-o", "INPUT", out, &a.input, true).map_err(|e| ("run", e)),
@@ -393,9 +429,13 @@ impl Command {
             Command::Mcp(a) if a.bridge.is_some() => match (&a.roots.read_root, &a.roots.write_root) {
                 (Some(_), _) => Err(("mcp", UsageError::RootsWithBridge { flag: "--read-root" })),
                 (_, Some(_)) => Err(("mcp", UsageError::RootsWithBridge { flag: "--write-root" })),
+                _ if a.headless || a.when_closed.is_some() => Err(("mcp", UsageError::WindowFlagsWithBridge)),
                 _ => Ok(()),
             },
-            Command::Mcp(a) if a.bridge.is_none() => match (&a.roots.read_root, &a.roots.write_root) {
+            // The open window's agent folders stand in for the roots.
+            Command::Mcp(a) if a.live(window()) => Ok(()),
+            Command::Mcp(a) if a.when_closed.is_some() => Err(("mcp", UsageError::WhenClosedWithoutWindow)),
+            Command::Mcp(a) => match (&a.roots.read_root, &a.roots.write_root) {
                 (Some(_), Some(_)) => Ok(()),
                 _ => Err(("mcp", UsageError::McpNeedsRoots)),
             },
@@ -405,8 +445,8 @@ impl Command {
 }
 
 /// Parses the arguments (without the program name). Help and the version come back as errors too,
-/// which print to stdout and exit 0.
-pub(crate) fn parse(args: &[OsString]) -> Result<Cli, clap::Error> {
+/// which print to stdout and exit 0. `window` says whether `mcp` can find the open window.
+pub(crate) fn parse(args: &[OsString], window: &dyn Fn() -> bool) -> Result<Cli, clap::Error> {
     let matches = crate::command().try_get_matches_from(std::iter::once(OsString::from("texturecraft-cli")).chain(args.iter().cloned()))?;
     let cli = Cli::from_arg_matches(&matches)?;
     // An inherited TEXTURECRAFT_CONTROL_TOKEN must not force --bridge: the variable is how a
@@ -417,6 +457,6 @@ pub(crate) fn parse(args: &[OsString]) -> Result<Cli, clap::Error> {
     if token_flag_without_bridge {
         return Err(UsageError::TokenNeedsBridge.into_clap("mcp"));
     }
-    cli.command.check().map_err(|(sub, e)| e.into_clap(sub))?;
+    cli.command.check(window).map_err(|(sub, e)| e.into_clap(sub))?;
     Ok(cli)
 }

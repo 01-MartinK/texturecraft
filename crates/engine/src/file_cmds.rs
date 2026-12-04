@@ -16,6 +16,7 @@ use texturecraft_formats::mesh_import::{MeshUvSource, import_mesh_geometry};
 use texturecraft_formats::{ExportInput, ExportOptions, ExportedFile, FileFormat, MapOverride, MapPreview, Padding, ProjectFile};
 use texturecraft_geom::glam::Vec2;
 use texturecraft_geom::{Mesh, UvGBuffer, primitives};
+use web_time::Instant;
 
 use crate::commands::{CommandSpec, always, bad, normal_format_param, strp, u64p};
 use crate::session::{Document, Session};
@@ -26,7 +27,10 @@ const DEFAULT_PREVIEW_SIDE_PIXELS: u32 = 128;
 
 type BakePaintMaps = BTreeMap<(usize, texturecraft_core::BakePaintTarget), Arc<texturecraft_bake::BakePaintMap>>;
 
-fn prepare_archive<Bytes>(archive: &mut ProjectFile<Bytes, Bytes>, uv_source: Option<&Mesh>, bake_paint: &BakePaintMaps) {
+/// Recorded strokes the archive saves, with the mesh their world strokes were painted on
+type ReplaySource<'a> = (&'a crate::stroke_replay::StrokeReplays, &'a Arc<Mesh>);
+
+fn prepare_archive<Bytes>(archive: &mut ProjectFile<Bytes, Bytes>, uv_source: Option<&Mesh>, bake_paint: &BakePaintMaps, (replays, mesh): ReplaySource<'_>) {
     let project = &mut archive.project;
     project.format_version = project.save_format_version();
 
@@ -38,6 +42,9 @@ fn prepare_archive<Bytes>(archive: &mut ProjectFile<Bytes, Bytes>, uv_source: Op
     };
     archive.pixels.layers.retain(|(id, _), img| size_of(*id) == Some((img.width(), img.height())));
     archive.pixels.masks.retain(|id, img| size_of(*id) == Some((img.width(), img.height())));
+
+    // Recorded strokes describe the pixels the archive keeps
+    archive.stroke_replay = replays.archive(&archive.project, &archive.pixels, mesh);
 
     archive.mesh_uvs = uv_source.map(texturecraft_formats::mesh_import::corner_uvs);
     archive.bake_paint = bake_paint
@@ -279,11 +286,17 @@ impl Session {
 
     /// Open a `.tcraft` project from bytes.
     pub fn from_project_bytes(bytes: &[u8]) -> Result<Session> {
+        let start = Instant::now();
         let pf = texturecraft_formats::load_project_bytes(bytes).map_err(fe)?;
-        Session::from_project_file(pf)
+        let mut log = crate::SessionLog::new();
+        log.performance(format!("CPU project archive decoded in {} ms", start.elapsed().as_millis()));
+        let mut session = Session::from_project_file(pf)?;
+        session.log.prepend(log);
+        Ok(session)
     }
 
     pub fn from_project_file(project_file: ProjectFile) -> Result<Session> {
+        let start = Instant::now();
         project_file.validate_mesh_uvs().map_err(fe)?;
 
         let mesh = match (&project_file.mesh, project_file.project.mesh.strip_prefix("builtin:")) {
@@ -296,6 +309,7 @@ impl Session {
         drop(project_file.mesh_uvs);
         check_materials(&project_file.project, &mesh)?;
         let resources = project_file.resources.into_iter().map(|(name, bytes)| (name, Arc::new(bytes))).collect();
+        let mesh_time = Instant::now();
 
         let mut session = Session::new(
             Document {
@@ -303,6 +317,7 @@ impl Session {
                 bake_paint: Default::default(),
                 project: project_file.project,
                 pixels: project_file.pixels,
+                stroke_replays: Default::default(),
                 baked: project_file.baked,
                 resources,
                 painted_regions: Default::default(),
@@ -311,10 +326,26 @@ impl Session {
             project_file.mesh,
         )?;
 
+        let cache_time = Instant::now();
+        let (stroke_replays, ignored_replays) = project_file
+            .stroke_replay
+            .map(|data| crate::stroke_replay::StrokeReplays::load(&data, &session.doc.project, &session.doc.pixels, &session.mesh))
+            .unwrap_or_default();
+        session.doc.stroke_replays = stroke_replays;
         session.sync_images();
         session.load_bake_meshes(project_file.high_poly, project_file.cage);
         session.load_bake_paint(project_file.bake_paint);
+        session.log.performance(format!(
+            "CPU project setup: mesh {} ms, UV and mesh indexes {} ms, resources {} ms ({} texture sets)",
+            mesh_time.duration_since(start).as_millis(),
+            cache_time.duration_since(mesh_time).as_millis(),
+            cache_time.elapsed().as_millis(),
+            session.caches.len()
+        ));
         session.log.warnings("Project", project_file.warnings);
+        if ignored_replays {
+            session.log.warn("Project", "Some saved stroke operations could not be restored. The affected paint is available as raster pixels.");
+        }
 
         Ok(session)
     }
@@ -325,6 +356,7 @@ impl Session {
         ProjectFile {
             project: self.doc.project.clone(),
             pixels: self.doc.pixels.clone(),
+            stroke_replay: None,
             baked: self.doc.baked.clone(),
             mesh: self.mesh_source.as_ref().map(|(extension, bytes)| (extension.clone(), store_mesh_bytes(bytes))),
             mesh_uvs: None,
@@ -341,14 +373,14 @@ impl Session {
     pub fn project_file(&self) -> ProjectFile {
         let resources = self.doc.resources.iter().map(|(name, bytes)| (name.clone(), bytes.as_ref().clone())).collect();
         let mut archive = self.capture_archive(resources, |bytes| bytes.as_ref().clone());
-        prepare_archive(&mut archive, self.saved_uv_source().map(Arc::as_ref), &self.doc.bake_paint);
+        prepare_archive(&mut archive, self.saved_uv_source().map(Arc::as_ref), &self.doc.bake_paint, (&self.doc.stroke_replays, &self.mesh));
         archive
     }
 
     /// A save snapshot that shares immutable resource and mesh payloads with the document.
     pub fn project_snapshot(&self) -> ProjectFile<Arc<Vec<u8>>, Arc<Vec<u8>>> {
         let mut archive = self.capture_archive(self.doc.resources.clone(), Arc::clone);
-        prepare_archive(&mut archive, self.saved_uv_source().map(Arc::as_ref), &self.doc.bake_paint);
+        prepare_archive(&mut archive, self.saved_uv_source().map(Arc::as_ref), &self.doc.bake_paint, (&self.doc.stroke_replays, &self.mesh));
         archive
     }
 
@@ -689,8 +721,12 @@ mod native {
     pub fn open_path(path: &str) -> Result<Session> {
         let p = Path::new(path);
         if ext_of(path) == PROJECT_EXT {
+            let start = Instant::now();
             let pf = texturecraft_formats::load_project(p).map_err(fe)?;
+            let mut log = crate::SessionLog::new();
+            log.performance(format!("CPU project archive read and decoded in {} ms", start.elapsed().as_millis()));
             let mut s = Session::from_project_file(pf)?;
+            s.log.prepend(log);
             s.path = Some(path.to_string());
             s.modified = false;
             Ok(s)
@@ -869,6 +905,11 @@ impl Session {
         next.painted_strokes = self.painted_strokes;
 
         let preserved = preserve_strokes.then(|| crate::preserve::preserve_strokes(self, &mut next));
+        if next.doc.stroke_replays.discard_for_mesh_change(&self.mesh, &next.mesh)
+            || next.doc.stroke_replays.discard_stale(&next.doc.project, &next.doc.pixels, &next.mesh)
+        {
+            next.note_raster_paint();
+        }
 
         // Keep the stored source in the current session until reimport succeeds
         if next.mesh_source.is_none() {
@@ -1073,7 +1114,7 @@ fn reserved_names(params: &Value) -> Result<HashMap<String, Option<usize>>> {
             .iter()
             .map(|name| {
                 name.as_str()
-                    .map(|name| (name.to_ascii_lowercase(), None))
+                    .map(|name| (texturecraft_formats::export::file_name_key(name), None))
                     .ok_or_else(|| bad("file.exportTextures", "`reservedNames` must be a list of file names"))
             })
             .collect(),
@@ -1092,7 +1133,7 @@ fn reserve_export_names(
 ) -> HashSet<usize> {
     let mut blocked_maps = HashSet::new();
     plans.retain(|plan| {
-        let name = plan.name.to_ascii_lowercase();
+        let name = texturecraft_formats::export::file_name_key(&plan.name);
         let reserved = reserved_patterns.iter().any(|pattern| udim_matches(pattern, &name));
         if !reserved && let Entry::Vacant(entry) = taken_names.entry(name) {
             entry.insert(Some(set_index));
@@ -1318,7 +1359,7 @@ fn write_materialx(
                 return true;
             }
 
-            let pattern = texture.file.to_ascii_lowercase();
+            let pattern = texturecraft_formats::export::file_name_key(&texture.file);
             if taken_names.iter().any(|(filename, owner)| *owner != Some(index) && udim_matches(&pattern, filename)) {
                 warnings.push(format!(
                     "MaterialX: \"{}\" also matches another texture set's files. Rename a texture set or change the template file names",
@@ -1337,7 +1378,7 @@ fn write_materialx(
         let material_name = format!("{mesh_name}_{}", set.name);
         let stem = texturecraft_formats::export::sanitize_file_stem(&material_name);
         let filename = format!("{stem}.mtlx");
-        let Entry::Vacant(entry) = taken_names.entry(filename.to_ascii_lowercase()) else {
+        let Entry::Vacant(entry) = taken_names.entry(texturecraft_formats::export::file_name_key(&filename)) else {
             warnings.push(format!(
                 "MaterialX: texture set \"{}\" exports as \"{filename}\" like an earlier file of this export, so its .mtlx was not written. Rename one of the texture sets",
                 set.name
@@ -1460,6 +1501,21 @@ fn close(s: &mut Session, _: &Value) -> Result<Value> {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reimporting_an_identical_mesh_keeps_world_strokes_for_resize() {
+        let obj = b"v -1 -1 0\nv 1 -1 0\nv 1 1 0\nv -1 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nf 1/1 2/2 3/3 4/4\n";
+        let mut session = Session::from_mesh_bytes("quad.obj", obj, 128, "Quad").unwrap();
+        crate::execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+        let viewport = texturecraft_geom::glam::Vec2::splat(500.0);
+        session.stroke_points(&[viewport * 0.5], viewport).unwrap();
+        assert!(session.project_file().stroke_replay.is_some(), "the original stroke must be recorded");
+
+        crate::execute(&mut session, "file.reimportMesh", &Value::Null).unwrap();
+        crate::execute(&mut session, "textureSet.resolution", &json!({"resolution": 256})).unwrap();
+
+        assert!(session.log.iter().any(|entry| entry.message.contains("Replayed 1 recorded paint strokes")));
+    }
 
     /// `file.new` keeps the cameras stored in the mesh file unless `importCameras` is false.
     #[test]

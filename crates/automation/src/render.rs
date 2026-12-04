@@ -86,14 +86,18 @@ impl Gpu {
             // The aux texture behind the mesh-map and mask views (rebuilt every render)
             let resolution = texturecraft_render::aux_size(cache.size);
             let aux = match session.view {
-                ViewMode::MeshMap(map) => {
-                    Some(texturecraft_render::mesh_maps::mesh_map_rgba(session.doc.baked.get(&set_index), map, resolution, cache.size, &composite.block_scales))
+                ViewMode::MeshMap(map) => Some((
+                    (resolution, resolution),
+                    texturecraft_render::mesh_maps::mesh_map_rgba(session.doc.baked.get(&set_index), map, resolution, cache.size, &composite.block_scales),
+                )),
+                ViewMode::Mask(id) if session.doc.project.locate(id).is_some_and(|(set, _, _)| set == set_index) => {
+                    let extent = texturecraft_render::mask_view_extent(cache.size);
+                    session.mask_view_rgba(id, extent).map(|rgba| (extent, rgba))
                 }
-                ViewMode::Mask(id) if session.doc.project.locate(id).is_some_and(|(set, _, _)| set == set_index) => session.mask_view_rgba(id, resolution),
                 _ => None,
             };
-            if let Some(rgba) = aux {
-                headless.renderer.upload_aux(&headless.device, &headless.queue, set_index, resolution, &rgba);
+            if let Some((extent, rgba)) = aux {
+                headless.renderer.upload_aux_sized(&headless.device, &headless.queue, set_index, extent, &rgba);
             }
         }
     }
@@ -226,6 +230,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use texturecraft_engine::execute;
+    use texturecraft_render::headless::TestGpuTurn;
 
     /// A 64×32 Radiance `.hdr` (flat RGBE scanlines): a hot orange sky over a dim blue ground.
     fn sky_hdr() -> Vec<u8> {
@@ -248,10 +253,12 @@ mod tests {
         let mut s = Session::new_project("t", mesh, "builtin:material_ball", None, 256).unwrap();
         let name = s.import_resource_bytes("sky.hdr", sky_hdr()).unwrap();
         assert!(s.images[&name].rgba[0][0] > 10.0, "the decoder keeps HDR values");
+        let _turn = TestGpuTurn::take();
         let Ok(mut gpu) = Gpu::new() else {
             eprintln!("skipping: no GPU adapter");
             return;
         };
+
         let cam = s.camera;
         let (_, _, base) = gpu.render(&mut s, ViewKind::Scene, [160, 120], cam).unwrap();
         execute(&mut s, "display.set", &json!({"environment": format!("resource:{name}"), "specGloss": true, "parallax": true})).unwrap();
@@ -266,6 +273,7 @@ mod tests {
         let mut session = Session::new_project("Test", texturecraft_engine::geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
         session.doc.project.display.taa = false;
         let name = session.import_resource_bytes("sky.hdr", sky_hdr()).unwrap();
+        let _turn = TestGpuTurn::take();
         let Ok(mut gpu) = Gpu::new() else {
             eprintln!("skipping: no GPU adapter");
             return;
@@ -297,6 +305,7 @@ mod tests {
         execute(&mut session, "viewport.view", &json!({"mode": "image", "image": "red"})).unwrap();
         let camera = session.camera;
         let uv = |ts| ViewKind::Uv { ts, zoom: 1.0, pan: [0.0, 0.0], rotation: 0.0 };
+        let _turn = TestGpuTurn::take();
         let Ok(mut gpu) = Gpu::new() else {
             eprintln!("skipping: no GPU adapter");
             return;
@@ -320,10 +329,12 @@ mod tests {
         let mesh = texturecraft_engine::geom::primitives::material_ball();
         let mut s = Session::new_project("t", mesh, "builtin:material_ball", None, 256).unwrap();
         execute(&mut s, "layer.add.fill", &json!({"color": [0.75, 0.42, 0.23], "roughness": 0.3, "metallic": 0.4})).unwrap();
+        let _turn = TestGpuTurn::take();
         let Ok(mut gpu) = Gpu::new() else {
             eprintln!("skipping: no GPU adapter");
             return;
         };
+
         let (cam, settings, size) = (s.camera, TraceSettings { bounces: 4 }, [64, 48]);
         let g = match gpu.path_trace(&mut s, size, cam, 384, &settings) {
             Ok((_, _, px)) => px,
@@ -333,7 +344,8 @@ mod tests {
             }
         };
         let (_, _, c) = path_trace(&mut s, size, cam, 384, &settings);
-        // Mean luminance per 8×8 block (8-bit levels) agrees.
+
+        // Block averages absorb the expected variation between individual traced samples
         let lum = |img: &[u8], x: usize, y: usize| {
             let p = &img[(y * 64 + x) * 4..(y * 64 + x) * 4 + 3];
             0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32
@@ -353,6 +365,7 @@ mod tests {
 
         // Atlas UV 0.75 is the middle of tile 1002
         execute(&mut s, "tool.strokeUv", &json!({"points": [[0.75, 0.5]]})).unwrap();
+        let _turn = TestGpuTurn::take();
         let Ok(mut gpu) = Gpu::new() else {
             eprintln!("skipping: no GPU adapter");
             return;

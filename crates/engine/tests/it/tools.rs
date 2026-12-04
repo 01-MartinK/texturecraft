@@ -513,26 +513,29 @@ fn solo_keeps_the_document_source_for_clone_and_the_material_picker() {
     assert!(red(color_at(&s, 240.0, 200.0)));
 }
 
-fn layer_of(v: Value) -> u64 {
-    v["layer"].as_u64().expect("the command returns the layer")
+fn layer_id(result: Value) -> u64 {
+    result["layer"].as_u64().expect("the command returns the layer")
 }
 
-fn smudge_right(s: &mut Session, from: f32, to: f32) {
-    execute(s, "tool.smudge", &Value::Null).unwrap();
-    execute(s, "tool.brush", &json!({"size": 10, "smudgeStrength": 100, "spacing": 5})).unwrap();
-    let pts: Vec<[f32; 2]> = (0..=(to - from) as i32).map(|i| [from + i as f32, 200.0]).collect();
-    execute(s, "tool.stroke", &json!({"points": pts})).unwrap();
+fn smudge_right(session: &mut Session, from_x: f32, to_x: f32) {
+    select_smudge(session);
+    let points: Vec<[f32; 2]> = (0..=(to_x - from_x) as i32).map(|step| [from_x + step as f32, 200.0]).collect();
+    execute(session, "tool.stroke", &json!({"points": points})).unwrap();
+}
+
+fn select_smudge(session: &mut Session) {
+    execute(session, "tool.smudge", &Value::Null).unwrap();
+    execute(session, "tool.brush", &json!({"size": 10, "smudgeStrength": 100, "spacing": 5})).unwrap();
 }
 
 #[test]
-fn smudge_on_a_multiply_layer_drags_the_layer_not_the_stack_through_it_again() {
-    // An orange fill with an orange Multiply fill over it, the copy of that fill flattened to paint
+fn smudge_on_a_multiply_layer_preserves_its_color() {
     let mut s = session();
     execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.5, 0.1]})).unwrap();
-    let multiply = layer_of(execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.5, 0.1]})).unwrap());
+    let multiply = layer_id(execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.5, 0.1]})).unwrap());
     execute(&mut s, "layer.blend", &json!({"layer": multiply, "channel": "all", "mode": "multiply"})).unwrap();
-    let copy = layer_of(execute(&mut s, "layer.duplicate", &json!({"layer": multiply})).unwrap());
-    let flat = layer_of(execute(&mut s, "layer.flatten", &json!({"layer": copy})).unwrap());
+    let copy = layer_id(execute(&mut s, "layer.duplicate", &json!({"layer": multiply})).unwrap());
+    let flat = layer_id(execute(&mut s, "layer.flatten", &json!({"layer": copy})).unwrap());
     execute(&mut s, "layer.select", &json!({"layer": flat})).unwrap();
     s.update();
     let before = color_at(&s, 205.0, 200.0);
@@ -550,16 +553,17 @@ fn smudge_on_a_pass_through_layer_drags_the_layers_below() {
     paint_red(&mut s, 12.0);
     dab(&mut s, 170.0, 200.0);
     let below = color_at(&s, 205.0, 200.0);
-    let top = layer_of(execute(&mut s, "layer.add.paint", &json!({})).unwrap());
+    let top = layer_id(execute(&mut s, "layer.add.paint", &json!({})).unwrap());
     execute(&mut s, "layer.select", &json!({"layer": top})).unwrap();
 
-    // On Normal, the empty layer has nothing to drag
     smudge_right(&mut s, 170.0, 210.0);
+
     let normal = color_at(&s, 205.0, 200.0);
     assert!((normal[0] - below[0]).abs() < 0.02, "an empty Normal layer drags nothing: {below:?} -> {normal:?}");
 
     execute(&mut s, "layer.blend", &json!({"layer": top, "channel": "all", "mode": "passthrough"})).unwrap();
     smudge_right(&mut s, 170.0, 210.0);
+
     let pass = color_at(&s, 205.0, 200.0);
     assert!(pass[0] - below[0] > 0.2 && pass[1] < below[1], "on Pass through the smudge drags the red below: {below:?} -> {pass:?}");
 }
@@ -570,9 +574,9 @@ fn smudge_on_an_instance_of_a_pass_through_layer_drags_the_layers_below() {
     paint_red(&mut s, 12.0);
     dab(&mut s, 170.0, 200.0);
     let below = color_at(&s, 205.0, 200.0);
-    let source = layer_of(execute(&mut s, "layer.add.paint", &json!({})).unwrap());
+    let source = layer_id(execute(&mut s, "layer.add.paint", &json!({})).unwrap());
     execute(&mut s, "layer.blend", &json!({"layer": source, "channel": "all", "mode": "passthrough"})).unwrap();
-    let instance = layer_of(execute(&mut s, "layer.instance", &json!({"layer": source})).unwrap());
+    let instance = layer_id(execute(&mut s, "layer.instance", &json!({"layer": source})).unwrap());
     execute(&mut s, "layer.select", &json!({"layer": instance})).unwrap();
 
     smudge_right(&mut s, 170.0, 210.0);
@@ -580,19 +584,22 @@ fn smudge_on_an_instance_of_a_pass_through_layer_drags_the_layers_below() {
     assert!(pass[0] - below[0] > 0.2 && pass[1] < below[1], "the instance smudges like its Pass through source: {below:?} -> {pass:?}");
 }
 
-/// Most coverage of channel `c` of `layer` over the whole texture (0 where it has no paint)
-fn layer_coverage(s: &Session, layer: LayerId, c: Channel) -> f32 {
-    let Some(img) = s.doc.pixels.layer(layer, c) else { return 0.0 };
-    let last = img.comps() - 1;
-    (0..img.height())
-        .flat_map(|y| (0..img.width()).map(move |x| (x, y)))
-        .map(|(x, y)| texturecraft_engine::texel::from_u16(img.get(x, y)[last]))
-        .fold(0.0, f32::max)
+/// Greatest painted coverage for this layer and channel, or zero when empty.
+fn layer_coverage(session: &Session, layer: LayerId, channel: Channel) -> f32 {
+    let Some(image) = session.doc.pixels.layer(layer, channel) else { return 0.0 };
+
+    let coverage_component = image.comps() - 1;
+    let max_coverage = image
+        .allocated()
+        .filter_map(|(x, y)| image.tile(x, y))
+        .flat_map(|tile| tile.chunks_exact(image.comps()).map(|texel| texel[coverage_component]))
+        .max()
+        .unwrap_or_default();
+    texturecraft_engine::texel::from_u16(max_coverage)
 }
 
 #[test]
 fn smudging_a_layer_leaves_its_unpainted_channels_unpainted() {
-    // Red base color painted with every other channel off: the layer holds base color only
     let mut s = session();
     paint_red(&mut s, 12.0);
     let others: Vec<Channel> = s.doc.project.texture_sets[0].channels.iter().map(|(c, _)| *c).filter(|c| *c != Channel::BaseColor).collect();
@@ -604,16 +611,60 @@ fn smudging_a_layer_leaves_its_unpainted_channels_unpainted() {
     assert!(others.iter().all(|c| layer_coverage(&s, layer, *c) == 0.0), "setup: only base color painted");
     let before = color_at(&s, 205.0, 200.0);
 
-    // Smudging with every channel on drags the red but writes nothing where those channels have no paint
     for c in &others {
         execute(&mut s, "tool.material", &json!({"channel": c.id(), "enabled": true})).unwrap();
     }
-    smudge_right(&mut s, 170.0, 210.0);
+    select_smudge(&mut s);
+    s.begin_stroke(Vec2::new(170.0, 200.0), s.viewport, 1.0).unwrap();
+    for x in 171..=210 {
+        s.continue_stroke(Vec2::new(x as f32, 200.0), 1.0);
+    }
+
+    s.update();
+    let live = color_at(&s, 205.0, 200.0);
+    let live_pixels = s.display_stroke_pixels(0, None).unwrap();
+    assert!(others.iter().all(|&channel| live_pixels.layer(layer, channel).is_none()), "the live display creates no empty channel images");
+
+    s.end_stroke().unwrap();
+    s.update();
     let after = color_at(&s, 205.0, 200.0);
     assert!(after[0] - before[0] > 0.2, "the red is dragged: {before:?} -> {after:?}");
-    for c in &others {
-        assert_eq!(layer_coverage(&s, layer, *c), 0.0, "{c:?} stays unpainted");
-    }
+    assert!(live.iter().zip(after).all(|(preview, committed)| (preview - committed).abs() < 0.01), "preview matches commit: {live:?}, {after:?}");
+    assert!(others.iter().all(|&channel| s.doc.pixels.layer(layer, channel).is_none()), "commit leaves the other channels absent");
+}
+
+#[test]
+fn smudging_beneath_a_color_filter_moves_the_original_paint() {
+    let mut session = session();
+    paint_red(&mut session, 12.0);
+    dab(&mut session, 170.0, 200.0);
+    let filter = execute(&mut session, "effect.add.filter", &json!({"target": "content", "filter": "invert"})).unwrap();
+    session.target = StackTarget::Effect(LayerId(filter["effect"].as_u64().unwrap()));
+    session.update();
+    let source = color_at(&session, 170.0, 200.0);
+    let before = color_at(&session, 205.0, 200.0);
+
+    smudge_right(&mut session, 170.0, 210.0);
+
+    let after = color_at(&session, 205.0, 200.0);
+    assert!(
+        source[0] < before[0] && after[0] < before[0] && after[1] > before[1],
+        "cyan should extend beneath the filter: {source:?}, {before:?} -> {after:?}"
+    );
+}
+
+#[test]
+fn an_empty_paint_sublayer_does_not_smudge_its_owners_paint() {
+    let mut session = session();
+    paint_red(&mut session, 12.0);
+    dab(&mut session, 170.0, 200.0);
+    let effect = execute(&mut session, "effect.add.paint", &json!({"target": "content"})).unwrap();
+    let sublayer = LayerId(effect["effect"].as_u64().unwrap());
+    session.target = StackTarget::Effect(sublayer);
+
+    smudge_right(&mut session, 170.0, 210.0);
+
+    assert_eq!(layer_coverage(&session, sublayer, Channel::BaseColor), 0.0, "the empty sublayer has nothing to move");
 }
 
 #[test]
@@ -622,7 +673,7 @@ fn a_channel_the_set_dropped_does_not_stop_a_pass_through_smudge() {
     paint_red(&mut s, 12.0);
     dab(&mut s, 170.0, 200.0);
     let below = color_at(&s, 205.0, 200.0);
-    let top = layer_of(execute(&mut s, "layer.add.paint", &json!({})).unwrap());
+    let top = layer_id(execute(&mut s, "layer.add.paint", &json!({})).unwrap());
     execute(&mut s, "layer.select", &json!({"layer": top})).unwrap();
 
     // The layer keeps its roughness entry (Normal) after the set drops roughness

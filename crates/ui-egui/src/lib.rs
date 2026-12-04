@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 mod alpha_choice;
 mod alpha_sheet;
 mod anchor_properties;
@@ -68,6 +70,8 @@ mod generator_section_rows;
 mod generator_slot;
 mod generator_wear_rows;
 pub mod gpu;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod gpu_port_gate;
 mod gray_slider;
 mod grid_tile;
 #[cfg(not(target_arch = "wasm32"))]
@@ -253,6 +257,13 @@ pub const UPDATE_APP: craft_update::App = craft_update::App {
 pub struct ResizeJob {
     pub progress: Arc<Progress>,
     pub rx: std::sync::mpsc::Receiver<texturecraft_engine::Result<texturecraft_engine::ResizeOutput>>,
+    project: u64,
+}
+
+impl Drop for ResizeJob {
+    fn drop(&mut self) {
+        self.progress.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 mod link_bake_input;
@@ -317,6 +328,9 @@ pub struct TextureCraftApp {
     ui_store: ui_state_store::UiStateStore,
     pub gpu: Option<gpu::GpuLink>,
     pub control: Option<std::sync::mpsc::Receiver<ControlRequest>>,
+    /// Agents in the open window through the ArtCraft Launcher's switch (set by the host).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub agents: Option<agents::Agents>,
     pub toasts: Vec<Toast>,
     /// Texture sets the GPU could not hold, and the text of the one sticky toast naming them.
     pub(crate) gpu_memory: (Vec<String>, Option<String>),
@@ -392,6 +406,10 @@ pub struct TextureCraftApp {
     pub(crate) docks: docking::LiveDock,
     /// The framework dialogs (the update dialogs), run once per pass after TextureCraft's own UI.
     pub framework_dialogs: craft_ui::dialog::DialogHost,
+    /// The native file panels behind the framework host's file service (Browse on the AI Agents page),
+    /// shown once per pass.
+    #[cfg(not(target_arch = "wasm32"))]
+    framework_files: craft_dialogs::service::FilePanels,
     /// Who TextureCraft is to the framework's dialogs.
     pub(crate) framework_host: std::sync::Arc<craft_host::Host>,
     /// The Copy, Cut and Paste the runtime took from a floating panel's window (`framework::clipboard_events`), for the
@@ -476,6 +494,13 @@ impl TextureCraftApp {
         theme::install(&cc.egui_ctx);
         popup_drag::install(&cc.egui_ctx);
 
+        // The framework's file picks (Browse on the AI Agents page) go to native panels shown by `ui`
+        #[cfg(not(target_arch = "wasm32"))]
+        let (framework_files_service, framework_files) = {
+            let ctx = cc.egui_ctx.clone();
+            craft_dialogs::service::FileService::new(craft_dialogs::Wake::new(move || ctx.request_repaint()))
+        };
+
         // Bakes cast their rays on a GPU device of their own (created on the first bake)
         #[cfg(not(target_arch = "wasm32"))]
         texturecraft_engine::bake::install_gpu_tracer(Arc::new(texturecraft_render::gpu_bake::GpuBaker::new()));
@@ -510,6 +535,8 @@ impl TextureCraftApp {
             ui_store,
             gpu,
             control: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            agents: None,
             toasts: Vec::new(),
             gpu_memory: (Vec::new(), None),
             bake: None,
@@ -556,6 +583,11 @@ impl TextureCraftApp {
             title_bar: titlebar::TitleBar::default(),
             docks: docking::LiveDock::default(),
             framework_dialogs: craft_ui::dialog::DialogHost::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            framework_files,
+            #[cfg(not(target_arch = "wasm32"))]
+            framework_host: std::sync::Arc::new(framework::host().with_files(std::sync::Arc::new(framework_files_service))),
+            #[cfg(target_arch = "wasm32")]
             framework_host: framework::host(),
             #[cfg(not(target_arch = "wasm32"))]
             fired_clipboard: Vec::new(),
@@ -744,7 +776,6 @@ impl TextureCraftApp {
         self.toasts.push(Toast { text: text.into(), error, until, show_log: false, action: None, announce: false });
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn announce_latest_toast(&mut self) {
         if let Some(toast) = self.toasts.last_mut() {
             toast.announce = true;
@@ -1109,7 +1140,21 @@ impl TextureCraftApp {
             Ok(task) => {
                 let progress = Arc::new(Progress::new());
                 let p = progress.clone();
-                self.resize = Some(ResizeJob { progress, rx: spawn_worker("texturecraft-resize", move || task.run(&p)) });
+                #[cfg(not(target_arch = "wasm32"))]
+                let gpu = self
+                    .render_state
+                    .as_ref()
+                    .filter(|_| self.ui.prefs.gpu_compositing && self.gpu.as_ref().is_some_and(gpu::GpuLink::supports_gpu_resize))
+                    .map(|state| (state.device.clone(), state.queue.clone()));
+                let rx = spawn_worker("texturecraft-resize", move || {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some((device, queue)) = gpu {
+                        return resize_on_gpu(task, &p, &device, &queue);
+                    }
+
+                    task.run(&p)
+                });
+                self.resize = Some(ResizeJob { progress, rx, project: self.session.project_id });
             }
             Err(e) => self.toast(e.to_string(), true),
         }
@@ -1120,7 +1165,7 @@ impl TextureCraftApp {
         let Some(job) = &self.resize else { return };
 
         // Nothing to resize without a project (a result that arrives after Close is dropped)
-        if !self.session.project_open {
+        if !self.session.project_open || self.session.project_id != job.project {
             self.resize = None;
             return;
         }
@@ -1136,6 +1181,15 @@ impl TextureCraftApp {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(texturecraft_engine::EngineError::Other(i18n::tr("The resize worker stopped").into())),
         };
         self.resize = None;
+        if let Ok(output) = &result
+            && !output.matches_session(&self.session)
+        {
+            let (ts, width, height) = output.target();
+            drop(result);
+            self.start_resize_to(ts, width, height);
+            return;
+        }
+
         if let Err(e) = result.and_then(|out| self.session.apply_resize(out)) {
             self.toast(e.to_string(), true);
         }
@@ -1171,6 +1225,23 @@ impl TextureCraftApp {
             .unwrap_or(0.0);
         Some(((done as f32 + current) / job.total.max(1) as f32).clamp(0.0, 1.0))
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resize_on_gpu(
+    task: texturecraft_engine::ResizeTask,
+    progress: &Progress,
+    device: &texturecraft_render::wgpu::Device,
+    queue: &texturecraft_render::wgpu::Queue,
+) -> texturecraft_engine::Result<texturecraft_engine::ResizeOutput> {
+    use texturecraft_render::gpu_resize::PaintResampler;
+    let mut resampler = None;
+    task.run_with_resampler(progress, |image, size, empty| {
+        Some(match resampler.get_or_insert_with(|| PaintResampler::new(device, queue)) {
+            Ok(resampler) => resampler.resize(image, size, empty, || progress.cancel.load(Ordering::Relaxed)),
+            Err(error) => Err(error.clone()),
+        })
+    })
 }
 
 /// Run `f` on a worker thread named `name`; its result arrives on the returned channel.
@@ -1232,7 +1303,7 @@ impl TextureCraftApp {
         };
 
         self.next_autosave = now + period;
-        let dir = user_dir("autosave");
+        let dir = user_dir(autosave_name::AUTOSAVE_DIR);
         let path = self.autosave_path(&dir);
         let snapshot = self.session.project_snapshot();
         let reporter = self.autosave_notice.reporter(ctx);
@@ -1341,7 +1412,16 @@ impl eframe::App for TextureCraftApp {
         }
         self.step_camera_glide(ctx);
         self.ui.prefs.apply_resource_limits();
-
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let paint_view = self.session.quick_mask.editing
+                || !matches!(self.session.view, texturecraft_engine::ViewMode::MeshMap(_) | texturecraft_engine::ViewMode::Image);
+            self.session.brush_device = if self.ui.prefs.gpu_compositing && self.ui.mode == state::Mode::Painting && paint_view && self.session.solo.is_none() {
+                self.gpu.as_ref().and_then(|gpu| gpu.brush_device(&self.session))
+            } else {
+                None
+            };
+        }
         control::poll(self, ctx);
         shelf_updates::tick(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1507,6 +1587,8 @@ impl eframe::App for TextureCraftApp {
         toasts(self, &ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.file_dialogs.show_pending(frame);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.framework_files.pump(Some(&*frame));
 
         // Last, so no widget's pointer replaces it: an armed eyedropper is the pointer over the whole window
         if self.picking_color.is_some() {
