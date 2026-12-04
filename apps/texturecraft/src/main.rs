@@ -253,6 +253,32 @@ impl eframe::App for Shell {
     }
 }
 
+/// Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI agents) names
+/// TextureCraft, the agent link serves the control channel for `texturecraft-cli mcp` and publishes
+/// `agent-connection.json` in the settings folder `dir` (`texturecraft_ui_egui::agents`), with the
+/// agent settings Edit › Settings › AI Agents saves there. `--control` manages its own server for the
+/// whole run instead.
+fn agents(ctx: &egui::Context, dir: Option<std::path::PathBuf>, control: Option<u16>) -> texturecraft_ui_egui::agents::Agents {
+    use texturecraft_automation::agents::{LAUNCHER_APP_ID, read_settings, write_settings};
+    // A file a crashed (or, on macOS, quit) launch left behind names a port nothing serves.
+    if let Some(dir) = &dir {
+        craft_control::agents::remove_stale_connection(dir);
+    }
+    let wake = ctx.clone();
+    let switch = craft_control::agents::AgentSwitch::watch(LAUNCHER_APP_ID, move || wake.request_repaint());
+    let settings = dir.as_deref().map(read_settings).unwrap_or_default();
+    let save_dir = dir.clone();
+    let save: texturecraft_ui_egui::agents::SaveFn = Box::new(move |settings| match &save_dir {
+        Some(dir) => write_settings(dir, settings),
+        None => Err("TextureCraft has no settings folder, so the agent settings can't be saved".into()),
+    });
+    let agents = texturecraft_ui_egui::agents::Agents::new(dir, version(), switch, settings, save);
+    match control {
+        Some(port) => agents.launched_with_control(port),
+        None => agents,
+    }
+}
+
 /// A script driving the app gets no network check and no update prompt over its window.
 fn checks_for_updates_at_start(control: Option<u16>) -> bool {
     control.is_none()
@@ -439,6 +465,9 @@ fn main() {
     }
 
     let control = args.control;
+    // A Nightly profile is not the app the launcher's switch names, and a scripted run keeps no
+    // settings: neither takes agents.
+    let agents_dir = (!nightly && no_prefs_path.is_none()).then(storage_dir);
 
     // Nightly records one owner per profile so the next launch can report an unclean exit
     // The record carries no document name, path or diagnostics
@@ -489,6 +518,9 @@ fn main() {
             app.set_startup_update_check(checks_for_updates_at_start(control));
             if let Some(port) = control {
                 app.control = Some(control_server::start(port, cc.egui_ctx.clone()));
+            }
+            if let Some(dir) = agents_dir {
+                app.agents = Some(agents(&cc.egui_ctx, dir, control));
             }
             if previous_nightly_unclean || session_health_warning {
                 use texturecraft_ui_egui::i18n::tr;
@@ -544,6 +576,13 @@ fn fatal(msg: &str, dialog: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `texturecraft-cli mcp` finds the window's connection file in the folder the app keeps its
+    /// settings in; it looks it up without eframe, so the two must name the same folder.
+    #[test]
+    fn the_cli_looks_for_agents_in_the_apps_settings_folder() {
+        assert_eq!(texturecraft_automation::agents::stable_settings_dir(), eframe::storage_dir(APP_NAME));
+    }
 
     #[test]
     fn parses_gpu_and_power_preference_args() {

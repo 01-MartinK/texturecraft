@@ -151,6 +151,38 @@ impl Headless {
         Headless { session, fs, gpu: None, background: texturecraft_render::DEFAULT_BACKGROUND, library_folders: Vec::new() }
     }
 
+    /// The `agent_folders` answer for this session: the roots its file tools use.
+    pub fn folders_answer(&self) -> Value {
+        match &self.fs {
+            Filesystem::Workspace(workspace) => crate::agents::folders_answer(workspace),
+            Filesystem::Denied => json!({
+                "read_folder": null,
+                "write_folder": null,
+                "confined": true,
+                "note": "This session has no file access: start it with --read-root and --write-root.",
+            }),
+            Filesystem::TrustedLocal => json!({
+                "read_folder": null,
+                "write_folder": null,
+                "confined": false,
+                "note": "File tools take this computer's paths as given.",
+            }),
+        }
+    }
+
+    /// The open window's `session` for one agent request, with file access only below the agent
+    /// folders in `workspace`. Unlike [`Self::new`] it leaves the session as the window has it (its
+    /// brush presets, the window's GPU baker); [`Self::into_session`] hands it back.
+    pub fn confined(session: Session, workspace: AuthorizedWorkspace) -> Headless {
+        // Agents reach only their folders, so the user's library folders stay with local use
+        Headless { session, fs: Filesystem::Workspace(workspace), gpu: None, background: DesktopPrefs::default().background, library_folders: Vec::new() }
+    }
+
+    /// The session, for the window to keep after [`Self::confined`].
+    pub fn into_session(self) -> Session {
+        self.session
+    }
+
     /// The session a fresh server starts with: the material ball at 1024.
     pub fn default_session() -> Result<Session, AutomationError> {
         Ok(Session::new_project("Untitled", primitives::material_ball(), "builtin:material_ball", None, 1024)?)
