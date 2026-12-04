@@ -4281,6 +4281,89 @@ pub(crate) mod tests {
         }
     }
 
+    /// Smudge strokes drag the composite on the GPU brush, stamp by stamp, and show live and
+    /// committed what the CPU smudge does: across the edge of a soft blob, and with symmetry,
+    /// where every copy drags its own trail.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gpu_smudge_strokes_match_the_cpu() {
+        use texturecraft_engine::texel::TILE;
+
+        let Ok(gpu) = Headless::for_tests() else { return };
+        let brush = Arc::new(HeadlessBrush(Mutex::new(gpu)));
+        let size = 128;
+        let screen: Vec<Vec2> = (0..9).map(|i| Vec2::new(132.0 + i as f32 * 4.0, 200.0)).collect();
+        let probes: Vec<Vec2> = (0..15).flat_map(|i| [Vec2::new(128.0 + i as f32 * 4.0, 200.0), Vec2::new(272.0 - i as f32 * 4.0, 200.0)]).collect();
+        for (symmetry, switch) in [(false, false), (true, false), (true, true)] {
+            let case = format!("symmetry {symmetry}, switch to the CPU {switch}");
+            let smudge_session = || {
+                let (mut session, _) = clone_session(size, false, true, false);
+                execute(&mut session, "tool.smudge", &json!({})).unwrap();
+                execute(&mut session, "tool.brush", &json!({"size": 8, "hardness": 60, "spacing": 10, "smudgeStrength": 80, "symmetryX": symmetry})).unwrap();
+                session
+            };
+            // Switching halfway, the CPU continues the device's trails
+            let stroke = |session: &mut Session| {
+                assert!(session.begin_stroke(screen[0], session.viewport, 1.0).unwrap());
+                for (index, point) in screen[1..].iter().enumerate() {
+                    if switch && index == 4 {
+                        session.materialize_device_stroke(Some("test"));
+                    }
+                    assert!(session.continue_stroke(*point, 1.0));
+                }
+            };
+            let mut session = smudge_session();
+            let texels: Vec<(u32, u32)> = probes
+                .iter()
+                .map(|point| {
+                    let pixel = (session.pick(*point, session.viewport).unwrap().uv * size as f32).as_uvec2();
+                    (pixel.x.min(size - 1), pixel.y.min(size - 1))
+                })
+                .collect();
+            let mut link = link();
+            link.gpu_composite_enabled = true;
+            link.brush_device = Some(brush.clone());
+            let display = |link: &mut GpuLink, session: &mut Session| -> Vec<[u8; 4]> {
+                let scene = link.sync(session, None, None, 0, 0.0);
+                let gpu = &mut *brush.0.lock().unwrap();
+                if let Some((mesh, id)) = &scene.mesh {
+                    gpu.renderer.set_mesh(&gpu.device, &gpu.queue, mesh, *id);
+                }
+                let (_, errors, _) = scene.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
+                assert!(errors.is_empty(), "{case}: {errors:?}");
+                let texture = gpu.renderer.display_textures()[0][0];
+                texels.iter().map(|&(x, y)| read_pixel(gpu, texture, x, y)).collect()
+            };
+            let baseline = display(&mut link, &mut session);
+            session.brush_device = link.brush_device(&session);
+            stroke(&mut session);
+            assert_eq!(session.device_stroke().is_some(), !switch, "{case}: the smudge runs on the GPU brush");
+            let live = display(&mut link, &mut session);
+            session.end_stroke().unwrap();
+            let committed = display(&mut link, &mut session);
+            assert_ne!(live, baseline, "{case}: the smudge shows live");
+
+            let mut cpu = smudge_session();
+            stroke(&mut cpu);
+            assert!(cpu.device_stroke().is_none());
+            cpu.end_stroke().unwrap();
+            cpu.update();
+            let expected: Vec<[u8; 4]> = texels
+                .iter()
+                .map(|&(x, y)| {
+                    let tile =
+                        display_tile_bytes(&cpu.caches[0].composite, &Default::default(), AoMixing::Multiply, DisplayKind::BaseColor, x / TILE, y / TILE, 0);
+                    tile[((y % TILE * TILE + x % TILE) * 4) as usize..][..4].try_into().unwrap()
+                })
+                .collect();
+            assert_ne!(expected, baseline, "{case}: the CPU smudge changes the probes");
+            for (index, ((live, committed), expected)) in live.iter().zip(&committed).zip(&expected).enumerate() {
+                let near = |actual: &[u8; 4]| actual.iter().zip(expected).all(|(a, b)| a.abs_diff(*b) <= 2);
+                assert!(near(live) && near(committed), "{case}, probe {index}: live {live:?}, committed {committed:?}, CPU {expected:?}");
+            }
+        }
+    }
+
     /// Any other brush tool paints through the stencil's gray on the GPU brush, as on the CPU.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

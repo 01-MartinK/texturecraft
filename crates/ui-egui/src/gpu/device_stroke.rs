@@ -18,8 +18,8 @@ impl DeviceStroke {
         release: Option<ReleaseInputs>,
     ) -> Result<Box<dyn brush_device::DeviceStroke>, GpuFailure> {
         let begin = |renderer: &mut Renderer, surface: brush_device::BrushSurface| {
-            let brush_device::BrushSurface { mesh, bvh, uv, material, depth, settings, alpha_image, stencil, limit, clone } = surface;
-            renderer.start_gpu_brush(device, queue, BrushInput { mesh, bvh, uv, material, depth, settings, alpha_image, stencil, limit, clone })
+            let brush_device::BrushSurface { mesh, bvh, uv, material, depth, settings, alpha_image, stencil, limit, clone, smudge } = surface;
+            renderer.start_gpu_brush(device, queue, BrushInput { mesh, bvh, uv, material, depth, settings, alpha_image, stencil, limit, clone, smudge })
         };
 
         // One more try after freeing the compositor's cached inputs when the GPU ran out of memory
@@ -68,6 +68,17 @@ impl brush_device::DeviceStroke for DeviceStroke {
 
     fn read_projection(&self, tiles: &brush_device::BrushTiles) -> Result<brush_device::ProjectedTiles, String> {
         self.read(|stroke| stroke.read_projection(tiles))
+    }
+
+    fn read_carried(
+        &self,
+        tiles: &brush_device::BrushTiles,
+    ) -> Result<(TileImage, std::collections::BTreeMap<texturecraft_engine::core::Channel, TileImage>), String> {
+        self.read(|stroke| stroke.read_carried(tiles))
+    }
+
+    fn read_smudge_lanes(&self, tiles: &brush_device::BrushTiles) -> Result<Vec<texturecraft_engine::paint::SmudgeLane>, String> {
+        self.read(|stroke| stroke.read_smudge_lanes(tiles))
     }
 
     fn as_any(&self) -> &dyn std::any::Any {

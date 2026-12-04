@@ -1,3 +1,4 @@
+use super::smudge::{GpuSmudge, SmudgePipelines};
 use super::{
     Arc, BTreeMap, BrushAlpha, BrushInput, Bvh, EyeDepth, GpuBrushStroke, GpuStencil, ImageRes, Mat4, Parameters, SpareAlpha, TILE, Tiles, UvGBuffer,
     Visibility, Weak, clear_tiles, extent, gpu_stencil, storage, texture,
@@ -10,6 +11,10 @@ use texturecraft_paint::alphas::{LibraryAlpha, LibraryAlphaParams};
 pub(crate) struct BrushPipeline {
     pub(super) shader: wgpu::ShaderModule,
     pub(super) layout: wgpu::PipelineLayout,
+    /// The kernel's inputs (group 0), shared by the smudge's measure
+    pub(super) inputs: wgpu::BindGroupLayout,
+    /// The smudge passes by alpha kind and shared surfaces, as `pipelines`
+    pub(super) smudge: BTreeMap<(u32, bool), SmudgePipelines>,
     /// By alpha kind and whether the kernel evaluates the other surfaces sharing a texel's UVs
     pub(super) pipelines: BTreeMap<(u32, bool), wgpu::ComputePipeline>,
     pub(super) rays: Option<(Weak<Bvh>, wgpu::Buffer, wgpu::Buffer)>,
@@ -72,7 +77,15 @@ impl BrushPipeline {
         });
         let layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("tc_brush"), bind_group_layouts: &[Some(&inputs)], immediate_size: 0 });
-        let source = concat!(include_str!("../shaders/rays.wgsl"), "\n", include_str!("../shaders/noise.wgsl"), "\n", include_str!("../shaders/brush.wgsl"));
+        let source = concat!(
+            include_str!("../shaders/rays.wgsl"),
+            "\n",
+            include_str!("../shaders/noise.wgsl"),
+            "\n",
+            include_str!("../shaders/brush.wgsl"),
+            "\n",
+            include_str!("../shaders/smudge.wgsl")
+        );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tc_brush"), source: wgpu::ShaderSource::Wgsl(source.into()) });
         let blank_tip = texture(device, [1, 1], wgpu::TextureFormat::R32Float).create_view(&Default::default());
         let no_covers = SurfaceCovers {
@@ -82,6 +95,8 @@ impl BrushPipeline {
         Self {
             shader,
             layout,
+            inputs,
+            smudge: BTreeMap::new(),
             pipelines: BTreeMap::new(),
             rays: None,
             depth: None,
@@ -323,6 +338,17 @@ impl BrushPipeline {
         let (tip, kind) = self.brush_tip(device, queue, &input)?;
         let covers = self.surface_covers(device, queue, &input)?;
         let pipeline = self.pipeline(device, kind, input.uv.shared_surfaces);
+        let smudge = match &input.smudge {
+            Some(source) => {
+                let pipelines = self
+                    .smudge
+                    .entry((kind, input.uv.shared_surfaces))
+                    .or_insert_with(|| SmudgePipelines::new(device, &self.shader, &self.inputs, kind, input.uv.shared_surfaces))
+                    .clone();
+                Some(GpuSmudge::new(device, queue, pipelines, size, source)?)
+            }
+            None => None,
+        };
         let (sin, cos) = settings.alpha_params.rotation.to_radians().sin_cos();
         let mut params = Parameters {
             camera: Mat4::IDENTITY.to_cols_array_2d(),
@@ -367,6 +393,7 @@ impl BrushPipeline {
             covers,
             written: Tiles::new(),
             spare_alpha: self.spare_alpha.clone(),
+            smudge,
         })
     }
 }

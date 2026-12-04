@@ -34,5 +34,13 @@ pub trait DeviceStroke: Send + Sync {
     fn append_uv(&mut self, stamps: &[UvStamp]) -> std::result::Result<BrushTiles, String>;
     fn read_alpha(&self, tiles: &BrushTiles) -> std::result::Result<TileImage, String>;
     fn read_projection(&self, tiles: &BrushTiles) -> std::result::Result<ProjectedTiles, String>;
+    /// A smudge's stroke alpha and carried values (straight, encoded) of `tiles`
+    fn read_carried(&self, _tiles: &BrushTiles) -> std::result::Result<(TileImage, BTreeMap<Channel, TileImage>), String> {
+        Err("This brush device carries no values.".into())
+    }
+    /// A smudge's trails so far, for a CPU stroke that continues it
+    fn read_smudge_lanes(&self, _tiles: &BrushTiles) -> std::result::Result<Vec<texturecraft_paint::SmudgeLane>, String> {
+        Err("This brush device carries no values.".into())
+    }
     fn as_any(&self) -> &dyn Any;
 }

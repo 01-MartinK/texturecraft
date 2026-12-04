@@ -387,6 +387,19 @@ fn world_opacity(dab: Dab, surface: TexelSurface, limit: f32, tested: ptr<functi
     return opacity;
 }
 
+// One 2D view dab's opacity at `pixel`
+fn uv_opacity(dab: Dab, pixel: vec2<u32>) -> f32 {
+    let reach = dab.center.w * PLANAR_RADIUS_SCALE;
+    let p = vec2<f32>(pixel);
+    if any(p < floor(dab.center.xy - reach)) || any(p >= ceil(dab.center.xy + reach)) {
+        return 0.0;
+    }
+
+    let d = (p + 0.5 - dab.center.xy) * vec2(1.0, -1.0) / dab.center.w;
+    let local = vec2(dot(d, dab.tangent.xy), dot(d, vec2(-dab.tangent.y, dab.tangent.x)));
+    return stamp_shape(local, dab.bitangent.w, dab.seed, dab.center.w) * dab.tangent.w;
+}
+
 // The strongest opacity of one dab on the other surfaces sharing the texel (CPU: the strongest
 // coverage per texel before the stamp blends)
 fn cover_opacity(dab: Dab, first: u32, limit: f32) -> f32 {
@@ -406,6 +419,33 @@ fn cover_opacity(dab: Dab, first: u32, limit: f32) -> f32 {
     return strongest;
 }
 
+// The surface point of the texel's G-buffer owner `hit` (triangle, packed weights)
+fn owner_surface(pixel: vec2<u32>, hit: vec2<u32>) -> TexelSurface {
+    let xy = unpack2x16unorm(hit.y);
+    var weights = vec3(max(0.0, 1.0 - xy.x - xy.y), xy);
+    let v = hit.x * 3u;
+    let a = vertices[v];
+    let b = vertices[v + 1u];
+    let c = vertices[v + 2u];
+    let interpolated = a.normal.xyz * weights.x + b.normal.xyz * weights.y + c.normal.xyz * weights.z;
+
+    // Recover full barycentric weights near normal cancellation before using the dab normal
+    let packed_error = 4.0 / 65535.0;
+    if dot(interpolated, interpolated) <= packed_error * packed_error {
+        let size = vec2<f32>(textureDimensions(uv_surface));
+        let uv_a = vec2(a.position.w, a.normal.w) * size;
+        let uv_b = vec2(b.position.w, b.normal.w) * size;
+        let uv_c = vec2(c.position.w, c.normal.w) * size;
+        let center = vec2<f32>(pixel) + 0.5;
+        let area = edge(uv_a, uv_b, uv_c);
+        if abs(area) >= 1e-12 {
+            let full = vec2(edge(uv_c, uv_a, center), edge(uv_a, uv_b, center)) * (1.0 / area);
+            weights = vec3(1.0 - full.x - full.y, full);
+        }
+    }
+    return texel_surface(hit.x, weights);
+}
+
 fn stroke_alpha(pixel: vec2<u32>, first: u32, count: u32, mask: u32, source: u32) -> u32 {
     var coverage = textureLoad(alpha_in, vec2<i32>(pixel), 0).x;
     let limit = quick_limit(pixel, mask) * clone_factor(pixel, source);
@@ -417,29 +457,7 @@ fn stroke_alpha(pixel: vec2<u32>, first: u32, count: u32, mask: u32, source: u32
     var owner = TexelSurface(vec3(0.0), vec3(0.0), vec3(0.0), BrushView(vec3(0.0), vec3(0.0), 1.0), false, false, 1.0);
     var first_cover = 0u;
     if !uv_mode {
-        let xy = unpack2x16unorm(hit.y);
-        var weights = vec3(max(0.0, 1.0 - xy.x - xy.y), xy);
-        let v = hit.x * 3u;
-        let a = vertices[v];
-        let b = vertices[v + 1u];
-        let c = vertices[v + 2u];
-        let interpolated = a.normal.xyz * weights.x + b.normal.xyz * weights.y + c.normal.xyz * weights.z;
-
-        // Recover full barycentric weights near normal cancellation before using the dab normal
-        let packed_error = 4.0 / 65535.0;
-        if dot(interpolated, interpolated) <= packed_error * packed_error {
-            let size = vec2<f32>(textureDimensions(uv_surface));
-            let uv_a = vec2(a.position.w, a.normal.w) * size;
-            let uv_b = vec2(b.position.w, b.normal.w) * size;
-            let uv_c = vec2(c.position.w, c.normal.w) * size;
-            let center = vec2<f32>(pixel) + 0.5;
-            let area = edge(uv_a, uv_b, uv_c);
-            if abs(area) >= 1e-12 {
-                let full = vec2(edge(uv_c, uv_a, center), edge(uv_a, uv_b, center)) * (1.0 / area);
-                weights = vec3(1.0 - full.x - full.y, full);
-            }
-        }
-        owner = texel_surface(hit.x, weights);
+        owner = owner_surface(pixel, hit);
         if shared_surfaces {
             first_cover = textureLoad(cover_first, vec2<i32>(pixel), 0).x;
         }
@@ -450,15 +468,7 @@ fn stroke_alpha(pixel: vec2<u32>, first: u32, count: u32, mask: u32, source: u32
         let dab = dabs[tiles[first + i]];
         var opacity = 0.0;
         if uv_mode {
-            let reach = dab.center.w * PLANAR_RADIUS_SCALE;
-            let p = vec2<f32>(pixel);
-            if any(p < floor(dab.center.xy - reach)) || any(p >= ceil(dab.center.xy + reach)) {
-                continue;
-            }
-
-            let d = (p + 0.5 - dab.center.xy) * vec2(1.0, -1.0) / dab.center.w;
-            let local = vec2(dot(d, dab.tangent.xy), dot(d, vec2(-dab.tangent.y, dab.tangent.x)));
-            opacity = stamp_shape(local, dab.bitangent.w, dab.seed, dab.center.w) * dab.tangent.w * limit;
+            opacity = uv_opacity(dab, pixel) * limit;
         } else {
             opacity = world_opacity(dab, owner, limit, &tested_visibility, &hidden);
             if first_cover != 0u {

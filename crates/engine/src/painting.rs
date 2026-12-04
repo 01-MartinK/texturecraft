@@ -374,17 +374,19 @@ impl Session {
         };
 
         // Paths rasterize their outlines through the brush backend
-        let gpu_tool = matches!(tool, Tool::Paint | Tool::Eraser | Tool::Projection | Tool::Path | Tool::Clone);
+        let gpu_tool = matches!(tool, Tool::Paint | Tool::Eraser | Tool::Projection | Tool::Path | Tool::Clone | Tool::Smudge);
 
         // A clone's carried values are the source's at a fixed offset (the brush material's
-        // pattern at none): the device paints the alpha, the pickup carries the values
+        // pattern at none): the device paints the alpha, the pickup carries the values. A smudge
+        // drags its source on the device stamp by stamp and the pickup keeps what it read back.
         let clone = canvas.pickup.as_ref().and_then(Pickup::clone_source);
+        let smudge = canvas.pickup.as_ref().filter(|_| allow_device && self.brush_device.is_some()).and_then(Pickup::smudge_source);
 
         // On shared UVs the world shader paints every surface of a texel, but a stencil is
         // sampled at the owner only (the CPU keeps the strongest surface's sample)
         let device = if allow_device
             && gpu_tool
-            && (canvas.pickup.is_none() || clone.is_some())
+            && (canvas.pickup.is_none() || clone.is_some() || smudge.is_some())
             && let Some(backend) = &self.brush_device
             && let Some(cache) = self.caches.get(ts)
             && (uv_mode || !cache.gbuf.shared_surfaces || stencil.is_none())
@@ -401,6 +403,7 @@ impl Session {
                 stencil: stencil.clone(),
                 limit: canvas.limit.clone(),
                 clone,
+                smudge,
             };
             match backend.device.start(surface) {
                 Ok(device) => Some(device),
@@ -568,11 +571,8 @@ impl Session {
                 }
             }
             if let Some(device) = &mut active.device {
-                match device.append_uv(batch) {
+                match device.append_uv(batch).and_then(|tiles| carry_device_values(device.as_ref(), &mut active.canvas, tiles)) {
                     Ok(tiles) => {
-                        if let Some(pickup) = &mut active.canvas.pickup {
-                            pickup.fill_clone(tiles.iter().copied());
-                        }
                         active.display_tiles.extend(&tiles);
                         active.canvas.dirty.extend(tiles);
                     }
@@ -624,11 +624,8 @@ impl Session {
         };
 
         if let Some(device) = &mut active.device {
-            match device.append_world(&stamps) {
+            match device.append_world(&stamps).and_then(|tiles| carry_device_values(device.as_ref(), &mut active.canvas, tiles)) {
                 Ok(tiles) => {
-                    if let Some(pickup) = &mut active.canvas.pickup {
-                        pickup.fill_clone(tiles.iter().copied());
-                    }
                     active.display_tiles.extend(&tiles);
                     active.canvas.dirty.extend(tiles);
                     if active.target.is_none() {
@@ -738,6 +735,14 @@ impl Session {
         stroke.display_tiles.extend(&stroke.canvas.dirty);
         stroke.canvas.recent.extend(&stroke.canvas.dirty);
         if let Some(reason) = preview_fallback {
+            // A smudge continues the device's trails: each copy's previous center and own deposits
+            if let Some(pickup) = stroke.canvas.pickup.as_mut().filter(|pickup| matches!(pickup.mode, PickupMode::Smudge { .. })) {
+                match device.read_smudge_lanes(&stroke.canvas.dirty) {
+                    Ok(lanes) => pickup.resume_smudge(lanes),
+                    Err(error) => stroke.device_error = Some(format!("GPU stroke readback failed: {error}")),
+                }
+            }
+
             // The rest of the stroke rasterizes on the CPU, which needs the library tip's image
             if stroke.image_alpha.is_none() {
                 stroke.library_alpha = stroke.stroke.settings.library_alpha_image();
@@ -1180,6 +1185,19 @@ impl Session {
 }
 
 /// Check that some rasterized paint survives the stencil before writing tiles or history.
+/// After a device stroke painted `tiles`: a clone's carried values are the source's there, a
+/// smudge's are read back from the device, so the commit and the live preview read them.
+fn carry_device_values(device: &dyn DeviceStroke, canvas: &mut StrokeCanvas, tiles: BrushTiles) -> std::result::Result<BrushTiles, String> {
+    let Some(pickup) = &mut canvas.pickup else { return Ok(tiles) };
+    if matches!(pickup.mode, PickupMode::Smudge { .. }) {
+        let (alpha, values) = device.read_carried(&tiles)?;
+        pickup.carry_device_values(&alpha, values);
+    } else {
+        pickup.fill_clone(tiles.iter().copied());
+    }
+    Ok(tiles)
+}
+
 fn stencil_allows_stroke(source: CommitSource) -> bool {
     use texturecraft_texel::{TILE, from_u16};
 

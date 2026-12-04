@@ -22,6 +22,8 @@ pub struct GpuBrushStroke {
     /// The alpha tiles the stroke wrote, cleared when the next stroke reuses its map
     pub(super) written: Tiles,
     pub(super) spare_alpha: SpareAlpha,
+    /// A smudge stroke's source, carried values and lanes
+    pub(super) smudge: Option<super::smudge::GpuSmudge>,
 }
 
 impl Drop for GpuBrushStroke {
@@ -46,6 +48,7 @@ impl GpuBrushStroke {
         let input = &self.input;
         let size = Vec2::new(input.uv.width as f32, input.uv.height as f32);
         let mut dabs = Vec::new();
+        let mut stamped = Vec::new();
         for stamp in stamps {
             if !stamp.radius.is_finite() || stamp.radius <= 0.0 || !stamp.center.is_finite() {
                 continue;
@@ -75,11 +78,19 @@ impl GpuBrushStroke {
                     touched.extend(covered_tiles(lo * size, hi * size, size));
                 }
             });
+            if self.smudge.is_some() {
+                stamped.push((touched.clone(), stamp.source));
+            }
             for tile in touched {
                 bins.entry(tile).or_default().push(index);
             }
         }
-        self.dispatch(&bins, &dabs, false)?;
+        if self.smudge.is_some() {
+            let stamps = dabs.into_iter().zip(stamped).map(|(dab, (tiles, source))| (dab, tiles, source)).collect();
+            self.smudge_stamps(stamps, false)?;
+        } else {
+            self.dispatch(&bins, &dabs, false)?;
+        }
         Ok(bins.into_keys().collect())
     }
 
@@ -87,6 +98,7 @@ impl GpuBrushStroke {
         let mut bins = TileDabs::new();
         let size = Vec2::new(self.input.uv.width as f32, self.input.uv.height as f32);
         let mut dabs = Vec::new();
+        let mut stamped = Vec::new();
         for stamp in stamps {
             if !stamp.radius.is_finite() || stamp.radius <= 0.0 || !stamp.center.is_finite() {
                 continue;
@@ -107,11 +119,20 @@ impl GpuBrushStroke {
                 to_source: [[0.0; 4]; 3],
             });
             let reach = Vec2::splat(radius * Stamp::PLANAR_RADIUS_SCALE);
-            for tile in covered_tiles(center - reach, center + reach, size) {
+            let touched: Tiles = covered_tiles(center - reach, center + reach, size).collect();
+            if self.smudge.is_some() {
+                stamped.push((touched.clone(), stamp.source));
+            }
+            for tile in touched {
                 bins.entry(tile).or_default().push(index);
             }
         }
-        self.dispatch(&bins, &dabs, true)?;
+        if self.smudge.is_some() {
+            let stamps = dabs.into_iter().zip(stamped).map(|(dab, (tiles, source))| (dab, tiles, source)).collect();
+            self.smudge_stamps(stamps, true)?;
+        } else {
+            self.dispatch(&bins, &dabs, true)?;
+        }
         Ok(bins.into_keys().collect())
     }
 
@@ -124,7 +145,7 @@ impl GpuBrushStroke {
         params.flags[0] = u32::from(uv);
         self.written.extend(tiles.keys());
         let coordinates: Vec<_> = tiles.iter().collect();
-        let (device, queue) = (&self.device, &self.queue);
+        let (device, queue) = (&self.device.clone(), &self.queue.clone());
         crate::gpu_trace::scoped(device, "GPU brush dispatch", || {
             let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tc_brush_parameters"),
@@ -139,46 +160,9 @@ impl GpuBrushStroke {
             let scratch = self.scratch.as_ref().ok_or("brush scratch buffer missing")?;
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_brush") });
             for chunk in coordinates.chunks(CHUNK) {
-                // Origins, dab offsets/counts, optional quick-mask and clone-coverage offsets
-                let mut cells = vec![0; chunk.len() * 6];
-                for (tile, (&(x, y), indices)) in chunk.iter().copied().enumerate() {
-                    let first = cells.len() as u32;
-                    cells.extend(indices);
-                    let mask = self.input.limit.as_ref().and_then(|(mask, _)| mask.tile(x, y));
-                    let limit = mask.map_or(0, |mask| {
-                        let offset = cells.len() as u32;
-                        cells.extend(mask.as_chunks::<2>().0.iter().map(|&[lo, hi]| u32::from(lo) | (u32::from(hi) << 16)));
-                        offset
-                    });
-                    let source = self.input.clone.as_ref().and_then(|clone| Some((clone.offset, clone.coverage.as_ref()?))).map_or(0, |(offset, coverage)| {
-                        let offset_words = cells.len() as u32;
-                        cells.extend(
-                            shifted_coverage(coverage, (x, y), offset).as_chunks::<2>().0.iter().map(|&[lo, hi]| u32::from(lo) | (u32::from(hi) << 16)),
-                        );
-                        offset_words
-                    });
-                    cells[tile * 6..tile * 6 + 6].copy_from_slice(&[x * TILE, y * TILE, first, indices.len() as u32, limit, source]);
-                }
+                let cells = self.tile_cells(chunk.iter().map(|&(&tile, indices)| (tile, indices.as_slice())));
                 let cells = storage(device, "tc_brush_tiles", &cells);
-                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("tc_brush_inputs"),
-                    layout: &self.pipeline.get_bind_group_layout(0),
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: self.visibility.nodes.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: self.visibility.triangles.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.surface.0) },
-                        wgpu::BindGroupEntry { binding: 4, resource: self.surface.1.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.view) },
-                        wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.visibility.depth) },
-                        wgpu::BindGroupEntry { binding: 7, resource: dabs.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 8, resource: cells.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 9, resource: scratch.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&self.tip) },
-                        wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&self.covers.first) },
-                        wgpu::BindGroupEntry { binding: 12, resource: self.covers.entries.as_entire_binding() },
-                    ],
-                });
+                let bind = self.inputs_bind_group(&self.pipeline.get_bind_group_layout(0), &uniform, &dabs, &cells, scratch);
                 {
                     let mut pass = encoder.begin_compute_pass(&Default::default());
                     pass.set_pipeline(&self.pipeline);
@@ -192,6 +176,59 @@ impl GpuBrushStroke {
             queue.submit([encoder.finish()]);
             Ok::<_, String>(())
         })?
+    }
+
+    /// The kernel's tile list: per tile its origin, dab offset and count, quick-mask and
+    /// clone-coverage offsets (0: none), then the dab indices and packed coverage tiles
+    pub(super) fn tile_cells<'a>(&self, tiles: impl ExactSizeIterator<Item = ((u32, u32), &'a [u32])>) -> Vec<u32> {
+        let mut cells = vec![0; tiles.len() * 6];
+        for (tile, ((x, y), indices)) in tiles.enumerate() {
+            let first = cells.len() as u32;
+            cells.extend(indices);
+            let mask = self.input.limit.as_ref().and_then(|(mask, _)| mask.tile(x, y));
+            let limit = mask.map_or(0, |mask| {
+                let offset = cells.len() as u32;
+                cells.extend(mask.as_chunks::<2>().0.iter().map(|&[lo, hi]| u32::from(lo) | (u32::from(hi) << 16)));
+                offset
+            });
+            let source = self.input.clone.as_ref().and_then(|clone| Some((clone.offset, clone.coverage.as_ref()?))).map_or(0, |(offset, coverage)| {
+                let offset_words = cells.len() as u32;
+                cells.extend(shifted_coverage(coverage, (x, y), offset).as_chunks::<2>().0.iter().map(|&[lo, hi]| u32::from(lo) | (u32::from(hi) << 16)));
+                offset_words
+            });
+            cells[tile * 6..tile * 6 + 6].copy_from_slice(&[x * TILE, y * TILE, first, indices.len() as u32, limit, source]);
+        }
+        cells
+    }
+
+    /// The brush kernel's inputs (group 0) for `layout`
+    pub(super) fn inputs_bind_group(
+        &self,
+        layout: &wgpu::BindGroupLayout,
+        uniform: &wgpu::Buffer,
+        dabs: &wgpu::Buffer,
+        cells: &wgpu::Buffer,
+        scratch: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tc_brush_inputs"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: self.visibility.nodes.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.visibility.triangles.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.surface.0) },
+                wgpu::BindGroupEntry { binding: 4, resource: self.surface.1.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.view) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.visibility.depth) },
+                wgpu::BindGroupEntry { binding: 7, resource: dabs.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: cells.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: scratch.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&self.tip) },
+                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&self.covers.first) },
+                wgpu::BindGroupEntry { binding: 12, resource: self.covers.entries.as_entire_binding() },
+            ],
+        })
     }
 
     pub(super) fn validate_readback_tiles(&self, tiles: &Tiles) -> Result<(), String> {

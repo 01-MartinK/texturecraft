@@ -1,0 +1,707 @@
+//! Smudge on the GPU brush: one measure, resolve and deposit per stamp (smudge.wgsl), the source
+//! and the carried values in 16-bit textures, a lane per symmetry copy.
+
+use std::collections::BTreeMap;
+
+use texturecraft_core::Channel;
+use texturecraft_paint::{SmudgeLane, SmudgeSource, StampSource};
+use texturecraft_texel::{TILE, TileImage};
+use wgpu::util::DeviceExt;
+
+use super::{Dab, GpuBrushStroke, ROW_BYTES, TILE_BYTES, Tiles, buffer, extent, storage, tile_copy};
+
+/// u32 words of one R16 tile (rows of 256 bytes) and of one RGBA16 tile (rows of 512 bytes)
+const SCALAR_TILE_WORDS: u32 = TILE * ROW_BYTES / 4;
+const COLOR_TILE_WORDS: u32 = TILE * TILE * 2;
+const COLOR_ROW_BYTES: u32 = TILE * 8;
+/// u32 words of one stamp's state (smudge.wgsl `stamp_state`) and of one lane's
+const STAMP_WORDS: usize = 12;
+const LANE_WORDS: u64 = 4;
+
+/// The smudge pipelines of one brush kernel (alpha kind, shared surfaces)
+#[derive(Clone)]
+pub(crate) struct SmudgePipelines {
+    pub(super) measure: wgpu::ComputePipeline,
+    pub(super) center: wgpu::ComputePipeline,
+    pub(super) resolve: wgpu::ComputePipeline,
+    pub(super) deposit: wgpu::ComputePipeline,
+}
+
+impl SmudgePipelines {
+    pub(super) fn new(device: &wgpu::Device, shader: &wgpu::ShaderModule, inputs: &wgpu::BindGroupLayout, alpha_kind: u32, shared_surfaces: bool) -> Self {
+        let state = device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("tc_smudge_state"), entries: &[crate::gpu_trace::storage(0, false)] });
+
+        // The measure reads the brush's non-filterable float textures (depth, tip): an explicit layout
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("tc_smudge_measure"),
+            bind_group_layouts: &[Some(inputs), Some(&state)],
+            immediate_size: 0,
+        });
+        let constants = [("alpha_kind", f64::from(alpha_kind)), ("shared_surfaces", f64::from(u8::from(shared_surfaces)))];
+        let pipeline = |entry: &str, layout: Option<&wgpu::PipelineLayout>| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("tc_smudge"),
+                layout,
+                module: shader,
+                entry_point: Some(entry),
+                compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
+                cache: None,
+            })
+        };
+        Self {
+            measure: pipeline("smudge_measure", Some(&layout)),
+            center: pipeline("smudge_center", Some(&layout)),
+            resolve: pipeline("smudge_resolve", None),
+            deposit: pipeline("smudge_deposit", None),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SmudgeUniform {
+    strength: f32,
+    isolated: u32,
+    scalars: u32,
+    colors: u32,
+    tile_words: u32,
+    padding: [u32; 3],
+}
+
+/// One symmetry copy's own alpha and carried values
+struct Lane {
+    alpha: wgpu::Texture,
+    scalars: wgpu::Texture,
+    colors: wgpu::Texture,
+}
+
+pub(super) struct GpuSmudge {
+    pipelines: SmudgePipelines,
+    uniform: wgpu::Buffer,
+    /// The carried channels with their layer in the scalar or the color textures
+    channels: Vec<(Channel, bool, u32)>,
+    isolated: bool,
+    tile_words: u32,
+    source: (wgpu::Texture, wgpu::Texture),
+    carried: (wgpu::Texture, wgpu::Texture),
+    /// Lane by symmetry copy (isolated) or the stroke's one lane, and the lanes' state
+    sources: Vec<Option<StampSource>>,
+    lanes: Vec<Lane>,
+    lane_state: wgpu::Buffer,
+    /// Bound in place of lane textures when the copies share the stroke's
+    blank: Lane,
+    output: Option<wgpu::Buffer>,
+}
+
+fn array_texture(device: &wgpu::Device, size: [u32; 2], layers: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("tc_smudge_map"),
+        size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: layers.max(1) },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+fn array_view(texture: &wgpu::Texture) -> wgpu::TextureView {
+    texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
+}
+
+fn layer_copy(texture: &wgpu::Texture, (x, y): (u32, u32), layer: u32) -> wgpu::TexelCopyTextureInfo<'_> {
+    wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x: x * TILE, y: y * TILE, z: layer }, ..texture.as_image_copy() }
+}
+
+fn rows(buffer: &wgpu::Buffer, offset: u64, bytes_per_row: u32) -> wgpu::TexelCopyBufferInfo<'_> {
+    wgpu::TexelCopyBufferInfo { buffer, layout: wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(bytes_per_row), rows_per_image: None } }
+}
+
+impl GpuSmudge {
+    /// Upload the source and allocate the stroke's carried values (zero) for `source`.
+    pub(super) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipelines: SmudgePipelines,
+        size: [u32; 2],
+        source: &SmudgeSource,
+    ) -> Result<GpuSmudge, String> {
+        if device.limits().max_storage_buffers_per_shader_stage < 8 {
+            return Err("adapter limits do not support the GPU smudge".into());
+        }
+
+        let mut channels = Vec::new();
+        let (mut scalars, mut colors) = (0, 0);
+        for (channel, image) in &source.channels {
+            let color = match image.comps() {
+                1 => false,
+                3 => true,
+                _ => return Err("The GPU smudge carries one or three components per channel.".into()),
+            };
+            if [image.width(), image.height()] != size {
+                return Err("The smudge source does not match the GPU brush texture size.".into());
+            }
+
+            let layer = if color { &mut colors } else { &mut scalars };
+            channels.push((*channel, color, *layer));
+            *layer += 1;
+        }
+        if scalars.max(colors) > device.limits().max_texture_array_layers {
+            return Err("The smudged channels exceed the adapter's texture array layers.".into());
+        }
+
+        let source_maps =
+            (array_texture(device, size, scalars, wgpu::TextureFormat::R16Uint), array_texture(device, size, colors, wgpu::TextureFormat::Rgba16Uint));
+        for ((_, color, layer), (_, image)) in channels.iter().zip(&source.channels) {
+            let texture = if *color { &source_maps.1 } else { &source_maps.0 };
+            for tile in image.allocated() {
+                let Some(data) = image.tile(tile.0, tile.1) else { continue };
+                let (bytes, row): (Vec<u8>, u32) = if *color {
+                    (data.as_chunks::<3>().0.iter().flat_map(|&[red, green, blue]| [red, green, blue, 0]).flat_map(u16::to_le_bytes).collect(), COLOR_ROW_BYTES)
+                } else {
+                    (bytemuck::cast_slice(data).to_vec(), TILE * 2)
+                };
+                queue.write_texture(
+                    layer_copy(texture, tile, *layer),
+                    &bytes,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+                    extent(TILE, TILE),
+                );
+            }
+        }
+        let lanes_per_tile = 1 + u32::from(source.isolated);
+        let tile_words = lanes_per_tile * (SCALAR_TILE_WORDS * (1 + scalars) + COLOR_TILE_WORDS * colors);
+        let uniform = SmudgeUniform { strength: source.strength, isolated: u32::from(source.isolated), scalars, colors, tile_words, padding: [0; 3] };
+        Ok(GpuSmudge {
+            pipelines,
+            uniform: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tc_smudge"),
+                contents: bytemuck::bytes_of(&uniform),
+                usage: wgpu::BufferUsages::UNIFORM,
+            }),
+            channels,
+            isolated: source.isolated,
+            tile_words,
+            source: source_maps,
+            carried: (array_texture(device, size, scalars, wgpu::TextureFormat::R16Uint), array_texture(device, size, colors, wgpu::TextureFormat::Rgba16Uint)),
+            sources: Vec::new(),
+            lanes: Vec::new(),
+            lane_state: buffer(
+                device,
+                "tc_smudge_lanes",
+                LANE_WORDS * 4 * 8,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            ),
+            blank: Lane {
+                alpha: super::texture(device, [1, 1], wgpu::TextureFormat::R16Uint),
+                scalars: array_texture(device, [1, 1], 1, wgpu::TextureFormat::R16Uint),
+                colors: array_texture(device, [1, 1], 1, wgpu::TextureFormat::Rgba16Uint),
+            },
+            output: None,
+        })
+    }
+
+    /// The lane of the copy `source` (the stroke's only lane unless isolated), its textures
+    /// allocated and its state slot zeroed when the copy first stamps
+    fn lane(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, size: [u32; 2], source: Option<StampSource>) -> u32 {
+        let source = source.filter(|_| self.isolated);
+        if let Some(index) = self.sources.iter().position(|known| *known == source) {
+            return index as u32;
+        }
+
+        let index = self.sources.len();
+        self.sources.push(source);
+        let needed = (index as u64 + 1) * LANE_WORDS * 4;
+        if needed > self.lane_state.size() {
+            let grown =
+                buffer(device, "tc_smudge_lanes", needed * 2, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
+            encoder.copy_buffer_to_buffer(&self.lane_state, 0, &grown, 0, Some(self.lane_state.size()));
+            self.lane_state = grown;
+        }
+        encoder.clear_buffer(&self.lane_state, index as u64 * LANE_WORDS * 4, Some(LANE_WORDS * 4));
+        if self.isolated {
+            let (scalars, colors) = self.layers();
+            self.lanes.push(Lane {
+                alpha: super::texture(device, size, wgpu::TextureFormat::R16Uint),
+                scalars: array_texture(device, size, scalars, wgpu::TextureFormat::R16Uint),
+                colors: array_texture(device, size, colors, wgpu::TextureFormat::Rgba16Uint),
+            });
+        }
+        index as u32
+    }
+
+    fn layers(&self) -> (u32, u32) {
+        let colors = self.channels.iter().filter(|(_, color, _)| *color).count() as u32;
+        (self.channels.len() as u32 - colors, colors)
+    }
+}
+
+/// One chunk of a stamp's tiles with its bind groups
+struct StampChunk<'a> {
+    tiles: &'a [(u32, u32)],
+    inputs: wgpu::BindGroup,
+    stamp: wgpu::BindGroup,
+    deposit: (wgpu::BindGroup, wgpu::BindGroup),
+}
+
+fn run(encoder: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, groups: [&wgpu::BindGroup; 2], workgroups: [u32; 3]) {
+    let mut pass = encoder.begin_compute_pass(&Default::default());
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, groups[0], &[]);
+    pass.set_bind_group(1, groups[1], &[]);
+    pass.dispatch_workgroups(workgroups[0], workgroups[1], workgroups[2]);
+}
+
+impl GpuBrushStroke {
+    /// Paint smudge `stamps` (each dab with its tiles and symmetry copy) one after another.
+    pub(super) fn smudge_stamps(&mut self, stamps: Vec<(Dab, Tiles, Option<StampSource>)>, uv: bool) -> Result<(), String> {
+        let Some(mut smudge) = self.smudge.take() else { return Err("The stroke has no GPU smudge.".into()) };
+        let device = self.device.clone();
+        let result = crate::gpu_trace::scoped(&device, "GPU smudge", || self.smudge_with(&mut smudge, stamps, uv)).and_then(|result| result);
+        self.smudge = Some(smudge);
+        result
+    }
+
+    fn smudge_with(&mut self, smudge: &mut GpuSmudge, stamps: Vec<(Dab, Tiles, Option<StampSource>)>, uv: bool) -> Result<(), String> {
+        let (device, queue) = (self.device.clone(), self.queue.clone());
+        let size = [self.input.uv.width, self.input.uv.height];
+        let limits = device.limits();
+        let binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        let tile_bytes = TILE_BYTES.max(u64::from(smudge.tile_words) * 4);
+        let per_chunk = ((binding / tile_bytes) as usize).min(limits.max_compute_workgroups_per_dimension as usize);
+        if per_chunk == 0 {
+            return Err("One GPU smudge tile exceeds the adapter's buffer limits.".into());
+        }
+
+        let mut params = self.params;
+        params.flags[0] = u32::from(uv);
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("tc_brush_parameters"),
+            contents: bytemuck::bytes_of(&params),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_smudge") });
+        for (dab, tiles, source) in stamps {
+            if tiles.is_empty() {
+                continue;
+            }
+
+            self.written.extend(&tiles);
+            let lane = smudge.lane(&device, &mut encoder, size, source);
+            let mut state = [0_u32; STAMP_WORDS];
+            state[..6].copy_from_slice(&[u32::MAX, u32::MAX, 0, 0, u32::MAX, u32::MAX]);
+            state[9] = lane;
+            state[10] = dab.center[0].to_bits();
+            state[11] = dab.center[1].to_bits();
+            let state = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("tc_smudge_stamp"),
+                contents: bytemuck::cast_slice(&state),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+            let dabs = storage(&device, "tc_brush_dabs", &[dab]);
+            let tiles: Vec<(u32, u32)> = tiles.into_iter().collect();
+            let scratch_bytes = tiles.len().min(per_chunk) as u64 * TILE_BYTES;
+            if self.scratch.as_ref().is_none_or(|scratch| scratch.size() < scratch_bytes) {
+                self.scratch =
+                    Some(buffer(&device, "tc_brush_scratch", scratch_bytes.next_power_of_two(), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC));
+            }
+            let output_bytes = tiles.len().min(per_chunk) as u64 * u64::from(smudge.tile_words) * 4;
+            if smudge.output.as_ref().is_none_or(|output| output.size() < output_bytes) {
+                smudge.output =
+                    Some(buffer(&device, "tc_smudge_output", output_bytes.next_power_of_two(), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC));
+            }
+            let scratch = self.scratch.as_ref().ok_or("brush scratch buffer missing")?;
+            let output = smudge.output.as_ref().ok_or("smudge output buffer missing")?;
+            let lane_textures = smudge.lanes.get(lane as usize).filter(|_| smudge.isolated).unwrap_or(&smudge.blank);
+            let lane_views = (lane_textures.alpha.create_view(&Default::default()), array_view(&lane_textures.scalars), array_view(&lane_textures.colors));
+            let maps = [&smudge.source.0, &smudge.source.1, &smudge.carried.0, &smudge.carried.1].map(array_view);
+            let chunks: Vec<StampChunk> = tiles
+                .chunks(per_chunk)
+                .map(|chunk| {
+                    let cells = storage(&device, "tc_brush_tiles", &self.tile_cells(chunk.iter().map(|&tile| (tile, &[0_u32][..]))));
+                    let inputs = self.inputs_bind_group(&smudge.pipelines.measure.get_bind_group_layout(0), &uniform, &dabs, &cells, scratch);
+                    let stamp = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("tc_smudge_stamp"),
+                        layout: &smudge.pipelines.measure.get_bind_group_layout(1),
+                        entries: &[wgpu::BindGroupEntry { binding: 0, resource: state.as_entire_binding() }],
+                    });
+                    let deposit_inputs = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("tc_smudge_deposit_inputs"),
+                        layout: &smudge.pipelines.deposit.get_bind_group_layout(0),
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.surface.0) },
+                            wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.view) },
+                            wgpu::BindGroupEntry { binding: 8, resource: cells.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 9, resource: scratch.as_entire_binding() },
+                        ],
+                    });
+                    let view = wgpu::BindingResource::TextureView;
+                    let deposit = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("tc_smudge_deposit"),
+                        layout: &smudge.pipelines.deposit.get_bind_group_layout(1),
+                        entries: &[
+                            wgpu::BindGroupEntry { binding: 0, resource: state.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 2, resource: smudge.uniform.as_entire_binding() },
+                            wgpu::BindGroupEntry { binding: 3, resource: view(&lane_views.0) },
+                            wgpu::BindGroupEntry { binding: 4, resource: view(&maps[0]) },
+                            wgpu::BindGroupEntry { binding: 5, resource: view(&maps[1]) },
+                            wgpu::BindGroupEntry { binding: 6, resource: view(&maps[2]) },
+                            wgpu::BindGroupEntry { binding: 7, resource: view(&maps[3]) },
+                            wgpu::BindGroupEntry { binding: 8, resource: view(&lane_views.1) },
+                            wgpu::BindGroupEntry { binding: 9, resource: view(&lane_views.2) },
+                            wgpu::BindGroupEntry { binding: 10, resource: output.as_entire_binding() },
+                        ],
+                    });
+                    StampChunk { tiles: chunk, inputs, stamp, deposit: (deposit_inputs, deposit) }
+                })
+                .collect();
+            let resolve = (
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("tc_smudge_resolve_inputs"),
+                    layout: &smudge.pipelines.resolve.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.surface.0) },
+                    ],
+                }),
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("tc_smudge_resolve"),
+                    layout: &smudge.pipelines.resolve.get_bind_group_layout(1),
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: state.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: smudge.lane_state.as_entire_binding() },
+                    ],
+                }),
+            );
+
+            // Measure the whole stamp before it resolves; reads see the state before the stamp
+            let groups = |chunk: &StampChunk| [TILE / 16, TILE / 8, chunk.tiles.len() as u32];
+            for chunk in &chunks {
+                run(&mut encoder, &smudge.pipelines.measure, [&chunk.inputs, &chunk.stamp], groups(chunk));
+            }
+            if !uv {
+                for chunk in &chunks {
+                    run(&mut encoder, &smudge.pipelines.center, [&chunk.inputs, &chunk.stamp], groups(chunk));
+                }
+            }
+            run(&mut encoder, &smudge.pipelines.resolve, [&resolve.0, &resolve.1], [1, 1, 1]);
+            for chunk in &chunks {
+                // The scratch holds the last chunk's opacity: measure again when there are several
+                if chunks.len() > 1 {
+                    run(&mut encoder, &smudge.pipelines.measure, [&chunk.inputs, &chunk.stamp], groups(chunk));
+                }
+                run(&mut encoder, &smudge.pipelines.deposit, [&chunk.deposit.0, &chunk.deposit.1], groups(chunk));
+                for (index, &tile) in chunk.tiles.iter().enumerate() {
+                    let mut offset = index as u64 * u64::from(smudge.tile_words) * 4;
+                    let mut copy = |encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture, layer: u32, color: bool| {
+                        let (row, words) = if color { (COLOR_ROW_BYTES, COLOR_TILE_WORDS) } else { (ROW_BYTES, SCALAR_TILE_WORDS) };
+                        encoder.copy_buffer_to_texture(rows(output, offset, row), layer_copy(texture, tile, layer), extent(TILE, TILE));
+                        offset += u64::from(words) * 4;
+                    };
+                    copy(&mut encoder, &self.alpha, 0, false);
+                    let lane_maps = smudge.lanes.get(lane as usize).filter(|_| smudge.isolated);
+                    if let Some(lane_maps) = lane_maps {
+                        copy(&mut encoder, &lane_maps.alpha, 0, false);
+                    }
+                    for color in [false, true] {
+                        for (_, _, layer) in smudge.channels.iter().filter(|(_, is_color, _)| *is_color == color) {
+                            copy(&mut encoder, if color { &smudge.carried.1 } else { &smudge.carried.0 }, *layer, color);
+                            if let Some(lane_maps) = lane_maps {
+                                copy(&mut encoder, if color { &lane_maps.colors } else { &lane_maps.scalars }, *layer, color);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        queue.submit([encoder.finish()]);
+        Ok(())
+    }
+
+    /// The stroke alpha and a smudge's carried values (straight, encoded) of `tiles`.
+    pub fn read_carried(&self, tiles: &Tiles) -> Result<(TileImage, BTreeMap<Channel, TileImage>), String> {
+        let Some(smudge) = &self.smudge else { return Err("The stroke carries no values on the GPU.".into()) };
+        self.read_maps(smudge, (&self.alpha, &smudge.carried.0, &smudge.carried.1), tiles)
+    }
+
+    /// Every lane of a smudge so far, for a CPU stroke that continues it: its symmetry copy, its
+    /// previous center and, when copies drag their own trails, its alpha and values of `tiles`.
+    pub fn read_smudge_lanes(&self, tiles: &Tiles) -> Result<Vec<SmudgeLane>, String> {
+        let Some(smudge) = &self.smudge else { return Err("The stroke carries no values on the GPU.".into()) };
+        if smudge.sources.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let (device, queue) = (&self.device, &self.queue);
+        let bytes = smudge.sources.len() as u64 * LANE_WORDS * 4;
+        let read = crate::gpu_trace::scoped(device, "GPU smudge lane readback buffer", || {
+            buffer(device, "tc_smudge_read_lanes", bytes, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ)
+        })?;
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_smudge_read_lanes") });
+        encoder.copy_buffer_to_buffer(&smudge.lane_state, 0, &read, 0, Some(bytes));
+        let submitted = queue.submit([encoder.finish()]);
+        let (send, receive) = std::sync::mpsc::channel();
+        read.slice(..).map_async(wgpu::MapMode::Read, move |result| {
+            let _ = send.send(result);
+        });
+        device.poll(wgpu::PollType::Wait { submission_index: Some(submitted), timeout: None }).map_err(|e| e.to_string())?;
+        receive.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+        let state: Vec<u32> = bytemuck::try_cast_slice(&read.slice(..).get_mapped_range().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?.to_vec();
+        read.unmap();
+        let mut lanes = Vec::new();
+        for (index, (source, words)) in smudge.sources.iter().zip(state.as_chunks::<{ LANE_WORDS as usize }>().0).enumerate() {
+            let previous = (words[0] != 0).then(|| [f32::from_bits(words[1]), f32::from_bits(words[2])]);
+            let carried = match smudge.lanes.get(index).filter(|_| smudge.isolated) {
+                Some(lane) => Some(self.read_maps(smudge, (&lane.alpha, &lane.scalars, &lane.colors), tiles)?),
+                None => None,
+            };
+            lanes.push(SmudgeLane { source: *source, previous, carried });
+        }
+        Ok(lanes)
+    }
+
+    /// An alpha map and carried values (scalar and color layers) of `tiles`
+    fn read_maps(
+        &self,
+        smudge: &GpuSmudge,
+        maps: (&wgpu::Texture, &wgpu::Texture, &wgpu::Texture),
+        tiles: &Tiles,
+    ) -> Result<(TileImage, BTreeMap<Channel, TileImage>), String> {
+        self.validate_readback_tiles(tiles)?;
+        let (width, height) = (self.input.uv.width, self.input.uv.height);
+        let mut alpha = TileImage::new(width, height, 1);
+        let mut values: BTreeMap<Channel, TileImage> =
+            smudge.channels.iter().map(|(channel, color, _)| (*channel, TileImage::new(width, height, if *color { 3 } else { 1 }))).collect();
+        if tiles.is_empty() {
+            return Ok((alpha, values));
+        }
+
+        let (scalars, colors) = smudge.layers();
+        let tile_bytes = u64::from(SCALAR_TILE_WORDS * (1 + scalars) + COLOR_TILE_WORDS * colors) * 4;
+        let limits = self.device.limits();
+        let per_chunk = ((limits.max_buffer_size / tile_bytes) as usize).max(1);
+        let (device, queue) = (&self.device, &self.queue);
+        let coordinates: Vec<_> = tiles.iter().copied().collect();
+        for chunk in coordinates.chunks(per_chunk) {
+            let bytes = chunk.len() as u64 * tile_bytes;
+            let read = crate::gpu_trace::scoped(device, "GPU smudge readback buffer", || {
+                buffer(device, "tc_smudge_read", bytes, wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ)
+            })?;
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_smudge_read") });
+            for (index, &tile) in chunk.iter().enumerate() {
+                let mut offset = index as u64 * tile_bytes;
+                encoder.copy_texture_to_buffer(tile_copy(maps.0, tile.0 * TILE, tile.1 * TILE), rows(&read, offset, ROW_BYTES), extent(TILE, TILE));
+                offset += u64::from(SCALAR_TILE_WORDS) * 4;
+                for (_, color, layer) in &smudge.channels {
+                    let (texture, row, words) = if *color { (maps.2, COLOR_ROW_BYTES, COLOR_TILE_WORDS) } else { (maps.1, ROW_BYTES, SCALAR_TILE_WORDS) };
+                    encoder.copy_texture_to_buffer(layer_copy(texture, tile, *layer), rows(&read, offset, row), extent(TILE, TILE));
+                    offset += u64::from(words) * 4;
+                }
+            }
+            let submitted = queue.submit([encoder.finish()]);
+            let slice = read.slice(..);
+            let (send, receive) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = send.send(result);
+            });
+            device.poll(wgpu::PollType::Wait { submission_index: Some(submitted), timeout: None }).map_err(|e| e.to_string())?;
+            receive.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            {
+                let mapped = read.slice(..).get_mapped_range().map_err(|e| e.to_string())?;
+                let words: &[u16] = bytemuck::try_cast_slice(&mapped).map_err(|e| e.to_string())?;
+                for (index, &(x, y)) in chunk.iter().enumerate() {
+                    let mut at = index * (tile_bytes / 2) as usize;
+                    let scalar =
+                        |at: usize| -> Vec<u16> { (0..TILE as usize).flat_map(|row| words[at + row * 128..][..TILE as usize].iter().copied()).collect() };
+                    let tile_alpha = scalar(at);
+                    at += SCALAR_TILE_WORDS as usize * 2;
+                    if tile_alpha.iter().any(|a| *a != 0) {
+                        alpha.set_tile(x, y, Some(std::sync::Arc::new(tile_alpha)));
+                    }
+                    for (channel, color, _) in &smudge.channels {
+                        let data: Vec<u16> = if *color {
+                            words[at..][..(COLOR_TILE_WORDS * 2) as usize]
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .flat_map(|&[red, green, blue, _]| [red, green, blue])
+                                .collect()
+                        } else {
+                            scalar(at)
+                        };
+                        at += if *color { COLOR_TILE_WORDS as usize * 2 } else { SCALAR_TILE_WORDS as usize * 2 };
+                        if let Some(image) = values.get_mut(channel) {
+                            image.set_tile(x, y, Some(std::sync::Arc::new(data)));
+                        }
+                    }
+                }
+            }
+            read.unmap();
+        }
+        Ok((alpha, values))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use texturecraft_compose::eval::Composite;
+    use texturecraft_core::Channel;
+    use texturecraft_geom::glam::{Mat3, Vec2, Vec3};
+    use texturecraft_geom::{Bvh, UvGBuffer, primitives};
+    use texturecraft_paint::{
+        BrushAlpha, BrushSettings, Pickup, PickupMode, RasterCtx, Shape, Stamp, StampSource, StrokeCanvas, UvStamp, rasterize, rasterize_uv,
+    };
+    use texturecraft_texel::{TILE, TileImage, to_u16};
+
+    use crate::gpu_brush::BrushInput;
+    use crate::headless::Headless;
+
+    const SIZE: u32 = 128;
+
+    /// Roughness and base color with an edge at x 48 to drag across
+    fn source() -> Composite {
+        let mut composite = Composite::with_size(&[Channel::Roughness, Channel::BaseColor], SIZE, SIZE);
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let left = x < 48;
+                composite.channels.get_mut(&Channel::Roughness).unwrap().set(x, y, &[to_u16(if left { 0.9 } else { 0.1 })]);
+                let color = if left { [0.8, 0.2, 0.1] } else { [0.1, 0.3, 0.7] };
+                composite.channels.get_mut(&Channel::BaseColor).unwrap().set(x, y, &color.map(to_u16));
+            }
+        }
+        composite
+    }
+
+    /// Texels whose 16-bit values differ by more than `step`, and the texels either side covers
+    fn differing(cpu: &TileImage, gpu: &TileImage, alpha: &TileImage, step: u16) -> (usize, usize) {
+        let (mut differ, mut covered) = (0, 0);
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                if alpha.get(x, y)[0] == 0 {
+                    continue;
+                }
+
+                covered += 1;
+                differ += usize::from(cpu.get(x, y).iter().zip(gpu.get(x, y)).any(|(a, b)| a.abs_diff(b) > step));
+            }
+        }
+        (differ, covered)
+    }
+
+    /// Smudge stamps drag the source on the GPU as `Pickup::stamp` does: the first stamp only
+    /// picks up, a drag carries the edge along, a jump drags nothing, in the 2D and the 3D view,
+    /// and with symmetry each copy drags its own trail.
+    #[test]
+    fn smudge_drags_values_on_the_gpu_as_on_the_cpu() {
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let mesh = Arc::new(primitives::plane(2.0, 4));
+        let bvh = Arc::new(Bvh::new(&mesh));
+        let uv = Arc::new(UvGBuffer::new(&mesh, 0, SIZE, SIZE));
+        let settings = BrushSettings { alpha: BrushAlpha::Round, backface_culling: false, ..Default::default() };
+        let copy = |x: f32| Some(StampSource { origin: Vec3::ZERO, to_source: Mat3::from_diagonal(Vec3::new(x, 1.0, 1.0)) });
+
+        // Dab centers in UV: a drag right across the edge, a jump, then a drag up; mirrored copies drag left
+        let mut path: Vec<Vec2> = (0..24).map(|i| Vec2::new(0.3 + i as f32 * 0.012, 0.5)).collect();
+        path.extend((0..8).map(|i| Vec2::new(0.75, 0.6 - i as f32 * 0.01)));
+        for (world, isolated) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("3D view {world}, copies {isolated}");
+            let mut sources = vec![None];
+            if isolated {
+                sources = vec![copy(1.0), copy(-1.0)];
+            }
+            let centers: Vec<(Vec2, Option<StampSource>)> = path
+                .iter()
+                .flat_map(|center| {
+                    sources.iter().map(move |source| (if *source == copy(-1.0) { Vec2::new(1.0 - center.x, center.y) } else { *center }, *source))
+                })
+                .collect();
+            let pickup = || {
+                let mut pickup = Pickup::new(PickupMode::Smudge { strength: 0.8 }, source(), uv.clone(), [Channel::Roughness, Channel::BaseColor]);
+                if isolated {
+                    pickup.isolate_copies();
+                }
+                pickup
+            };
+            let mut cpu = StrokeCanvas::new(SIZE, SIZE);
+            cpu.pickup = Some(pickup());
+            let input = BrushInput {
+                mesh: mesh.clone(),
+                bvh: bvh.clone(),
+                uv: uv.clone(),
+                material: 0,
+                depth: None,
+                settings: settings.clone(),
+                alpha_image: None,
+                stencil: None,
+                limit: None,
+                clone: None,
+                smudge: pickup().smudge_source(),
+            };
+            let mut stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).unwrap();
+            let shape = Shape::new(settings.alpha, None, None, settings.alpha_params);
+            let mut tiles = super::Tiles::new();
+            if world {
+                let stamps: Vec<Stamp> = centers
+                    .iter()
+                    .map(|(center, source)| Stamp {
+                        center: Vec3::new((center.x - 0.5) * 2.0, 0.0, (center.y - 0.5) * 2.0),
+                        normal: Vec3::Y,
+                        tangent: Vec3::X,
+                        bitangent: Vec3::Z,
+                        radius: 0.08,
+                        flow: 0.9,
+                        hardness: 0.6,
+                        depth: 1.0,
+                        seed: 0,
+                        source: *source,
+                    })
+                    .collect();
+                let context = RasterCtx {
+                    mesh: &mesh,
+                    bvh: &bvh,
+                    gbuf: &uv,
+                    material: 0,
+                    depth: None,
+                    eye: Vec3::Y * 4.0,
+                    backface_culling: false,
+                    angle_fade: settings.angle_fade,
+                    shape,
+                };
+
+                // Two batches: the lanes and the previous centers carry over between appends
+                for batch in stamps.chunks(stamps.len() / 2 + 1) {
+                    rasterize(&mut cpu, &context, batch);
+                    tiles.extend(stroke.append_world(batch).unwrap());
+                }
+            } else {
+                let stamps: Vec<UvStamp> = centers
+                    .iter()
+                    .map(|(center, source)| UvStamp { center: *center, radius: 0.04, angle: 0.0, flow: 0.9, hardness: 0.6, seed: 0, source: *source })
+                    .collect();
+                for batch in stamps.chunks(stamps.len() / 2 + 1) {
+                    rasterize_uv(&mut cpu, &uv, shape, batch);
+                    tiles.extend(stroke.append_uv(batch).unwrap());
+                }
+            }
+            let (alpha, values) = stroke.read_carried(&tiles).unwrap();
+            let carried = &cpu.pickup.as_ref().unwrap().values;
+            let (alpha_differ, covered) = differing(&cpu.alpha, &alpha, &cpu.alpha, 64);
+            assert!(covered > 500, "{case}: the stroke deposits ({covered} texels)");
+            assert!(alpha_differ * 200 <= covered, "{case}: {alpha_differ}/{covered} alpha texels differ");
+            for channel in [Channel::Roughness, Channel::BaseColor] {
+                let (differ, _) = differing(&carried[&channel], &values[&channel], &cpu.alpha, 64);
+                assert!(differ * 200 <= covered, "{case}: {differ}/{covered} {channel:?} texels differ");
+            }
+
+            // The drag carried the edge's left value right of it (the oracle must see a smudge)
+            let dragged = (52..80).any(|x| carried[&Channel::Roughness].get(x, SIZE / 2)[0] > to_u16(0.3));
+            assert!(dragged, "{case}: the CPU smudge drags the edge");
+            assert_eq!(tiles.iter().filter(|tile| tile.0 * TILE >= SIZE).count(), 0);
+        }
+    }
+}

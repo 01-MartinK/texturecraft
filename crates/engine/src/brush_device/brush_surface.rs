@@ -13,4 +13,6 @@ pub struct BrushSurface {
     pub limit: Option<(TileImage, bool)>,
     /// A clone stroke paints only where its source is read
     pub clone: Option<texturecraft_paint::CloneSource>,
+    /// A smudge stroke drags its source's values stamp by stamp on the device
+    pub smudge: Option<texturecraft_paint::SmudgeSource>,
 }

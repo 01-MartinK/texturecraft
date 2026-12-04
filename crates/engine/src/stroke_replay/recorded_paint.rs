@@ -130,6 +130,7 @@ impl RecordedPaint {
             stencil: None,
             limit: None,
             clone: None,
+            smudge: None,
         };
         let failed = |error: String| EngineError::Other(format!("The recorded strokes could not be repainted on the GPU: {error}"));
         let mut stroke = match brush.start(surface) {

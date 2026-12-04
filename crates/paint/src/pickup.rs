@@ -39,6 +39,27 @@ pub struct CloneSource {
     pub coverage: Option<TileImage>,
 }
 
+/// What a smudge stroke reads, for a GPU brush that drags it stamp by stamp: the strength, whether
+/// every symmetry copy drags its own trail ([`Pickup::isolate_copies`]), and per carried channel (in
+/// the order of [`Pickup::values`]) the source as encoded values, every tile with covered texels
+/// present (absent ones hold the channel's default).
+#[derive(Clone, Debug)]
+pub struct SmudgeSource {
+    pub strength: f32,
+    pub isolated: bool,
+    pub channels: Vec<(Channel, TileImage)>,
+}
+
+/// One symmetry copy's trail of a smudge a GPU brush painted so far (the stroke's only trail
+/// unless copies drag their own): its previous stamp center and, for an isolated copy, its own
+/// alpha and carried values, for a CPU stroke that continues it.
+#[derive(Clone, Debug)]
+pub struct SmudgeLane {
+    pub source: Option<StampSource>,
+    pub previous: Option<[f32; 2]>,
+    pub carried: Option<(TileImage, BTreeMap<Channel, TileImage>)>,
+}
+
 /// The values a clone or smudge stroke carries.
 #[derive(Clone, Debug)]
 pub struct Pickup {
@@ -345,6 +366,101 @@ impl Pickup {
                 }
             }
         }
+    }
+
+    /// A smudge stroke's source for a GPU brush; None for a clone, and for a source evaluated
+    /// lazily per tile (a mask), which the GPU cannot read ahead of the stamp that shifts into it.
+    pub fn smudge_source(&self) -> Option<SmudgeSource> {
+        let PickupMode::Smudge { strength } = self.mode else { return None };
+        if self.snapshot.is_some() {
+            return None;
+        }
+
+        // Tiles with texels on the UV islands, the only ones a smudge reads
+        let (tiles_x, tiles_y) = (self.gbuf.width.div_ceil(TILE), self.gbuf.height.div_ceil(TILE));
+        let mut covered_tiles = vec![false; (tiles_x * tiles_y) as usize];
+        for (texel, triangle) in self.gbuf.tri.iter().enumerate() {
+            if *triangle != NO_TRI {
+                let (x, y) = (texel as u32 % self.gbuf.width, texel as u32 / self.gbuf.width);
+                covered_tiles[((y / TILE) * tiles_x + x / TILE) as usize] = true;
+            }
+        }
+        let channels = self
+            .values
+            .keys()
+            .map(|channel| {
+                let (components, kind) = (channel.components(), channel.kind());
+                let mut image = self
+                    .source
+                    .channels
+                    .get(channel)
+                    .filter(|image| image.comps() == components)
+                    .cloned()
+                    .unwrap_or_else(|| TileImage::new(self.source.resolution, self.source.height, components));
+                let default: Vec<u16> = channel.default_value().iter().take(components).map(|value| enc(kind, *value)).collect();
+                let default_tile = Arc::new(default.iter().copied().cycle().take(TILE_AREA * components).collect::<Vec<u16>>());
+                for (index, _) in covered_tiles.iter().enumerate().filter(|(_, covered)| **covered) {
+                    let (tile_x, tile_y) = (index as u32 % tiles_x, index as u32 / tiles_x);
+                    if !image.is_allocated(tile_x, tile_y) {
+                        image.set_tile(tile_x, tile_y, Some(default_tile.clone()));
+                    }
+                }
+                (*channel, image)
+            })
+            .collect();
+        Some(SmudgeSource { strength: strength.clamp(0.0, 1.0), isolated: self.isolated, channels })
+    }
+
+    /// A GPU smudge's carried values of some tiles (straight, encoded) with the stroke `alpha`
+    /// there: kept in [`Pickup::values`] for the commit and, with full coverage wherever the
+    /// stroke has alpha, in [`Pickup::carried_paint`] for the live compositor.
+    pub fn carry_device_values(&mut self, alpha: &TileImage, values: BTreeMap<Channel, TileImage>) {
+        for (channel, carried) in values {
+            let Some(image) = self.values.get_mut(&channel) else { continue };
+            let components = channel.components();
+            if carried.comps() != components {
+                continue;
+            }
+
+            let paint = self.carried_paint.entry(channel).or_insert_with(|| TileImage::new(image.width(), image.height(), components + 1));
+            for (tile_x, tile_y) in carried.allocated() {
+                let Some(data) = carried.tile_handle(tile_x, tile_y) else { continue };
+                image.set_tile(tile_x, tile_y, Some(data.clone()));
+                let coverage = alpha.tile(tile_x, tile_y);
+                let Some(paint_tile) = paint.tile_mut(tile_x, tile_y, &[]) else { continue };
+                for (index, texel) in data.chunks_exact(components).enumerate() {
+                    let covered = coverage.and_then(|tile| tile.get(index)).is_some_and(|a| *a != 0);
+                    let out = &mut paint_tile[index * (components + 1)..][..components + 1];
+                    out[..components].copy_from_slice(texel);
+                    out[components] = if covered { u16::MAX } else { 0 };
+                }
+            }
+        }
+    }
+
+    /// Continue a GPU smudge on the CPU from its `lanes` ([`SmudgeLane`]); the carried values
+    /// themselves were kept by [`Pickup::carry_device_values`].
+    pub fn resume_smudge(&mut self, lanes: Vec<SmudgeLane>) {
+        if !self.isolated {
+            self.prev = lanes.into_iter().next().and_then(|lane| lane.previous);
+            return;
+        }
+
+        self.lanes = lanes
+            .into_iter()
+            .map(|lane| {
+                let (alpha, values) = lane.carried.unwrap_or_else(|| (TileImage::new(self.source.resolution, self.source.height, 1), BTreeMap::new()));
+                let values = self
+                    .values
+                    .iter()
+                    .map(|(channel, image)| {
+                        let carried = values.get(channel).cloned().unwrap_or_else(|| TileImage::new(image.width(), image.height(), channel.components()));
+                        (*channel, carried)
+                    })
+                    .collect();
+                Lane { source: lane.source, prev: lane.previous, alpha, values }
+            })
+            .collect();
     }
 
     /// The values [`Pickup::fill_clone`] carried, as paint images (straight values, then a full
