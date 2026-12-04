@@ -14,6 +14,8 @@ pub(in crate::gpu_composite) struct CompositePipelines {
     pub(super) supports_id: bool,
     pub(super) supports_fields: bool,
     variants: BTreeMap<PipelineFeatures, PipelineVariants>,
+    /// The features and grouping of each texture set's last viewport program
+    composited: BTreeMap<usize, (PipelineFeatures, bool)>,
 }
 
 /// The pipelines a compositor uses: its own, or when `shared` (a compositor on the device tests
@@ -50,12 +52,32 @@ fn compile_checked(device: &wgpu::Device, label: &str, compile: impl FnOnce() ->
 
 impl CompositePipelines {
     pub(in crate::gpu_composite) fn new(supports_curvature: bool, supports_id: bool, supports_fields: bool) -> Self {
-        Self { supports_curvature, supports_id, supports_fields, variants: BTreeMap::new() }
+        Self { supports_curvature, supports_id, supports_fields, variants: BTreeMap::new(), composited: BTreeMap::new() }
     }
 
     /// Start compiling `program`'s pipelines without waiting (`get` returns them once ready).
     pub(in crate::gpu_composite) fn prewarm(&mut self, device: &wgpu::Device, layout: &wgpu::PipelineLayout, program: &CompositeProgram) {
         let _ = self.get(device, layout, program, !cfg!(target_arch = "wasm32"));
+    }
+
+    /// Remember the variant of texture set `ts`'s viewport program `program`
+    pub(in crate::gpu_composite) fn remember(&mut self, ts: usize, program: &CompositeProgram) {
+        self.composited.insert(ts, (PipelineFeatures::of(program), program.groups.depth != 0));
+    }
+
+    /// Start compiling, without waiting, the variant a live clone or smudge stroke on texture
+    /// set `ts` composites with: its last viewport program's with the full brush package. True
+    /// once it is compiled.
+    pub(in crate::gpu_composite) fn prewarm_pickup(&mut self, device: &wgpu::Device, layout: &wgpu::PipelineLayout, ts: usize) -> bool {
+        let Some(&(features, grouped)) = self.composited.get(&ts) else { return false };
+        matches!(self.variant(device, layout, features.with_brush(), grouped, !cfg!(target_arch = "wasm32")), Ok(Some(_)))
+    }
+
+    /// Whether the live clone or smudge variant of texture set `ts`'s last viewport program has
+    /// started compiling
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(in crate::gpu_composite) fn has_pickup_variant(&self, ts: usize) -> bool {
+        self.composited.get(&ts).is_some_and(|(features, _)| self.variants.contains_key(&features.with_brush()))
     }
 
     /// The program's compose and prepare pipelines; None while one still compiles (new ones
@@ -68,7 +90,17 @@ impl CompositePipelines {
         program: &CompositeProgram,
         asynchronous: bool,
     ) -> Result<Option<(wgpu::ComputePipeline, Option<wgpu::ComputePipeline>)>, String> {
-        let features = PipelineFeatures::of(program);
+        self.variant(device, layout, PipelineFeatures::of(program), program.groups.depth != 0, asynchronous)
+    }
+
+    fn variant(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        features: PipelineFeatures,
+        grouped: bool,
+        asynchronous: bool,
+    ) -> Result<Option<(wgpu::ComputePipeline, Option<wgpu::ComputePipeline>)>, String> {
         let supports_curvature = self.supports_curvature;
         let supports_id = self.supports_id;
         let supports_fields = self.supports_fields;
@@ -113,7 +145,6 @@ impl CompositePipelines {
             PipelineSlot::Ready(compile())
         };
 
-        let grouped = program.groups.depth != 0;
         let render = variants.render[usize::from(grouped)].get_or_insert_with(|| pipeline("compose", "tc_gpu_composite", grouped)).ready(!asynchronous)?;
 
         // Only material anchors need the group structure in the prepare pass

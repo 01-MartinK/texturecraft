@@ -1752,6 +1752,17 @@ impl Renderer {
         self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile)).prewarm(device, program);
     }
 
+    /// Start compiling, on worker threads, the pipelines a live clone or smudge stroke on texture
+    /// set `ts` composites with (its last composite's variant with the brush package), so the
+    /// stroke's first preview does not wait for them. True once they are compiled.
+    pub fn prewarm_pickup_composite(&mut self, device: &wgpu::Device, ts: usize) -> bool {
+        if !self.asynchronous_compile || cfg!(target_arch = "wasm32") || !GpuCompositor::supports(device) {
+            return false;
+        }
+
+        self.compositor.as_mut().is_some_and(|compositor| compositor.prewarm_pickup(device, ts))
+    }
+
     /// Whether `program`'s pipelines are compiled (starting them otherwise): with asynchronous
     /// compiles, a composite first waits for this. An error when their compile failed.
     fn composite_pipelines_ready(&mut self, device: &wgpu::Device, program: &CompositeProgram) -> Result<bool, String> {
@@ -1774,6 +1785,15 @@ impl Renderer {
         // New pipelines compile on worker threads: the set keeps its textures meanwhile
         if !program.is_neutral() && !self.composite_pipelines_ready(device, program)? {
             return Err(crate::gpu_composite::GPU_PIPELINES_PENDING.into());
+        }
+
+        // A viewport program's variant is what a live clone or smudge stroke prewarms from
+        if !program.is_neutral()
+            && !program.is_mask_preview()
+            && !program.is_thumbnail()
+            && let Some(compositor) = &mut self.compositor
+        {
+            compositor.remember_variant(ts, program);
         }
 
         // A layer thumbnail is one RGBA8 view, as the mask preview is
@@ -3537,6 +3557,54 @@ mod tests {
             assert!(!compositor.last_use.contains_key(&1), "the {label} freed the other set's cached inputs");
             assert!(compositor.last_use.contains_key(&0), "the {label} counts toward the budget");
         }
+    }
+
+    /// A picked clone or smudge tool starts compiling the variant its live stroke composites
+    /// with: the set's last composite's, with the brush package (`brush::uses_shader`, which a
+    /// stroke's carried values turn on, is the only feature they change)
+    #[test]
+    fn a_pickup_prewarm_compiles_the_live_brush_variant_of_the_last_composite() {
+        use texturecraft_core::{Channel, Layer, LayerKind, Project, TextureSet};
+        let Some(mut h) = Headless::for_required_tests() else { return };
+        let size = 64;
+        let mut project = Project::new("Pickup prewarm", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, size));
+        let id = project.alloc_id();
+        project.insert_layer(0, Layer::new(id, "Paint", LayerKind::Paint, &[Channel::BaseColor]), None, false).unwrap();
+        let mut pixels = texturecraft_compose::PixelStore::default();
+        pixels.layer_mut(id, Channel::BaseColor, (size, size)).set(3, 4, &[40_000, 20_000, 10_000, 65_535]);
+        let mesh = std::sync::Arc::new(texturecraft_geom::primitives::plane(1.0, 1));
+        let gbuf = std::sync::Arc::new(texturecraft_geom::UvGBuffer::new(&mesh, 0, size, size));
+        let mut program = crate::gpu_composite::CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
+        program.set_surface_inputs(&mesh, &gbuf, None).unwrap();
+
+        // The app's renderer: its own pipelines, compiled on worker threads
+        h.renderer.shared_test_pipelines = false;
+        h.renderer.set_asynchronous_compile(true);
+        h.renderer.set_texture_sets(&h.device, &h.queue, &[((size, size), 0)], 1);
+        let mut composited = h.renderer.composite_on_gpu(&h.device, &h.queue, 0, &program);
+        for _ in 0..6000 {
+            if composited.as_ref().err().map(String::as_str) != Some(crate::gpu_composite::GPU_PIPELINES_PENDING) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            composited = h.renderer.composite_on_gpu(&h.device, &h.queue, 0, &program);
+        }
+        assert_eq!(composited, Ok(()));
+        assert!(!h.renderer.compositor.as_ref().unwrap().has_pickup_variant(0));
+
+        let mut ready = h.renderer.prewarm_pickup_composite(&h.device, 0);
+        assert!(h.renderer.compositor.as_ref().unwrap().has_pickup_variant(0), "the live clone/smudge variant compiles ahead");
+
+        // Its worker finishes before the device goes away
+        for _ in 0..6000 {
+            if ready {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            ready = h.renderer.prewarm_pickup_composite(&h.device, 0);
+        }
+        assert!(ready);
     }
 
     /// The memory retry uploads paint in windows of half the size the failed attempt used,

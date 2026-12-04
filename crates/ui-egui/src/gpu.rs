@@ -108,6 +108,9 @@ pub struct SceneSync {
     composites: Vec<CompositeSubmission>,
     /// Programs whose pipelines the GPU starts compiling ahead (the project's sets at load)
     prewarm: Vec<CompositeProgram>,
+    /// The set whose live clone or smudge pipelines the GPU starts compiling ahead (the tool is
+    /// picked and the set composites on the GPU)
+    prewarm_pickup: Option<usize>,
     composite_work: Option<CompositeWork>,
     pub(crate) compositor_changed: bool,
     /// The GPU memory budget setting
@@ -162,6 +165,9 @@ impl SceneSync {
         }
         for program in &self.prewarm {
             renderer.prewarm_composite(device, program);
+        }
+        if let Some(ts) = self.prewarm_pickup {
+            let _ = renderer.prewarm_pickup_composite(device, ts);
         }
         let mut errors = Vec::new();
         let mut waiting = false;
@@ -949,6 +955,8 @@ impl GpuLink {
         let gpu_mask = self.plan_gpu_mask(session, aux_map, shift, bake.is_some(), &mut out);
         if !gpu_mask {
             self.plan_gpu_composites(session, shift, interactive, gpu_quick_mask, &mut out, start_ms);
+            let pickup = matches!(session.tool.tool, texturecraft_engine::Tool::Clone | texturecraft_engine::Tool::Smudge);
+            out.prewarm_pickup = Some(session.ts()).filter(|&ts| pickup && self.compositors.get(ts).is_some_and(SetCompositor::uses_gpu));
         }
         if out.composites.iter().any(|submission| !submission.program.is_neutral()) {
             self.gpu_composite_in_flight.fetch_add(1, Ordering::AcqRel);
@@ -3074,6 +3082,24 @@ pub(crate) mod tests {
         let base = &gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize];
         assert_eq!((base.width(), base.height()), (size, size), "the composite replaces the overview");
         assert!(link.overview_job.is_none() && !link.pending_overviews.contains(&0), "no overview waits once the composite is accepted");
+    }
+
+    /// With the clone or smudge tool picked, the frame asks the renderer to compile the active
+    /// GPU set's live pickup variant ahead; other tools and CPU sets do not
+    #[test]
+    fn a_pickup_tool_prewarms_the_active_gpu_sets_live_variant() {
+        let mut session = Session::new_project("prewarm", primitives::plane(1.0, 1), "builtin:plane", None, 256).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+        let mut link = link();
+        link.gpu_composite_enabled = true;
+        for (tool, prewarmed) in
+            [(texturecraft_engine::Tool::Paint, None), (texturecraft_engine::Tool::Clone, Some(0)), (texturecraft_engine::Tool::Smudge, Some(0))]
+        {
+            session.tool.tool = tool;
+            assert_eq!(link.sync(&mut session, None, None, 0, 0.0).prewarm_pickup, prewarmed, "{tool:?}");
+        }
+        link.gpu_composite_enabled = false;
+        assert_eq!(link.sync(&mut session, None, None, 0, 0.0).prewarm_pickup, None, "a CPU set has no GPU variant");
     }
 
     /// Dropping an overview job (a reset, a shift change, the preview turned off, the set's

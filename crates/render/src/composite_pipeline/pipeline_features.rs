@@ -39,6 +39,11 @@ pub(super) struct PipelineFeatures {
 }
 
 impl PipelineFeatures {
+    /// These features with the full brush package (`composite_brush.wgsl`)
+    pub(super) fn with_brush(self) -> Self {
+        Self { packages: self.packages.with_brush(), ..self }
+    }
+
     pub(super) fn of(program: &CompositeProgram) -> Self {
         let mut features = Self {
             material_underlay: program.underlay.is_some(),

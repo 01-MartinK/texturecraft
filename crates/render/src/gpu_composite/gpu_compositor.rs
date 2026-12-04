@@ -1524,6 +1524,22 @@ impl GpuCompositor {
         self.pipelines().prewarm(device, &self.pipeline_layout, program);
     }
 
+    /// Remember the pipeline variant of texture set `ts`'s viewport program
+    pub(crate) fn remember_variant(&mut self, ts: usize, program: &CompositeProgram) {
+        self.pipelines().remember(ts, program);
+    }
+
+    /// Start compiling the variant a live clone or smudge stroke on texture set `ts` needs
+    /// (true once compiled)
+    pub(crate) fn prewarm_pickup(&mut self, device: &wgpu::Device, ts: usize) -> bool {
+        self.pipelines().prewarm_pickup(device, &self.pipeline_layout, ts)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn has_pickup_variant(&self, ts: usize) -> bool {
+        self.pipelines().has_pickup_variant(ts)
+    }
+
     /// [`Self::compose`] whole, compiling new pipelines in place even when they otherwise compile
     /// on worker threads: for work that cannot wait for them (a brush's pickup source)
     pub(crate) fn compose_now(
