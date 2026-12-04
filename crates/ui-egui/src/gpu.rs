@@ -253,6 +253,8 @@ pub struct GpuLink {
     /// kinds uploaded since recreation. A set that keeps its size retains its textures.
     sent: HashMap<usize, BTreeSet<DisplayKind>>,
     pub adapter: String,
+    /// The composite pipelines compiling on worker threads and their cache on disk ([`Renderer::pipeline_compiles`])
+    pub(crate) compiles: Arc<texturecraft_render::PipelineCompiles>,
     /// Most tiles waiting to be composited since compositing last caught up (progress).
     composite_total: usize,
     /// Next set to serve when the last frame exhausted the shared upload budget.
@@ -341,6 +343,7 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
 
     // New composite pipelines compile on worker threads; the viewport keeps its last result
     renderer.set_asynchronous_compile(!cfg!(test));
+    let compiles = renderer.pipeline_compiles();
     rs.renderer.write().callback_resources.insert(GpuState { renderer, recreated: recreated.clone(), reports: reports.clone(), ctx: ctx.clone() });
     let info = rs.adapter.get_info();
     let dx12_override = dx12_composite_allowed(std::env::var(DX12_OVERRIDE_ENV).ok().as_deref(), std::env::var(DX12_COMPILER_ENV).ok().as_deref());
@@ -362,6 +365,7 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         aux_id_mask: None,
         sent: HashMap::new(),
         adapter: format!("{} ({:?})", info.name, info.backend),
+        compiles,
         composite_total: 0,
         upload_cursor: None,
         pending_overviews: BTreeSet::new(),
@@ -1341,6 +1345,7 @@ pub(crate) mod tests {
             aux_id_mask: None,
             sent: HashMap::new(),
             adapter: String::new(),
+            compiles: Arc::default(),
             composite_total: 0,
             upload_cursor: None,
             pending_overviews: BTreeSet::new(),

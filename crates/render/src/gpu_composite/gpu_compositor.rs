@@ -1424,6 +1424,11 @@ impl GpuCompositor {
         self.asynchronous = asynchronous && !cfg!(target_arch = "wasm32");
     }
 
+    /// Report compiles to and compile with `compiles` (`Renderer::pipeline_compiles`)
+    pub(crate) fn set_pipeline_compiles(&mut self, compiles: std::sync::Arc<crate::PipelineCompiles>) {
+        self.pipelines().compiles = compiles;
+    }
+
     pub(super) fn pipelines(&self) -> std::sync::MutexGuard<'_, CompositePipelines> {
         self.pipelines.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }

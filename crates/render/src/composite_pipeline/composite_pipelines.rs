@@ -8,12 +8,15 @@ use super::super::CompositeProgram;
 use super::pipeline_features::PipelineFeatures;
 use super::pipeline_slot::PipelineSlot;
 use super::pipeline_variants::PipelineVariants;
+use crate::PipelineCompiles;
 
 pub(in crate::gpu_composite) struct CompositePipelines {
     pub(super) supports_curvature: bool,
     pub(super) supports_id: bool,
     pub(super) supports_fields: bool,
     variants: BTreeMap<PipelineFeatures, PipelineVariants>,
+    /// The compile round the viewport reports and the pipeline cache new pipelines use
+    pub(in crate::gpu_composite) compiles: Arc<PipelineCompiles>,
 }
 
 /// The pipelines a compositor uses: its own, or when `shared` (a compositor on the device tests
@@ -50,7 +53,7 @@ fn compile_checked(device: &wgpu::Device, label: &str, compile: impl FnOnce() ->
 
 impl CompositePipelines {
     pub(in crate::gpu_composite) fn new(supports_curvature: bool, supports_id: bool, supports_fields: bool) -> Self {
-        Self { supports_curvature, supports_id, supports_fields, variants: BTreeMap::new() }
+        Self { supports_curvature, supports_id, supports_fields, variants: BTreeMap::new(), compiles: Arc::default() }
     }
 
     /// Start compiling `program`'s pipelines without waiting (`get` returns them once ready).
@@ -81,9 +84,10 @@ impl CompositePipelines {
             prepare: [None, None],
         });
         let module = variants.module.clone();
+        let compiles = self.compiles.clone();
         let pipeline = |entry: &'static str, label: &'static str, grouped: bool| {
             let compile = {
-                let (device, layout, module) = (device.clone(), layout.clone(), module.clone());
+                let (device, layout, module, compiles) = (device.clone(), layout.clone(), module.clone(), compiles.clone());
                 move || {
                     #[cfg(not(target_arch = "wasm32"))]
                     let started = std::time::Instant::now();
@@ -93,8 +97,9 @@ impl CompositePipelines {
                         module: &module,
                         entry_point: Some(entry),
                         compilation_options: wgpu::PipelineCompilationOptions { constants: &features.constants(grouped), ..Default::default() },
-                        cache: None,
+                        cache: compiles.cache(),
                     });
+                    compiles.compiled();
                     #[cfg(not(target_arch = "wasm32"))]
                     log::debug!("GPU pipeline {label} compiled in {:.1} ms ({:?})", started.elapsed().as_secs_f64() * 1000.0, device.adapter_info().backend);
                     pipeline
@@ -103,9 +108,16 @@ impl CompositePipelines {
             #[cfg(not(target_arch = "wasm32"))]
             if asynchronous {
                 let (sender, compiled) = mpsc::sync_channel(1);
-                let device = device.clone();
+                let (device, compiles) = (device.clone(), compiles.clone());
+                compiles.start();
                 rayon::spawn(move || {
-                    let _ = sender.send(compile_checked(&device, label, compile));
+                    let compiled = compile_checked(&device, label, compile);
+
+                    // The round's last pipeline writes the cache file, so the next start has them all
+                    if compiles.finish() {
+                        compiles.save();
+                    }
+                    let _ = sender.send(compiled);
                 });
                 return PipelineSlot::Compiling(compiled);
             }

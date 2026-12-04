@@ -148,6 +148,9 @@ pub fn configure(options: &mut NativeOptions, cli_gpu: Option<String>, cli_power
 
             // Request adapter limits so compositor bands fit the same budget as headless renders
             descriptor.required_limits = adapter.limits();
+
+            // Compiled composite pipelines kept in the app's cache folder (Vulkan; #979)
+            descriptor.required_features |= adapter.features() & wgpu::Features::PIPELINE_CACHE;
             descriptor
         });
 

@@ -392,6 +392,7 @@ pub fn handle(app: &mut TextureCraftApp, ctx: &egui::Context, method: &str, para
                 "bakePreview": texturecraft_engine::bake_preview::preview_json(&app.session),
                 "toasts": app.toasts.iter().map(|toast| json!({"text": toast.text, "error": toast.error})).collect::<Vec<_>>(),
                 "agents": agents_state(app),
+                "shaderCompile": app.shader_compile,
             }))
         }
         "ui.bake.start" => {

@@ -732,6 +732,9 @@ pub struct UiState {
     /// The project template the last New project was created from (name or label)
     #[serde(default)]
     pub last_template: String,
+    /// The shader compile notice has shown its line on what compiling is, which it shows once
+    #[serde(default)]
+    pub shader_compile_hint_shown: bool,
     /// The selected Log lines (indices into the session log); not saved
     #[serde(skip)]
     pub log_selection: std::collections::BTreeSet<usize>,
@@ -827,6 +830,7 @@ impl UiState {
         self.mesh_recompute_normals = keep.mesh_recompute_normals;
         self.recent = keep.recent;
         self.last_template = keep.last_template;
+        self.shader_compile_hint_shown = keep.shader_compile_hint_shown;
         self.prefs = keep.prefs;
         self.nav_buttons = keep.nav_buttons;
         self.keymap = keep.keymap;
@@ -914,6 +918,7 @@ impl Default for UiState {
             baking_log_tab: crate::baking_log::BakingLogTab::default(),
             baking_log_issues_only: false,
             last_template: String::new(),
+            shader_compile_hint_shown: false,
             log_selection: Default::default(),
             log_anchor: None,
             log_id: 0,

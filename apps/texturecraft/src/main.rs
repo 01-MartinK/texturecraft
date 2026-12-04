@@ -245,6 +245,7 @@ impl eframe::App for Shell {
     }
 
     fn on_exit(&mut self) {
+        self.app.save_shader_cache();
         if let Some(hook) = self.exit_hook.take() {
             hook();
         }
@@ -512,6 +513,7 @@ fn main() {
             texturecraft_ui_egui::framework::install(&cc.egui_ctx, frame_decision, backend)?;
             let frame_guard = window_frame::service(cc, matches!(title_bar, TitleBar::App(_)));
             let mut app = TextureCraftApp::new(cc, session);
+            app.open_shader_cache();
             app.title_bar = title_bar;
             app.set_startup_update_check(checks_for_updates_at_start(control));
             if let Some(port) = control {
