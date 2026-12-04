@@ -1255,6 +1255,8 @@ impl Session {
         Ok(label)
     }
 
+    /// Bookkeeping after an undo or redo moved the document from `other` to the current one: mark it
+    /// modified, invalidate what changed, and keep the paint target valid.
     fn after_history(&mut self, other: &Document) {
         self.follow_renamed_resources(other);
 
@@ -1278,8 +1280,38 @@ impl Session {
             self.target = if content { StackTarget::Content } else { StackTarget::Mask };
         }
 
-        let has_mask = self.selected_layer().and_then(|lid| self.doc.project.layer(self.doc.project.mask_owner(lid)).ok()).is_some_and(|l| l.mask.is_some());
-        if self.target == StackTarget::Mask && !has_mask {
+        self.settle_mask_target(other);
+    }
+
+    /// Reconcile the live paint target with the selected layer's mask after a history step.
+    fn settle_mask_target(&mut self, other: &Document) {
+        let Some(layer_id) = self.selected_layer() else {
+            if self.target == StackTarget::Mask {
+                self.target = StackTarget::Content;
+            }
+
+            return;
+        };
+
+        let current_project = &self.doc.project;
+        let previous_project = &other.project;
+        let has_resolved_mask = |project: &Project| project.layers.get(&project.mask_owner(layer_id)).is_some_and(|owner| owner.mask.is_some());
+        let has_own_mask = current_project.layers.get(&layer_id).is_some_and(|layer| layer.mask.is_some());
+        let has_current_mask = has_own_mask || has_resolved_mask(current_project);
+
+        // A layer that just reappeared has no prior mask state to compare
+        if let Some(previous_layer) = previous_project.layers.get(&layer_id) {
+            self.target = match (previous_layer.mask.is_some(), has_own_mask) {
+                (false, true) => StackTarget::Mask,
+
+                // Removing an override returns to content even if the source has a mask
+                (true, false) if self.target == StackTarget::Mask => StackTarget::Content,
+                (false, false) if has_current_mask && !has_resolved_mask(previous_project) => StackTarget::Mask,
+                _ => self.target,
+            };
+        }
+
+        if self.target == StackTarget::Mask && !has_current_mask {
             self.target = StackTarget::Content;
         }
     }
