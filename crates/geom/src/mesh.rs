@@ -4,9 +4,8 @@ use glam::{Vec2, Vec3, Vec4};
 
 use crate::{GeomError, Result};
 
+mod welded_face;
 mod welded_normal;
-
-use welded_normal::WeldedNormal;
 
 /// An edge by the bits of its two end positions, the lower one first
 type EdgePositions = ([u32; 3], [u32; 3]);
@@ -278,55 +277,34 @@ impl Mesh {
     pub fn smooth_normals(&self) -> Vec<Vec3> {
         let welded_vertices = crate::unwrap::weld_ids(&self.positions);
         let welded_count = welded_vertices.iter().max().map_or(0, |&last| last as usize + 1);
-        let mut vertex_normals = vec![Vec3::ZERO; self.vertex_count()];
 
-        let faces = self.indices.as_chunks::<3>().0.iter().filter_map(|&triangle| {
+        let face_at = |triangle: [u32; 3]| {
             let corners = triangle.map(|index| index as usize);
             let [Some(a), Some(b), Some(c)] = corners.map(|index| self.positions.get(index)) else { return None };
 
             let face = (*b - *a).cross(*c - *a);
             Some((corners, face))
-        });
+        };
+        let triangles = self.indices.as_chunks::<3>().0;
 
-        // Skip side tracking when every welded position has one source index
-        if welded_count == self.vertex_count() {
-            for (corners, face) in faces {
-                if !face.is_finite() {
-                    continue;
-                }
-
-                for index in corners {
-                    vertex_normals[index] += face;
-                }
-            }
-
-            for normal in &mut vertex_normals {
-                *normal = area_direction(*normal).unwrap_or(Vec3::Y);
-            }
-
-            return vertex_normals;
+        if welded_count != self.vertex_count() {
+            return welded_normal::smooth_welded_normals(&welded_vertices, welded_count, triangles, face_at);
         }
 
-        let mut welded_normals = vec![WeldedNormal::default(); welded_count];
-        let mut incident_sides = vec![[false; 2]; self.vertex_count()];
+        // With one source index per weld, the normal only needs its own incident faces
+        let mut vertex_normals = vec![Vec3::ZERO; self.vertex_count()];
+        for (corners, face) in triangles.iter().copied().filter_map(face_at) {
+            if !face.is_finite() {
+                continue;
+            }
 
-        for (corners, face) in faces {
-            let Some(direction) = area_direction(face) else { continue };
-            let welded = corners.map(|index| welded_vertices[index]);
-            for (index, weld, neighbours) in [
-                (corners[0], welded[0], [welded[1], welded[2]]),
-                (corners[1], welded[1], [welded[2], welded[0]]),
-                (corners[2], welded[2], [welded[0], welded[1]]),
-            ] {
-                let side = welded_normals[weld as usize].add_face(face, direction, neighbours);
-                incident_sides[index][side] = true;
+            for index in corners {
                 vertex_normals[index] += face;
             }
         }
 
-        for ((weld, normal), sides) in welded_vertices.into_iter().zip(&mut vertex_normals).zip(incident_sides) {
-            let welded_sum = welded_normals[weld as usize].sum_for(sides);
-            *normal = welded_sum.and_then(area_direction).or_else(|| area_direction(*normal)).unwrap_or(Vec3::Y);
+        for normal in &mut vertex_normals {
+            *normal = area_direction(*normal).unwrap_or(Vec3::Y);
         }
 
         vertex_normals
@@ -1148,6 +1126,50 @@ mod tests {
             for normal in normals.iter().step_by(3) {
                 assert!(normal.dot(Vec3::Z) > 0.999, "split apex at height {height}: {normal:?}");
             }
+        }
+    }
+
+    #[test]
+    fn smooth_normals_keep_nonadjacent_faces_on_the_same_side_of_a_tip() {
+        let rim = [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y];
+        let apex = 4.0 * Vec3::Z;
+        let mut mesh =
+            Mesh { positions: (0..4).flat_map(|side| [apex, rim[side], rim[(side + 1) % 4]]).collect(), indices: (0..12).collect(), ..Mesh::default() };
+        let front = mesh.smooth_normals();
+
+        mesh.positions.extend_from_within(..);
+        mesh.indices.extend((12..24).step_by(3).flat_map(|corner| [corner, corner + 2, corner + 1]));
+        let double_sided = mesh.smooth_normals();
+
+        for (corner, expected) in front.iter().enumerate() {
+            assert!(double_sided[corner].abs_diff_eq(*expected, 1e-5), "front corner {corner}: {double_sided:?}");
+            assert!(double_sided[corner + front.len()].abs_diff_eq(-*expected, 1e-5), "back corner {corner}: {double_sided:?}");
+        }
+    }
+
+    #[test]
+    fn smooth_normals_separate_a_reverse_panel_perpendicular_to_the_first_face() {
+        let mut mesh = Mesh { positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::ZERO, Vec3::Y, Vec3::Z], indices: (0..6).collect(), ..Mesh::default() };
+        let fold = mesh.smooth_normals();
+
+        for corner in [0, 2, 3, 4] {
+            assert!(fold[corner].dot(Vec3::X) > 0.5 && fold[corner].dot(Vec3::Z) > 0.5, "ordinary fold: {fold:?}");
+        }
+
+        mesh.positions.extend([Vec3::ZERO, Vec3::Z, Vec3::Y]);
+        mesh.indices.extend(6..9);
+
+        for _ in 0..3 {
+            let double_sided = mesh.smooth_normals();
+
+            for (corner, expected) in fold.iter().enumerate() {
+                assert!(double_sided[corner].abs_diff_eq(*expected, 1e-5), "front corner {corner}: {double_sided:?}");
+            }
+            for normal in &double_sided[6..] {
+                assert!(normal.dot(-Vec3::X) > 0.999, "reverse panel: {double_sided:?}");
+            }
+
+            mesh.indices.rotate_left(3);
         }
     }
 
