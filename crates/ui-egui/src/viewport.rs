@@ -97,6 +97,8 @@ pub fn central(app: &mut TextureCraftApp, ui: &mut Ui) {
         });
     app.ui.bake_paint_brush.on = bake_painting;
 
+    app.shader_compile = crate::shader_compile_notice::current(app);
+
     if !app.ui.hide_ui {
         crate::toolbar::paint_bar(app, ui);
     }
@@ -170,6 +172,7 @@ pub fn central(app: &mut TextureCraftApp, ui: &mut Ui) {
     }
 
     sync.finish(app, ui, aux_view);
+    crate::shader_compile_notice::show(app, ui, full);
     crate::properties_popup::show(app, ui.ctx());
     crate::layer_pick_list::show(app, ui.ctx());
 
