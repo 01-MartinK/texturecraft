@@ -159,8 +159,9 @@ impl RecordedPaint {
     }
 }
 
-/// Dabs per GPU submission (and per generated batch), so a cancel stops between them
-const DABS_PER_BATCH: usize = 4096;
+/// Dabs per GPU submission (and per generated batch), so a cancel stops between them: the
+/// batch a 2D stroke's sampling emits. A working chunk only; a stroke's dabs are not limited.
+const DABS_PER_BATCH: usize = crate::uv_stroke_state::UV_STAMP_BATCH;
 
 fn device_failed(error: String) -> EngineError {
     EngineError::Other(format!("The recorded strokes could not be repainted on the GPU: {error}"))
