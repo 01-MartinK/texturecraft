@@ -57,6 +57,13 @@ mod tests {
         variants
     }
 
+    #[test]
+    fn the_spatial_shader_holds_every_folder_level_a_project_can_have() {
+        let levels = format!("const FOLDER_LEVELS: u32 = {}u;", texturecraft_core::project::MAX_DEPTH + 1);
+
+        assert!(include_str!("../shaders/composite_spatial.wgsl").contains(&levels));
+    }
+
     fn entry_points(features: PipelineFeatures) -> Vec<&'static str> {
         if features.spatial { vec!["compose", "prepare_filter"] } else { vec!["compose"] }
     }

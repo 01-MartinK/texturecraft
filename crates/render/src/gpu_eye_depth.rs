@@ -84,7 +84,7 @@ impl GpuEyeDepth {
         record_triangles: bool,
         include: impl Fn(usize) -> bool,
     ) -> Result<EyeDepth, String> {
-        let raster = DepthRaster::new(mesh, camera, width, height, record_triangles);
+        let raster = DepthRaster::new(mesh, camera, width, height, record_triangles)?;
         let pixels = u64::from(raster.width) * u64::from(raster.height);
         let bytes = pixels.checked_mul(4).filter(|&bytes| bytes <= device.limits().max_storage_buffer_binding_size && pixels <= u64::from(u32::MAX));
         let Some(bytes) = bytes else {

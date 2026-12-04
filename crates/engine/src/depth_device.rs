@@ -29,7 +29,7 @@ pub(crate) fn eye_depth(
 ) -> Result<EyeDepth, String> {
     match device {
         Some(device) => device.eye_depth(mesh, camera, (width, height), record_triangles, include),
-        None => Ok(EyeDepth::rasterize(mesh, camera, width, height, record_triangles, include)),
+        None => EyeDepth::try_rasterize(mesh, camera, width, height, record_triangles, include),
     }
 }
 

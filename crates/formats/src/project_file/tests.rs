@@ -874,6 +874,7 @@ fn actual_decompression_is_bounded_even_when_the_declared_size_is_small() {
     writer.write_all(&vec![0; 1 << 20]).unwrap();
     let mut bytes = writer.finish().unwrap().into_inner();
     let directory = ZipArchive::new(Cursor::new(&bytes)).unwrap().central_directory_start() as usize;
+
     // The central header stores the uncompressed size at byte 24
     bytes.get_mut(directory + 24..directory + 28).unwrap().copy_from_slice(&1u32.to_le_bytes());
     let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
@@ -881,7 +882,7 @@ fn actual_decompression_is_bounded_even_when_the_declared_size_is_small() {
     let mut entry = archive.by_index(0).unwrap();
     let mut budget = LoadBudget::new(1024);
 
-    let error = read_all(&mut entry, MAX_RESOURCE, &mut budget, "resource").unwrap_err();
+    let error = read_all(&mut entry, u64::MAX, &mut budget, "resource").unwrap_err();
 
     assert!(
         matches!(error, FormatError::TooLarge(_)) || error.to_string().contains("larger than its declared uncompressed size"),
@@ -939,8 +940,9 @@ fn archive_indexing_does_not_scan_large_payloads_and_rejects_large_metadata() {
 }
 
 #[test]
-fn zip64_entry_counts_remain_supported_and_bounded() {
-    for count in [65_536, MAX_ENTRIES + 1] {
+fn zip64_entry_counts_remain_supported_without_an_entry_cap() {
+    // Above the 100 000 entries a project once allowed
+    for count in [65_536, 100_001] {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         for index in 0..count {
             writer.start_file(format!("e{index}"), SimpleFileOptions::default().compression_method(CompressionMethod::Stored)).unwrap();
@@ -951,11 +953,7 @@ fn zip64_entry_counts_remain_supported_and_bounded() {
         let result = check_archive(&mut archive, 0);
 
         assert_eq!(archive.len(), count);
-        if count <= MAX_ENTRIES {
-            result.unwrap();
-        } else {
-            assert!(matches!(result, Err(FormatError::TooLarge(_))), "{result:?}");
-        }
+        result.unwrap();
     }
 }
 

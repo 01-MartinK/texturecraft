@@ -30,6 +30,67 @@ fn height_strength_changes_restart_the_gpu_scene_without_displacement() {
     assert_ne!(gpu_scene_key(&session), before, "the GPU shader must receive the new bump strength");
 }
 
+/// A refused CPU resize releases the previous export pixels but keeps the displayed texture.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_cpu_resize_cannot_save_the_previous_frame() {
+    let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let harness = egui_kittest::Harness::builder()
+        .with_context_setup(crate::framework::install_headless)
+        .build_eframe(|context| crate::TextureCraftApp::new(context, session()));
+    let context = harness.ctx.clone();
+    let mut app = harness.into_state();
+    app.render.shown = Some((1, 1, vec![0; 4]));
+    let texture = context.load_texture("previous render", egui::ColorImage::filled([1, 1], egui::Color32::BLACK), egui::TextureOptions::LINEAR);
+    let texture_id = texture.id();
+    app.render.texture = Some(texture);
+    let oversized = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(u32::MAX as f32));
+
+    let mut output = context.run_ui(Default::default(), |ui| super::show_cpu(&mut app, ui, oversized));
+    output.textures_delta.clear();
+
+    assert!(app.render.cpu_error.is_some(), "the replacement render refuses a dimension that cannot fit");
+    assert!(app.render.shown.is_none(), "Save cannot reuse the previous render's pixels");
+    assert_eq!(app.render.texture.as_ref().map(egui::TextureHandle::id), Some(texture_id));
+}
+
+/// Leaving Rendering mode after its first allocation fails permits another attempt.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn leaving_a_failed_first_render_clears_its_error() {
+    let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let harness = egui_kittest::Harness::builder()
+        .with_context_setup(crate::framework::install_headless)
+        .build_eframe(|context| crate::TextureCraftApp::new(context, session()));
+    let context = harness.ctx.clone();
+    let mut app = harness.into_state();
+    let oversized = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(u32::MAX as f32));
+
+    app.ui.mode = crate::state::Mode::Rendering;
+    context.run_ui(Default::default(), |ui| super::show_cpu(&mut app, ui, oversized)).textures_delta.clear();
+    assert!(app.render.cpu_error.is_some());
+    assert!(app.render.texture.is_none());
+
+    app.ui.mode = crate::state::Mode::Painting;
+    context.run_ui(Default::default(), |ui| crate::viewport::central(&mut app, ui)).textures_delta.clear();
+
+    assert!(app.render.cpu_error.is_none(), "a new render of the same scene must be able to retry");
+}
+
+#[test]
+fn saving_a_cpu_frame_twice_preserves_its_pixels() {
+    let pixels = vec![10, 20, 30, 255, 40, 50, 60, 255];
+    let mut view = super::RenderView { shown: Some((2, 1, pixels.clone())), ..Default::default() };
+
+    for _ in 0..2 {
+        let png = view.encode_shown_png().unwrap();
+        let decoded = craft_image_codecs::decode(&png).unwrap();
+
+        assert_eq!(decoded.dimensions(), (2, 1));
+        assert_eq!(decoded.to_rgba8(), pixels);
+    }
+}
+
 /// A cached environment identifies its source without retaining deleted pixels.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

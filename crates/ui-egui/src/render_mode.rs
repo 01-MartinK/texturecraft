@@ -56,24 +56,27 @@ struct Work {
 }
 
 impl Work {
-    fn frame(&self) -> Frame {
-        Frame { width: self.tracer.width, height: self.tracer.height, rgba: self.tracer.rgba8(&self.display), samples: self.tracer.samples }
+    fn frame(&self) -> FrameResult {
+        let rgba = self.tracer.try_rgba8(&self.display).map_err(|error| error.to_string())?;
+        Ok(Frame { width: self.tracer.width, height: self.tracer.height, rgba, samples: self.tracer.samples })
     }
 
     /// One more sample per pixel, or None when done.
     #[cfg(not(target_arch = "wasm32"))]
-    fn step(&mut self) -> Option<Frame> {
+    fn step(&mut self) -> Option<FrameResult> {
         if self.tracer.samples >= self.max_samples {
             return None;
         }
+
         self.tracer.pass(&self.scene, &self.camera, &self.settings);
+
         Some(self.frame())
     }
 
     /// Trace for about `budget_ms` of this frame (the web has one thread: the UI must keep
     /// running); a frame to show when a pass finished.
     #[cfg(target_arch = "wasm32")]
-    fn step_for(&mut self, budget_ms: f64) -> Option<Frame> {
+    fn step_for(&mut self, budget_ms: f64) -> Option<FrameResult> {
         let start = js_sys::Date::now();
         let mut rows = 4;
         while self.tracer.samples < self.max_samples {
@@ -81,11 +84,13 @@ impl Work {
             if self.tracer.pass_rows(&self.scene, &self.camera, &self.settings, rows) {
                 return Some(self.frame());
             }
+
             let now = js_sys::Date::now();
             if now - start >= budget_ms {
                 break;
             }
-            // Grow the slice while rows are cheap, staying inside the budget.
+
+            // Grow the slice while rows are cheap, staying inside the budget
             if now - t < budget_ms / 8.0 {
                 rows *= 2;
             }
@@ -94,10 +99,12 @@ impl Work {
     }
 }
 
+type FrameResult = Result<Frame, String>;
+
 /// The running CPU render of one scene state.
 struct Job {
     key: String,
-    latest: Arc<Mutex<Option<Frame>>>,
+    latest: Arc<Mutex<Option<FrameResult>>>,
     started: f64,
     #[cfg(not(target_arch = "wasm32"))]
     cancel: Arc<AtomicBool>,
@@ -240,6 +247,7 @@ pub struct RenderView {
     /// The error the GPU reported while tracing the scene of this key: shown, and nothing renders
     /// until the scene changes (the CPU does not redo GPU work).
     gpu_failure: Option<(String, String)>,
+    cpu_error: Option<(String, String)>,
     texture: Option<TextureHandle>,
     motion: Motion,
     shown: Option<(u32, u32, Vec<u8>)>,
@@ -371,15 +379,16 @@ fn display(app: &TextureCraftApp) -> TraceDisplay {
     TraceDisplay { denoise: app.ui.render.denoise, background: app.ui.prefs.background, ..TraceDisplay::from_display(&app.session.doc.project.display) }
 }
 
-fn work(app: &TextureCraftApp, size: (u32, u32)) -> Work {
-    Work {
+fn work(app: &TextureCraftApp, size: (u32, u32)) -> Result<Work, String> {
+    let tracer = Tracer::try_new(size.0, size.1)?;
+    Ok(Work {
         scene: trace_scene(app, true),
         camera: app.session.camera,
         settings: settings(app),
         display: display(app),
         max_samples: app.ui.render.max_samples.max(1),
-        tracer: Tracer::new(size.0, size.1),
-    }
+        tracer,
+    })
 }
 
 fn composite_revisions(session: &texturecraft_engine::Session, composites: bool) -> Vec<(u64, u64)> {
@@ -416,33 +425,39 @@ fn key(app: &TextureCraftApp, scene_key: &str, size: (u32, u32)) -> String {
     format!("{scene_key}|{:?}|{size:?}|{:?}|{:?}", app.session.camera, app.ui.render, app.ui.prefs.background)
 }
 
-fn start(app: &TextureCraftApp, ctx: &egui::Context, key: String, size: (u32, u32)) -> Job {
+fn start(app: &TextureCraftApp, ctx: &egui::Context, key: String, size: (u32, u32)) -> Result<Job, String> {
     let latest = Arc::new(Mutex::new(None));
     let started = ctx.input(|i| i.time);
     #[cfg(not(target_arch = "wasm32"))]
     {
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut w = work(app, size);
+        let mut w = work(app, size)?;
         let (out, stop, ctx) = (latest.clone(), cancel.clone(), ctx.clone());
-        let spawned = std::thread::Builder::new().name("texturecraft-render".into()).spawn(move || {
-            while !stop.load(Ordering::Acquire) {
-                let Some(frame) = w.step() else { break };
-                if stop.load(Ordering::Acquire) {
-                    break;
+        std::thread::Builder::new()
+            .name("texturecraft-render".into())
+            .spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let Some(frame) = w.step() else { break };
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    let failed = frame.is_err();
+                    *out.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
+                    ctx.request_repaint();
+                    if failed {
+                        break;
+                    }
                 }
-                *out.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
-                ctx.request_repaint();
-            }
-        });
-        if let Err(e) = spawned {
-            log::error!("could not start the render thread: {e}");
-        }
-        Job { key, latest, started, cancel }
+            })
+            .map_err(|error| error.to_string())?;
+
+        Ok(Job { key, latest, started, cancel })
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = ctx;
-        Job { key, latest, started, work: work(app, size) }
+        Ok(Job { key, latest, started, work: work(app, size)? })
     }
 }
 
@@ -461,6 +476,7 @@ fn show_cpu(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect) {
     let ctx = ui.ctx().clone();
     if !prepare_cpu_materials(&mut app.session, false) {
         app.render.job = None;
+        app.render.shown = None;
         paint(ui, rect, app.render.texture.as_ref().map(TextureHandle::id));
         ctx.request_repaint();
         return;
@@ -470,9 +486,24 @@ fn show_cpu(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect) {
 
     // The CPU tracer reads the composites themselves: every change restarts it
     let render_key = key(app, &scene_key(&app.session, true), size);
+    if app.render.cpu_error.as_ref().is_some_and(|(key, _)| key == &render_key) {
+        paint(ui, rect, app.render.texture.as_ref().map(TextureHandle::id));
+        return;
+    }
+
+    app.render.cpu_error = None;
     if app.render.job.as_ref().is_none_or(|job| job.key != render_key) {
-        app.render.job = Some(start(app, &ctx, render_key, size));
+        app.render.job = None;
+        app.render.shown = None;
         app.render.samples = 0;
+        match start(app, &ctx, render_key.clone(), size) {
+            Ok(job) => app.render.job = Some(job),
+            Err(error) => {
+                app.render.cpu_error = Some((render_key, error));
+                paint(ui, rect, app.render.texture.as_ref().map(TextureHandle::id));
+                return;
+            }
+        }
     }
 
     let now = ctx.input(|i| i.time);
@@ -486,8 +517,29 @@ fn show_cpu(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect) {
                 ctx.request_repaint();
             }
         }
-        if let Some(frame) = job.latest.lock().unwrap_or_else(PoisonError::into_inner).take() {
-            let image = ColorImage::from_rgba_unmultiplied([frame.width as usize, frame.height as usize], &frame.rgba);
+        let latest = job.latest.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(result) = latest {
+            let frame = match result {
+                Ok(frame) => frame,
+                Err(error) => {
+                    app.render.cpu_error = Some((render_key, error));
+                    app.render.job = None;
+                    app.render.shown = None;
+                    paint(ui, rect, app.render.texture.as_ref().map(TextureHandle::id));
+                    return;
+                }
+            };
+            let mut pixels = Vec::new();
+            if let Err(error) = pixels.try_reserve_exact(frame.rgba.len() / 4) {
+                app.render.cpu_error = Some((render_key, error.to_string()));
+                app.render.job = None;
+                app.render.shown = None;
+                paint(ui, rect, app.render.texture.as_ref().map(TextureHandle::id));
+                return;
+            }
+
+            pixels.extend(frame.rgba.as_chunks::<4>().0.iter().map(|&[r, g, b, a]| Color32::from_rgba_unmultiplied(r, g, b, a)));
+            let image = ColorImage::new([frame.width as usize, frame.height as usize], pixels);
             match app.render.texture.as_mut() {
                 Some(texture) => texture.set(image, TextureOptions::LINEAR),
                 None => app.render.texture = Some(ctx.load_texture("render-view", image, TextureOptions::LINEAR)),
@@ -528,12 +580,11 @@ fn paint(ui: &Ui, rect: Rect, texture: Option<egui::TextureId>) {
 /// Trace on the GPU; false when it can't (no compute shaders, or it failed on this scene).
 fn show_gpu(app: &mut TextureCraftApp, ui: &Ui, rect: Rect) -> bool {
     let Some(render_state) = app.render_state.clone() else { return false };
-    let scene_key = gpu_scene_key(&app.session);
-    if !GpuTracer::supported(&render_state.device) || app.render.gpu_error.as_ref().is_some_and(|(k, _)| *k == scene_key) {
+    if !GpuTracer::supported(&render_state.device) || app.render.gpu_error.as_ref().is_some_and(|(failed_key, _)| *failed_key == gpu_scene_key(&app.session)) {
         return false;
     }
 
-    if app.render.gpu_failure.as_ref().is_some_and(|(k, _)| *k == scene_key) {
+    if app.render.gpu_failure.as_ref().is_some_and(|(failed_key, _)| *failed_key == gpu_scene_key(&app.session)) {
         let shown = app.render.gpu.as_ref().filter(|view| view.has_image).map(|view| view.held.unwrap_or(view.texture));
         paint(ui, rect, shown);
 
@@ -564,7 +615,9 @@ fn show_gpu(app: &mut TextureCraftApp, ui: &Ui, rect: Rect) -> bool {
     let scene_key = gpu_scene_key(&app.session);
     app.render.gpu_error = None;
     app.render.gpu_failure = None;
-    if app.render.job.take().is_some() {
+    if app.render.gpu.is_none() {
+        app.render.job = None;
+        app.render.cpu_error = None;
         app.render.texture = None;
         app.render.shown = None;
     }
@@ -741,7 +794,7 @@ fn poll_read(app: &mut TextureCraftApp, device: &wgpu::Device, g: &GpuView) -> b
             None
         }
         Read::Mapping(r) => {
-            // Runs map callbacks on native backends (the browser runs them on its own).
+            // Native backends need polling to run map callbacks
             let _ = device.poll(wgpu::PollType::Poll);
             match r.take() {
                 Some(px) => Some(px),
@@ -759,9 +812,9 @@ fn poll_read(app: &mut TextureCraftApp, device: &wgpu::Device, g: &GpuView) -> b
     let pending = !matches!(*read, Read::Idle);
     drop(read);
     match pixels {
-        Some(Some(px)) => {
-            app.render.shown = Some(px);
-            save(app);
+        Some(Some((width, height, pixels))) => {
+            let png = crate::control::encode_png(width, height, pixels).map(|(_, _, png)| png);
+            save(app, png);
         }
         Some(None) => app.toast(tr("Couldn't read the render back from the GPU"), true),
         None => {}
@@ -901,37 +954,45 @@ fn drop_gpu(app: &mut TextureCraftApp) {
 
 /// The render status and settings card in the top-left corner.
 fn overlay(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, on_gpu: bool) {
-    let tk = Tokens::get(ui.ctx());
-    let card = Rect::from_min_size(rect.min + vec2(12.0, 12.0), vec2(250.0, 200.0));
+    const INSET_PT: f32 = 12.0;
+    const PANEL_WIDTH_PT: f32 = 250.0;
+    const PANEL_HEIGHT_PT: f32 = 200.0;
+    const STATUS_FONT_PT: f32 = 11.0;
+    const PROGRESS_HEIGHT_PT: f32 = 4.0;
+
+    let tokens = Tokens::get(ui.ctx());
+    let card = Rect::from_min_size(rect.min + vec2(INSET_PT, INSET_PT), vec2(PANEL_WIDTH_PT, PANEL_HEIGHT_PT));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(card).layout(egui::Layout::top_down(egui::Align::Min)));
     egui::Frame::popup(child.style()).show(&mut child, |ui| {
-        ui.set_width(226.0);
+        ui.set_width(PANEL_WIDTH_PT - 2.0 * INSET_PT);
+
         let max = app.ui.render.max_samples.max(1);
         let running = app.render.samples < max;
-        ui.label(RichText::new(tr("RENDERING")).size(11.0).strong());
+        ui.label(RichText::new(tr("RENDERING")).size(STATUS_FONT_PT).strong());
         let template = match (running, on_gpu) {
             (true, true) => n_("Rendering on GPU: {n} / {max} samples, {s} s"),
             (true, false) => n_("Rendering on CPU: {n} / {max} samples, {s} s"),
             (false, true) => n_("Done on GPU: {n} / {max} samples, {s} s"),
             (false, false) => n_("Done on CPU: {n} / {max} samples, {s} s"),
         };
-        let line = ui.label(
-            RichText::new(trf(template, &[("n", &app.render.samples), ("max", &max), ("s", &format!("{:.1}", app.render.elapsed))]))
-                .size(11.0)
-                .color(tk.text_dim),
-        );
+        let status = match &app.render.cpu_error {
+            Some((_, error)) if !on_gpu => trf("CPU render failed: {error}", &[("error", error)]),
+            _ => trf(template, &[("n", &app.render.samples), ("max", &max), ("s", &format!("{:.1}", app.render.elapsed))]),
+        };
+        let line = ui.label(RichText::new(status).size(STATUS_FONT_PT).color(tokens.text_dim));
         if let Some((_, e)) = app.render.gpu_error.as_ref().filter(|_| !on_gpu && !app.ui.render.cpu) {
             line.on_hover_text(trf("The GPU couldn't render this scene: {error}", &[("error", e)]));
         }
         if let Some((_, e)) = app.render.gpu_failure.as_ref().filter(|_| on_gpu) {
-            ui.label(RichText::new(trf("The GPU couldn't render this scene: {error}", &[("error", e)])).size(11.0).color(tk.danger));
+            ui.label(RichText::new(trf("The GPU couldn't render this scene: {error}", &[("error", e)])).size(STATUS_FONT_PT).color(tokens.danger));
         }
-        ui.add(egui::ProgressBar::new(app.render.samples as f32 / max as f32).desired_height(4.0));
+
+        ui.add(egui::ProgressBar::new(app.render.samples as f32 / max as f32).desired_height(PROGRESS_HEIGHT_PT));
         ui.horizontal(|ui| {
             ui.label(tr("Samples"));
-            ui.add(egui::DragValue::new(&mut app.ui.render.max_samples).range(1..=16384));
+            ui.add(egui::DragValue::new(&mut app.ui.render.max_samples).range(1..=texturecraft_render::trace::MAX_TRACE_SAMPLES));
             ui.label(tr("Bounces"));
-            ui.add(egui::DragValue::new(&mut app.ui.render.bounces).range(1..=32));
+            ui.add(egui::DragValue::new(&mut app.ui.render.bounces).range(1..=texturecraft_render::trace::MAX_BOUNCES));
         });
         ui.checkbox(&mut app.ui.render.denoise, tr("Denoise")).on_hover_text(tr("Filter the remaining noise while keeping edges and texture detail"));
         if app.render_state.as_ref().is_some_and(|rs| GpuTracer::supported(&rs.device)) {
@@ -939,11 +1000,14 @@ fn overlay(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, on_gpu: bool) {
         }
         ui.horizontal(|ui| {
             let saving = app.render.gpu.as_ref().is_some_and(|g| !matches!(*g.read.lock().unwrap_or_else(PoisonError::into_inner), Read::Idle));
-            let ready = if on_gpu { app.render.samples > 0 && !saving } else { app.render.shown.is_some() };
+            let ready = if on_gpu { app.render.samples > 0 && !saving } else { app.render.cpu_error.is_none() && app.render.shown.is_some() };
             if ui.add_enabled(ready, egui::Button::new(tr("Save render..."))).clicked() {
                 match app.render.gpu.as_ref().filter(|_| on_gpu) {
                     Some(g) => *g.read.lock().unwrap_or_else(PoisonError::into_inner) = Read::Wanted,
-                    None => save(app),
+                    None => {
+                        let png = app.render.encode_shown_png();
+                        save(app, png);
+                    }
                 }
             }
             if ui.button(tr("Back to painting")).clicked() {
@@ -954,12 +1018,12 @@ fn overlay(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, on_gpu: bool) {
 }
 
 /// Save the shown render as PNG.
-fn save(app: &mut TextureCraftApp) {
-    let Some((w, h, rgba)) = app.render.shown.clone() else { return };
-    let Some(png) = crate::control::encode_png(w, h, rgba).map(|(_, _, png)| png) else {
+fn save(app: &mut TextureCraftApp, png: Option<Vec<u8>>) {
+    let Some(png) = png else {
         app.toast(tr("Couldn't encode the render"), true);
         return;
     };
+
     let name = format!("{}_render.png", texturecraft_engine::formats::export::sanitize_file_stem(&app.session.doc.project.name));
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -980,8 +1044,19 @@ fn save(app: &mut TextureCraftApp) {
 }
 
 impl RenderView {
+    fn encode_shown_png(&mut self) -> Option<Vec<u8>> {
+        let (width, height, pixels) = self.shown.take()?;
+        let image = craft_image_codecs::Image::from_u8(width, height, craft_image_codecs::ChannelLayout::Rgba, pixels).ok()?;
+
+        let png = crate::control::encode_png_image(&image);
+
+        // Return the pixels to the view even when the encoder fails
+        self.shown = Some((width, height, image.into_data()));
+        png
+    }
+
     pub fn is_active(&self) -> bool {
-        self.job.is_some() || self.gpu.is_some() || self.texture.is_some()
+        self.job.is_some() || self.gpu.is_some() || self.texture.is_some() || self.cpu_error.is_some()
     }
 }
 

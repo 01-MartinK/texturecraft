@@ -10,6 +10,13 @@ use clap::{Args, FromArgMatches, Parser, Subcommand};
 use serde_json::Value;
 use texturecraft_automation::agents::WhenAppClosed;
 
+#[path = "args/cache_cap.rs"]
+mod cache_cap;
+
+mod prefs_args;
+
+use prefs_args::PrefsArgs;
+
 /// The end of `--help` of every command.
 const EXIT_STATUS: &str = "Exit status:\n  0  success\n  1  a command failed\n  2  usage error\n\nA process ended by a signal exits 128 + the signal number (130 for Ctrl-C), as in the shell.";
 
@@ -21,6 +28,8 @@ const INPUTS: &str = "An <INPUT> is a .tcraft project, a mesh file (.glb .gltf .
 pub(crate) struct Cli {
     #[command(subcommand)]
     pub(crate) command: Command,
+    #[command(flatten)]
+    pub(crate) prefs: PrefsArgs,
 }
 
 #[derive(Subcommand, Debug)]
@@ -459,4 +468,39 @@ pub(crate) fn parse(args: &[OsString], window: &dyn Fn() -> bool) -> Result<Cli,
     }
     cli.command.check(window).map_err(|(sub, e)| e.into_clap(sub))?;
     Ok(cli)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_win_over_the_saved_settings_and_no_prefs_starts_from_the_defaults() {
+        let folder = std::env::temp_dir().join("studio-data");
+        let args = [OsString::from("--no-prefs"), "--undo-steps".into(), "0".into(), "--data-folder".into(), folder.clone().into(), "commands".into()];
+
+        let prefs = parse(&args, &|| false).unwrap().prefs.prefs();
+
+        assert_eq!((prefs.undo_history_steps, prefs.data_folder.as_str()), (0, folder.to_str().unwrap()));
+        assert_eq!(prefs.save_ram_percent, texturecraft_automation::DesktopPrefs::default().save_ram_percent);
+    }
+
+    #[test]
+    fn a_flag_replaces_a_saved_value_and_a_missing_flag_keeps_it() {
+        const SAVED_CACHE_MIB: u32 = 512;
+        let saved = texturecraft_automation::DesktopPrefs { cache_budget_mib: Some(SAVED_CACHE_MIB), ..Default::default() };
+        let flags = |args: &[&str]| parse(&args.iter().map(OsString::from).collect::<Vec<_>>(), &|| false).unwrap().prefs;
+
+        assert_eq!(flags(&["--cache-budget-mib", "auto", "commands"]).apply_to(saved.clone()).cache_budget_mib, None);
+        assert_eq!(flags(&["commands"]).apply_to(saved).cache_budget_mib, Some(SAVED_CACHE_MIB));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_data_folder_that_is_not_unicode_is_refused_not_renamed() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let args = [OsString::from("--data-folder"), OsString::from_vec(b"/data-\xff".to_vec()), "commands".into()];
+
+        assert!(parse(&args, &|| false).is_err(), "a lossy copy would name another folder");
+    }
 }

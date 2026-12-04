@@ -727,6 +727,9 @@ fn source_operation(
             op.ids = [0, IMAGE_SOURCE_OPCODE, inputs.materials.register_image(name, fill_projection::image_use(sampling, channel)), kind];
             fill_projection::place_image(projection, sampling, &mut op, inputs)?;
         }
+
+        // One image per UV tile is read by the CPU compositor
+        Some(Source::ImageTiles { .. }) => return None,
         Some(Source::Anchor { anchor, channel: read_channel, ramp }) => {
             let (reference, is_mask) = inputs.anchors.read(*anchor, *read_channel);
             let gray =

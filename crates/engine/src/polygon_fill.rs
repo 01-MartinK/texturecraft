@@ -114,6 +114,7 @@ impl Session {
         let ts = self.ts();
         let target = (self.selected_layer(), self.target);
         let quick_mask = self.quick_mask.editing;
+
         // Finish the old target before another preview can restore its earlier document snapshot
         if let Some(drag) = &self.polygon_fill_drag {
             if drag.ts == ts && drag.target == target && drag.viewport == viewport && drag.quick_mask_before.is_some() == quick_mask {
@@ -152,6 +153,7 @@ impl Session {
             last_box: None,
             failed: false,
         });
+
         Ok(())
     }
 

@@ -38,6 +38,7 @@ mod frame_target;
 mod generator_input;
 pub mod generator_pick;
 pub mod gpu_failure;
+pub mod history_limit;
 pub mod id_mask_view;
 pub mod inspect;
 pub mod instance_cmds;
@@ -120,6 +121,8 @@ mod uv_symmetry;
 pub mod uv_tile_cmds;
 pub mod view_cmds;
 pub mod warp_cmds;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod work_folder;
 
 pub use bake::{BakeMesh, BakeMeshes, BakeTask, HighPolyLoad, StreamedBake, StreamedMap};
 pub use bake_preview::{BakePreview, PreviewShow};

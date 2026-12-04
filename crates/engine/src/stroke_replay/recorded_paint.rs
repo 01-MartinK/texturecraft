@@ -102,6 +102,7 @@ impl RecordedPaint {
                 PaintTarget::Mask(id) => commit_mask(pixels, id, size, &MaskGray::Value(self.mask_value), source, &mut staging),
             }
         }
+
         Ok(())
     }
 

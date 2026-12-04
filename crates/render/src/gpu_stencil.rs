@@ -11,6 +11,10 @@ mod placement;
 
 use placement::Placement;
 
+/// Image rows copied to the texture per queue write
+#[cfg(not(target_arch = "wasm32"))]
+const UPLOAD_ROWS_PER_WRITE: u32 = 64;
+
 #[derive(Clone, Debug)]
 pub struct GpuStencil {
     pub(crate) image: wgpu::TextureView,
@@ -90,8 +94,8 @@ pub(crate) fn upload_image(device: &wgpu::Device, queue: &wgpu::Queue, image: &I
     }
 
     let texture = image_texture(device, width, height);
-    for top in (0..height).step_by(64) {
-        let rows = (height - top).min(64);
+    for top in (0..height).step_by(UPLOAD_ROWS_PER_WRITE as usize) {
+        let rows = (height - top).min(UPLOAD_ROWS_PER_WRITE);
         let first = top as usize * width as usize;
         let end = first + rows as usize * width as usize;
         let padded;

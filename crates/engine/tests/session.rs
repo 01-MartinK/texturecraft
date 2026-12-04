@@ -1347,7 +1347,7 @@ fn synchronizing_a_saved_channel_order_preserves_the_composite() {
     reopened.update();
     reopened.caches[0].upload.clear();
 
-    reopened.sync_caches();
+    reopened.sync_caches().unwrap();
 
     assert!(reopened.caches[0].dirty.is_empty(), "the unchanged set should keep its composited tiles");
     assert!(reopened.caches[0].upload.is_empty(), "the unchanged set should require no uploads");
@@ -1776,6 +1776,35 @@ fn a_budgeted_slice_composites_the_brush_then_the_visible_uv_before_the_backlog(
 }
 
 #[test]
+fn parked_bands_stay_while_the_cache_ledger_has_them_counted() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use texturecraft_engine::compose::cache_budget::{CacheLedger, Memory};
+
+    let available = Arc::new(AtomicU64::new(u64::MAX / 2));
+    let reading = available.clone();
+    let ledger = CacheLedger::new(Box::new(move || Memory { total: u64::MAX, available: reading.load(Ordering::Relaxed) }));
+    let mut s = Session::new_project("bands", primitives::crate_scene(), "builtin:crate", None, 128).unwrap();
+    for cache in &mut s.caches {
+        cache.below.count_in(ledger.clone());
+    }
+    execute(&mut s, "textureSet.select", &json!({"ts":0})).unwrap();
+    execute(&mut s, "layer.add.fill", &json!({"color":[0.1,0.3,0.7]})).unwrap();
+    execute(&mut s, "layer.add.paint", &Value::Null).unwrap();
+    s.update();
+    execute(&mut s, "textureSet.select", &json!({"ts":1})).unwrap();
+    s.update();
+    let parked = s.caches[0].below.bytes();
+    assert!(parked > 0);
+
+    // The caches already hold the parked bands: no more room is not too little room
+    available.store(ledger.held_bytes() as u64, Ordering::Relaxed);
+    s.update();
+
+    assert_eq!(s.caches[0].below.bytes(), parked, "the parked bands fit in what the ledger counts");
+}
+
+#[test]
 fn switching_materials_reuses_idle_bands_within_the_active_budget() {
     let mut s = Session::new_project("bands", primitives::crate_scene(), "builtin:crate", None, 128).unwrap();
     let source = s.selected[&1];
@@ -1796,7 +1825,7 @@ fn switching_materials_reuses_idle_bands_within_the_active_budget() {
     assert_eq!(s.caches[0].below.bytes(), bytes);
 
     // The dependent instance shares the budget with the active and parked sets
-    s.caches[1].below.budget = bytes + s.caches[1].below.bytes();
+    s.caches[1].below.budget = Some(bytes + s.caches[1].below.bytes());
     s.caches[2].invalidate_all();
     select(&mut s, 1);
     assert!(s.caches[2].below.bytes() > 0);
@@ -1866,7 +1895,7 @@ fn interleaved_sessions_render_depth_from_their_own_mesh() {
 #[test]
 fn a_full_history_still_counts_each_new_step() {
     let mut session = session();
-    for _ in 0..texturecraft_engine::session::MAX_HISTORY {
+    for _ in 0..texturecraft_engine::history_limit::DEFAULT_HISTORY_STEPS as usize {
         execute(&mut session, "tool.stroke", &json!({"points": [[180, 200], [220, 200]]})).unwrap();
     }
     let (labels, added) = (session.history_labels(), session.steps_added());

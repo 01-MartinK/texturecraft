@@ -27,7 +27,8 @@
 //! - A neighbourhood field texel has five words, or six when a stage carries an input
 //!   (`FilterStage::input`): P3 and P5 share that sixth word, nobody widens `FIELD_WORDS`.
 //!
-//! Binding budget (WebGPU defaults, which `Headless` requests): the composite bind group uses 6
+//! Binding budget (counted against the WebGPU default limits, the least any adapter offers; `Headless`
+//! requests the adapter's own limits, see `device_limits`): the composite bind group uses 6
 //! of 8 storage buffers, up to 10 of 16 sampled textures, 3 of 12 uniform buffers and binding
 //! numbers up to 18 (the generator port's P2 adds its micro maps at 16 and its micro curvature
 //! detail sizes at 18, P3b its whole-map generator fields at 17). New images go into existing atlases or texture arrays (`MaterialImages`,

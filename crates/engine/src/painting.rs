@@ -288,6 +288,7 @@ impl Session {
                     return Err(EngineError::Other(error));
                 }
             };
+
             (bvh, Some(depth))
         };
         let stroke = Stroke::new(&self.tool.brush, &self.mesh);
@@ -504,6 +505,7 @@ impl Session {
             device_error: None,
             replay,
         });
+
         Ok(())
     }
 
@@ -1226,6 +1228,7 @@ impl Session {
             PaintTarget::Layer(id) => commit_layer(&mut self.doc.pixels, id, size, &values, source, &mut Staging::default()),
             PaintTarget::Mask(effect) => commit_mask(&mut self.doc.pixels, effect, size, gray, source, &mut Staging::default()),
         }
+
         Ok(())
     }
 

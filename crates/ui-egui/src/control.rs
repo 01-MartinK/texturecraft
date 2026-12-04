@@ -262,9 +262,12 @@ fn project_replaced(app: &mut TextureCraftApp) {
 }
 
 pub(crate) fn encode_png(w: u32, h: u32, rgba: Vec<u8>) -> Option<(u32, u32, Vec<u8>)> {
-    let img = craft_image_codecs::Image::from_u8(w, h, craft_image_codecs::ChannelLayout::Rgba, rgba).ok()?;
-    let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &Default::default()).ok()?;
-    Some((w, h, png))
+    let image = craft_image_codecs::Image::from_u8(w, h, craft_image_codecs::ChannelLayout::Rgba, rgba).ok()?;
+    Some((w, h, encode_png_image(&image)?))
+}
+
+pub(crate) fn encode_png_image(image: &craft_image_codecs::Image) -> Option<Vec<u8>> {
+    craft_image_codecs::encode(image, craft_image_codecs::Format::Png, &Default::default()).ok()
 }
 
 fn refresh_draft_preferences(draft: &mut Prefs, previous: &Prefs, current: &Prefs) {
@@ -298,6 +301,8 @@ fn refresh_draft_preferences(draft: &mut Prefs, previous: &Prefs, current: &Pref
         project_open_limit_gib,
         save_ram_percent,
         work_threads,
+        undo_history_steps,
+        cache_budget_mib,
         rotation_speed,
         zoom_speed,
         zoom_inverse,
