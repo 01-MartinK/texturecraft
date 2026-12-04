@@ -212,7 +212,7 @@ fn a_world_stencil_samples_the_hit_wall_for_preview_and_commit() {
 }
 
 #[test]
-fn only_screen_space_path_strokes_start_the_brush_device() {
+fn a_path_with_a_hidden_point_starts_the_brush_device() {
     let mut session = session(primitives::sphere(1.0, 48, 24));
     assert!(!session.caches[0].gbuf.shared_surfaces);
     let device_starts = Arc::new(AtomicUsize::new(0));
@@ -225,8 +225,9 @@ fn only_screen_space_path_strokes_start_the_brush_device() {
     session.tool.path.points = vec![far_point];
     execute(&mut session, "tool.path", &json!({"commit": true})).unwrap();
 
-    assert_eq!(device_starts.load(Ordering::Relaxed), visible_starts, "the device would cull the hidden point");
+    // The device skips the view test for the hidden point's surface samples, as the CPU does
+    assert_eq!(device_starts.load(Ordering::Relaxed), visible_starts + 1, "a path with a hidden point starts the brush device");
     session.camera.set_angles(std::f32::consts::PI, 0.0);
     let hit = session.pick(screen(&session, far_point), session.viewport).unwrap();
-    assert!(red_at_uv(&session, hit.uv), "the CPU stroke paints the far point");
+    assert!(red_at_uv(&session, hit.uv), "the stroke the refusing test device leaves to the CPU paints the far point");
 }

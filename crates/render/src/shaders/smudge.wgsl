@@ -25,10 +25,12 @@ struct Smudge {
     // the source's scalar values) and keeps its own alpha (R16 layers after the carried and the
     // lanes' scalar values), scalar channels first, then colors (Pickup::stamp per channel)
     channel_alphas: u32,
-    // 1: a clone painted stamp by stamp, reading the source at clone_offset and never what the
+    // 1: a clone painted stamp by stamp, reading the source at clone_x, clone_y and never what the
     // stroke deposited
     clone_mode: u32,
-    clone_offset: vec2<i32>,
+    // Scalars keep the Rust layout (a vec2 would align to 8 bytes)
+    clone_x: i32,
+    clone_y: i32,
 }
 @group(1) @binding(2) var<uniform> smudge: Smudge;
 @group(1) @binding(3) var lane_alpha: texture_2d<u32>;
@@ -219,8 +221,8 @@ fn smudge_resolve() {
 
     // A clone reads at its fixed offset from the first stamp on
     if smudge.clone_mode != 0u {
-        atomicStore(&stamp_state[STATE_SHIFT], bitcast<u32>(smudge.clone_offset.x));
-        atomicStore(&stamp_state[STATE_SHIFT + 1u], bitcast<u32>(smudge.clone_offset.y));
+        atomicStore(&stamp_state[STATE_SHIFT], bitcast<u32>(smudge.clone_x));
+        atomicStore(&stamp_state[STATE_SHIFT + 1u], bitcast<u32>(smudge.clone_y));
         atomicStore(&stamp_state[STATE_ACTIVE], 1u);
         return;
     }

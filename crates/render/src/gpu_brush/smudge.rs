@@ -567,6 +567,7 @@ impl GpuBrushStroke {
                     entries: &[
                         wgpu::BindGroupEntry { binding: 0, resource: state.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 1, resource: smudge.lane_state.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: smudge.uniform.as_entire_binding() },
                     ],
                 }),
             );
