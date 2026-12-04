@@ -497,7 +497,7 @@ impl Pickup {
     }
 }
 
-/// Tiles with texels on the UV islands, the only ones a smudge reads
+/// Tiles with texels on the UV islands, the only ones a clone or smudge reads
 fn covered_tiles(gbuf: &UvGBuffer) -> Vec<(u32, u32)> {
     let (tiles_x, tiles_y) = (gbuf.width.div_ceil(TILE), gbuf.height.div_ceil(TILE));
     let mut covered = vec![false; (tiles_x * tiles_y) as usize];

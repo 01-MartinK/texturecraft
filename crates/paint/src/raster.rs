@@ -345,7 +345,8 @@ type TriTexels<T> = (Vec<(u32, u32, T)>, Nearest, bool);
 /// How close (in squared texels of the triangle) a texel's squared distance to a stamp center may
 /// come to the nearest one and still count as tied with it. Of tied texels the first row-major is
 /// the center, so a stamp centered on a texel edge or corner picks the same texel whatever the
-/// rounding (the GPU smudge finds the same one).
+/// rounding there (the GPU smudge finds the same one; distances near the allowance's edge may
+/// still round apart, far rarer than at a texel edge).
 const CENTER_TIE: f32 = 1.0 / 16.0;
 
 /// The footprint texels nearest a stamp center in one triangle's volume: the nearest squared
@@ -680,6 +681,24 @@ pub fn non_owner_covers(mesh: &Mesh, material: usize, gbuf: &UvGBuffer) -> Vec<(
 
 #[cfg(test)]
 mod tests {
+    /// A stamp centered on a texel corner ties four texels: the first row-major one is the
+    /// center, from whichever triangle it comes; a nearer texel beyond the allowance wins alone
+    #[test]
+    fn tied_stamp_centers_pick_the_first_row_major_texel() {
+        let mut first = super::Nearest::new();
+        let mut second = super::Nearest::new();
+        let width = 8;
+        let tie = super::CENTER_TIE;
+        second.add(3 * 8 + 3, 0.5, tie);
+        second.add(3 * 8 + 4, 0.5 + 1e-6, tie);
+        first.add(4 * 8 + 3, 0.5 - 1e-6, tie);
+        first.add(4 * 8 + 4, 0.5, tie);
+        assert_eq!(super::Nearest::center([&first, &second].into_iter(), width), [3.5, 3.5]);
+
+        first.add(5 * 8 + 5, 0.5 - 2.0 * tie, tie);
+        assert_eq!(super::Nearest::center([&first, &second].into_iter(), width), [5.5, 5.5]);
+    }
+
     use super::*;
     use texturecraft_geom::primitives;
 

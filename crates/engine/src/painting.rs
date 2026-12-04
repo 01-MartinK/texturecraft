@@ -382,7 +382,7 @@ impl Session {
         // A clone's carried values are the source's at a fixed offset (the brush material's
         // pattern at none): the device paints the alpha and reads the source there. A smudge
         // drags its source on the device stamp by stamp. The pickup keeps what it read back.
-        let clone = canvas.pickup.as_ref().and_then(Pickup::clone_source);
+        let clone = canvas.pickup.as_ref().filter(|_| allow_device && self.brush_device.is_some()).and_then(Pickup::clone_source);
         let smudge = canvas.pickup.as_ref().filter(|_| allow_device && self.brush_device.is_some()).and_then(Pickup::smudge_source);
 
         // On shared UVs the world shader paints every surface of a texel, but a stencil is

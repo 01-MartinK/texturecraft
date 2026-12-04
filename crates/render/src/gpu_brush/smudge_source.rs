@@ -13,7 +13,8 @@ use super::{BrushInput, extent, texture};
 use crate::gpu_composite::{CompositeProgram, GpuCompositor};
 
 /// The source maps of `input`'s smudge or clone when the GPU composites it (the document's
-/// composite, a mask's values or the brush material's fill, [`texturecraft_paint::SmudgeSource::composited`]):
+/// composite, a mask's values or the brush material's fill, [`texturecraft_paint::SmudgeSource::composited`]
+/// and [`texturecraft_paint::CloneSource::composited`]):
 /// one pass per color channel and per four scalar channels. None for a source the CPU supplies. A
 /// material the compositor refuses is refused with [`PICKUP_SOURCE_REFUSED`] first (the CPU then
 /// evaluates the source); adapter limits the smudge itself needs are refused before compositing

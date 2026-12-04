@@ -28,6 +28,7 @@ impl GpuClone {
         let channels = source_layout(device, size, &clone.channels)?;
         let source = match maps {
             Some(maps) => maps,
+            None if clone.composited.is_some() => return Err("The clone's composited source is missing.".into()),
             None => upload_source(device, queue, size, &clone.channels, &channels),
         };
         Ok(GpuClone { channels, source })
@@ -127,5 +128,94 @@ impl GpuBrushStroke {
             read.unmap();
         }
         Ok((alpha, values))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use texturecraft_compose::eval::Composite;
+    use texturecraft_core::Channel;
+    use texturecraft_geom::glam::Vec2;
+    use texturecraft_geom::{Bvh, UvGBuffer, primitives};
+    use texturecraft_paint::{BrushAlpha, BrushSettings, Pickup, PickupMode, Shape, StrokeCanvas, UvStamp, rasterize_uv};
+    use texturecraft_texel::to_u16;
+
+    use crate::gpu_brush::BrushInput;
+    use crate::headless::Headless;
+
+    const SIZE: u32 = 128;
+
+    /// Five scalar channels (two packed source layers, a signed one among them) and base color
+    const CHANNELS: [Channel; 6] = [Channel::Roughness, Channel::Metallic, Channel::Height, Channel::Opacity, Channel::AmbientOcclusion, Channel::BaseColor];
+
+    /// A clone's carried values read back from the GPU source at the offset are the CPU clone's,
+    /// for every channel, also where the source runs past the set's edge
+    #[test]
+    fn clone_values_read_back_at_the_offset_as_the_cpu_clones() {
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let mesh = Arc::new(primitives::plane(2.0, 4));
+        let uv = Arc::new(UvGBuffer::new(&mesh, 0, SIZE, SIZE));
+        let mut source = Composite::with_size(&CHANNELS, SIZE, SIZE);
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                for (index, channel) in CHANNELS[..5].iter().enumerate() {
+                    let value = ((x * 3 + y * 5 + index as u32 * 17) % 97) as f32 / 96.0;
+                    source.channels.get_mut(channel).unwrap().set(x, y, &[to_u16(value)]);
+                }
+                let color = [x as f32 / SIZE as f32, y as f32 / SIZE as f32, 0.5];
+                source.channels.get_mut(&Channel::BaseColor).unwrap().set(x, y, &color.map(to_u16));
+            }
+        }
+        let settings = BrushSettings { alpha: BrushAlpha::Round, backface_culling: false, ..Default::default() };
+        let shape = Shape::new(settings.alpha, None, None, settings.alpha_params);
+        let stamps: Vec<UvStamp> = (0..12)
+            .map(|i| UvStamp {
+                center: Vec2::new(0.1 + i as f32 * 0.07, 0.3 + i as f32 * 0.04),
+                radius: 0.06,
+                angle: 0.0,
+                flow: 0.9,
+                hardness: 0.6,
+                seed: 0,
+                source: None,
+            })
+            .collect();
+        let pickup = Pickup::new(PickupMode::Clone { offset: [-37, 30] }, source, uv.clone(), CHANNELS);
+        let input = BrushInput {
+            mesh: mesh.clone(),
+            bvh: Arc::new(Bvh::new(&mesh)),
+            uv: uv.clone(),
+            material: 0,
+            depth: None,
+            settings,
+            alpha_image: None,
+            stencil: None,
+            limit: None,
+            clone: pickup.clone_source(),
+            smudge: None,
+        };
+        let mut cpu = StrokeCanvas::new(SIZE, SIZE);
+        cpu.pickup = Some(pickup);
+        rasterize_uv(&mut cpu, &uv, shape, &stamps);
+        let mut stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).unwrap();
+        let tiles = stroke.append_uv(&stamps).unwrap();
+        let (alpha, values) = stroke.read_carried(&tiles).unwrap();
+        let carried = &cpu.pickup.as_ref().unwrap().values;
+        let (mut covered, mut edge) = (0, false);
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                if cpu.alpha.get(x, y)[0] == 0 || alpha.get(x, y)[0] == 0 {
+                    continue;
+                }
+
+                covered += 1;
+                edge |= y + 30 >= SIZE - 4;
+                for channel in CHANNELS {
+                    assert_eq!(values[&channel].get(x, y), carried[&channel].get(x, y), "{channel:?} at ({x}, {y})");
+                }
+            }
+        }
+        assert!(covered > 500 && edge, "the stroke clones ({covered} texels) up to the set's edge");
     }
 }
