@@ -50,9 +50,11 @@ does not use nextest.
 
 ## Targeted verification
 
-Pick the example that matches the changed user operation. In the PR's
-verification, record the workload, the path exercised, what you observed, and
-any coverage gaps.
+Start with the changed user operation. For a change that stores a result or
+hands it to a worker, trace who owns it and which code consumes it next.
+Choose a check that would expose the wrong result. In the PR's verification,
+record the workload, the path exercised, what you observed, and any coverage
+gaps.
 
 ### GPU routing and hot paths
 
@@ -82,11 +84,16 @@ composite stages used by the CLI and MCP.
 
 ### Resource lifetime
 
-Repeat the operation through the event that should release its resources,
-such as cancel, resize, project close or eviction. Check which allocations or
-owners survive each cycle. If memory use matters, record both peak use and
-what remains after cleanup for the relevant CPU or GPU workload. For a GPU
-retention sample, allow submitted work to finish before measuring.
+For a cache, identify what keeps the source and its key valid. Could a new
+source reuse the old one's name, ID or address? Replace it with distinguishable
+content and check what the next consumer reads. For a fallible replacement,
+start with a working result, force the replacement to fail, then try to use
+the last valid result through the caller.
+
+On a retry, trace which buffers the discarded result still owns when the next
+allocation starts. Measure peak use during that handoff as well as what is
+retained after repeated cancellation, resize, project close or eviction.
+Allow submitted GPU work to finish before sampling post-cleanup memory.
 
 The Linux preview soak checks that canceled previews release their tile
 buffers and leave undo history intact. It also logs sampled process resident
@@ -98,13 +105,15 @@ cargo test -p texturecraft-engine --release --test it -- --ignored --exact path_
 
 ### User data and state transitions
 
-Exercise the operation through its normal entry point. For a failure partway
-through a batch, inspect files or document state after the error. For pending
-work, replace its project, then let the work finish and inspect the new
-project. For an undo or redo fix, perform the next edit and check its target.
-For persistence, save distinctive data and reopen it in a fresh session.
-Where GUI and automation promise the same result, compare their observable
-outputs.
+For a rejected batch, include a step with an observable side effect and
+inspect files or document state after the error. For deferred work, compare
+two orderings. Edit the original target while work is pending in one run.
+Replace the target in another. Let the old result finish in each run and
+check which document or object receives it, including after a retry.
+
+For an undo or redo fix, perform the next edit and check its target. For
+persistence, save distinctive data and reopen it in a fresh session. Where
+GUI and automation promise the same result, compare their observable outputs.
 
 These tests cover rejection before a write, late resize after project
 replacement, and preservation of a saved UV layout, respectively.
