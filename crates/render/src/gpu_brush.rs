@@ -38,6 +38,7 @@ mod visibility;
 
 pub use brush_input::BrushInput;
 pub(crate) use brush_pipeline::BrushPipeline;
+use brush_pipeline::SurfaceCovers;
 use dab::Dab;
 pub use gpu_brush_stroke::GpuBrushStroke;
 use parameters::Parameters;
@@ -614,6 +615,47 @@ mod tests {
         assert_coverage_matches(&cpu, &actual, "mirrored library tip");
         let (cpu, actual) = world_tip_coverage(&mut gpu, primitives::plane(1.0, 4), BrushSettings::default(), Some(corner), Some(camera), &[stroke, copy]);
         assert_coverage_matches(&cpu, &actual, "mirrored image tip");
+    }
+
+    /// Two walls 4 apart with the same UVs: a dab on either wall paints the texels it covers,
+    /// whichever wall owns them in the G-buffer, as the CPU raster does.
+    #[test]
+    fn world_dabs_paint_every_surface_sharing_the_texels() {
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let wall = |shift: f32| [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].map(|(x, y)| Vec3::new(x + shift, y, 0.0));
+        let uvs = [(0.1, 0.9), (0.9, 0.9), (0.1, 0.1), (0.9, 0.1)].map(|(u, v)| Vec2::new(u, v));
+        let mesh = Mesh::from_parts(
+            wall(0.0).into_iter().chain(wall(4.0)).collect(),
+            Some(vec![Vec3::Z; 8]),
+            uvs.into_iter().chain(uvs).collect(),
+            vec![0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7],
+            "Walls sharing UVs",
+        )
+        .unwrap();
+        assert!(UvGBuffer::new(&mesh, 0, 128, 128).shared_surfaces);
+
+        let dab = |center: Vec3| Stamp {
+            center,
+            normal: Vec3::Z,
+            tangent: Vec3::X,
+            bitangent: Vec3::Y,
+            radius: 0.3,
+            flow: 0.8,
+            hardness: 0.5,
+            depth: 1.0,
+            seed: 0,
+            source: None,
+        };
+        let settings = BrushSettings { backface_culling: false, ..Default::default() };
+        let (cpu, actual) = world_brush_coverage(&mut gpu, mesh, settings, None, &[dab(Vec3::new(-0.5, 0.3, 0.0)), dab(Vec3::new(4.5, -0.3, 0.0))]);
+
+        // One of the two spots lies on texels the other wall owns
+        for (x, y) in [(38, 48), (89, 79)] {
+            let expected = cpu.get(x, y)[0];
+            assert!(expected > 0, "the CPU paints the spot at texel ({x}, {y})");
+            assert!(actual.get(x, y)[0].abs_diff(expected) <= 257, "GPU {} vs CPU {expected} at texel ({x}, {y})", actual.get(x, y)[0]);
+        }
+        assert_coverage_matches(&cpu, &actual, "walls sharing UVs");
     }
 
     #[test]

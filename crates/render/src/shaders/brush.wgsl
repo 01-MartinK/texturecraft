@@ -30,6 +30,8 @@ struct Dab {
 
 // Corresponds to the BrushAlpha mapping in BrushPipeline::pipeline
 override alpha_kind: u32 = 0u;
+// Whether other surfaces share texels with their owners (gbuf.shared_surfaces)
+override shared_surfaces: bool = false;
 
 // Match texturecraft_paint::StampBlending
 const BLEND_LIGHTEN: u32 = 1u;
@@ -45,6 +47,11 @@ const IMAGE_ALPHA_KIND: u32 = 8u;
 @group(0) @binding(8) var<storage, read> tiles: array<u32>;
 @group(0) @binding(9) var<storage, read_write> alpha_out: array<u32>;
 @group(0) @binding(10) var tip: texture_2d<f32>;
+// Per texel the first covering surface + 1 (0: none), entries: triangle (high bit on the last), weight bits
+@group(0) @binding(11) var cover_first: texture_2d<u32>;
+@group(0) @binding(12) var<storage, read> covers: array<u32>;
+
+const LAST_COVER: u32 = 0x80000000u;
 
 fn accept(i: u32, direction: vec3<f32>) -> bool { return true; }
 
@@ -278,6 +285,106 @@ fn quick_limit(pixel: vec2<u32>, offset: u32) -> f32 {
     return select(coverage, 1.0 - coverage, params.flags.w == 2u);
 }
 
+// The surface point a texel shows on one triangle, as the CPU raster's scan_triangle sees it
+struct TexelSurface {
+    point: vec3<f32>,
+    normal: vec3<f32>,
+    geometric: vec3<f32>,
+    view: BrushView,
+    has_normal: bool,
+    back_facing: bool,
+    texels_per_unit: f32,
+}
+
+fn texel_surface(triangle: u32, weights: vec3<f32>) -> TexelSurface {
+    let v = triangle * 3u;
+    let a = vertices[v];
+    let b = vertices[v + 1u];
+    let c = vertices[v + 2u];
+    let interpolated = a.normal.xyz * weights.x + b.normal.xyz * weights.y + c.normal.xyz * weights.z;
+    var surface = TexelSurface(vec3(0.0), unit(interpolated, vec3(0.0)), vec3(0.0), BrushView(vec3(0.0), vec3(0.0), 1.0), false, false, 1.0);
+    surface.point = (a.position.xyz * weights.x + b.position.xyz * weights.y + c.position.xyz * weights.z) * params.mesh.w + params.mesh.xyz;
+    let world_cross = cross(b.position.xyz - a.position.xyz, c.position.xyz - a.position.xyz);
+    surface.geometric = unit(world_cross, vec3(0.0));
+    if alpha_kind == LIBRARY_ALPHA_KIND {
+        let size = vec2<f32>(textureDimensions(uv_surface));
+        let uv_a = vec2(a.position.w, a.normal.w);
+        let uv_b = vec2(b.position.w, b.normal.w);
+        let uv_c = vec2(c.position.w, c.normal.w);
+        let area = abs(edge(uv_a, uv_b, uv_c)) * size.x * size.y;
+        let world_area = length(world_cross) * params.mesh.w * params.mesh.w;
+        surface.texels_per_unit = sqrt(area / world_area);
+    }
+    surface.has_normal = dot(surface.normal, surface.normal) > 0.0;
+    if surface.has_normal {
+        surface.view = brush_view(surface.point, surface.geometric, surface.normal);
+
+        // Symmetry copies see the texel from their source's side
+        surface.back_facing = params.flags.y != 0u && surface.view.facing <= 0.0;
+    }
+    return surface;
+}
+
+// One world dab's opacity on one surface point. `tested` and `hidden` keep the point's own
+// visibility between the dabs of one texel
+fn world_opacity(dab: Dab, surface: TexelSurface, limit: f32, tested: ptr<function, bool>, hidden: ptr<function, bool>) -> f32 {
+    let offset = surface.point - dab.center.xyz;
+    let local = vec2(dot(offset, dab.tangent.xyz), dot(offset, dab.bitangent.xyz)) / dab.center.w;
+    if dot(local, local) > 2.0 || abs(dot(offset, dab.normal.xyz)) > dab.center.w * dab.normal.w {
+        return 0.0;
+    }
+
+    if surface.has_normal && dot(surface.normal, dab.normal.xyz) <= 0.0 { return 0.0; }
+    let symmetry_copy = dab.source.w != 0.0;
+    var dab_view = surface.view;
+    if symmetry_copy {
+        dab_view = copy_view(dab, surface.point, surface.geometric, select(dab.normal.xyz, surface.normal, surface.has_normal));
+        if params.flags.y != 0u && dab_view.facing <= 0.0 { return 0.0; }
+    } else if surface.has_normal {
+        if surface.back_facing || *hidden { return 0.0; }
+    } else {
+        dab_view = brush_view(surface.point, surface.geometric, dab.normal.xyz);
+        if params.flags.y != 0u && dab_view.facing <= 0.0 { return 0.0; }
+    }
+    var fade = 1.0;
+    if params.flags.y != 0u {
+        let f = clamp((dab_view.facing - params.view_scale.y) / max(1e-6, params.view_scale.z - params.view_scale.y), 0.0, 1.0);
+        fade = f * f * (3.0 - 2.0 * f);
+    }
+    let opacity = stamp_shape(local, dab.bitangent.w, dab.seed, dab.center.w * surface.texels_per_unit) * dab.tangent.w * fade * limit;
+    if opacity <= 0.0 { return 0.0; }
+    if symmetry_copy {
+        if !copy_visible(dab, surface.point, dab_view) { return 0.0; }
+    } else if !*tested {
+        if !visible(surface.point, dab_view.geometric, dab_view.direction, dab_view.facing) {
+            *hidden = surface.has_normal;
+            return 0.0;
+        }
+
+        *tested = surface.has_normal;
+    }
+    return opacity;
+}
+
+// The strongest opacity of one dab on the other surfaces sharing the texel (CPU: the strongest
+// coverage per texel before the stamp blends)
+fn cover_opacity(dab: Dab, first: u32, limit: f32) -> f32 {
+    var strongest = 0.0;
+    var entry = first - 1u;
+    loop {
+        let triangle = covers[entry * 3u];
+        let second = bitcast<f32>(covers[entry * 3u + 1u]);
+        let third = bitcast<f32>(covers[entry * 3u + 2u]);
+        let surface = texel_surface(triangle & ~LAST_COVER, vec3(1.0 - second - third, second, third));
+        var tested = false;
+        var hidden = false;
+        strongest = max(strongest, world_opacity(dab, surface, limit, &tested, &hidden));
+        if (triangle & LAST_COVER) != 0u { break; }
+        entry++;
+    }
+    return strongest;
+}
+
 fn stroke_alpha(pixel: vec2<u32>, first: u32, count: u32, mask: u32) -> u32 {
     var coverage = textureLoad(alpha_in, vec2<i32>(pixel), 0).x;
     let limit = quick_limit(pixel, mask);
@@ -286,13 +393,8 @@ fn stroke_alpha(pixel: vec2<u32>, first: u32, count: u32, mask: u32) -> u32 {
     if hit.x == NONE { return coverage; }
 
     let uv_mode = params.flags.x != 0u;
-    var point = vec3(0.0);
-    var normal = vec3(0.0);
-    var geometric = vec3(0.0);
-    var back_facing = false;
-    var view = BrushView(vec3(0.0), vec3(0.0), 1.0);
-    var has_normal = false;
-    var texels_per_unit = 1.0;
+    var owner = TexelSurface(vec3(0.0), vec3(0.0), vec3(0.0), BrushView(vec3(0.0), vec3(0.0), 1.0), false, false, 1.0);
+    var first_cover = 0u;
     if !uv_mode {
         let xy = unpack2x16unorm(hit.y);
         var weights = vec3(max(0.0, 1.0 - xy.x - xy.y), xy);
@@ -300,7 +402,7 @@ fn stroke_alpha(pixel: vec2<u32>, first: u32, count: u32, mask: u32) -> u32 {
         let a = vertices[v];
         let b = vertices[v + 1u];
         let c = vertices[v + 2u];
-        var interpolated = a.normal.xyz * weights.x + b.normal.xyz * weights.y + c.normal.xyz * weights.z;
+        let interpolated = a.normal.xyz * weights.x + b.normal.xyz * weights.y + c.normal.xyz * weights.z;
 
         // Recover full barycentric weights near normal cancellation before using the dab normal
         let packed_error = 4.0 / 65535.0;
@@ -314,38 +416,18 @@ fn stroke_alpha(pixel: vec2<u32>, first: u32, count: u32, mask: u32) -> u32 {
             if abs(area) >= 1e-12 {
                 let full = vec2(edge(uv_c, uv_a, center), edge(uv_a, uv_b, center)) * (1.0 / area);
                 weights = vec3(1.0 - full.x - full.y, full);
-                interpolated = a.normal.xyz * weights.x + b.normal.xyz * weights.y + c.normal.xyz * weights.z;
             }
         }
-        point = (a.position.xyz * weights.x + b.position.xyz * weights.y + c.position.xyz * weights.z) * params.mesh.w + params.mesh.xyz;
-        normal = unit(interpolated, vec3(0.0));
-        let world_cross = cross(b.position.xyz - a.position.xyz, c.position.xyz - a.position.xyz);
-        geometric = unit(world_cross, vec3(0.0));
-        if alpha_kind == LIBRARY_ALPHA_KIND {
-            let size = vec2<f32>(textureDimensions(uv_surface));
-            let uv_a = vec2(a.position.w, a.normal.w);
-            let uv_b = vec2(b.position.w, b.normal.w);
-            let uv_c = vec2(c.position.w, c.normal.w);
-            let area = abs(edge(uv_a, uv_b, uv_c)) * size.x * size.y;
-            let world_area = length(world_cross) * params.mesh.w * params.mesh.w;
-            texels_per_unit = sqrt(area / world_area);
-        }
-        has_normal = dot(normal, normal) > 0.0;
-        if has_normal {
-            view = brush_view(point, geometric, normal);
-
-            // Symmetry copies see the texel from their source's side
-            back_facing = params.flags.y != 0u && view.facing <= 0.0;
+        owner = texel_surface(hit.x, weights);
+        if shared_surfaces {
+            first_cover = textureLoad(cover_first, vec2<i32>(pixel), 0).x;
         }
     }
     var tested_visibility = false;
     var hidden = false;
     for (var i = 0u; i < count; i++) {
         let dab = dabs[tiles[first + i]];
-        var local = vec2(0.0);
-        var fade = 1.0;
-        var dab_view = view;
-        let symmetry_copy = !uv_mode && dab.source.w != 0.0;
+        var opacity = 0.0;
         if uv_mode {
             let reach = dab.center.w * PLANAR_RADIUS_SCALE;
             let p = vec2<f32>(pixel);
@@ -354,41 +436,15 @@ fn stroke_alpha(pixel: vec2<u32>, first: u32, count: u32, mask: u32) -> u32 {
             }
 
             let d = (p + 0.5 - dab.center.xy) * vec2(1.0, -1.0) / dab.center.w;
-            local = vec2(dot(d, dab.tangent.xy), dot(d, vec2(-dab.tangent.y, dab.tangent.x)));
+            let local = vec2(dot(d, dab.tangent.xy), dot(d, vec2(-dab.tangent.y, dab.tangent.x)));
+            opacity = stamp_shape(local, dab.bitangent.w, dab.seed, dab.center.w) * dab.tangent.w * limit;
         } else {
-            let offset = point - dab.center.xyz;
-            local = vec2(dot(offset, dab.tangent.xyz), dot(offset, dab.bitangent.xyz)) / dab.center.w;
-            if dot(local, local) > 2.0 || abs(dot(offset, dab.normal.xyz)) > dab.center.w * dab.normal.w {
-                continue;
-            }
-
-            if has_normal && dot(normal, dab.normal.xyz) <= 0.0 { continue; }
-            if symmetry_copy {
-                dab_view = copy_view(dab, point, geometric, select(dab.normal.xyz, normal, has_normal));
-                if params.flags.y != 0u && dab_view.facing <= 0.0 { continue; }
-            } else if has_normal {
-                if back_facing || hidden { continue; }
-            } else {
-                dab_view = brush_view(point, geometric, dab.normal.xyz);
-                if params.flags.y != 0u && dab_view.facing <= 0.0 { continue; }
-            }
-            if params.flags.y != 0u {
-                let f = clamp((dab_view.facing - params.view_scale.y) / max(1e-6, params.view_scale.z - params.view_scale.y), 0.0, 1.0);
-                fade = f * f * (3.0 - 2.0 * f);
+            opacity = world_opacity(dab, owner, limit, &tested_visibility, &hidden);
+            if first_cover != 0u {
+                opacity = max(opacity, cover_opacity(dab, first_cover, limit));
             }
         }
-        let opacity = stamp_shape(local, dab.bitangent.w, dab.seed, dab.center.w * texels_per_unit) * dab.tangent.w * fade * limit;
         if opacity <= 0.0 { continue; }
-        if symmetry_copy {
-            if !copy_visible(dab, point, dab_view) { continue; }
-        } else if !uv_mode && !tested_visibility {
-            if !visible(point, dab_view.geometric, dab_view.direction, dab_view.facing) {
-                hidden = has_normal;
-                continue;
-            }
-
-            tested_visibility = has_normal;
-        }
         let old = f32(coverage) / 65535.0;
         var blended = opacity + old * (1.0 - opacity);
         switch params.stamp_blending {

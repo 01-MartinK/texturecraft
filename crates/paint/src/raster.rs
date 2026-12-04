@@ -613,32 +613,35 @@ fn fill_overlapping_texels(
     canvas.add_stamp([0.0; 2], None);
 }
 
-/// Non-owner covers beyond the indexed edges shared with their owners.
-#[cfg(test)]
-fn non_owner_covers(mesh: &Mesh, material: usize, gbuf: &UvGBuffer) -> Vec<(usize, u32, [f32; 2])> {
-    let mut covers = Vec::new();
-    for index in mesh.triangles_of(material).map(|index| index as u32) {
-        let Some(triangle) = FillTriangle::new(mesh, index, gbuf.width, gbuf.height) else { continue };
+/// Non-owner covers beyond the indexed edges shared with their owners, in triangle order:
+/// (texel index, covering triangle, barycentric weights of its vertices 1 and 2 at the texel
+/// centre). The GPU brush evaluates these surfaces next to each texel's owner.
+pub fn non_owner_covers(mesh: &Mesh, material: usize, gbuf: &UvGBuffer) -> Vec<(usize, u32, [f32; 2])> {
+    let triangles: Vec<_> = mesh.triangles_of(material).filter_map(|index| FillTriangle::new(mesh, index as u32, gbuf.width, gbuf.height)).collect();
+    triangles
+        .par_iter()
+        .flat_map_iter(|triangle| {
+            let mut covers = Vec::new();
+            let Some(vertices) = mesh.tri(triangle.index as usize) else { return covers };
 
-        let vertices = mesh.tri(index as usize).unwrap();
-        for y in triangle.rows {
-            for x in triangle.columns.clone() {
-                let texel = (y * gbuf.width + x) as usize;
-                let owner = gbuf.tri[texel];
-                if owner == NO_TRI || owner == index {
-                    continue;
-                }
+            for y in triangle.rows.clone() {
+                for x in triangle.columns.clone() {
+                    let texel = (y * gbuf.width + x) as usize;
+                    let owner = gbuf.tri[texel];
+                    if owner == NO_TRI || owner == triangle.index {
+                        continue;
+                    }
 
-                let Some(bary) = uv_bary(triangle.texel_uvs, [x as f32 + 0.5, y as f32 + 0.5]) else { continue };
+                    let Some(bary) = uv_bary(triangle.texel_uvs, [x as f32 + 0.5, y as f32 + 0.5]) else { continue };
 
-                if !shares_texel_edge(mesh, owner, vertices, bary) {
-                    covers.push((texel, index, bary));
+                    if !shares_texel_edge(mesh, owner, vertices, bary) {
+                        covers.push((texel, triangle.index, bary));
+                    }
                 }
             }
-        }
-    }
-
-    covers
+            covers
+        })
+        .collect()
 }
 
 #[cfg(test)]

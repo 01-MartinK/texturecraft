@@ -79,7 +79,7 @@ fn a_stroke_on_either_part_sharing_uvs_paints_the_shared_texels() {
 }
 
 #[test]
-fn overlapping_world_strokes_use_the_cpu_even_when_a_brush_device_is_available() {
+fn overlapping_world_strokes_start_the_brush_device() {
     let mut session = session(two_walls_sharing_uvs());
     let device_starts = Arc::new(AtomicUsize::new(0));
     session.brush_device = Some(BrushBackend { device: Arc::new(BrushStartCounter(device_starts.clone())), surface: Arc::downgrade(&session.caches[0].gbuf) });
@@ -89,12 +89,12 @@ fn overlapping_world_strokes_use_the_cpu_even_when_a_brush_device_is_available()
     execute(&mut session, "tool.stroke", &json!({"points": [[pixel.x, pixel.y]]})).unwrap();
     session.update();
 
-    assert_eq!(device_starts.load(Ordering::Relaxed), 0, "the owner-only device must not start a shared-UV world stroke");
-    assert!(red_at_uv(&session, wall_uv(other_wall)));
+    assert_eq!(device_starts.load(Ordering::Relaxed), 1, "the device paints every surface sharing a texel, so it starts a shared-UV world stroke");
+    assert!(red_at_uv(&session, wall_uv(other_wall)), "the refusing test device leaves the stroke to the CPU");
 
     execute(&mut session, "tool.strokeUv", &json!({"points": [[0.5, 0.5]]})).unwrap();
 
-    assert_eq!(device_starts.load(Ordering::Relaxed), 1, "texture-space strokes can still use the device");
+    assert_eq!(device_starts.load(Ordering::Relaxed), 2, "texture-space strokes use the device too");
 }
 
 /// The UV a wall point maps to: wall UVs run (x + 1) / 2 on the first wall, (x - 3) / 2 on the

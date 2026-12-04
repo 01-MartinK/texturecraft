@@ -1,7 +1,7 @@
 use super::{
     Arc, BTreeMap, BrushInput, CHUNK, Dab, DeviceExt, GpuStencil, PROJECTION_READBACK_TILES, PROJECTION_TILE_BYTES, Parameters, ProjectedTiles, ROW_BYTES,
-    SpareAlpha, Stamp, TILE, TILE_BYTES, TileDabs, TileImage, Tiles, UvStamp, Vec2, Visibility, buffer, buffer_copy, covered_tiles, extent, footprint, storage,
-    tile_copy,
+    SpareAlpha, Stamp, SurfaceCovers, TILE, TILE_BYTES, TileDabs, TileImage, Tiles, UvStamp, Vec2, Visibility, buffer, buffer_copy, covered_tiles, extent,
+    footprint, storage, tile_copy,
 };
 
 pub struct GpuBrushStroke {
@@ -17,6 +17,8 @@ pub struct GpuBrushStroke {
     pub(super) params: Parameters,
     pub(super) scratch: Option<wgpu::Buffer>,
     pub(super) projection: Option<(GpuStencil, wgpu::ComputePipeline)>,
+    /// The other surfaces sharing a texel's UVs (an empty list on most meshes)
+    pub(super) covers: SurfaceCovers,
     /// The alpha tiles the stroke wrote, cleared when the next stroke reuses its map
     pub(super) written: Tiles,
     pub(super) spare_alpha: SpareAlpha,
@@ -166,6 +168,8 @@ impl GpuBrushStroke {
                         wgpu::BindGroupEntry { binding: 8, resource: cells.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 9, resource: scratch.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&self.tip) },
+                        wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&self.covers.first) },
+                        wgpu::BindGroupEntry { binding: 12, resource: self.covers.entries.as_entire_binding() },
                     ],
                 });
                 {

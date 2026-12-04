@@ -1,6 +1,6 @@
 use super::{
-    Arc, BTreeMap, BrushAlpha, BrushInput, Bvh, EyeDepth, GpuBrushStroke, GpuStencil, ImageRes, Mat4, Parameters, SpareAlpha, TILE, Tiles, Visibility, Weak,
-    clear_tiles, extent, gpu_stencil, storage, texture,
+    Arc, BTreeMap, BrushAlpha, BrushInput, Bvh, EyeDepth, GpuBrushStroke, GpuStencil, ImageRes, Mat4, Parameters, SpareAlpha, TILE, Tiles, UvGBuffer,
+    Visibility, Weak, clear_tiles, extent, gpu_stencil, storage, texture,
 };
 use super::{IMAGE_ALPHA_KIND, LIBRARY_ALPHA_KIND};
 use crate::gpu_alpha::AlphaGenerator;
@@ -9,7 +9,8 @@ use texturecraft_paint::alphas::{LibraryAlpha, LibraryAlphaParams};
 pub(crate) struct BrushPipeline {
     pub(super) shader: wgpu::ShaderModule,
     pub(super) layout: wgpu::PipelineLayout,
-    pub(super) pipelines: BTreeMap<u32, wgpu::ComputePipeline>,
+    /// By alpha kind and whether the kernel evaluates the other surfaces sharing a texel's UVs
+    pub(super) pipelines: BTreeMap<(u32, bool), wgpu::ComputePipeline>,
     pub(super) rays: Option<(Weak<Bvh>, wgpu::Buffer, wgpu::Buffer)>,
     pub(super) depth: Option<(Weak<EyeDepth>, wgpu::TextureView)>,
     pub(super) stencil_image: Option<(Weak<ImageRes>, wgpu::TextureView)>,
@@ -20,13 +21,29 @@ pub(crate) struct BrushPipeline {
     pub(super) blank_tip: wgpu::TextureView,
     pub(super) projection_readback: Option<wgpu::ComputePipeline>,
     pub(super) spare_alpha: SpareAlpha,
+    /// The surfaces sharing UVs with each texel's owner, for the last G-buffer that has them
+    pub(super) covers: Option<(Weak<UvGBuffer>, SurfaceCovers)>,
+    /// Bound when the set has no shared surfaces
+    pub(super) no_covers: SurfaceCovers,
 }
+
+/// Per texel the first entry + 1 (0: none) in a list of covering triangles: each entry is the
+/// triangle (high bit on the texel's last entry) and the bits of its weights of vertices 1 and 2
+#[derive(Clone)]
+pub(super) struct SurfaceCovers {
+    pub(super) first: wgpu::TextureView,
+    pub(super) entries: wgpu::Buffer,
+}
+
+/// Marks a texel's last covering triangle
+const LAST_COVER: u32 = 1 << 31;
 
 impl BrushPipeline {
     pub(crate) fn clear_visibility(&mut self) {
         self.rays = None;
         self.depth = None;
         self.stencil_image = None;
+        self.covers = None;
     }
 
     pub fn new(device: &wgpu::Device) -> Self {
@@ -48,6 +65,8 @@ impl BrushPipeline {
                 storage(8, true),
                 storage(9, false),
                 texture_entry(10, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_entry(11, wgpu::TextureSampleType::Uint),
+                storage(12, true),
             ],
         });
         let layout =
@@ -55,6 +74,10 @@ impl BrushPipeline {
         let source = concat!(include_str!("../shaders/rays.wgsl"), "\n", include_str!("../shaders/noise.wgsl"), "\n", include_str!("../shaders/brush.wgsl"));
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tc_brush"), source: wgpu::ShaderSource::Wgsl(source.into()) });
         let blank_tip = texture(device, [1, 1], wgpu::TextureFormat::R32Float).create_view(&Default::default());
+        let no_covers = SurfaceCovers {
+            first: texture(device, [1, 1], wgpu::TextureFormat::R32Uint).create_view(&Default::default()),
+            entries: super::storage(device, "tc_brush_no_covers", &[0_u32; 3]),
+        };
         Self {
             shader,
             layout,
@@ -68,20 +91,25 @@ impl BrushPipeline {
             blank_tip,
             projection_readback: None,
             spare_alpha: SpareAlpha::default(),
+            covers: None,
+            no_covers,
         }
     }
 
-    pub(super) fn pipeline(&mut self, device: &wgpu::Device, alpha_kind: u32) -> wgpu::ComputePipeline {
-        // Specialize by shape so the simple brushes keep their smaller GPU kernels
+    pub(super) fn pipeline(&mut self, device: &wgpu::Device, alpha_kind: u32, shared_surfaces: bool) -> wgpu::ComputePipeline {
+        // Specialize by shape and shared UVs so the simple brushes keep their smaller GPU kernels
         self.pipelines
-            .entry(alpha_kind)
+            .entry((alpha_kind, shared_surfaces))
             .or_insert_with(|| {
                 device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some("tc_brush"),
                     layout: Some(&self.layout),
                     module: &self.shader,
                     entry_point: Some("brush"),
-                    compilation_options: wgpu::PipelineCompilationOptions { constants: &[("alpha_kind", f64::from(alpha_kind))], ..Default::default() },
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &[("alpha_kind", f64::from(alpha_kind)), ("shared_surfaces", f64::from(u8::from(shared_surfaces)))],
+                        ..Default::default()
+                    },
                     cache: None,
                 })
             })
@@ -158,6 +186,56 @@ impl BrushPipeline {
             BrushAlpha::Streaks => 6,
         };
         Ok((self.blank_tip.clone(), kind))
+    }
+
+    /// The surfaces sharing each texel's UVs with its owner (none when the set has no shared
+    /// surfaces), kept for the G-buffer until another one asks
+    fn surface_covers(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, input: &BrushInput) -> Result<SurfaceCovers, String> {
+        if !input.uv.shared_surfaces {
+            return Ok(self.no_covers.clone());
+        }
+
+        let key = Arc::downgrade(&input.uv);
+        if let Some((previous, covers)) = &self.covers
+            && previous.ptr_eq(&key)
+        {
+            return Ok(covers.clone());
+        }
+
+        self.covers = None;
+        let mut covers = texturecraft_paint::non_owner_covers(&input.mesh, input.material, &input.uv);
+        covers.sort_by_key(|&(texel, triangle, _)| (texel, triangle));
+        let limits = device.limits();
+        let bytes = (covers.len().max(1) * 3 * size_of::<u32>()) as u64;
+        if bytes > limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) || covers.len() >= LAST_COVER as usize / 3 {
+            return Err("The surfaces sharing UVs exceed this adapter's buffer limits.".into());
+        }
+
+        let (width, height) = (input.uv.width, input.uv.height);
+        let mut first = vec![0_u32; width as usize * height as usize];
+        let mut entries = Vec::with_capacity(covers.len().max(1) * 3);
+        for (index, &(texel, triangle, [second, third])) in covers.iter().enumerate() {
+            if first[texel] == 0 {
+                first[texel] = index as u32 + 1;
+            }
+
+            let last = covers.get(index + 1).is_none_or(|next| next.0 != texel);
+            entries.extend([triangle | if last { LAST_COVER } else { 0 }, second.to_bits(), third.to_bits()]);
+        }
+        if entries.is_empty() {
+            entries.extend([0; 3]);
+        }
+
+        let first_texture = texture(device, [width, height], wgpu::TextureFormat::R32Uint);
+        queue.write_texture(
+            first_texture.as_image_copy(),
+            bytemuck::cast_slice(&first),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: None },
+            extent(width, height),
+        );
+        let covers = SurfaceCovers { first: first_texture.create_view(&Default::default()), entries: storage(device, "tc_brush_covers", &entries) };
+        self.covers = Some((key, covers.clone()));
+        Ok(covers)
     }
 
     pub(super) fn visibility(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, input: &BrushInput) -> Result<Visibility, String> {
@@ -237,7 +315,8 @@ impl BrushPipeline {
         };
         let settings = &input.settings;
         let (tip, kind) = self.brush_tip(device, queue, &input)?;
-        let pipeline = self.pipeline(device, kind);
+        let covers = self.surface_covers(device, queue, &input)?;
+        let pipeline = self.pipeline(device, kind, input.uv.shared_surfaces);
         let (sin, cos) = settings.alpha_params.rotation.to_radians().sin_cos();
         let mut params = Parameters {
             camera: Mat4::IDENTITY.to_cols_array_2d(),
@@ -278,6 +357,7 @@ impl BrushPipeline {
             params,
             scratch: None,
             projection,
+            covers,
             written: Tiles::new(),
             spare_alpha: self.spare_alpha.clone(),
         })

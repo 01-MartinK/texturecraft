@@ -377,14 +377,15 @@ impl Session {
         // Paths rasterize their outlines through the brush backend
         let gpu_tool = matches!(tool, Tool::Paint | Tool::Eraser | Tool::Projection | Tool::Path);
 
-        // The world shader only evaluates the surface that owns each texel
+        // On shared UVs the world shader paints every surface of a texel, but a projection
+        // samples its stencil at the owner only (the CPU keeps the strongest surface's sample)
         let device = if allow_device
             && gpu_tool
             && canvas.pickup.is_none()
             && stencil.as_ref().is_none_or(|stencil| stencil.colors)
             && let Some(backend) = &self.brush_device
             && let Some(cache) = self.caches.get(ts)
-            && (uv_mode || !cache.gbuf.shared_surfaces)
+            && (uv_mode || !cache.gbuf.shared_surfaces || stencil.is_none())
             && backend.surface.ptr_eq(&std::sync::Arc::downgrade(&cache.gbuf))
         {
             let surface = crate::brush_device::BrushSurface {
