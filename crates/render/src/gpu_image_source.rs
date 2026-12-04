@@ -23,8 +23,8 @@ mod decal_source;
 mod image_use;
 mod material_images;
 
-use decal_source::DecalSource;
 pub(crate) use decal_source::DecalAlpha;
+use decal_source::DecalSource;
 pub(crate) use image_use::ImageUse;
 pub(crate) use material_images::MaterialImages;
 

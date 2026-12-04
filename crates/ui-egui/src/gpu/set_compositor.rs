@@ -24,6 +24,9 @@ pub(super) struct SetCompositor {
     /// The GPU reported the program's pipelines still compiling: keep the last result (no CPU
     /// fallback) and plan the program again
     pub(super) pending: Arc<AtomicBool>,
+    /// The GPU reported a device error for the last composite, whose dirty tiles were already taken: the next
+    /// composite redraws the whole set (no CPU fallback) so what that one missed shows with it
+    pub(super) missed: Arc<AtomicBool>,
     /// Whether the renderer has drawn the current hybrid material.
     pub(super) underlay_drawn: Option<Arc<AtomicBool>>,
 }
@@ -35,6 +38,7 @@ impl SetCompositor {
             program,
             failed: self.failed.clone(),
             pending: self.pending.clone(),
+            missed: self.missed.clone(),
             underlay_drawn: self.underlay_drawn.clone(),
             written: Default::default(),
         }
@@ -165,6 +169,8 @@ impl SetCompositor {
             return Ok(None);
         }
 
+        // A composite that failed on the device left its tiles off the display texture
+        let missed = self.missed.swap(false, Ordering::AcqRel);
         let rejected = self.rejected.filter(|(rejected, _)| *rejected == key).map(|(_, reason)| reason);
         #[cfg(not(target_arch = "wasm32"))]
         let can_try_underlay = underlay_layer.is_some();
@@ -178,6 +184,7 @@ impl SetCompositor {
         }
 
         let changed_tiles = if current
+            && !missed
             && underlay_drawn
             && (unchanged_stroke || self.stroke.is_none())
             && let Some((_, tiles)) = stroke
@@ -186,6 +193,7 @@ impl SetCompositor {
         } else if stroke.is_none()
             // Only over a preview the renderer accepted: a pending one never wrote its tiles
             && !waited
+            && !missed
             && underlay_drawn
             && same_underlay
             && let Some(previous_id) = self.stroke

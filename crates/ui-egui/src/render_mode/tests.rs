@@ -254,6 +254,32 @@ fn a_failed_gpu_render_still_reads_its_image_back_for_saving() {
     assert!(!matches!(*app.render.gpu.as_ref().unwrap().read.lock().unwrap(), super::Read::Wanted), "the failed render copies its image for the save");
 }
 
+/// A save while the failure view shows the retained smaller image copies that image, not the
+/// new full-size texture the failed trace never resolved
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_render_saves_the_image_it_shows() {
+    let Some(mut app) = gpu_app() else { return };
+
+    let context = egui::Context::default();
+    draw_gpu(&mut app, &context, 0.0).drop_without_applying_deltas();
+    let view = app.render.gpu.as_ref().unwrap();
+    let retained = (view.out.width(), view.out.height());
+    view.status.lock().unwrap().samples = 1;
+
+    // The camera settles: the view grows to full size and keeps the smaller image up
+    draw_gpu(&mut app, &context, MOTION_SETTLE_S + 0.1).drop_without_applying_deltas();
+    let view = app.render.gpu.as_ref().unwrap();
+    assert!(view.held.is_some() && (view.out.width(), view.out.height()) != retained);
+    let error = "The GPU reported an error in GPU path tracing: a test";
+    view.status.lock().unwrap().error = Some(error.into());
+    draw_gpu(&mut app, &context, MOTION_SETTLE_S + 0.11).drop_without_applying_deltas();
+    assert!(app.render.gpu_failure.is_some());
+
+    let view = app.render.gpu.as_ref().unwrap();
+    assert_eq!((view.shown_texture().width(), view.shown_texture().height()), retained, "the save copies the image on screen");
+}
+
 /// An error of the scene traced before a change is not held against the changed scene,
 /// which renders on the GPU
 #[cfg(not(target_arch = "wasm32"))]

@@ -1,6 +1,6 @@
 use super::{
-    Arc, AtlasMips, DECAL_ALPHA_LIST, Decal, DecalAlpha, DecalSource, FillGrids, FillSymmetry, ImageRes, ImageStore, ImageUse, Mesh, Projection, RawPlane, Sampling,
-    TileImageAtlas, Vec3, decal_words, depth_grids, mesh_frame, missing_entry, unplaced_decal_words,
+    Arc, AtlasMips, DECAL_ALPHA_LIST, Decal, DecalAlpha, DecalSource, FillGrids, FillSymmetry, ImageRes, ImageStore, ImageUse, Mesh, Projection, RawPlane,
+    Sampling, TileImageAtlas, Vec3, decal_words, depth_grids, mesh_frame, missing_entry, unplaced_decal_words,
 };
 
 #[derive(Debug, Default)]

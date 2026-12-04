@@ -78,6 +78,12 @@ impl PreparedPreview {
     pub fn maps(inputs: &PreviewInputs, kinds: &[DisplayKind]) -> Result<PreparedPreview, PreviewFailure> {
         let mut program = CompositeProgram::try_compile_region(inputs.project, inputs.pixels, inputs.ts, None).map_err(refused)?;
         if let Some((coverage, radius)) = inputs.padding {
+            // As the surface below: a coverage grid of another size would be sliced past its end by banded rows
+            let set = inputs.project.texture_set(inputs.ts).map_err(|error| refused(&error.to_string()))?;
+            if (coverage.width, coverage.height) != set.size() {
+                return Err(refused("the preview's padding coverage is not the texture set's size"));
+            }
+
             program.set_coverage(coverage.clone(), radius);
         }
         Self::with(inputs, program, Output::Maps(kinds.to_vec()))
@@ -498,6 +504,23 @@ mod tests {
             assert_eq!(partly_covered > 0, paint_content, "{target:?}: coverage is the paint's alpha");
             assert!(paint_content || rgba.as_chunks::<4>().0.iter().any(|texel| texel[3] == 255), "{target:?}: opaque where covered");
         }
+    }
+
+    /// A padding coverage of another size than the set is refused, as a surface of another size
+    /// is (banded rows would slice past the grid's end)
+    #[test]
+    fn a_padding_coverage_of_another_size_is_refused() {
+        let project = material(2 * TILE);
+        let mesh = Arc::new(primitives::sphere(1.0, 16, 8));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, 2 * TILE, 2 * TILE));
+        let short = Arc::new(UvGBuffer::new(&mesh, 0, 2 * TILE, TILE));
+        let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());
+        let inputs =
+            |padding| PreviewInputs { project: &project, ts: 0, pixels: &pixels, mesh: &mesh, gbuf: &gbuf, baked: &baked, images: &images, shift: 0, padding };
+
+        let refusal = PreparedPreview::maps(&inputs(Some((&short, 4))), &[DisplayKind::BaseColor]).err();
+        assert!(matches!(refusal, Some(PreviewFailure::Refused(reason)) if reason.contains("padding")), "a short coverage grid is refused");
+        assert!(PreparedPreview::maps(&inputs(Some((&gbuf, 4))), &[DisplayKind::BaseColor]).is_ok(), "a coverage of the set's size is taken");
     }
 
     /// A composite that runs out of GPU memory twice is a device error, not a refusal

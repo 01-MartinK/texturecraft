@@ -173,7 +173,7 @@ impl SceneSync {
         }
         let mut errors = Vec::new();
         let mut waiting = false;
-        for CompositeSubmission { ts, program, failed, pending, underlay_drawn, written } in &self.composites {
+        for CompositeSubmission { ts, program, failed, pending, missed, underlay_drawn, written } in &self.composites {
             match renderer.composite_on_gpu(device, queue, *ts, program) {
                 // Its pipelines still compile: the set keeps its last result, and plans again
                 Err(error) if error == GPU_PIPELINES_PENDING => {
@@ -182,7 +182,11 @@ impl SceneSync {
                 }
                 // A GPU error (after the renderer's one retry when memory ran out) is shown, and
                 // the set keeps its last textures: nothing composites on the CPU instead
-                Err(error) if texturecraft_render::gpu_memory::is_device_error(&error) => errors.push((*ts, error)),
+                Err(error) if texturecraft_render::gpu_memory::is_device_error(&error) => {
+                    // Its dirty tiles are spent: the set's next composite draws everything
+                    missed.store(true, Ordering::Release);
+                    errors.push((*ts, error));
+                }
                 // A refusal (a layout or limit the compositor cannot take) composites on the CPU
                 Err(error) => {
                     failed.store(true, Ordering::Release);
@@ -1150,6 +1154,9 @@ impl GpuLink {
         if self.aux_id_mask.as_ref().is_some_and(|image| image.strong_count() == 0) {
             self.aux_id_mask = None;
         }
+
+        // The allowance belongs to the view the set shows: another view takes it away
+        self.aux_retried.retain(|texture_set, key| self.aux.get(texture_set) == Some(key));
 
         // A view the GPU failed to draw is drawn once more (the memory may be free now)
         for texture_set in std::mem::take(&mut *self.aux_failed.lock().unwrap_or_else(PoisonError::into_inner)) {
@@ -2120,6 +2127,51 @@ pub(crate) mod tests {
         let next = link.sync(&mut session, None, None, 0, 0.0);
         assert!(next.composites.is_empty(), "no automatic retry before the material changes");
         assert_ne!(link.compositor_status().0, "Layers: CPU", "the set does not move to the CPU");
+    }
+
+    /// A live composite that fails on the device has taken its dirty tiles: the next live composite
+    /// redraws the whole set on the GPU, so the dabs the failed one missed show with it
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_failed_live_composite_is_redrawn_with_the_next_dab() {
+        const SIZE: u32 = 256;
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let brush = Arc::new(HeadlessBrush(Mutex::new(gpu)));
+        let mut s = Session::new_project("GPU missed dab", primitives::plane(1.0, 1), "builtin:plane", None, SIZE).unwrap();
+        execute(&mut s, "tool.material", &json!({"channel": "baseColor", "solo": true, "color": [1.0, 0.0, 0.0]})).unwrap();
+
+        // Dabs 0.4 of the UV square apart: the second one touches other tiles than the first
+        execute(&mut s, "tool.brush", &json!({"size": 4, "spacing": 1000})).unwrap();
+        let (first, second) = (Vec2::splat(0.1), Vec2::new(0.9, 0.1));
+        let first_texel = (first * SIZE as f32).as_uvec2();
+        let mut link = link();
+        link.gpu_composite_enabled = true;
+        link.brush_device = Some(brush.clone());
+
+        // The first dab's texel after a frame, and the frame's errors; `fail` makes its composite fail on the device
+        let frame = |link: &mut GpuLink, s: &mut Session, fail: bool| -> ([u8; 4], Vec<(usize, String)>) {
+            let scene = link.sync(s, None, None, 0, 0.0);
+            let gpu = &mut *brush.0.lock().unwrap();
+            gpu.renderer.fail_next_gpu_attempts(if fail { 2 } else { 0 });
+            let (_, errors, _) = scene.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
+            gpu.renderer.fail_next_gpu_attempts(0);
+            let gpu: &Headless = gpu;
+            (read_display(gpu, gpu.renderer.display_textures()[0][0], first_texel.x, first_texel.y), errors)
+        };
+        let (neutral, errors) = frame(&mut link, &mut s, false);
+        assert!(errors.is_empty(), "{errors:?}");
+
+        s.brush_device = link.brush_device(&s);
+        s.begin_stroke_uv(first, 1.0).unwrap();
+        assert!(s.device_stroke().is_some());
+        let (_, errors) = frame(&mut link, &mut s, true);
+        assert!(errors.iter().any(|(_, error)| texturecraft_render::gpu_memory::is_device_error(error)), "{errors:?}");
+        assert_ne!(link.compositor_status().0, "Layers: CPU", "the set does not move to the CPU");
+
+        s.continue_stroke_uv(second, 1.0);
+        let (shown, errors) = frame(&mut link, &mut s, false);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_ne!(shown, neutral, "the dab the failed composite missed shows with the next one");
     }
 
     /// Tiling: a set whose UV coverage exceeds the device's storage binding stays on the GPU in
@@ -3229,15 +3281,19 @@ pub(crate) mod tests {
         use texturecraft_engine::composite_device::{CompositeDevice, CompositeJob, DisplayMaps};
         use texturecraft_engine::gpu_failure::GpuFailure;
 
-        /// The test GPU's previews behind a gate: a composite starts only once the test opens it
-        struct Watched(HeadlessPreviews, Mutex<std::sync::mpsc::Receiver<()>>, Arc<AtomicUsize>);
+        /// The test GPU's previews behind a gate: a composite starts only once the test opens it.
+        /// It logs when the worker reaches the device and how the renderer answered.
+        struct Watched(HeadlessPreviews, Mutex<std::sync::mpsc::Receiver<()>>, Arc<Mutex<Vec<String>>>);
         impl CompositeDevice for Watched {
             fn display_maps(&self, job: &CompositeJob, kinds: &[DisplayKind]) -> Result<DisplayMaps, GpuFailure> {
+                self.2.lock().unwrap().push("reached the device".into());
                 let _ = self.1.lock().unwrap().recv();
                 let maps = self.0.display_maps(job, kinds);
-                if maps.is_ok() {
-                    self.2.fetch_add(1, Ordering::Relaxed);
-                }
+                self.2.lock().unwrap().push(match &maps {
+                    Ok(_) => "composited".into(),
+                    Err(GpuFailure::Device(error)) if error.contains("cancelled") => "cancelled".into(),
+                    Err(error) => format!("failed: {error}"),
+                });
                 maps
             }
 
@@ -3252,8 +3308,8 @@ pub(crate) mod tests {
 
         let Some(gpu) = Headless::for_required_tests() else { return };
         let (open, gate) = std::sync::mpsc::channel();
-        let composited = Arc::new(AtomicUsize::new(0));
-        let device = Arc::new(Watched(HeadlessPreviews::new(&gpu), Mutex::new(gate), composited.clone()));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let device = Arc::new(Watched(HeadlessPreviews::new(&gpu), Mutex::new(gate), log.clone()));
         let worker = Arc::downgrade(&device);
         let mut session = Session::new_project("overview", primitives::plane(1.0, 1), "builtin:plane", None, 512).unwrap();
         execute(&mut session, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
@@ -3267,7 +3323,9 @@ pub(crate) mod tests {
             assert!(started.elapsed() < std::time::Duration::from_secs(600), "the worker exits");
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_eq!(composited.load(Ordering::Relaxed), 0, "the dropped job does not composite");
+
+        // The worker did reach the device, and the renderer stopped it instead of compositing
+        assert_eq!(*log.lock().unwrap(), ["reached the device", "cancelled"], "the dropped job stops before it composites");
     }
 
     /// A GPU aux view that failed to draw is not taken as current: the next frame draws it once
@@ -3295,6 +3353,34 @@ pub(crate) mod tests {
             headless.renderer.fail_next_gpu_attempts(0);
         }
         assert_eq!(draws, [true, true, false], "a failed view is drawn once more, then waits for a change");
+    }
+
+    /// Returning to a mesh map after another view was shown gives it its one more draw again
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_view_shown_again_gets_its_retry_again() {
+        let Some(mut headless) = texturecraft_render::headless::Headless::for_required_tests() else { return };
+        let mut link = link();
+        link.real_gpu = true;
+        let mut session = session(false);
+        let first = link.sync(&mut session, None, None, 0, 0.0);
+        let (_, errors, _) = first.apply_display(&mut headless.renderer, &headless.device, &headless.queue);
+        assert!(errors.is_empty(), "{errors:?}");
+
+        let ambient = Some(AuxView::MeshMap(BakedMap::AmbientOcclusion));
+        let other = Some(AuxView::MeshMap(BakedMap::Curvature));
+        let mut draws = Vec::new();
+
+        // The ambient view fails once and its retry draws; the other view shows; ambient fails
+        // again, so it needs its retry once more
+        for (view, fails) in [(ambient, true), (ambient, false), (other, false), (ambient, true), (ambient, false)] {
+            let scene = link.sync(&mut session, view, None, 0, 0.0);
+            draws.push(scene.aux_views.iter().any(|(ts, _)| *ts == 0));
+            headless.renderer.fail_next_gpu_attempts(if fails { 2 } else { 0 });
+            scene.apply_display(&mut headless.renderer, &headless.device, &headless.queue);
+            headless.renderer.fail_next_gpu_attempts(0);
+        }
+        assert_eq!(draws, [true; 5], "a view shown again after another one is drawn once more");
     }
 
     /// The GPU memory budget setting reaches the preview renderer (thumbnails, overviews, shelf

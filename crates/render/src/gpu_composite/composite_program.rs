@@ -8,8 +8,8 @@ use super::{
     LOOKUP_WORDS, LateEnvironment, LayerId, LayerKind, LiveBrush, MaterialImages, Mesh, NO_TRI, NOOP_EFFECT_OPCODE, Operation, PaintInputs, PixelStore,
     ProceduralInputs, Project, Source, StackWork, TILE_GENERATOR_OPCODE, TileImage, TilePatterns, UvGBuffer, Zeroable, bind_generator_sources,
     bind_input_sources, bind_tile_source, blend_code, blends_per_channel, channel_filter, channel_slot, compile_mask, content_depends_on_channel,
-    content_deposit, content_filter, content_paint, display_bit, fill_projection, fill_source_operation, groups, needs_surface, packages, placed, register_decal,
-    sparse_channel, stack, udim,
+    content_deposit, content_filter, content_paint, display_bit, fill_projection, fill_source_operation, groups, needs_surface, packages, placed,
+    register_decal, sparse_channel, stack, udim,
 };
 
 /// Farthest an island-padding texel looks for covered texels (texels): the shader tests the whole
@@ -127,8 +127,8 @@ impl CompositeProgram {
     /// document's values) or a mask preview (the mask's value, `channels` its one channel).
     pub fn set_pickup_output(&mut self, channels: &[Channel]) -> Result<(), &'static str> {
         let colors = channels.iter().any(|channel| channel.components() == 3);
-        if channels.is_empty() || channels.len() > 4 || (colors && channels.len() > 1) || !(self.mask_preview || self.thumb[0] == 2) {
-            return Err("A pickup source is one channel of three components or up to four scalar channels.");
+        if channels.is_empty() || channels.len() > 4 || ((colors || self.mask_preview) && channels.len() > 1) || !(self.mask_preview || self.thumb[0] == 2) {
+            return Err("A pickup source is one channel of three components or up to four scalar channels (a mask's value is one).");
         }
 
         let (mut slots, mut encodings) = (0, 0);
@@ -608,8 +608,10 @@ impl CompositeProgram {
                     let carried = brush.as_ref().filter(|_| brush_value.is_some()).and_then(|brush| brush.carried_slot(channel));
                     content_paint(layer.id, channel, painted, brush_value, stencil_pigment, carried, &mut paint)
                 } else {
-                    fill.and_then(|fill| fill_source_operation(source, &placed(around, &fill.projection), fill.sampling, default, channel.kind(), &mut procedural))
-                        .ok_or("A fill source or projection uses CPU compositing.")?
+                    fill.and_then(|fill| {
+                        fill_source_operation(source, &placed(around, &fill.projection), fill.sampling, default, channel.kind(), &mut procedural)
+                    })
+                    .ok_or("A fill source or projection uses CPU compositing.")?
                 };
                 if let Some(decal) = decal {
                     op.uv[0] = decal as f32;
@@ -843,7 +845,7 @@ impl CompositeProgram {
 #[cfg(test)]
 mod tests {
     use crate::gpu_composite::*;
-    use texturecraft_core::{Channel, TextureSet};
+    use texturecraft_core::{Channel, Fill, Layer, LayerKind, Mask, MaskBackground, TextureSet};
 
     /// A thumbnail on a set with a baked normal map writes only its thumbnail, not the Normal map
     #[test]
@@ -858,5 +860,19 @@ mod tests {
         program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
         assert!(program.writes_display(DisplayKind::BaseColor), "the thumbnail's own output");
         assert!(!program.writes_display(DisplayKind::Normal), "no copy into the Normal map");
+    }
+
+    /// A mask preview writes the mask's value as its one channel, so a pickup of several is refused
+    #[test]
+    fn a_mask_preview_pickup_is_one_channel() {
+        let mut project = Project::new("Mask pickup", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, 64));
+        let id = project.alloc_id();
+        let mut layer = Layer::new(id, "masked", LayerKind::Fill(Fill::default()), &[Channel::Roughness]);
+        layer.mask = Some(Mask::new(MaskBackground::White));
+        project.insert_layer(0, layer, None, false).unwrap();
+        let mut program = CompositeProgram::try_compile_mask_preview(&project, &PixelStore::default(), 0, id, None, None).unwrap();
+        assert!(program.set_pickup_output(&[Channel::Roughness, Channel::Height]).is_err(), "a mask has one value");
+        assert!(program.set_pickup_output(&[Channel::Roughness]).is_ok());
     }
 }

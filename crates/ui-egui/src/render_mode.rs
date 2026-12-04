@@ -162,9 +162,18 @@ struct GpuView {
     /// The egui texture of the last image traced at the smaller moving size, shown instead of
     /// `texture` while the full-size render is too grainy (see [`holds_previous`]).
     held: Option<egui::TextureId>,
+    /// The texture behind `held` (the previous smaller `out`), which a save copies while `held` is shown.
+    held_out: Option<wgpu::Texture>,
     /// When `held` started being shown (egui time, seconds): a restart while it is up (a display
     /// slider dragged) resets `started`, so the hold is timed from this instead.
     held_since: f64,
+}
+
+impl GpuView {
+    /// The texture the view displays, which "Save render..." copies: the retained image while `held` is up, else `out`.
+    fn shown_texture(&self) -> &wgpu::Texture {
+        self.held_out.as_ref().filter(|_| self.held.is_some()).unwrap_or(&self.out)
+    }
 }
 
 /// While the camera moves, the GPU render is traced at this fraction of the view size per axis
@@ -593,7 +602,7 @@ fn show_gpu(app: &mut TextureCraftApp, ui: &Ui, rect: Rect) -> bool {
             let mut read = view.read.lock().unwrap_or_else(PoisonError::into_inner);
             if matches!(*read, Read::Wanted) {
                 let mut encoder = render_state.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_render_save") });
-                *read = Read::Copied(Readback::new(&render_state.device, &mut encoder, &view.out));
+                *read = Read::Copied(Readback::new(&render_state.device, &mut encoder, view.shown_texture()));
                 render_state.queue.submit([encoder.finish()]);
             }
             drop(read);
@@ -652,6 +661,7 @@ fn show_gpu(app: &mut TextureCraftApp, ui: &Ui, rect: Rect) -> bool {
             let mut held_since = old.as_ref().map_or(now, |previous| previous.held_since);
             let growing = old.as_ref().is_some_and(|previous| u64::from(previous.size.0) * u64::from(previous.size.1) < u64::from(size.0) * u64::from(size.1));
             let mut held = None;
+            let mut held_out = None;
             let (texture, scene_key, scene, spp_control) = match old {
                 // Returning to full size: the old image stays up under its own texture id
                 Some(old) if growing && old.has_image => {
@@ -661,6 +671,7 @@ fn show_gpu(app: &mut TextureCraftApp, ui: &Ui, rect: Rect) -> bool {
                     }
 
                     held = Some(old.texture);
+                    held_out = Some(old.out);
                     held_since = now;
                     (renderer.register_native_texture(&render_state.device, &out_view, wgpu::FilterMode::Linear), old.scene_key, old.scene, old.spp_control)
                 }
@@ -696,6 +707,7 @@ fn show_gpu(app: &mut TextureCraftApp, ui: &Ui, rect: Rect) -> bool {
                 read: Arc::default(),
                 has_image: old_has_image,
                 held,
+                held_out,
                 held_since,
             }
         }
@@ -775,6 +787,7 @@ fn show_gpu(app: &mut TextureCraftApp, ui: &Ui, rect: Rect) -> bool {
         } else {
             render_state.renderer.write().free_texture(&held);
             view.held = None;
+            view.held_out = None;
         }
     }
 

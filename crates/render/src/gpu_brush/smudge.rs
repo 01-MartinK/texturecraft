@@ -485,10 +485,12 @@ impl GpuBrushStroke {
                 self.scratch = Some(buffer(&device, "tc_brush_scratch", bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC));
             }
 
-            // Every chunk deposits before any copies back, so all reads see the state before the stamp
-            let output_bytes = chunk_tiles * u64::from(smudge.tile_words) * 4;
+            // Every chunk deposits before any copies back, so all reads see the state before the stamp;
+            // each position's output holds its own chunk's tiles (the last chunk may be partial)
             let chunk_count = tiles.len().div_ceil(per_chunk);
             for position in 0..chunk_count {
+                let position_tiles = (tiles.len() - position * per_chunk).min(per_chunk) as u64;
+                let output_bytes = position_tiles * u64::from(smudge.tile_words) * 4;
                 if smudge.outputs.get(position).is_none_or(|output| output.size() < output_bytes) {
                     let bytes = output_bytes.next_power_of_two().min(binding).max(output_bytes);
                     let output = buffer(&device, "tc_smudge_output", bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
@@ -580,6 +582,10 @@ impl GpuBrushStroke {
             }
             if !uv {
                 for chunk in &chunks {
+                    // The scratch holds the last chunk's distances: measure again when there are several
+                    if chunks.len() > 1 {
+                        run(&mut encoder, &smudge.pipelines.measure, [&chunk.inputs, &chunk.stamp], groups(chunk));
+                    }
                     run(&mut encoder, &smudge.pipelines.center, [&chunk.inputs, &chunk.stamp], groups(chunk));
                 }
             }
@@ -901,8 +907,10 @@ mod tests {
         // Dab centers in UV: a drag right across the edge, a jump, then a drag up; mirrored copies drag left
         let mut path: Vec<Vec2> = (0..24).map(|i| Vec2::new(0.3 + i as f32 * 0.012, 0.5)).collect();
         path.extend((0..8).map(|i| Vec2::new(0.75, 0.6 - i as f32 * 0.01)));
-        // Last: one tile per chunk, every chunk reading what lies before the stamp
-        for (world, isolated, one_tile_chunks) in [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (false, false, true)]
+        // Last two: one tile per chunk, every chunk reading what lies before the stamp, and in the
+        // 3D view each chunk picking the center from its own distances
+        for (world, isolated, one_tile_chunks) in
+            [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (false, false, true), (true, false, true)]
         {
             let case = format!("3D view {world}, copies {isolated}, one tile per chunk {one_tile_chunks}");
             let mut sources = vec![None];

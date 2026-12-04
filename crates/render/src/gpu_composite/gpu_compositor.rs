@@ -341,7 +341,8 @@ impl GpuCompositor {
         self.baked.get(&ts).is_some_and(|cache| cache.maps.iter().flatten().any(|cached| cached.upgrade().is_some_and(|cached| Arc::ptr_eq(&cached, map))))
     }
 
-    /// Bytes texture set `ts`'s cached inputs hold, its micro height captures' (`usize::MAX - ts`) included
+    /// Bytes texture set `ts`'s cached inputs hold, its micro height captures' (`usize::MAX - ts`)
+    /// included; the UV grids count once for all sets ([`Self::grid_bytes`])
     fn cached_bytes(&self, ts: usize) -> u64 {
         let key_bytes = |key: usize| {
             let baked = self.baked.get(&key).map_or(0, |cache| cache.bytes);
@@ -350,33 +351,51 @@ impl GpuCompositor {
             let micro = self.micro.as_ref().map_or(0, |micro| micro.cached_bytes(key));
             baked + id_bake + atlas + micro
         };
-        let grids = self.grids.get(&ts).map_or(0, |grids| grids.iter().map(|grid| self.grid_bytes(grid)).sum());
-        key_bytes(ts) + key_bytes(usize::MAX - ts) + grids
+        key_bytes(ts) + key_bytes(usize::MAX - ts)
     }
 
-    /// Bytes the UV surface (its vertices included) and coverage of `grid` hold on the device
-    fn grid_bytes(&self, grid: &Weak<UvGBuffer>) -> u64 {
+    /// Bytes every resident UV surface (its vertices included) and coverage buffer holds on the
+    /// device, each once however many sets read it
+    fn grid_bytes(&self) -> u64 {
         let surfaces: u64 = self
             .surfaces
             .iter()
-            .filter(|cache| cache.gbuf.ptr_eq(grid))
             .map(|cache| {
                 let texture = cache.view.texture();
                 let texel = texture.format().block_copy_size(None).map_or(0, u64::from);
                 u64::from(texture.width()) * u64::from(texture.height()) * texel + cache.vertices.as_ref().map_or(0, wgpu::Buffer::size)
             })
             .sum();
-        let coverage: u64 = self.coverage.iter().filter(|(cached, _)| cached.ptr_eq(grid)).map(|(_, buffer)| buffer.size()).sum();
+        let coverage: u64 = self.coverage.iter().map(|(_, buffer)| buffer.size()).sum();
         surfaces + coverage
     }
 
-    /// Free the UV grids texture set `ts` read that the set `keep` does not read
-    fn release_grids(&mut self, ts: usize, keep: usize) {
-        let Some(grids) = self.grids.remove(&ts) else { return };
-        let kept = self.grids.get(&keep).cloned().unwrap_or_default();
-        let unused = |grid: &Weak<UvGBuffer>| grids.iter().any(|old| old.ptr_eq(grid)) && !kept.iter().any(|keep| keep.ptr_eq(grid));
+    /// Bytes all texture sets' cached inputs hold
+    fn held_bytes(&self) -> u64 {
+        self.last_use.keys().map(|&set| self.cached_bytes(set)).sum::<u64>() + self.grid_bytes()
+    }
+
+    /// Free the UV surfaces and coverage buffers of `grids` that no texture set's last composite
+    /// reads any more
+    fn release_unread_grids(&mut self, grids: &[Weak<UvGBuffer>]) {
+        let read = |grid: &Weak<UvGBuffer>| self.grids.values().flatten().any(|other| other.ptr_eq(grid));
+        let unused: Vec<Weak<UvGBuffer>> = grids.iter().filter(|grid| !read(grid)).cloned().collect();
+        let unused = |grid: &Weak<UvGBuffer>| unused.iter().any(|old| old.ptr_eq(grid));
         self.surfaces.retain(|cache| !unused(&cache.gbuf));
         self.coverage.retain(|(grid, _)| !unused(grid));
+    }
+
+    /// Record the UV grids texture set `ts`'s composite reads, each once: a grid it read before
+    /// and no set reads now is freed, so every resident grid stays counted and evictable
+    pub(super) fn set_grids(&mut self, ts: usize, grids: impl IntoIterator<Item = Weak<UvGBuffer>>) {
+        let mut read: Vec<Weak<UvGBuffer>> = Vec::new();
+        for grid in grids {
+            if !read.iter().any(|known| known.ptr_eq(&grid)) {
+                read.push(grid);
+            }
+        }
+        let previous = self.grids.insert(ts, read).unwrap_or_default();
+        self.release_unread_grids(&previous);
     }
 
     /// Free every texture set's cached inputs and working buffers after the GPU ran out of memory,
@@ -409,15 +428,14 @@ impl GpuCompositor {
         self.use_count += 1;
         self.last_use.insert(ts, self.use_count);
         let budget = self.memory_budget;
-        let mut held: u64 = self.last_use.keys().map(|&set| self.cached_bytes(set)).sum();
-        while held > budget {
+        while self.held_bytes() > budget {
             let oldest = self.last_use.iter().filter(|&(&set, _)| set != ts).min_by_key(|&(_, &used)| used).map(|(&set, _)| set);
             let Some(oldest) = oldest else { break };
 
-            held = held.saturating_sub(self.cached_bytes(oldest));
             self.release_inputs(oldest);
             self.release_inputs(usize::MAX - oldest);
-            self.release_grids(oldest, ts);
+            let grids = self.grids.remove(&oldest).unwrap_or_default();
+            self.release_unread_grids(&grids);
             self.last_use.remove(&oldest);
         }
     }
@@ -839,8 +857,7 @@ impl GpuCompositor {
             }
             _ => self.surface_inputs(device, queue, program)?,
         };
-        let grids = program.surface.iter().map(|(_, gbuf)| gbuf).chain(program.coverage.iter().map(|(map, _)| map)).map(Arc::downgrade).collect();
-        self.grids.insert(ts, grids);
+        self.set_grids(ts, program.surface.iter().map(|(_, gbuf)| gbuf).chain(program.coverage.iter().map(|(map, _)| map)).map(Arc::downgrade));
         let baked = if banded.bake { self.default_baked.clone() } else { self.baked_input(device, queue, ts, program.baked.as_ref())? };
         let curvature = self.curvature_inputs(device, queue, ts, program, &baked)?;
 
@@ -1381,7 +1398,8 @@ impl GpuCompositor {
         for (chunk, window, words) in windows {
             // The chunk's paint and banded inputs stay resident until its submission runs
             let input_band = input_rows(chunk, shift, reach, source_size.1);
-            let bytes = (words * 4) as u64 + if banded.any() { banded.bytes(program, source_size.1, input_band) } else { 0 };
+            let paint_bytes = (words * 4) as u64;
+            let bytes = paint_bytes + if banded.any() { banded.bytes(program, source_size.1, input_band) } else { 0 };
             window.pack(&program.paint, words, &mut packed);
             let [paint_x, paint_y, paint_columns, paint_rows] = window.params();
             if pending_bytes + bytes > (max_words * 4) as u64 {
@@ -1390,8 +1408,9 @@ impl GpuCompositor {
                 device.poll(wgpu::PollType::Wait { submission_index: last_submission.take(), timeout: None }).map_err(|e| e.to_string())?;
                 pending_bytes = 0;
             }
-            let upload_size = bytes.next_power_of_two().min((max_words * 4) as u64);
-            if self.paint_upload.as_ref().is_none_or(|buffer| buffer.size() < bytes) {
+            // The paint buffer holds the paint alone; the banded inputs have buffers of their own
+            let upload_size = paint_bytes.max(4).next_power_of_two().min((max_words * 4) as u64);
+            if self.paint_upload.as_ref().is_none_or(|buffer| buffer.size() < paint_bytes) {
                 self.paint_upload = Some(device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("tc_composite_paint"),
                     size: upload_size,
@@ -1676,12 +1695,44 @@ mod tests {
         compositor.memory_budget = crate::gpu_memory::GpuMemoryBudget::from_megabytes(1).bytes();
         for (ts, grid) in grids.iter().enumerate() {
             compositor.uv_surface(&gpu.device, &gpu.queue, &mesh, grid).unwrap();
-            compositor.grids.insert(ts, vec![Arc::downgrade(grid)]);
+            compositor.set_grids(ts, [Arc::downgrade(grid)]);
             compositor.make_room(ts);
         }
         let cached = |grid: &Arc<UvGBuffer>| compositor.surfaces.iter().any(|cache| cache.gbuf.ptr_eq(&Arc::downgrade(grid)));
         assert!(!cached(&grids[0]), "the older set's UV surface is evicted");
         assert!(cached(&grids[1]), "the set just composited keeps its UV surface");
+    }
+
+    /// A UV grid that is both surface and coverage, and is read by two sets, counts once: a
+    /// megabyte setting above its bytes evicts neither set
+    #[test]
+    fn a_shared_uv_grid_counts_once_against_a_chosen_budget() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let grid = Arc::new(UvGBuffer::new(&mesh, 0, 512, 512));
+        let mut compositor = GpuCompositor::new(&gpu.device);
+        compositor.uv_surface(&gpu.device, &gpu.queue, &mesh, &grid).unwrap();
+        compositor.coverage_buffer(&gpu.device, Some(&grid)).unwrap();
+        compositor.memory_budget = compositor.grid_bytes() * 3 / 2;
+        for ts in [0, 1] {
+            compositor.set_grids(ts, [Arc::downgrade(&grid), Arc::downgrade(&grid)]);
+            compositor.make_room(ts);
+        }
+        assert!(compositor.last_use.contains_key(&0) && compositor.last_use.contains_key(&1), "neither set is evicted");
+    }
+
+    /// A UV grid a set's composite no longer reads, and no other set does, is freed rather than
+    /// left resident outside the budget
+    #[test]
+    fn a_uv_grid_no_set_reads_any_more_is_freed() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let grid = Arc::new(UvGBuffer::new(&mesh, 0, 256, 256));
+        let mut compositor = GpuCompositor::new(&gpu.device);
+        compositor.uv_surface(&gpu.device, &gpu.queue, &mesh, &grid).unwrap();
+        compositor.set_grids(0, [Arc::downgrade(&grid)]);
+        compositor.set_grids(0, []);
+        assert!(compositor.surfaces.is_empty(), "the unread UV surface is freed");
     }
 
     /// Auto evicts nothing by size: only the GPU's refusal of an allocation frees cached inputs

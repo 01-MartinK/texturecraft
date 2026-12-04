@@ -157,15 +157,16 @@ impl CompositePipelines {
             PipelineSlot::Ready(compile())
         };
 
-        let render = variants.render[usize::from(grouped)].get_or_insert_with(|| pipeline("compose", "tc_gpu_composite", grouped)).ready(!asynchronous)?;
+        let render = ready_slot(&mut variants.render[usize::from(grouped)], || pipeline("compose", "tc_gpu_composite", grouped), !asynchronous)?;
 
         // Only material anchors need the group structure in the prepare pass
         let grouped_capture = grouped && features.material_anchors;
         let prepare = match features.spatial {
-            true => match variants.prepare[usize::from(grouped_capture)]
-                .get_or_insert_with(|| pipeline("prepare_filter", "tc_spatial_source", grouped_capture))
-                .ready(!asynchronous)?
-            {
+            true => match ready_slot(
+                &mut variants.prepare[usize::from(grouped_capture)],
+                || pipeline("prepare_filter", "tc_spatial_source", grouped_capture),
+                !asynchronous,
+            )? {
                 Some(prepare) => Some(prepare),
                 None => return Ok(None),
             },
@@ -175,10 +176,35 @@ impl CompositePipelines {
     }
 }
 
+/// The pipeline of `slot`, compiling it with `compile` when it has none yet (see
+/// [`PipelineSlot::ready`]). A compile that ran out of GPU memory leaves the slot empty, so the
+/// retry after the caller freed its cached inputs compiles again; other failures stay.
+fn ready_slot(slot: &mut Option<PipelineSlot>, compile: impl FnOnce() -> PipelineSlot, wait: bool) -> Result<Option<wgpu::ComputePipeline>, String> {
+    let result = slot.get_or_insert_with(compile).ready(wait);
+    if result.as_ref().is_err_and(|error| crate::gpu_memory::is_out_of_memory(error)) {
+        *slot = None;
+    }
+    result
+}
+
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
-    use super::{compile_checked, compile_error};
+    use super::{PipelineSlot, compile_checked, compile_error, ready_slot};
+
+    /// A compile that ran out of GPU memory is compiled again on the next request; any other
+    /// failure stays failed
+    #[test]
+    fn a_compile_out_of_memory_compiles_again_on_retry() {
+        let oom = crate::gpu_memory::out_of_memory_error("tc_test_pipeline", "allocation failed");
+        let mut slot = Some(PipelineSlot::Failed(oom));
+        assert!(ready_slot(&mut slot, || unreachable!("the slot holds a failure"), true).is_err());
+        assert!(slot.is_none(), "the next request compiles again");
+
+        let mut slot = Some(PipelineSlot::Failed("validation".into()));
+        assert!(ready_slot(&mut slot, || unreachable!("the slot holds a failure"), true).is_err());
+        assert!(slot.is_some(), "a validation failure stays");
+    }
     use crate::headless::Headless;
 
     /// A compile that runs out of GPU memory keeps the device's error, so the renderer frees its
