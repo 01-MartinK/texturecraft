@@ -468,7 +468,7 @@ fn general(
     row(ui, tr("GPU memory budget"), |ui, label| {
         let mut automatic = prefs.gpu_memory_budget_mb == 0;
         ui.checkbox(&mut automatic, tr("Auto")).labelled_by(label).on_hover_text(tr(
-            "How much GPU memory cached layer inputs (baked maps, images, Micro Details) may hold. Auto keeps them until the GPU refuses more memory (on Direct3D 12, and on Vulkan with memory budget support, at 90% of the system's GPU memory budget; elsewhere when an allocation fails), then frees them and composites again on the GPU. A number in megabytes frees those of the least recently used texture sets once they hold that much.",
+            "How much GPU memory cached layer inputs (baked maps, images, Micro Details) may hold. Auto keeps them until the GPU refuses more memory (on Direct3D 12, and on Vulkan with memory budget support, at 90% of the system's GPU memory budget; elsewhere when an allocation fails), then frees them and composites again on the GPU. A number in megabytes frees those of the least recently used other texture sets once they hold that much; the texture set being composited keeps its own, so on its own it can hold more.",
         ));
         prefs.gpu_memory_budget_mb = match (automatic, prefs.gpu_memory_budget_mb) {
             (true, _) => 0,
@@ -482,7 +482,7 @@ fn general(
 
     row(ui, tr("Low-resolution material preview"), |ui, label| {
         ui.checkbox(&mut prefs.material_start_preview, "").labelled_by(label).on_hover_text(tr(
-            "Show a quick preview while detailed CPU tiles are prepared after opening or resizing. Sets composited on the GPU skip it. Turn off to see the finished tiles as they arrive.",
+            "Show a quick preview after opening or resizing until the detailed CPU tiles or the first GPU composite are ready. Turn off to see the finished result as it arrives.",
         ));
     });
 

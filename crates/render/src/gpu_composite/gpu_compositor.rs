@@ -348,15 +348,16 @@ impl GpuCompositor {
         self.baked.get(&ts).is_some_and(|cache| cache.maps.iter().flatten().any(|cached| cached.upgrade().is_some_and(|cached| Arc::ptr_eq(&cached, map))))
     }
 
-    /// Bytes texture set `ts`'s cached inputs hold, its micro height captures' (`usize::MAX - ts`)
-    /// included; the UV grids count once for all sets ([`Self::grid_bytes`])
+    /// Bytes texture set `ts`'s cached inputs hold, its CPU material underlay and its micro height
+    /// captures' (`usize::MAX - ts`) included; the UV grids count once for all sets ([`Self::grid_bytes`])
     fn cached_bytes(&self, ts: usize) -> u64 {
         let key_bytes = |key: usize| {
             let baked = self.baked.get(&key).map_or(0, |cache| cache.bytes);
             let id_bake = self.id_bakes.get(&key).map_or(0, |cache| cache.bytes);
             let atlas = self.tile_images.get(&key).map_or(0, |atlas| atlas.bytes);
             let micro = self.micro.as_ref().map_or(0, |micro| micro.cached_bytes(key));
-            baked + id_bake + atlas + micro
+            let underlay = self.underlays.get(&key).map_or(0, |(_, buffer)| buffer.size());
+            baked + id_bake + atlas + micro + underlay
         };
         key_bytes(ts) + key_bytes(usize::MAX - ts)
     }

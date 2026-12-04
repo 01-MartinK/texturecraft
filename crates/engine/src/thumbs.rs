@@ -381,6 +381,11 @@ impl ThumbService {
             return;
         }
 
+        // Jobs of the outgoing snapshot stop before their next attempt (their pictures are
+        // dropped anyway); jobs of the new one run
+        if let Some(outgoing) = &self.snapshot {
+            outgoing.cancel.store(true, Ordering::Release);
+        }
         self.snapshot = ThumbSnapshot::new(session, texture_set, &mut self.gbufs, self.device.clone()).map(Arc::new);
         self.seen = Some(session.revision);
         self.generation = self.generation.wrapping_add(1);

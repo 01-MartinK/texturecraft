@@ -6,7 +6,7 @@ pub(super) struct ViewportBrushDevice(pub(super) egui_wgpu::RenderState);
 impl brush_device::BrushDevice for ViewportBrushDevice {
     fn start(&self, surface: brush_device::BrushSurface) -> Result<Box<dyn brush_device::DeviceStroke>, GpuFailure> {
         let render_state = self.0.clone();
-        let release = Box::new(move || {
+        let release = std::sync::Arc::new(move || {
             if let Some(gpu) = render_state.renderer.write().callback_resources.get_mut::<GpuState>() {
                 gpu.renderer.release_all_composite_inputs();
             }

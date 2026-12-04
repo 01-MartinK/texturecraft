@@ -390,7 +390,29 @@ impl GpuSmudge {
             .iter()
             .map(|&(channel, color, layer)| (channel, CarriedSlot { color, layer, component: 0, alpha: self.alpha_layer(color, layer) }))
             .collect();
-        LiveCarried { scalars: array_view(&self.carried.0), colors: array_view(&self.carried.1), offset: [0; 2], channels }
+        LiveCarried::new(&self.carried.0, &self.carried.1, [0; 2], channels)
+    }
+
+    /// Every chunk of a stamp of `tiles` tiles deposits before any copies back, so all reads see
+    /// the state before the stamp: each chunk position needs its own output, for its own chunk's
+    /// tiles (the last chunk may be partial)
+    fn reserve_outputs(&mut self, device: &wgpu::Device, tiles: usize, per_chunk: usize, binding: u64) {
+        for position in 0..tiles.div_ceil(per_chunk) {
+            let position_tiles = (tiles - position * per_chunk).min(per_chunk) as u64;
+            let output_bytes = position_tiles * u64::from(self.tile_words) * 4;
+            if self.outputs.get(position).is_none_or(|output| output.size() < output_bytes) {
+                let bytes = output_bytes.next_power_of_two().min(binding).max(output_bytes);
+                let output = buffer(device, "tc_smudge_output", bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+                #[cfg(test)]
+                {
+                    self.output_allocations += 1;
+                }
+                match self.outputs.get_mut(position) {
+                    Some(slot) => *slot = output,
+                    None => self.outputs.push(output),
+                }
+            }
+        }
     }
 
     fn layers(&self) -> (u32, u32) {
@@ -432,15 +454,38 @@ impl GpuBrushStroke {
     pub(super) fn smudge_stamps(&mut self, stamps: Vec<(Dab, Tiles, Option<StampSource>)>, uv: bool) -> Result<(), String> {
         let Some(mut smudge) = self.smudge.take() else { return Err("The stroke has no GPU smudge.".into()) };
         let device = self.device.clone();
-        let result = crate::gpu_trace::scoped(&device, "GPU smudge", || self.smudge_with(&mut smudge, stamps, uv)).and_then(|result| result);
+
+        // The buffers the stamps need are allocated before any stamp changes lane state or
+        // deposits paint, so that phase alone is tried once more after the compositor freed its
+        // cached inputs when the GPU ran out of memory
+        let reserve = |stroke: &mut Self, smudge: &mut GpuSmudge| {
+            let reserved = crate::gpu_trace::scoped(&device, "GPU smudge buffers", || stroke.reserve_smudge(smudge, &stamps)).and_then(|result| result);
+            if reserved.is_err() {
+                // A failed allocation leaves an unusable buffer behind: the next one allocates anew
+                stroke.scratch = None;
+                smudge.outputs.clear();
+            }
+            reserved
+        };
+        let mut reserved = reserve(self, &mut smudge);
+        if let Err(error) = &reserved
+            && crate::gpu_memory::is_out_of_memory(error)
+            && let Some(release) = self.release_inputs.clone()
+        {
+            log::warn!("GPU smudge ran out of memory, freeing cached GPU inputs and retrying: {error}");
+            release();
+            reserved = reserve(self, &mut smudge);
+        }
+
+        let result =
+            reserved.and_then(|()| crate::gpu_trace::scoped(&device, "GPU smudge", || self.smudge_with(&mut smudge, stamps, uv)).and_then(|result| result));
         self.smudge = Some(smudge);
         result
     }
 
-    fn smudge_with(&mut self, smudge: &mut GpuSmudge, stamps: Vec<(Dab, Tiles, Option<StampSource>)>, uv: bool) -> Result<(), String> {
-        let (device, queue) = (self.device.clone(), self.queue.clone());
-        let size = [self.input.uv.width, self.input.uv.height];
-        let limits = device.limits();
+    /// Tiles per chunk of a smudge stamp, and the largest buffer binding
+    fn smudge_chunking(&self, smudge: &GpuSmudge) -> Result<(usize, u64), String> {
+        let limits = self.device.limits();
         let binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
         // The scratch holds each tile's opacity and distance per texel
         let tile_bytes = (2 * TILE_BYTES).max(u64::from(smudge.tile_words) * 4);
@@ -450,6 +495,31 @@ impl GpuBrushStroke {
         if per_chunk == 0 {
             return Err("One GPU smudge tile exceeds the adapter's buffer limits.".into());
         }
+
+        Ok((per_chunk, binding))
+    }
+
+    /// Grow the scratch and the deposit outputs to what the largest of `stamps` needs (every
+    /// smaller stamp fits in them as well)
+    fn reserve_smudge(&mut self, smudge: &mut GpuSmudge, stamps: &[(Dab, Tiles, Option<StampSource>)]) -> Result<(), String> {
+        let Some(most) = stamps.iter().map(|(_, tiles, _)| tiles.len()).max().filter(|&tiles| tiles > 0) else { return Ok(()) };
+        let (per_chunk, binding) = self.smudge_chunking(smudge)?;
+        self.reserve_scratch(2 * most.min(per_chunk) as u64 * TILE_BYTES, binding);
+        smudge.reserve_outputs(&self.device, most, per_chunk, binding);
+        Ok(())
+    }
+
+    fn reserve_scratch(&mut self, scratch_bytes: u64, binding: u64) {
+        if self.scratch.as_ref().is_none_or(|scratch| scratch.size() < scratch_bytes) {
+            let bytes = scratch_bytes.next_power_of_two().min(binding).max(scratch_bytes);
+            self.scratch = Some(buffer(&self.device, "tc_brush_scratch", bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC));
+        }
+    }
+
+    fn smudge_with(&mut self, smudge: &mut GpuSmudge, stamps: Vec<(Dab, Tiles, Option<StampSource>)>, uv: bool) -> Result<(), String> {
+        let (device, queue) = (self.device.clone(), self.queue.clone());
+        let size = [self.input.uv.width, self.input.uv.height];
+        let (per_chunk, binding) = self.smudge_chunking(smudge)?;
 
         let mut params = self.params;
         params.flags[0] = u32::from(uv);
@@ -478,32 +548,10 @@ impl GpuBrushStroke {
             });
             let dabs = storage(&device, "tc_brush_dabs", &[dab]);
             let tiles: Vec<(u32, u32)> = tiles.into_iter().collect();
-            let chunk_tiles = tiles.len().min(per_chunk) as u64;
-            let scratch_bytes = 2 * chunk_tiles * TILE_BYTES;
-            if self.scratch.as_ref().is_none_or(|scratch| scratch.size() < scratch_bytes) {
-                let bytes = scratch_bytes.next_power_of_two().min(binding).max(scratch_bytes);
-                self.scratch = Some(buffer(&device, "tc_brush_scratch", bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC));
-            }
-
-            // Every chunk deposits before any copies back, so all reads see the state before the stamp;
-            // each position's output holds its own chunk's tiles (the last chunk may be partial)
+            // Reserved for the batch already (`reserve_smudge`): these only check
+            self.reserve_scratch(2 * tiles.len().min(per_chunk) as u64 * TILE_BYTES, binding);
+            smudge.reserve_outputs(&device, tiles.len(), per_chunk, binding);
             let chunk_count = tiles.len().div_ceil(per_chunk);
-            for position in 0..chunk_count {
-                let position_tiles = (tiles.len() - position * per_chunk).min(per_chunk) as u64;
-                let output_bytes = position_tiles * u64::from(smudge.tile_words) * 4;
-                if smudge.outputs.get(position).is_none_or(|output| output.size() < output_bytes) {
-                    let bytes = output_bytes.next_power_of_two().min(binding).max(output_bytes);
-                    let output = buffer(&device, "tc_smudge_output", bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
-                    #[cfg(test)]
-                    {
-                        smudge.output_allocations += 1;
-                    }
-                    match smudge.outputs.get_mut(position) {
-                        Some(slot) => *slot = output,
-                        None => smudge.outputs.push(output),
-                    }
-                }
-            }
             let outputs = &smudge.outputs[..chunk_count];
             let scratch = self.scratch.as_ref().ok_or("brush scratch buffer missing")?;
             let lane_textures = smudge.lanes.get(lane as usize).filter(|_| smudge.isolated).unwrap_or(&smudge.blank);

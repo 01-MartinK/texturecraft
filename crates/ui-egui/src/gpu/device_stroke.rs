@@ -1,8 +1,9 @@
 use super::{BrushInput, GpuBrushStroke, Renderer, Stamp, TileImage, UvStamp, brush_device, wgpu};
 use texturecraft_engine::gpu_failure::GpuFailure;
 
-/// Frees the compositor's cached GPU inputs before a readback's one retry after running out of GPU memory
-pub(super) type ReleaseInputs = Box<dyn Fn() + Send + Sync>;
+/// Frees the compositor's cached GPU inputs before a readback's or a smudge append's one retry
+/// after running out of GPU memory
+pub(super) type ReleaseInputs = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 pub(super) struct DeviceStroke {
     stroke: GpuBrushStroke,
@@ -32,7 +33,12 @@ impl DeviceStroke {
             result => result,
         };
         match stroke {
-            Ok(stroke) => Ok(Box::new(Self { stroke, release })),
+            Ok(mut stroke) => {
+                if let Some(release) = &release {
+                    stroke.set_release_inputs(release.clone());
+                }
+                Ok(Box::new(Self { stroke, release }))
+            }
             Err(error) if texturecraft_render::gpu_memory::is_device_error(&error) => Err(GpuFailure::Device(error)),
             Err(reason) => Err(GpuFailure::Refused(reason)),
         }

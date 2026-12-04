@@ -20,10 +20,12 @@ pub struct LiveBrush {
 /// each texel plus `offset` wherever the stroke has alpha (no readback while the stroke paints).
 #[derive(Clone, Debug)]
 pub struct LiveCarried {
-    /// Scalar channels: R16 layers (smudge) or four channels per RGBA16 layer (clone source)
-    pub scalars: wgpu::TextureView,
-    /// Channels of three components, one RGBA16 layer each
-    pub colors: wgpu::TextureView,
+    /// Scalar channels: R16 layers (smudge) or four channels per RGBA16 layer (clone source).
+    /// Always a view of every layer of its texture (`LiveCarried::new`), so the layer checks in
+    /// `LiveBrush::validate` match what the shader can load.
+    pub(super) scalars: wgpu::TextureView,
+    /// Channels of three components, one RGBA16 layer each (a view of every layer, as above)
+    pub(super) colors: wgpu::TextureView,
     /// The clone offset in texels (zero for a smudge)
     pub offset: [i32; 2],
     /// Per carried channel: in the color layers, its layer and its component
@@ -38,6 +40,16 @@ pub struct CarriedSlot {
     /// The channel's own stroke alpha, an R16 layer of the scalar map (a source with per-channel
     /// coverage); None: the stroke alpha
     pub alpha: Option<u32>,
+}
+
+impl LiveCarried {
+    /// The carried values in `scalars` and `colors`, read through views of all their layers
+    pub fn new(scalars: &wgpu::Texture, colors: &wgpu::Texture, offset: [i32; 2], channels: BTreeMap<Channel, CarriedSlot>) -> Self {
+        let all_layers = |texture: &wgpu::Texture| {
+            texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
+        };
+        Self { scalars: all_layers(scalars), colors: all_layers(colors), offset, channels }
+    }
 }
 
 /// `CarriedSlot::descriptor`'s bit for a channel's own alpha (composite.wgsl `CARRIED_ALPHA`)
@@ -65,14 +77,16 @@ impl LiveBrush {
             LiveBrushTarget::Mask { value, .. } => value.is_finite(),
         };
         let fits = |view: &wgpu::TextureView| (view.texture().width(), view.texture().height()) == size;
-        // The descriptor holds 12 bits of a value layer and 15 of an alpha layer; both layers
-        // must also exist in the bound maps (an alpha layer in the scalar one)
+        // The descriptor holds 2 bits of a component, 12 of a value layer and 15 of an alpha
+        // layer; both layers must also exist in the bound maps (an alpha layer in the scalar one).
+        // The views cover every layer of their textures (`LiveCarried::new`).
         let carried_fits = self.carried.as_ref().is_none_or(|carried| {
             fits(&carried.scalars)
                 && fits(&carried.colors)
                 && carried.channels.iter().all(|(channel, slot)| {
                     let values = if slot.color { &carried.colors } else { &carried.scalars };
                     slot.color == (channel.components() == 3)
+                        && slot.component < 4
                         && slot.layer < 1 << 12
                         && slot.layer < values.texture().depth_or_array_layers()
                         && slot.alpha.is_none_or(|layer| layer < 1 << 15 && layer < carried.scalars.texture().depth_or_array_layers())
@@ -116,10 +130,10 @@ mod tests {
     #[test]
     fn carried_layers_must_exist_in_their_maps() {
         let Some(gpu) = Headless::for_required_tests() else { return };
-        let view = |layers, format| {
+        let texture = |layers, format| {
             let size = wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: layers };
             let usage = wgpu::TextureUsages::TEXTURE_BINDING;
-            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("tc_live_brush_test"),
                 size,
                 mip_level_count: 1,
@@ -128,21 +142,20 @@ mod tests {
                 format,
                 usage,
                 view_formats: &[],
-            });
-            texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
+            })
         };
         let brush = |scalar_layers, layer, alpha| LiveBrush {
             target: LiveBrushTarget::Mask { effect: LayerId(1), value: 1.0, image: None },
             opacity: 1.0,
             erase: false,
-            alpha: view(1, wgpu::TextureFormat::R16Uint),
+            alpha: texture(1, wgpu::TextureFormat::R16Uint).create_view(&Default::default()),
             stencil: None,
-            carried: Some(LiveCarried {
-                scalars: view(scalar_layers, wgpu::TextureFormat::R16Uint),
-                colors: view(1, wgpu::TextureFormat::Rgba16Uint),
-                offset: [0; 2],
-                channels: BTreeMap::from([(Channel::Roughness, CarriedSlot { color: false, layer, component: 0, alpha })]),
-            }),
+            carried: Some(LiveCarried::new(
+                &texture(scalar_layers, wgpu::TextureFormat::R16Uint),
+                &texture(1, wgpu::TextureFormat::Rgba16Uint),
+                [0; 2],
+                BTreeMap::from([(Channel::Roughness, CarriedSlot { color: false, layer, component: 0, alpha })]),
+            )),
         };
 
         assert!(brush(1, 0, Some(1)).validate((4, 4)).is_err(), "alpha layer 1 of a one-layer map");

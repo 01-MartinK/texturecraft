@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -17,6 +17,10 @@ pub(in crate::gpu_composite) struct CompositePipelines {
     variants: BTreeMap<PipelineFeatures, PipelineVariants>,
     /// The features and grouping of each texture set's last viewport program
     composited: BTreeMap<usize, (PipelineFeatures, bool)>,
+    /// Pickup variants whose pre-warm ran out of GPU memory: they are not pre-warmed again until
+    /// another compile of them starts (a stroke's own composite, which frees cached inputs and
+    /// retries) or the remembered variants are forgotten
+    pickup_out_of_memory: BTreeSet<(PipelineFeatures, bool)>,
 }
 
 /// The pipelines a compositor uses: its own, or when `shared` (a compositor on the device tests
@@ -60,7 +64,7 @@ fn compile_error(label: &str, error: String) -> String {
 
 impl CompositePipelines {
     pub(in crate::gpu_composite) fn new(supports_curvature: bool, supports_id: bool, supports_fields: bool) -> Self {
-        Self { supports_curvature, supports_id, supports_fields, variants: BTreeMap::new(), composited: BTreeMap::new() }
+        Self { supports_curvature, supports_id, supports_fields, variants: BTreeMap::new(), composited: BTreeMap::new(), pickup_out_of_memory: BTreeSet::new() }
     }
 
     /// Start compiling `program`'s pipelines without waiting (`get` returns them once ready).
@@ -82,6 +86,7 @@ impl CompositePipelines {
     /// Forget the remembered variants of all sets
     pub(in crate::gpu_composite) fn forget(&mut self) {
         self.composited.clear();
+        self.pickup_out_of_memory.clear();
     }
 
     /// Start compiling, without waiting, the variant a live clone or smudge stroke on texture
@@ -95,7 +100,26 @@ impl CompositePipelines {
         compiles: &Arc<PipelineCompiles>,
     ) -> bool {
         let Some(&(features, grouped)) = self.composited.get(&ts) else { return false };
-        matches!(self.variant(device, layout, features.with_brush(), grouped, !cfg!(target_arch = "wasm32"), compiles), Ok(Some(_)))
+        let key = (features.with_brush(), grouped);
+
+        // Repeating a pre-warm that ran out of memory frees nothing: wait until another compile
+        // of the variant has started
+        let started = self.variants.get(&key.0).is_some_and(|variants| variants.render[usize::from(grouped)].is_some());
+        if !started && self.pickup_out_of_memory.contains(&key) {
+            return false;
+        }
+        self.pickup_out_of_memory.remove(&key);
+
+        match self.variant(device, layout, key.0, grouped, !cfg!(target_arch = "wasm32"), compiles) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(error) => {
+                if crate::gpu_memory::is_out_of_memory(&error) {
+                    self.pickup_out_of_memory.insert(key);
+                }
+                false
+            }
+        }
     }
 
     /// Whether the live clone or smudge variant of texture set `ts`'s last viewport program has
@@ -181,6 +205,14 @@ impl CompositePipelines {
                 return PipelineSlot::Compiling(compiled);
             }
 
+            // A compile in place is checked as well: an invalid pipeline (one that ran out of
+            // memory included) must not be cached as Ready, or a retry would reuse it
+            #[cfg(not(target_arch = "wasm32"))]
+            let pipeline = match compile_checked(device, label, compile) {
+                Ok(pipeline) => pipeline,
+                Err(error) => return PipelineSlot::Failed(error),
+            };
+            #[cfg(target_arch = "wasm32")]
             let pipeline = compile();
             compiles.compiled();
             PipelineSlot::Ready(pipeline)

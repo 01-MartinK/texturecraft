@@ -8,7 +8,7 @@ use texturecraft_core::Channel;
 use texturecraft_paint::CloneSource;
 use texturecraft_texel::{TILE, TileImage};
 
-use super::smudge::{SourceMaps, array_view, layer_copy, rows, source_layout, upload_source};
+use super::smudge::{SourceMaps, layer_copy, rows, source_layout, upload_source};
 use super::{CHUNK, GpuBrushStroke, ROW_BYTES, Tiles, buffer, extent, tile_copy};
 use crate::gpu_composite::{CarriedSlot, LiveCarried};
 
@@ -50,7 +50,7 @@ impl GpuClone {
                 (channel, slot)
             })
             .collect();
-        LiveCarried { scalars: array_view(&self.source.0), colors: array_view(&self.source.1), offset, channels }
+        LiveCarried::new(&self.source.0, &self.source.1, offset, channels)
     }
 
     /// The source layers (scalar groups of four, then colors)

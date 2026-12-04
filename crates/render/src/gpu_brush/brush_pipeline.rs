@@ -409,6 +409,7 @@ impl BrushPipeline {
             spare_alpha: self.spare_alpha.clone(),
             smudge,
             clone_source,
+            release_inputs: None,
         })
     }
 }

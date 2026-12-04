@@ -251,8 +251,12 @@ impl Session {
             _ => None,
         };
         let composite_pickup = matches!(target, Some(PaintTarget::Layer(_))) && pickup.is_some() && layer_source.is_none() && smudge_target.is_none();
-        if composite_pickup && self.solo.is_none() {
-            // Composite pickup reads the viewport cache
+        // A smudge or clone for the GPU brush leaves its source to the GPU compositor: the CPU
+        // evaluates source tiles only if the stroke paints on the CPU
+        let device_pickup = matches!(tool, Tool::Smudge | Tool::Clone) && allow_device && self.brush_device.is_some();
+        if composite_pickup && self.solo.is_none() && !device_pickup {
+            // A CPU composite pickup reads the viewport cache; a GPU one reads the snapshot, and
+            // if the GPU refuses its source, `document_composite` resolves the set's pending tiles
             self.update();
         }
 
@@ -297,6 +301,9 @@ impl Session {
             canvas.limit = self.stroke_limit(ts, size);
         }
 
+        // An aligned clone keeps the first stroke's offset, stored once the stroke has started:
+        // a stroke that fails before it paints leaves the selected source as it was
+        let mut aligned_offset = None;
         if let Some((mode, offset)) = pickup
             && let Some(cache) = self.caches.get(ts)
         {
@@ -317,9 +324,6 @@ impl Session {
                 images: self.images.clone(),
             };
 
-            // A smudge or clone for the GPU brush leaves its source to the GPU compositor: the CPU
-            // evaluates source tiles only if the stroke paints on the CPU
-            let device_pickup = matches!(tool, Tool::Smudge | Tool::Clone) && allow_device && self.brush_device.is_some();
             let mut pickup = match (&layer_source, mask_owner, smudge_target) {
                 // On a mask the stroke reads the mask's own values
                 (_, Some(owner), _) => Pickup::from_snapshot(mode, snapshot(Some(PaintTarget::Mask(owner))), cache.gbuf.clone(), []),
@@ -342,11 +346,8 @@ impl Session {
                 pickup.isolate_copies();
             }
             canvas.pickup = Some(pickup);
-            if tool == Tool::Clone
-                && self.tool.clone_aligned
-                && let Some(clone_source) = self.tool.clone_source.as_mut()
-            {
-                clone_source.offset.get_or_insert(offset);
+            if tool == Tool::Clone && self.tool.clone_aligned {
+                aligned_offset = Some(offset);
             }
         }
 
@@ -478,6 +479,11 @@ impl Session {
         if device.is_some() {
             let detail = if stencil.is_some() { "stroke coverage, stencil sampling and live paint" } else { "stroke coverage and live paint" };
             self.log.performance(format!("Brush: GPU ({detail})"));
+        }
+        if let Some(offset) = aligned_offset
+            && let Some(clone_source) = self.tool.clone_source.as_mut()
+        {
+            clone_source.offset.get_or_insert(offset);
         }
         self.stroke = Some(ActiveStroke {
             display_id: next_mesh_id(),
@@ -1097,7 +1103,13 @@ impl Session {
             if st.target.is_none() {
                 self.quick_mask.revision = self.quick_mask.revision.wrapping_add(1);
             }
-            self.doc = st.before;
+            if self.revision == st.start_revision {
+                self.doc = st.before;
+            } else {
+                // An edit recorded during the stroke stays: only the stroke's own target pixels
+                // (earlier projection batches included) go back to how they were
+                restore_target_pixels(&mut self.doc.pixels, &st.before.pixels, st.target);
+            }
 
             // A paint effect created by the stroke can get the same ID on a different owner
             for cache in &mut self.caches {
@@ -1150,9 +1162,9 @@ impl Session {
                 }
             }
 
-            // CPU paths need only the count once a batch is rasterized
+            // Once a batch is rasterized or sent to the device, a stroke without a replay needs
+            // only the count
             if let Some(active) = self.stroke.as_mut()
-                && active.device.is_none()
                 && active.replay.is_none()
             {
                 stamp_count = stamp_count.saturating_add(active.stroke.stamps.len());
@@ -1353,6 +1365,26 @@ fn with_commit_source<R>(
         carried_alpha,
         carried_mask,
     })
+}
+
+/// Put the pixels a stroke paints on `target` back to `before`'s, leaving every other layer's
+/// and mask's as they are
+fn restore_target_pixels(pixels: &mut texturecraft_compose::PixelStore, before: &texturecraft_compose::PixelStore, target: Option<PaintTarget>) {
+    match target {
+        Some(PaintTarget::Layer(id)) => {
+            pixels.layers.retain(|&(layer, _), _| layer != id);
+            pixels.layers.extend(before.layers.iter().filter(|((layer, _), _)| *layer == id).map(|(key, image)| (*key, image.clone())));
+        }
+        Some(PaintTarget::Mask(id)) => match before.masks.get(&id) {
+            Some(image) => {
+                pixels.masks.insert(id, image.clone());
+            }
+            None => {
+                pixels.masks.remove(&id);
+            }
+        },
+        None => {}
+    }
 }
 
 #[cfg(test)]

@@ -29,6 +29,8 @@ struct Params {
 
 const EMPTY: f32 = 3.40282347e38;
 const NO_TRIANGLE: u32 = 0xffffffffu;
+// Marks a triangle recorded within the tolerance only: an exact depth match has priority
+const TOLERATED: u32 = 0x80000000u;
 
 // A depth key as an unsigned number with the same order
 fn ordered(key: f32) -> u32 {
@@ -112,11 +114,15 @@ fn raster(index: u32, record: bool) {
             let at = row * params.width + column;
             if record {
                 // Within one step of the kept key: the passes are separate pipelines, which a
-                // compiler may fuse differently
+                // compiler may fuse differently. A triangle at exactly the kept key wins over one
+                // only within the step (a farther surface one step behind); eye_distance drops
+                // the mark.
                 let stored = atomicLoad(&depth[at]);
                 let mine = ordered(key);
-                if max(stored, mine) - min(stored, mine) <= 1u {
+                if mine == stored {
                     atomicMin(&nearest[at], triangle.w);
+                } else if max(stored, mine) - min(stored, mine) <= 1u {
+                    atomicMin(&nearest[at], triangle.w | TOLERATED);
                 }
             } else {
                 atomicMin(&depth[at], ordered(key));
@@ -141,6 +147,14 @@ fn eye_distance(@builtin(global_invocation_id) id: vec3<u32>) {
     let at = id.y * params.row_stride + id.x;
     if at >= params.width * params.height {
         return;
+    }
+
+    // The recorded triangle's number without nearest_triangle's mark
+    if at < arrayLength(&nearest) {
+        let recorded = atomicLoad(&nearest[at]);
+        if recorded != NO_TRIANGLE {
+            atomicStore(&nearest[at], recorded & ~TOLERATED);
+        }
     }
     let key = unordered(atomicLoad(&depth[at]));
     if key == EMPTY {

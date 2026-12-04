@@ -215,11 +215,22 @@ impl SceneSync {
         }
         for (ts, overlay) in &self.quick_masks {
             if let Err(err) = renderer.draw_quick_mask(device, queue, *ts, overlay) {
+                let device_error = texturecraft_render::gpu_memory::is_device_error(&err);
+                errors.push((*ts, err));
+
+                // A GPU error keeps the GPU overlay: the other sets still draw, and this one is
+                // drawn once more like a failed aux view (no CPU overlay replaces it)
+                if device_error {
+                    if let Some(failed) = &self.aux_failed {
+                        failed.lock().unwrap_or_else(PoisonError::into_inner).insert(*ts);
+                    }
+                    continue;
+                }
+
                 // Only a refusal (coverage that does not match the set) draws the overlay on the CPU
-                if let Some(failed) = self.quick_mask_failed.as_ref().filter(|_| !texturecraft_render::gpu_memory::is_device_error(&err)) {
+                if let Some(failed) = &self.quick_mask_failed {
                     failed.store(true, Ordering::Release);
                 }
-                errors.push((*ts, err));
                 break;
             }
         }
@@ -301,6 +312,9 @@ pub struct GpuLink {
     /// The view each set drew once more after a failure: a second failure of the same view
     /// keeps the error until the view changes, so a failing view is not redrawn every frame
     aux_retried: BTreeMap<usize, (String, u64)>,
+    /// The views whose retry failed as well: leaving the aux views forgets them, so reopening
+    /// one draws it afresh (views that were drawn stay reusable)
+    aux_given_up: BTreeMap<usize, (String, u64)>,
     /// Image identity without holding its decoded pixels alive.
     aux_image: Option<Weak<ImageRes>>,
     /// Weak identity of the last uploaded ID mask image.
@@ -505,6 +519,7 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         aux: BTreeMap::new(),
         aux_failed: Arc::default(),
         aux_retried: BTreeMap::new(),
+        aux_given_up: BTreeMap::new(),
         aux_image: None,
         aux_id_mask: None,
         sent: HashMap::new(),
@@ -1166,11 +1181,19 @@ impl GpuLink {
 
         // A view the GPU failed to draw is drawn once more (the memory may be free now)
         for texture_set in std::mem::take(&mut *self.aux_failed.lock().unwrap_or_else(PoisonError::into_inner)) {
-            if let Some(key) = self.aux.get(&texture_set)
-                && self.aux_retried.get(&texture_set) != Some(key)
-            {
+            let Some(key) = self.aux.get(&texture_set) else { continue };
+            if self.aux_retried.get(&texture_set) == Some(key) {
+                self.aux_given_up.insert(texture_set, key.clone());
+            } else {
                 self.aux_retried.insert(texture_set, key.clone());
                 self.aux.remove(&texture_set);
+            }
+        }
+        self.aux_given_up.retain(|texture_set, key| self.aux.get(texture_set) == Some(key));
+        if aux_map.is_none() {
+            for (texture_set, _) in std::mem::take(&mut self.aux_given_up) {
+                self.aux.remove(&texture_set);
+                self.aux_retried.remove(&texture_set);
             }
         }
 
@@ -1658,6 +1681,7 @@ pub(crate) mod tests {
             aux: BTreeMap::new(),
             aux_failed: Arc::default(),
             aux_retried: BTreeMap::new(),
+            aux_given_up: BTreeMap::new(),
             aux_image: None,
             aux_id_mask: None,
             sent: HashMap::new(),
@@ -2204,13 +2228,19 @@ pub(crate) mod tests {
             paint.set(512 + y / 3, y, &[0, 0, 65535, 65535]);
         }
 
+        // Only a missing adapter skips the test (the probe releases its device at once): once
+        // there is one, a capped device it cannot create fails the test
+        if Headless::for_required_tests().is_none() {
+            return;
+        }
+
         // 2048 rows of 64 coverage words (512 KiB) on a device binding 256 KiB per storage buffer
         let mut composite = |binding: Option<u64>| {
             let limits = |adapter: &wgpu::Adapter| {
                 let limits = texturecraft_render::device_limits(adapter);
                 wgpu::Limits { max_storage_buffer_binding_size: binding.unwrap_or(limits.max_storage_buffer_binding_size), ..limits }
             };
-            let mut headless = Headless::for_tests_with_limits(limits).ok()?;
+            let mut headless = Headless::for_tests_with_limits(limits).expect("the available adapter creates the device");
             let mut link = link();
             link.gpu_composite_enabled = true;
             let scene = link.sync(&mut session, None, None, 0, 0.0);
@@ -2218,13 +2248,12 @@ pub(crate) mod tests {
             assert!(errors.is_empty(), "{errors:?}");
             assert!(!link.compositors[0].failed.load(Ordering::Acquire), "the GPU refused the set");
             assert_eq!(link.compositor_status().0, "Layers: GPU");
-            // Only a missing adapter skips the test: once the set composites, it reads back
             let (width, height, image) =
                 Readback::blocking(&headless.device, &headless.queue, headless.renderer.display_textures()[0][0]).expect("the composite reads back");
-            Some(((width, height), image))
+            ((width, height), image)
         };
-        let Some((banded_extent, banded)) = composite(Some(256 << 10)) else { return };
-        let (whole_extent, whole) = composite(None).expect("the adapter that composited in bands composites the whole set");
+        let (banded_extent, banded) = composite(Some(256 << 10));
+        let (whole_extent, whole) = composite(None);
         assert_eq!(banded_extent, whole_extent, "both composites show the set at one extent");
         assert!(banded.chunks(4).any(|texel| texel[0] > 200 && texel[2] < 50), "the red fill shows");
         assert!(banded.chunks(4).any(|texel| texel[2] > 200 && texel[0] < 50), "the blue paint shows");

@@ -26,6 +26,9 @@ pub struct GpuBrushStroke {
     pub(super) smudge: Option<super::smudge::GpuSmudge>,
     /// A clone stroke's source, read at the clone offset
     pub(super) clone_source: Option<super::clone_source::GpuClone>,
+    /// Frees the compositor's cached GPU inputs before an append's one retry after running out of
+    /// GPU memory (`set_release_inputs`)
+    pub(super) release_inputs: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Drop for GpuBrushStroke {
@@ -37,6 +40,11 @@ impl Drop for GpuBrushStroke {
 }
 
 impl GpuBrushStroke {
+    /// What frees the compositor's cached GPU inputs when an append runs out of GPU memory
+    pub fn set_release_inputs(&mut self, release: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.release_inputs = Some(release);
+    }
+
     pub fn view(&self) -> wgpu::TextureView {
         self.view.clone()
     }
