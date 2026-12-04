@@ -131,9 +131,11 @@ fn raster(index: u32, record: bool) {
             let at = y * params.side + x;
             if record {
                 // Close to the kept nearness: the passes are separate pipelines, which a compiler
-                // may fuse differently, so the rounding follows the size of the terms summed
+                // may fuse differently, so the rounding follows the size of every term summed
+                // (the slope products before they cancel, and the offset's own terms)
                 let kept = unordered(atomicLoad(&nearness[at]));
-                let terms = abs(a.z) + abs(near - a.z);
+                let reach = abs(params.origin) + abs(centre * params.cell) + abs(a.xy);
+                let terms = abs(a.z) + dot(abs(surface.slope), reach);
                 if abs(near - kept) <= 4.0e-7 * terms {
                     atomicMin(&nearest[at], index);
                 }

@@ -536,6 +536,21 @@ fn show_gpu(app: &mut TextureCraftApp, ui: &Ui, rect: Rect) -> bool {
     if app.render.gpu_failure.as_ref().is_some_and(|(k, _)| *k == scene_key) {
         let shown = app.render.gpu.as_ref().filter(|view| view.has_image).map(|view| view.held.unwrap_or(view.texture));
         paint(ui, rect, shown);
+
+        // No more samples are traced, but "Save render..." still reads the retained image back
+        if let Some(view) = app.render.gpu.take() {
+            let mut read = view.read.lock().unwrap_or_else(PoisonError::into_inner);
+            if matches!(*read, Read::Wanted) {
+                let mut encoder = render_state.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_render_save") });
+                *read = Read::Copied(Readback::new(&render_state.device, &mut encoder, &view.out));
+                render_state.queue.submit([encoder.finish()]);
+            }
+            drop(read);
+            if poll_read(app, &render_state.device, &view) {
+                ui.ctx().request_repaint();
+            }
+            app.render.gpu = Some(view);
+        }
         return true;
     }
 
@@ -642,6 +657,8 @@ fn show_gpu(app: &mut TextureCraftApp, ui: &Ui, rect: Rect) -> bool {
         (status.samples, status.error.take())
     };
 
+    // An error belongs to the scene the view traced: a scene changed since then renders
+    let error = error.filter(|_| view.scene_key == scene_key);
     if let Some(error) = error {
         if texturecraft_render::gpu_memory::is_device_error(&error) {
             log::error!("GPU path tracing failed: {error}");

@@ -77,7 +77,10 @@ impl QuickMaskGpu {
             self.coverage.remove(&ts);
             self.empty.clone()
         } else {
-            if self.coverage.get(&ts).is_none_or(|(previous, _)| !previous.same_tiles(mask)) {
+            // The coverage extent follows the display shift: a new extent uploads again
+            let stale =
+                |(previous, view): &(TileImage, wgpu::TextureView)| !previous.same_tiles(mask) || (view.texture().width(), view.texture().height()) != extent;
+            if self.coverage.get(&ts).is_none_or(stale) {
                 self.coverage.remove(&ts);
                 self.coverage.insert(ts, (mask.clone(), upload_coverage(device, queue, extent, mask)));
             }
@@ -104,5 +107,40 @@ impl QuickMaskGpu {
                 wgpu::BindGroupEntry { binding: 3, resource: uniforms.as_entire_binding() },
             ],
         })
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::headless::Headless;
+
+    /// After a display shift change the committed mask uploads again at the new extent instead of
+    /// stretching the old upload
+    #[test]
+    fn a_shift_change_uploads_the_mask_coverage_at_the_new_extent() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let mut quick_mask = QuickMaskGpu::new(&gpu.device);
+        let base = gpu
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("tc_test_base"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let mut mask = TileImage::new(64, 64, 1);
+        mask.set(0, 0, &[u16::MAX]);
+        let overlay = QuickMaskOverlay { mask, inverted: false, stroke: None };
+        for extent in [(64, 64), (32, 32)] {
+            quick_mask.bindings((&gpu.device, &gpu.queue), 0, extent, &base, &overlay);
+            let texture = quick_mask.coverage.get(&0).map(|(_, view)| view.texture().size());
+            assert_eq!(texture.map(|size| (size.width, size.height)), Some(extent), "coverage at the overlay's extent");
+        }
     }
 }

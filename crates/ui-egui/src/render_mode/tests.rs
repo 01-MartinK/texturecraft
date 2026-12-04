@@ -173,6 +173,47 @@ fn a_gpu_trace_error_is_shown_without_a_cpu_render() {
     assert!(app.toasts.iter().any(|toast| toast.text.contains(error)));
 }
 
+/// After a GPU error the retained image can still be saved: the save reads it back although
+/// no more samples are traced
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_failed_gpu_render_still_reads_its_image_back_for_saving() {
+    let Some(mut app) = gpu_app() else { return };
+
+    let context = egui::Context::default();
+    draw_gpu(&mut app, &context, 0.0).drop_without_applying_deltas();
+    let error = "The GPU reported an error in GPU path tracing: a test";
+    app.render.gpu.as_ref().unwrap().status.lock().unwrap().error = Some(error.into());
+    draw_gpu(&mut app, &context, 0.01).drop_without_applying_deltas();
+    assert!(app.render.gpu_failure.is_some());
+
+    // "Save render..." asks for the copy
+    *app.render.gpu.as_ref().unwrap().read.lock().unwrap() = super::Read::Wanted;
+    draw_gpu(&mut app, &context, 0.02).drop_without_applying_deltas();
+    assert!(!matches!(*app.render.gpu.as_ref().unwrap().read.lock().unwrap(), super::Read::Wanted), "the failed render copies its image for the save");
+}
+
+/// An error of the scene traced before a change is not held against the changed scene,
+/// which renders on the GPU
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_gpu_trace_error_of_a_previous_scene_is_discarded() {
+    let Some(mut app) = gpu_app() else { return };
+
+    let context = egui::Context::default();
+    draw_gpu(&mut app, &context, 0.0).drop_without_applying_deltas();
+    let error = "The GPU reported an error in GPU path tracing: a test";
+    app.render.gpu.as_ref().unwrap().status.lock().unwrap().error = Some(error.into());
+
+    // The scene changes before the next frame reads the error
+    texturecraft_engine::execute(&mut app.session, "textureSet.settings", &serde_json::json!({"heightStrength": 5.0})).unwrap();
+    app.session.update();
+    draw_gpu(&mut app, &context, 0.01).drop_without_applying_deltas();
+    assert!(app.render.gpu_failure.is_none() && app.render.gpu_error.is_none(), "the changed scene is not refused");
+    assert!(app.render.job.is_none(), "no CPU render");
+    assert_eq!(app.render.gpu.as_ref().unwrap().scene_key, gpu_scene_key(&app.session), "the changed scene is traced");
+}
+
 /// A finished low-sample render must wake again to release its retained preview.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

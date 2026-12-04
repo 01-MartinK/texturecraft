@@ -173,8 +173,9 @@ impl EyeDepth {
             }
         }
 
-        let mut dist = vec![f32::MAX; (width * height) as usize];
-        let mut triangle = if record_triangles { vec![NO_TRI; (width * height) as usize] } else { Vec::new() };
+        let pixels = width as usize * height as usize;
+        let mut dist = vec![f32::MAX; pixels];
+        let mut triangle = if record_triangles { vec![NO_TRI; pixels] } else { Vec::new() };
         let band_len = BAND * width as usize;
         let mut triangle_bands: Vec<Option<&mut [u32]>> = triangle.chunks_mut(band_len).map(Some).collect();
         triangle_bands.resize_with(dist.len().div_ceil(band_len), || None);

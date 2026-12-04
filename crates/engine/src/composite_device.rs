@@ -48,17 +48,21 @@ pub trait CompositeDevice: Send + Sync {
 /// The material values at `texels` composited by `device`: None without a device or when it
 /// refuses the material (the caller composites on the CPU); its error when it reports one.
 /// Values come from the 8-bit display maps; roughness is the displayed one (1 − glossiness on
-/// specular/glossiness sets).
+/// specular/glossiness sets). Maps smaller than the set (a device whose textures cannot hold it)
+/// are read at the matching texel.
 pub(crate) fn samples(device: Option<&dyn CompositeDevice>, job: &CompositeJob, texels: &[(u32, u32)]) -> Result<Option<Vec<Sample>>, String> {
     let Some(device) = device else { return Ok(None) };
-    let maps = match device.display_maps(job, &[DisplayKind::BaseColor, DisplayKind::Orm, DisplayKind::Height]) {
-        Ok((size, _)) if size != (job.gbuf.width, job.gbuf.height) => return Err("the GPU returned display maps of the wrong size".into()),
-        Ok((_, maps)) => maps,
+    let set = (job.gbuf.width, job.gbuf.height);
+    let (size, maps) = match device.display_maps(job, &[DisplayKind::BaseColor, DisplayKind::Orm, DisplayKind::Height]) {
+        Ok((size, _)) if size.0 == 0 || size.1 == 0 || size.0 > set.0 || size.1 > set.1 => {
+            return Err("the GPU returned display maps of the wrong size".into());
+        }
+        Ok(answer) => answer,
         Err(GpuFailure::Refused(_)) => return Ok(None),
         Err(GpuFailure::Device(error)) => return Err(error),
     };
-    let width = job.gbuf.width as usize;
-    let texels_in_set = width * job.gbuf.height as usize;
+    let width = size.0 as usize;
+    let texels_in_set = width * size.1 as usize;
     let [base, orm, height] = maps.as_slice() else { return Err("the GPU returned the wrong display maps".into()) };
     if base.len() != texels_in_set * 4 || orm.len() != texels_in_set * 4 || height.len() != texels_in_set * 8 {
         return Err("the GPU returned display maps of the wrong size".into());
@@ -67,6 +71,7 @@ pub(crate) fn samples(device: Option<&dyn CompositeDevice>, job: &CompositeJob, 
     let samples = texels
         .iter()
         .map(|&(x, y)| {
+            let (x, y) = (u64::from(x) * u64::from(size.0) / u64::from(set.0), u64::from(y) * u64::from(size.1) / u64::from(set.1));
             let texel = y as usize * width + x as usize;
             let height = height.get(texel * 8..texel * 8 + 2).map_or(0.0, |h| half::f16::from_le_bytes([h[0], h[1]]).to_f32());
             Sample { base: [0, 1, 2].map(|k| srgb_to_linear(byte(base, texel, k))), metallic: byte(orm, texel, 2), roughness: byte(orm, texel, 1), height }
@@ -87,6 +92,8 @@ mod tests {
     struct FakeDevice {
         failure: Option<GpuFailure>,
         composites: AtomicUsize,
+        /// Halvings past the job's shift (a device whose textures cannot hold the set)
+        reduced: u32,
     }
 
     impl CompositeDevice for FakeDevice {
@@ -96,7 +103,7 @@ mod tests {
                 return Err(failure.clone());
             }
 
-            let size = (job.gbuf.width >> job.shift, job.gbuf.height >> job.shift);
+            let size = (job.gbuf.width >> (job.shift + self.reduced), job.gbuf.height >> (job.shift + self.reduced));
             let texels = (size.0 * size.1) as usize;
             let height = half::f16::from_f32(0.25).to_le_bytes();
             let maps = kinds
@@ -122,7 +129,7 @@ mod tests {
     }
 
     fn device(failure: Option<GpuFailure>) -> FakeDevice {
-        FakeDevice { failure, composites: AtomicUsize::new(0) }
+        FakeDevice { failure, composites: AtomicUsize::new(0), reduced: 0 }
     }
 
     /// The material overview composites on the device at the overview's step; a device error is
@@ -145,6 +152,20 @@ mod tests {
         let refused = snapshot.render(Some(&device(Some(GpuFailure::Refused("a test refusal".into())))), None).unwrap();
         let on_cpu = session.material_overview(0, 128).unwrap();
         assert_eq!((refused.size, refused.maps), (on_cpu.size, on_cpu.maps));
+
+        // A cancelled overview composites nowhere, the CPU included
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        assert_eq!(snapshot.render(None, Some(&cancelled)).err().as_deref(), Some("the overview was cancelled"));
+    }
+
+    /// A device whose textures cannot hold the set returns smaller maps: the preview reads each
+    /// texel's value from the matching texel instead of failing
+    #[test]
+    fn a_preview_reads_reduced_display_maps() {
+        let reduced = FakeDevice { reduced: 1, ..device(None) };
+        let filter = crate::preview::filter("levels", 8, Some(&reduced)).unwrap().unwrap();
+        let samples: Vec<_> = filter.iter().flatten().copied().collect();
+        assert!(!samples.is_empty() && samples.iter().all(|sample| sample.metallic == 1.0 && sample.height == 0.25), "{samples:?}");
     }
 
     /// The shelf's filter preview and the orb's material preview take their values from the device

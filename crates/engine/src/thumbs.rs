@@ -21,6 +21,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use texturecraft_compose::{BakedMaps, ImageStore, Inputs, PixelStore, THUMB_TEXELS, ThumbImage, ThumbOutput, ThumbPlan, ThumbTarget, thumb};
 use texturecraft_core::Project;
@@ -52,6 +53,9 @@ pub struct ThumbSnapshot {
     /// The set's own G-buffer, which the GPU composites read at every 2^shift-th texel
     set_gbuf: Option<Arc<UvGBuffer>>,
     device: Option<Arc<dyn CompositeDevice>>,
+    /// Set when the app changes the composite device: the snapshot's jobs stop before their
+    /// next attempt and free the worker for the new device's pictures
+    cancel: Arc<AtomicBool>,
 }
 
 impl ThumbSnapshot {
@@ -72,6 +76,7 @@ impl ThumbSnapshot {
             bounds: s.mesh.bounds(),
             set_gbuf: s.caches.get(ts).map(|cache| cache.gbuf.clone()),
             device,
+            cancel: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -107,6 +112,9 @@ impl ThumbSnapshot {
                 Ok(None) => {}
                 Err(error) => return Err(error),
             }
+        }
+        if self.cancel.load(Ordering::Acquire) {
+            return Err("the thumbnail was cancelled".into());
         }
 
         let inp = Inputs {
@@ -146,7 +154,7 @@ impl ThumbSnapshot {
             images: &self.images,
             shift,
             padding: None,
-            cancel: None,
+            cancel: Some(&self.cancel),
         };
         match device.thumbnail(&job, plan.output) {
             Ok(image) => Ok(Some(Some(square(&image, THUMB_TEXELS)))),
@@ -335,9 +343,14 @@ impl ThumbService {
             _ => false,
         };
         if !same {
+            // Jobs of the old device stop, and its errors are reported again on the new one
+            if let Some(snapshot) = &self.snapshot {
+                snapshot.cancel.store(true, Ordering::Release);
+            }
             self.device = device;
             self.snapshot = None;
             self.seen = None;
+            self.last_error = None;
         }
     }
 
@@ -611,6 +624,9 @@ mod tests {
         }
 
         fn thumbnail(&self, job: &CompositeJob, _output: ThumbOutput) -> Result<ThumbImage, GpuFailure> {
+            if job.cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+                return Err(GpuFailure::Device("the preview was cancelled".into()));
+            }
             if let Some(failure) = &self.0 {
                 return Err(failure.clone());
             }
@@ -618,6 +634,46 @@ mod tests {
             let (width, height) = (job.gbuf.width >> job.shift, job.gbuf.height >> job.shift);
             Ok(ThumbImage { width, height, rgba: [9, 8, 7, 6].repeat((width * height) as usize) })
         }
+    }
+
+    /// A job dispatched for one device stops once the app switches devices, instead of keeping
+    /// the worker busy with a picture nobody shows
+    #[test]
+    fn a_device_change_cancels_the_old_devices_jobs() {
+        let session = test_session().unwrap();
+        let target = ThumbTarget::Content { layer: session.selected_layer().unwrap(), channel: Channel::BaseColor };
+        let (mut service, jobs, _results) = held_worker();
+        service.set_composite_device(Some(Arc::new(ThumbDevice(None))));
+        service.begin_frame(&session, 0.0);
+        service.get(&session, target);
+        service.poll(&session);
+        let job = jobs.try_recv().unwrap();
+
+        service.set_composite_device(None);
+        assert!(job.snapshot.render(target).is_err(), "the old device's job stops");
+    }
+
+    /// The same GPU error on a new device is reported again
+    #[test]
+    fn a_device_change_reports_the_same_error_again() {
+        let session = test_session().unwrap();
+        let target = ThumbTarget::Content { layer: session.selected_layer().unwrap(), channel: Channel::BaseColor };
+        let error = GpuFailure::Device("Not enough GPU memory for a test".into());
+        let (mut service, jobs, results) = held_worker();
+        let mut reported = Vec::new();
+        for frame in 0..2 {
+            service.set_composite_device(Some(Arc::new(ThumbDevice(Some(error.clone())))));
+            service.begin_frame(&session, f64::from(frame));
+            service.get(&session, target);
+            service.poll(&session);
+            let job = jobs.try_recv().unwrap();
+            results.send(Done { generation: job.generation, target, image: job.snapshot.render(target) }).unwrap();
+            service.begin_frame(&session, f64::from(frame) + 0.5);
+            service.get(&session, target);
+            service.poll(&session);
+            reported.push(service.take_errors().len());
+        }
+        assert_eq!(reported, [1, 1], "each device reports its error");
     }
 
     /// A layer thumbnail comes from the device as a square of the thumbnail size; a device error

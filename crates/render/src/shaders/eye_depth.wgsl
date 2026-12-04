@@ -57,7 +57,10 @@ fn clear(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     atomicStore(&depth[at], ordered(EMPTY));
-    atomicStore(&nearest[at], NO_TRIANGLE);
+    // Without recorded triangles the binding holds one element only
+    if at < arrayLength(&nearest) {
+        atomicStore(&nearest[at], NO_TRIANGLE);
+    }
 }
 
 // Rasterize one triangle: keep its depth (pass 0) or, where its depth is the nearest, its number

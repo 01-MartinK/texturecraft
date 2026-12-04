@@ -403,7 +403,7 @@ mod tests {
     fn inputs_larger_than_the_device_composite_in_bands() {
         use texturecraft_core::Filter;
 
-        use crate::gpu_composite::{BANDED_UPLOADS, CompositeRegion};
+        use crate::gpu_composite::{BANDED_UPLOADS, CompositeRegion, UPLOAD_WAITS};
 
         let tightened = |side: u32, binding: u64| {
             Headless::for_tests_with_limits(move |adapter| wgpu::Limits {
@@ -448,7 +448,11 @@ mod tests {
         let mut case = OracleCase::new(&project, &pixels, &baked, &images, &mesh);
         case.mask_owner = Some(owner);
         BANDED_UPLOADS.set(0);
+        UPLOAD_WAITS.set(0);
         assert_matches_cpu(&mut gpu, &case, Tolerance::POINT, "coverage larger than a binding");
         assert!(BANDED_UPLOADS.get() >= 3, "the coverage composited in {} bands", BANDED_UPLOADS.get());
+        // The bands' coverage counts toward the uploads in flight: a mask without paint still
+        // waits for earlier bands before the next band's inputs exceed what one binding holds
+        assert!(UPLOAD_WAITS.get() >= 1, "no wait for earlier bands' inputs");
     }
 }

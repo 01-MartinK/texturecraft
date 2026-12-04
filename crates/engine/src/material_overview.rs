@@ -81,6 +81,9 @@ impl OverviewSnapshot {
             }
         }
 
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+            return Err("the overview was cancelled".into());
+        }
         self.on_cpu().ok_or_else(|| "the texture set no longer exists".to_string())
     }
 

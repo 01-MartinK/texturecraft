@@ -1,8 +1,10 @@
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use texturecraft_engine::compose::{DisplayKind, ThumbImage, ThumbOutput};
 use texturecraft_engine::composite_device::{CompositeDevice, CompositeJob};
 use texturecraft_engine::gpu_failure::GpuFailure;
+use texturecraft_render::gpu_memory::GpuMemoryBudget;
 use texturecraft_render::gpu_preview::{PreparedPreview, PreviewCompositor, PreviewFailure, PreviewInputs, PreviewResult, run_until_ready};
 
 use super::{egui_wgpu, wgpu};
@@ -14,20 +16,31 @@ use super::{egui_wgpu, wgpu};
 pub(super) struct PreviewCompositeDevice {
     pub(super) render_state: egui_wgpu::RenderState,
     pub(super) compositor: Mutex<PreviewCompositor>,
+    /// The GPU memory budget setting in megabytes (0: automatic), which caps the preview
+    /// renderer's cached inputs as it caps the viewport's
+    memory_budget_mb: Arc<AtomicU32>,
 }
 
 impl PreviewCompositeDevice {
-    pub(super) fn new(render_state: egui_wgpu::RenderState) -> PreviewCompositeDevice {
-        PreviewCompositeDevice { render_state, compositor: Mutex::new(PreviewCompositor::asynchronous()) }
+    pub(super) fn new(render_state: egui_wgpu::RenderState, memory_budget_mb: Arc<AtomicU32>) -> PreviewCompositeDevice {
+        PreviewCompositeDevice { render_state, compositor: Mutex::new(PreviewCompositor::asynchronous()), memory_budget_mb }
+    }
+
+    /// Apply the current budget setting before a preview composites
+    fn follow_budget(&self) {
+        let budget = GpuMemoryBudget::from_megabytes(self.memory_budget_mb.load(Ordering::Relaxed));
+        self.compositor.lock().unwrap_or_else(PoisonError::into_inner).set_memory_budget(budget);
     }
 }
 
 impl CompositeDevice for PreviewCompositeDevice {
     fn display_maps(&self, job: &CompositeJob, kinds: &[DisplayKind]) -> Result<texturecraft_engine::composite_device::DisplayMaps, GpuFailure> {
+        self.follow_budget();
         display_maps(&self.compositor, (&self.render_state.device, &self.render_state.queue), job, kinds)
     }
 
     fn thumbnail(&self, job: &CompositeJob, output: ThumbOutput) -> Result<ThumbImage, GpuFailure> {
+        self.follow_budget();
         thumbnail(&self.compositor, (&self.render_state.device, &self.render_state.queue), job, output)
     }
 }

@@ -74,6 +74,14 @@ pub enum PreviewResult {
 }
 
 impl PreparedPreview {
+    /// Apply the GPU memory setting to the preview renderer's cached inputs, as the viewport's
+    pub fn set_memory_budget(&mut self, budget: crate::gpu_memory::GpuMemoryBudget) {
+        self.budget = budget;
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_memory_budget(budget);
+        }
+    }
+
     /// The display maps `kinds` of `inputs`
     pub fn maps(inputs: &PreviewInputs, kinds: &[DisplayKind]) -> Result<PreparedPreview, PreviewFailure> {
         let mut program = CompositeProgram::try_compile_region(inputs.project, inputs.pixels, inputs.ts, None).map_err(refused)?;
@@ -140,13 +148,15 @@ pub fn run_until_ready(
 pub struct PreviewCompositor {
     renderer: Option<Renderer>,
     asynchronous: bool,
+    /// The user's optional cap on cached layer inputs (Auto: none of its own)
+    budget: crate::gpu_memory::GpuMemoryBudget,
 }
 
 impl PreviewCompositor {
     /// A compositor whose new pipelines compile on worker threads ([`Self::run`] answers None
     /// meanwhile); synchronous on wasm
     pub fn asynchronous() -> PreviewCompositor {
-        PreviewCompositor { renderer: None, asynchronous: !cfg!(target_arch = "wasm32") }
+        PreviewCompositor { renderer: None, asynchronous: !cfg!(target_arch = "wasm32"), budget: Default::default() }
     }
 
     /// The display maps `kinds` of `inputs` (row-major at the display size, packed as
@@ -234,15 +244,39 @@ impl PreviewCompositor {
 
     /// Composite `prepared` on the preview renderer; None while its pipelines compile
     fn composite(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, prepared: &PreparedPreview) -> Result<Option<&mut Renderer>, PreviewFailure> {
-        // Display textures stay one texel until a composite writes them at the display size
-        let asynchronous = self.asynchronous;
-        let renderer = self.renderer.get_or_insert_with(|| {
-            let mut renderer = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
-            renderer.set_asynchronous_compile(asynchronous);
-            renderer
+        // Display textures stay one texel until a composite writes them at the display size. A
+        // setup the GPU fails is a device error, and the next job starts a new renderer
+        let (asynchronous, budget) = (self.asynchronous, self.budget);
+        let setup = crate::gpu_trace::scoped(device, "preview renderer setup", || {
+            let renderer = self.renderer.get_or_insert_with(|| {
+                let mut renderer = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
+                renderer.set_asynchronous_compile(asynchronous);
+                renderer.set_memory_budget(budget);
+                renderer
+            });
+            renderer.set_display_shift(prepared.shift);
+            renderer.set_texture_sets(device, queue, &prepared.sets, prepared.materials);
+            #[cfg(test)]
+            if FAIL_SETUP.replace(false) {
+                // An invalid texture stands for an allocation the GPU refuses
+                let size = wgpu::Extent3d { width: 0, height: 0, depth_or_array_layers: 1 };
+                let _invalid = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("tc_test_failed_setup"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+            }
         });
-        renderer.set_display_shift(prepared.shift);
-        renderer.set_texture_sets(device, queue, &prepared.sets, prepared.materials);
+        if let Err(error) = setup {
+            self.renderer = None;
+            return Err(PreviewFailure::Device(error));
+        }
+        let renderer = self.renderer.as_mut().ok_or_else(|| refused("the preview renderer is missing"))?;
 
         // The composite frees its cached inputs and retries once when the GPU runs out of memory
         match renderer.composite_on_gpu(device, queue, prepared.ts, &prepared.program) {
@@ -264,8 +298,17 @@ fn refused(reason: &str) -> PreviewFailure {
     PreviewFailure::Refused(reason.to_string())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: the next preview renderer setup fails on the device
+    static FAIL_SETUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Read `texture` back; the staging allocation and copy run in an error scope, so a GPU that
+/// refuses them is a device error
 fn read(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Result<(u32, u32, Vec<u8>), PreviewFailure> {
-    Readback::blocking(device, queue, texture)
+    crate::gpu_trace::scoped(device, "preview readback", || Readback::blocking(device, queue, texture))
+        .map_err(PreviewFailure::Device)?
         .ok_or_else(|| PreviewFailure::Device(crate::gpu_memory::device_error("preview readback", "the map could not be read")))
 }
 
@@ -474,5 +517,26 @@ mod tests {
         let failure = compositor.display_maps(&gpu.device, &gpu.queue, &inputs, &[DisplayKind::BaseColor]).unwrap_err();
 
         assert!(matches!(failure, PreviewFailure::Device(_)), "{failure:?}");
+    }
+
+    /// A renderer setup the GPU fails is a device error, and the next preview starts a new
+    /// renderer instead of compositing on the failed one
+    #[test]
+    fn a_failed_preview_renderer_setup_is_a_device_error() {
+        let Some(gpu) = crate::headless::Headless::for_required_tests() else { return };
+        let size = TILE;
+        let project = material(size);
+        let mesh = Arc::new(primitives::sphere(1.0, 16, 8));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, size, size));
+        let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());
+        let inputs =
+            PreviewInputs { project: &project, ts: 0, pixels: &pixels, mesh: &mesh, gbuf: &gbuf, baked: &baked, images: &images, shift: 0, padding: None };
+
+        let mut compositor = PreviewCompositor::default();
+        FAIL_SETUP.set(true);
+        let failure = compositor.display_maps(&gpu.device, &gpu.queue, &inputs, &[DisplayKind::BaseColor]);
+        assert!(matches!(failure, Err(PreviewFailure::Device(_))), "{:?}", failure.map(|_| ()));
+        assert!(compositor.renderer.is_none(), "the failed renderer is dropped");
+        assert!(compositor.display_maps(&gpu.device, &gpu.queue, &inputs, &[DisplayKind::BaseColor]).is_ok(), "the next preview composites");
     }
 }

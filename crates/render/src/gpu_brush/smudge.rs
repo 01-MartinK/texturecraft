@@ -92,10 +92,15 @@ pub(super) struct GpuSmudge {
     lane_state: wgpu::Buffer,
     /// Bound in place of lane textures when the copies share the stroke's
     blank: Lane,
-    output: Option<wgpu::Buffer>,
+    /// One deposit output per chunk position, reused by every stamp (a stamp's chunks need their
+    /// own, as all of them deposit before any copies back)
+    outputs: Vec<wgpu::Buffer>,
     /// Tests: fewer tiles per chunk than the device's limits allow
     #[cfg(test)]
     chunk_limit: Option<usize>,
+    /// Tests: how many deposit outputs the stroke allocated
+    #[cfg(test)]
+    output_allocations: usize,
 }
 
 fn array_texture(device: &wgpu::Device, size: [u32; 2], layers: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
@@ -254,9 +259,11 @@ impl GpuSmudge {
                 scalars: array_texture(device, [1, 1], 1, wgpu::TextureFormat::R16Uint),
                 colors: array_texture(device, [1, 1], 1, wgpu::TextureFormat::Rgba16Uint),
             },
-            output: None,
+            outputs: Vec::new(),
             #[cfg(test)]
             chunk_limit: None,
+            #[cfg(test)]
+            output_allocations: 0,
         })
     }
 
@@ -380,24 +387,28 @@ impl GpuBrushStroke {
             // Every chunk deposits before any copies back, so all reads see the state before the stamp
             let output_bytes = chunk_tiles * u64::from(smudge.tile_words) * 4;
             let chunk_count = tiles.len().div_ceil(per_chunk);
-            let outputs: Vec<wgpu::Buffer> = if chunk_count == 1 {
-                if smudge.output.as_ref().is_none_or(|output| output.size() < output_bytes) {
+            for position in 0..chunk_count {
+                if smudge.outputs.get(position).is_none_or(|output| output.size() < output_bytes) {
                     let bytes = output_bytes.next_power_of_two().min(binding).max(output_bytes);
-                    smudge.output = Some(buffer(&device, "tc_smudge_output", bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC));
+                    let output = buffer(&device, "tc_smudge_output", bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+                    #[cfg(test)]
+                    {
+                        smudge.output_allocations += 1;
+                    }
+                    match smudge.outputs.get_mut(position) {
+                        Some(slot) => *slot = output,
+                        None => smudge.outputs.push(output),
+                    }
                 }
-                vec![smudge.output.clone().ok_or("smudge output buffer missing")?]
-            } else {
-                (0..chunk_count)
-                    .map(|_| buffer(&device, "tc_smudge_output", output_bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC))
-                    .collect()
-            };
+            }
+            let outputs = &smudge.outputs[..chunk_count];
             let scratch = self.scratch.as_ref().ok_or("brush scratch buffer missing")?;
             let lane_textures = smudge.lanes.get(lane as usize).filter(|_| smudge.isolated).unwrap_or(&smudge.blank);
             let lane_views = (lane_textures.alpha.create_view(&Default::default()), array_view(&lane_textures.scalars), array_view(&lane_textures.colors));
             let maps = [&smudge.source.0, &smudge.source.1, &smudge.carried.0, &smudge.carried.1].map(array_view);
             let chunks: Vec<StampChunk> = tiles
                 .chunks(per_chunk)
-                .zip(&outputs)
+                .zip(outputs)
                 .map(|(chunk, output)| {
                     let mut cells = self.tile_cells(chunk.iter().map(|&tile| (tile, &[0_u32][..])));
                     for index in 0..chunk.len() {
@@ -690,6 +701,11 @@ mod tests {
         (differ, covered)
     }
 
+    /// Texels the GPU paints (alpha above `step`) where the CPU leaves the stroke clear
+    fn extra_paint(cpu: &TileImage, gpu: &TileImage, step: u16) -> usize {
+        (0..SIZE).flat_map(|y| (0..SIZE).map(move |x| (x, y))).filter(|&(x, y)| cpu.get(x, y)[0] == 0 && gpu.get(x, y)[0] > step).count()
+    }
+
     /// Smudge stamps drag the source on the GPU as `Pickup::stamp` does: the first stamp only
     /// picks up, a drag carries the edge along, a jump drags nothing, in the 2D and the 3D view,
     /// and with symmetry each copy drags its own trail.
@@ -790,9 +806,15 @@ mod tests {
                     tiles.extend(stroke.append_uv(batch).unwrap());
                 }
             }
+            if one_tile_chunks {
+                // Stamps reuse the deposit outputs of their chunk positions
+                let smudge = stroke.smudge.as_ref().unwrap();
+                assert_eq!(smudge.output_allocations, smudge.outputs.len(), "{case}: one output per chunk position");
+            }
             let (alpha, values) = stroke.read_carried(&tiles).unwrap();
             let carried = &cpu.pickup.as_ref().unwrap().values;
             let (alpha_differ, covered) = differing(&cpu.alpha, &alpha, &cpu.alpha, 64);
+            let alpha_differ = alpha_differ + extra_paint(&cpu.alpha, &alpha, 64);
             assert!(covered > 500, "{case}: the stroke deposits ({covered} texels)");
             assert!(alpha_differ * 200 <= covered, "{case}: {alpha_differ}/{covered} alpha texels differ");
             for channel in CHANNELS {
@@ -879,6 +901,7 @@ mod tests {
         let (alpha, values) = stroke.read_carried(&tiles).unwrap();
         let carried = &cpu.pickup.as_ref().unwrap().values;
         let (alpha_differ, covered) = differing(&cpu.alpha, &alpha, &cpu.alpha, 64);
+        let alpha_differ = alpha_differ + extra_paint(&cpu.alpha, &alpha, 64);
         assert!(covered > 300 && alpha_differ == 0, "{alpha_differ}/{covered} alpha texels differ");
         for channel in CHANNELS {
             let (differ, _) = differing(&carried[&channel], &values[&channel], &cpu.alpha, 64);

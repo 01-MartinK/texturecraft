@@ -193,9 +193,11 @@ fn smudge_center(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-// Rust's f32::round (half away from zero)
+// Rust's f32::round (half away from zero); the fraction is compared, as adding 0.5 rounds up a
+// value just below a half
 fn round_away(v: f32) -> f32 {
-    return sign(v) * floor(abs(v) + 0.5);
+    let whole = floor(abs(v));
+    return sign(v) * (whole + select(0.0, 1.0, abs(v) - whole >= 0.5));
 }
 
 @compute @workgroup_size(1)

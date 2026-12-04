@@ -1110,6 +1110,29 @@ fn a_failed_gpu_brush_readback_is_returned_not_painted_on_the_cpu() {
     }
 }
 
+/// A whole 2D stroke keeps its GPU brush until the commit: a failed stencil readback fails it,
+/// the CPU does not sample the stencil instead
+#[test]
+fn a_whole_uv_stroke_reads_its_stencil_from_the_device() {
+    let mut session = session_at(TEXTURE_SIZE);
+    let name = half_black_stencil(&mut session);
+    execute(&mut session, "tool.projection", &Value::Null).unwrap();
+    execute(&mut session, "tool.stencil", &json!({"image": name, "scale": 1.0, "tile": true})).unwrap();
+    execute(&mut session, "tool.material", &json!({"channel": "baseColor", "color": [1.0, 0.0, 0.0]})).unwrap();
+    session.brush_device = Some(texturecraft_engine::brush_device::BrushBackend {
+        device: std::sync::Arc::new(FailingReadback { alpha: false }),
+        surface: std::sync::Arc::downgrade(&session.caches[0].gbuf),
+    });
+    let before = session.doc.clone();
+    let history = session.history_labels();
+
+    let error = session.stroke_uv_points(&[Vec2::new(0.4, 0.5), Vec2::new(0.6, 0.5)]).unwrap_err().to_string();
+
+    assert!(error.contains("GPU stencil readback failed"), "{error}");
+    assert!(same_document(&session.doc, &before), "the document keeps no paint");
+    assert_eq!(session.history_labels(), history);
+}
+
 #[test]
 fn a_mask_stroke_shows_through_the_stencil_while_painting_as_it_commits() {
     let mut session = session_at(TEXTURE_SIZE);

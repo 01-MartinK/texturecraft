@@ -132,9 +132,17 @@ impl BrushPipeline {
             .clone()
     }
 
-    /// Drop the generated library tip (a failed brush start may have left it invalid)
-    pub(crate) fn forget_library_tip(&mut self) {
+    /// Drop the generated library tip and the surface covers (a failed brush start may have
+    /// left them invalid, so the retry allocates them again)
+    pub(crate) fn forget_failed_start(&mut self) {
         self.library_tip = None;
+        self.covers = None;
+    }
+
+    /// Tests: whether surface covers are kept for a G-buffer
+    #[cfg(test)]
+    pub(crate) fn has_covers(&self) -> bool {
+        self.covers.is_some()
     }
 
     /// Tests: the side of the library alpha the last brush generated

@@ -409,7 +409,7 @@ fn display_dims(size: (u32, u32), shift: u32) -> (u32, u32) {
 /// (`Renderer::set_display_shift`), or more where the device's textures cannot hold the set
 /// (`max_side`: `max_texture_dimension_2d`).
 pub fn set_shift(size: (u32, u32), display_shift: u32, max_side: u32) -> u32 {
-    (0..31).find(|s| size.0.max(size.1) >> s <= max_side.max(1)).unwrap_or(0).max(display_shift)
+    (0..=31).find(|s| size.0.max(size.1) >> s <= max_side.max(1)).unwrap_or(0).max(display_shift)
 }
 
 /// Width and height of the aux (mesh map / image / ID mask / quick mask / mask view) texture of
@@ -1690,9 +1690,9 @@ impl Renderer {
         };
 
         // A device error keeps the compositor and its cached inputs (a retry may free them), but
-        // not a library tip its error may have left invalid
+        // not a library tip or surface covers its error may have left invalid
         if !matches!(stroke, Ok(Ok(_))) {
-            brush.forget_library_tip();
+            brush.forget_failed_start();
         }
         self.compositor = Some(compositor);
         self.brush = Some(brush);
@@ -2456,6 +2456,12 @@ impl Renderer {
         }
         self.content_rev += 1;
         Ok(())
+    }
+
+    /// Tests: whether the GPU brush keeps surface covers
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn has_brush_covers(&self) -> bool {
+        self.brush.as_ref().is_some_and(crate::gpu_brush::BrushPipeline::has_covers)
     }
 
     /// Tests: the side of the library alpha the GPU brush generated last
@@ -3657,6 +3663,7 @@ mod tests {
             let extent = aux_extent(size, shift);
             assert_eq!((extent.0 << shift, extent.1 << shift), size, "{size:?}: every 2^shift-th texel, as the CPU samples it");
         }
+        assert_eq!(set_shift((u32::MAX, 1), 0, 1), 31, "the last shift that fits counts too");
     }
 
     #[test]

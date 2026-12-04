@@ -218,10 +218,13 @@ mod tests {
         let tiles = stroke.append_uv(&stamps).unwrap();
         let (alpha, values) = stroke.read_carried(&tiles).unwrap();
         let carried = &cpu.pickup.as_ref().unwrap().values;
-        let (mut covered, mut edge) = (0, false);
+        let (mut covered, mut edge, mut alpha_differ) = (0, false, 0);
         for y in 0..SIZE {
             for x in 0..SIZE {
-                if cpu.alpha.get(x, y)[0] == 0 || alpha.get(x, y)[0] == 0 {
+                // Coverage first: a texel only one of them paints is a difference, not skipped
+                let (expected, actual) = (cpu.alpha.get(x, y)[0], alpha.get(x, y)[0]);
+                alpha_differ += usize::from(expected.abs_diff(actual) > 64);
+                if expected == 0 || actual == 0 {
                     continue;
                 }
 
@@ -233,5 +236,6 @@ mod tests {
             }
         }
         assert!(covered > 500 && edge, "the stroke clones ({covered} texels) up to the set's edge");
+        assert!(alpha_differ * 200 <= covered, "{alpha_differ}/{covered} alpha texels differ");
     }
 }

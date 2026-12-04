@@ -42,12 +42,19 @@ pub(in crate::gpu_composite) fn shared(shared: bool, supports_curvature: bool, s
 fn compile_checked(device: &wgpu::Device, label: &str, compile: impl FnOnce() -> wgpu::ComputePipeline) -> Result<wgpu::ComputePipeline, String> {
     let scoped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::gpu_trace::scoped(device, label, compile)));
     match scoped {
-        Ok(result) => result.map_err(|error| format!("GPU pipeline {label} failed to compile: {error}")),
+        Ok(result) => result.map_err(|error| compile_error(label, error)),
         Err(panic) => {
             let message = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()));
             Err(format!("GPU pipeline {label} failed to compile: {}", message.unwrap_or_default()))
         }
     }
+}
+
+/// A compile's error as the caller sees it: a lack of GPU memory stays as the device reported it,
+/// so callers free their caches and retry; other errors name the pipeline.
+#[cfg(not(target_arch = "wasm32"))]
+fn compile_error(label: &str, error: String) -> String {
+    if crate::gpu_memory::is_out_of_memory(&error) { error } else { format!("GPU pipeline {label} failed to compile: {error}") }
 }
 
 impl CompositePipelines {
@@ -171,8 +178,18 @@ impl CompositePipelines {
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
-    use super::compile_checked;
+    use super::{compile_checked, compile_error};
     use crate::headless::Headless;
+
+    /// A compile that runs out of GPU memory keeps the device's error, so the renderer frees its
+    /// cached inputs and retries instead of treating it as a refusal.
+    #[test]
+    fn a_compile_out_of_memory_stays_an_out_of_memory_error() {
+        let oom = crate::gpu_memory::out_of_memory_error("tc_test_pipeline", "allocation failed");
+        assert!(crate::gpu_memory::is_out_of_memory(&compile_error("tc_test_pipeline", oom)));
+        let other = compile_error("tc_test_pipeline", "validation".into());
+        assert!(other.contains("tc_test_pipeline") && !crate::gpu_memory::is_out_of_memory(&other));
+    }
 
     /// A pipeline the device rejects (an entry point the module lacks) must come back from the
     /// worker-side compile as an error, even though the app's uncaptured-error handler only logs:

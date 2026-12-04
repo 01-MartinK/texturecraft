@@ -1068,6 +1068,8 @@ thread_local! {
     pub(crate) static PRE_PASS_CHUNK_WINDOWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: the chunks that uploaded banded inputs (`BandedInputs::upload`)
     pub(crate) static BANDED_UPLOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: the waits for earlier chunks before a chunk's paint and banded inputs upload
+    pub(crate) static UPLOAD_WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Bound scratch by the adapter limits and the shader's 32-bit word addressing.

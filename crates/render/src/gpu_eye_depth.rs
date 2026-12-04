@@ -86,10 +86,10 @@ impl GpuEyeDepth {
     ) -> Result<EyeDepth, String> {
         let raster = DepthRaster::new(mesh, camera, width, height, record_triangles);
         let pixels = u64::from(raster.width) * u64::from(raster.height);
-        let bytes = pixels * 4;
-        if bytes > device.limits().max_storage_buffer_binding_size || pixels > u64::from(u32::MAX) {
+        let bytes = pixels.checked_mul(4).filter(|&bytes| bytes <= device.limits().max_storage_buffer_binding_size && pixels <= u64::from(u32::MAX));
+        let Some(bytes) = bytes else {
             return Err(format!("A {}×{} depth buffer exceeds this GPU's buffer limit.", raster.width, raster.height));
-        }
+        };
 
         let vertices: Vec<[f32; 4]> =
             raster.screen.iter().zip(&raster.vertex_depth).map(|(point, &key)| point.map_or([0.0; 4], |point| [point.x, point.y, key, 1.0])).collect();
@@ -122,12 +122,17 @@ impl GpuEyeDepth {
                 let contents = if contents.is_empty() { &[0; 16][..] } else { contents };
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::STORAGE })
             };
-            let scratch = |label: &str, usage: wgpu::BufferUsages| {
-                device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes, usage, mapped_at_creation: false })
+            let scratch = |label: &str, size: u64, usage: wgpu::BufferUsages| {
+                device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
             };
             let readable = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
-            let (depth_keys, nearest, distance) =
-                (scratch("tc_eye_depth_keys", readable), scratch("tc_eye_depth_nearest", readable), scratch("tc_eye_depth_distance", readable));
+            // Only the recorded pass writes triangle numbers; otherwise the binding needs one element
+            let nearest_bytes = if record_triangles { bytes } else { 16 };
+            let (depth_keys, nearest, distance) = (
+                scratch("tc_eye_depth_keys", bytes, readable),
+                scratch("tc_eye_depth_nearest", nearest_bytes, readable),
+                scratch("tc_eye_depth_distance", bytes, readable),
+            );
             let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tc_eye_depth_params"),
                 contents: bytemuck::cast_slice(&params),

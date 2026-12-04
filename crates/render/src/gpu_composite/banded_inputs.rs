@@ -39,6 +39,12 @@ impl BandedInputs {
     /// Which inputs of `program` exceed the device whole. An error names an input that does
     /// not fit and cannot be banded: wider than the device, or read by a whole-set pass.
     pub(super) fn plan(limits: &wgpu::Limits, program: &CompositeProgram, whole_set_pass: bool) -> Result<Self, String> {
+        // A banded coverage slices the triangle grid per band: refuse a grid that does not match
+        // its size as the whole upload does
+        if let Some((map, _)) = &program.coverage {
+            super::validate_triangle_grid(map)?;
+        }
+
         let dimension = limits.max_texture_dimension_2d;
         let mut banded = Self::default();
         if let Some((_, gbuf)) = &program.surface
@@ -126,6 +132,28 @@ impl BandedInputs {
                 u64::from(last - first) * u64::from(baked.blocks()) <= u64::from(limits.max_texture_dimension_2d)
             });
         surface && coverage && bake
+    }
+
+    /// Bytes [`Self::upload`] allocates on the device for the set rows [low, high)
+    pub(super) fn bytes(self, program: &CompositeProgram, source_height: u32, [low, high]: [u32; 2]) -> u64 {
+        let (low, high) = (low.min(source_height), high.min(source_height).max(low.min(source_height) + 1));
+        let rows = u64::from(high - low);
+        let surface = match &program.surface {
+            Some((_, gbuf)) if self.surface => u64::from(gbuf.width) * rows * if program.needs_surface { 8 } else { 4 },
+            _ => 0,
+        };
+        let coverage = match &program.coverage {
+            Some((map, _)) if self.coverage => coverage_pitch(map) * rows * 4,
+            _ => 0,
+        };
+        let baked = match &program.baked {
+            Some(baked) if self.bake => {
+                let [first, last] = Self::bake_rows(program, baked, source_height, [low, high]);
+                u64::from(baked.width) * u64::from(last - first) * u64::from(baked.blocks()) * 16
+            }
+            _ => 0,
+        };
+        surface + coverage + baked
     }
 
     /// Upload the banded inputs of the set rows [low, high) (clamped to the set)
@@ -259,4 +287,27 @@ pub(super) fn pack_bake_rows(baked: &BakedInputs, block: u32, [top, end]: [u32; 
         baked.rows[map].as_ref().and_then(|data| data.get(i * components + component).copied()).unwrap_or(0.0).to_bits()
     };
     indices.into_par_iter().map(|i| [row(0, i, 0), row(1, i, 0), row(1, i, 1), row(1, i, 2)]).collect_into_vec(texels);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BandedInputs;
+    use crate::gpu_composite::*;
+    use texturecraft_core::TextureSet;
+
+    /// A coverage grid whose triangles do not match its size is refused before banding, as the
+    /// whole coverage upload refuses it, instead of slicing past its end in the last band
+    #[test]
+    fn a_mismatched_coverage_grid_is_refused_before_banding() {
+        let mut project = Project::new("Banded coverage", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, 64));
+        let mut program = CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
+        let mesh = texturecraft_geom::primitives::plane(1.0, 1);
+        let mut grid = UvGBuffer::new(&mesh, 0, 64, 64);
+        grid.tri.pop();
+        program.coverage = Some((Arc::new(grid), 0));
+        let limits = wgpu::Limits { max_storage_buffer_binding_size: 64, ..Default::default() };
+        let planned = BandedInputs::plan(&limits, &program, false);
+        assert!(planned.is_err_and(|error| error.contains("does not match")), "a short triangle grid must be refused");
+    }
 }

@@ -602,6 +602,39 @@ mod tests {
         assert_eq!(brush_pipeline::library_tip_side(0.5, (8192, 4096), 4096), 4096, "the device's texture side bounds the tip");
     }
 
+    /// A failed start drops the surface covers it allocated: the retry allocates them again
+    #[test]
+    fn a_failed_start_keeps_no_surface_covers() {
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let wall = |shift: f32| [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].map(|(x, y)| Vec3::new(x + shift, y, 0.0));
+        let uvs = [(0.1, 0.9), (0.9, 0.9), (0.1, 0.1), (0.9, 0.1)].map(|(u, v)| Vec2::new(u, v));
+        let mesh = Arc::new(
+            Mesh::from_parts(wall(0.0).into_iter().chain(wall(4.0)).collect(), None, uvs.into_iter().chain(uvs).collect(), vec![0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7], "Walls")
+                .unwrap(),
+        );
+        let (bvh, uv) = (Arc::new(Bvh::new(&mesh)), Arc::new(UvGBuffer::new(&mesh, 0, 64, 64)));
+        assert!(uv.shared_surfaces);
+        let input = || BrushInput {
+            mesh: mesh.clone(),
+            bvh: bvh.clone(),
+            uv: uv.clone(),
+            material: 0,
+            depth: None,
+            settings: BrushSettings::default(),
+            alpha_image: None,
+            stencil: None,
+            limit: None,
+            clone: None,
+            smudge: None,
+        };
+
+        gpu.renderer.fail_next_gpu_attempts(1);
+        assert!(gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input()).is_err());
+        assert!(!gpu.renderer.has_brush_covers(), "the failed start's covers are dropped");
+        gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input()).unwrap();
+        assert!(gpu.renderer.has_brush_covers(), "a started brush keeps its covers for the next stroke");
+    }
+
     #[test]
     fn symmetry_copies_paint_library_and_image_tips_like_the_cpu() {
         use texturecraft_geom::glam::Mat3;

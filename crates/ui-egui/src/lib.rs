@@ -1428,6 +1428,14 @@ impl eframe::App for TextureCraftApp {
             };
             self.session.depth_device = if self.ui.prefs.gpu_compositing { self.gpu.as_ref().and_then(gpu::GpuLink::depth_device) } else { None };
             preview_device::set(if self.ui.prefs.gpu_compositing { self.gpu.as_ref().and_then(gpu::GpuLink::composite_device) } else { None });
+
+            // A preview that failed on the GPU stays empty (no CPU preview stands in): say why
+            for error in preview_device::take_errors() {
+                let text = i18n::trf("GPU error: {error}", &[("error", &error)]);
+                if !self.toasts.iter().any(|toast| toast.text == text) {
+                    self.toast(text, true);
+                }
+            }
         }
         control::poll(self, ctx);
         shelf_updates::tick(self, ctx);

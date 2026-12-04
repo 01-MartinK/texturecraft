@@ -247,7 +247,8 @@ impl CompositeProgram {
         }
         self.baked = baked.map(|baked| BakedInputs::new(baked, self.bake_rows)).transpose()?.flatten();
         self.id_bake = baked.filter(|_| self.operations.iter().any(|op| op.ids[1] == COLOR_SELECTION_OPCODE && op.procedural[2] != 0)).and_then(IdBake::new);
-        if !self.mask_preview && self.baked.as_ref().is_some_and(|baked| baked.maps[1].is_some()) {
+        // A thumbnail writes only its own output (a pickup source selects the Normal map itself)
+        if !self.mask_preview && !self.is_thumbnail() && self.baked.as_ref().is_some_and(|baked| baked.maps[1].is_some()) {
             self.display_outputs |= display_bit(DisplayKind::Normal);
         }
         Ok(())
@@ -832,5 +833,26 @@ impl CompositeProgram {
             p3b_fields: p3b::FieldPlan::new(procedural.p3b_fields, set.material),
             micro: procedural.micro,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::gpu_composite::*;
+    use texturecraft_core::{Channel, TextureSet};
+
+    /// A thumbnail on a set with a baked normal map writes only its thumbnail, not the Normal map
+    #[test]
+    fn a_thumbnail_with_a_baked_normal_writes_only_the_thumbnail() {
+        let mut project = Project::new("Thumbnail", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, 64));
+        let mesh = Arc::new(texturecraft_geom::primitives::plane(1.0, 1));
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, 64, 64));
+        let baked = BakedMaps { resolution: 64, maps: BTreeMap::from([(BakedMap::Normal, Arc::new(vec![0.5; 64 * 64 * 3]))]) };
+        let mut program = CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
+        program.set_thumbnail(Channel::Roughness, false).unwrap();
+        program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+        assert!(program.writes_display(DisplayKind::BaseColor), "the thumbnail's own output");
+        assert!(!program.writes_display(DisplayKind::Normal), "no copy into the Normal map");
     }
 }

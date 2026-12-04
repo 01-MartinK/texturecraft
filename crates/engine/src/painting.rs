@@ -931,6 +931,12 @@ impl Session {
     /// Commit the active stroke (one undo step).
     pub fn end_stroke(&mut self) -> Result<()> {
         let device = self.take_device_stroke(None);
+        self.end_stroke_with(device)
+    }
+
+    /// Commit the active stroke whose device coverage was read back (`device`: the GPU brush that
+    /// still answers a stencil's projection readback)
+    fn end_stroke_with(&mut self, device: Option<Box<dyn DeviceStroke>>) -> Result<()> {
         if let Some(error) = self.stroke.as_ref().and_then(|stroke| stroke.device_error.clone()) {
             return Err(self.fail_stroke(error));
         }
@@ -1163,9 +1169,10 @@ impl Session {
         for q in points.iter().skip(1) {
             self.continue_stroke_uv(*q, 1.0);
         }
-        self.materialize_device_stroke(None);
+        // The device stays until the commit, which reads a stencil's projection from it
+        let device = self.take_device_stroke(None);
         let tiles = self.stroke_tiles();
-        self.end_stroke()?;
+        self.end_stroke_with(device)?;
         Ok(tiles)
     }
 
