@@ -3554,15 +3554,17 @@ pub(crate) mod tests {
             session.update();
             execute(&mut session, "layer.add.paint", &json!({})).unwrap();
             execute(&mut session, "tool.material", &json!({"channel": "baseColor", "solo": true, "color": [1.0, 0.0, 0.0]})).unwrap();
-            execute(&mut session, "tool.brush", &json!({"size": 4, "hardness": 60})).unwrap();
-            execute(&mut session, "tool.path", &json!({"points": [[140, 200], [200, 200], [260, 200]], "viewport": [400, 400]})).unwrap();
+            execute(&mut session, "tool.brush", &json!({"size": 10, "hardness": 60})).unwrap();
+            let viewport = Vec2::splat(400.0);
+            let points: Vec<_> = [140.0, 200.0, 260.0].map(|x| session.pick(Vec2::new(x, 200.0), viewport).unwrap().pos).into();
 
             // Turned so the last point lies on the sphere's far side
             session.camera.set_angles(session.camera.yaw - 1.4, session.camera.pitch);
             session.brush_device = device.map(|device| brush_device::BrushBackend { device, surface: Arc::downgrade(&session.caches[0].gbuf) });
+            session.tool.path.points = points;
             let report = execute(&mut session, "tool.path", &json!({"viewport": [400, 400], "commit": true})).unwrap();
             let effect = texturecraft_engine::core::LayerId(report["committed"]["effect"].as_u64().unwrap());
-            assert!(!session.log.entries().iter().any(|entry| entry.message.starts_with("Brush: CPU")));
+            assert!(!session.log.entries().iter().any(|entry| entry.message.starts_with("Brush: CPU") || entry.message.starts_with("GPU brush could not start")), "{:?}", session.log.entries().iter().map(|entry| entry.message.clone()).collect::<Vec<_>>());
             session.doc.pixels.layer(effect, Channel::BaseColor).unwrap().clone()
         };
 
