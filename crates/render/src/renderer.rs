@@ -1604,6 +1604,11 @@ impl Renderer {
         let mut reset = Vec::new();
         self.content_rev += 1;
         self.sets.truncate(sets.len());
+
+        // New or resized sets (another project): their earlier variants are not what a stroke prewarms
+        if let Some(compositor) = &mut self.compositor {
+            compositor.forget_variants();
+        }
         if let Some(quick_mask) = &mut self.quick_mask {
             quick_mask.retain_texture_sets(sets.len());
         }

@@ -65,6 +65,11 @@ impl CompositePipelines {
         self.composited.insert(ts, (PipelineFeatures::of(program), program.groups.depth != 0));
     }
 
+    /// Forget the remembered variants of all sets
+    pub(in crate::gpu_composite) fn forget(&mut self) {
+        self.composited.clear();
+    }
+
     /// Start compiling, without waiting, the variant a live clone or smudge stroke on texture
     /// set `ts` composites with: its last viewport program's with the full brush package. True
     /// once it is compiled.

@@ -10,6 +10,9 @@ type Device = Option<Arc<dyn CompositeDevice>>;
 
 static DEVICE: RwLock<Device> = RwLock::new(None);
 
+/// The preview GPU errors logged since the device was set
+static REPORTED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
 /// Composite the next previews on `device`
 pub(crate) fn set(device: Device) {
     let same = |a: &Device, b: &Device| match (a, b) {
@@ -19,6 +22,9 @@ pub(crate) fn set(device: Device) {
     };
     if !same(&DEVICE.read().unwrap_or_else(PoisonError::into_inner), &device) {
         *DEVICE.write().unwrap_or_else(PoisonError::into_inner) = device;
+
+        // A new device reports its own errors
+        REPORTED.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 }
 
@@ -30,7 +36,6 @@ pub(crate) fn current() -> Device {
 /// Log the GPU error of preview `id`, once per distinct error: when the device fails, every
 /// preview reports the same error. True when it was logged.
 pub(crate) fn report_error(id: &str, error: &str) -> bool {
-    static REPORTED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
     let new = REPORTED.lock().unwrap_or_else(PoisonError::into_inner).insert(error.to_string());
     if new {
         log::error!("The preview of {id} failed on the GPU: {error}");

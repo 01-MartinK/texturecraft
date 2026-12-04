@@ -3081,6 +3081,10 @@ pub(crate) mod tests {
         }
         let base = &gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize];
         assert_eq!((base.width(), base.height()), (size, size), "the composite replaces the overview");
+
+        // An overview still waiting once the composite is accepted is dropped
+        link.pending_overviews.insert(0);
+        link.sync(&mut session, None, None, 0, 0.0);
         assert!(link.overview_job.is_none() && !link.pending_overviews.contains(&0), "no overview waits once the composite is accepted");
     }
 

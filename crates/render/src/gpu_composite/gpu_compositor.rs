@@ -1529,6 +1529,11 @@ impl GpuCompositor {
         self.pipelines().remember(ts, program);
     }
 
+    /// Forget every set's remembered variant (the sets were replaced)
+    pub(crate) fn forget_variants(&mut self) {
+        self.pipelines().forget();
+    }
+
     /// Start compiling the variant a live clone or smudge stroke on texture set `ts` needs
     /// (true once compiled)
     pub(crate) fn prewarm_pickup(&mut self, device: &wgpu::Device, ts: usize) -> bool {
