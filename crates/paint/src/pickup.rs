@@ -471,7 +471,7 @@ impl Pickup {
     pub fn smudge_source(&self) -> Option<SmudgeSource> {
         let PickupMode::Smudge { strength } = self.mode else { return None };
         // A smudge of one layer's own paint deposits per channel where the layer has it
-        if !self.alphas.is_empty() {
+        if !self.alphas.is_empty() || self.paint_to_resample.is_some() {
             return None;
         }
         let Some(snapshot) = &self.snapshot else { return self.loaded_smudge_source(strength) };

@@ -393,6 +393,15 @@ impl Session {
         // drags its source on the device stamp by stamp. The pickup keeps what it read back.
         let clone = canvas.pickup.as_ref().filter(|_| allow_device && self.brush_device.is_some()).and_then(Pickup::clone_source);
         let smudge = canvas.pickup.as_ref().filter(|_| allow_device && self.brush_device.is_some()).and_then(Pickup::smudge_source);
+        if allow_device && gpu_tool && self.brush_device.is_some() && canvas.pickup.is_some() && clone.is_none() && smudge.is_none() {
+            // One stroke alpha cannot carry per-channel deposits: these strokes paint on the CPU
+            let reason = if tool == Tool::Smudge {
+                "a smudge of a layer's own paint deposits per channel where the layer has it"
+            } else {
+                "the cloned layer's channels differ in coverage"
+            };
+            self.log.performance(format!("Brush: CPU ({reason})"));
+        }
 
         // On shared UVs the world shader paints every surface of a texel, but a stencil is
         // sampled at the owner only (the CPU keeps the strongest surface's sample)
@@ -432,7 +441,12 @@ impl Session {
                 self.log.performance(format!("GPU clone or smudge source composited on the CPU: {reason}"));
                 self.read_whole_pickup_source(ts, pickup)?;
                 pickup.evaluate_whole();
-                started = brush.start(crate::brush_device::BrushSurface { smudge: pickup.smudge_source(), clone: pickup.clone_source(), ..surface });
+                let (smudge, clone) = (pickup.smudge_source(), pickup.clone_source());
+                started = if smudge.is_none() && clone.is_none() {
+                    Err(crate::gpu_failure::GpuFailure::Refused("the evaluated source's channels differ in coverage".into()))
+                } else {
+                    brush.start(crate::brush_device::BrushSurface { smudge, clone, ..surface })
+                };
             }
             match started {
                 Ok(device) => {
@@ -1430,6 +1444,7 @@ mod tests {
                 s.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
                 if kind == "own paint smudge" {
                     assert!(recorder.composited.lock().unwrap().is_empty(), "the device does not start for a smudge of the layer's own paint");
+                    assert!(s.log.entries().iter().any(|entry| entry.message.starts_with("Brush: CPU (a smudge of a layer's own paint")));
                     assert!(s.stroke.as_ref().is_some_and(|stroke| stroke.device.is_none()));
                     s.cancel_stroke();
                     continue;
