@@ -1742,6 +1742,7 @@ mod tests {
         let mut compositor = GpuCompositor::new(&gpu.device);
         compositor.uv_surface(&gpu.device, &gpu.queue, &mesh, &grid).unwrap();
         compositor.coverage_buffer(&gpu.device, Some(&grid)).unwrap();
+        compositor.set_grids(0, [Arc::downgrade(&grid)]);
         compositor.memory_budget = compositor.grid_bytes() * 3 / 2;
         for ts in [0, 1] {
             compositor.set_grids(ts, [Arc::downgrade(&grid), Arc::downgrade(&grid)]);

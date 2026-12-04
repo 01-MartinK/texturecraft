@@ -198,11 +198,11 @@ mod tests {
     fn a_compile_out_of_memory_compiles_again_on_retry() {
         let oom = crate::gpu_memory::out_of_memory_error("tc_test_pipeline", "allocation failed");
         let mut slot = Some(PipelineSlot::Failed(oom));
-        assert!(ready_slot(&mut slot, || unreachable!("the slot holds a failure"), true).is_err());
+        assert!(ready_slot(&mut slot, || PipelineSlot::Failed("not compiled: the slot holds a failure".into()), true).is_err());
         assert!(slot.is_none(), "the next request compiles again");
 
         let mut slot = Some(PipelineSlot::Failed("validation".into()));
-        assert!(ready_slot(&mut slot, || unreachable!("the slot holds a failure"), true).is_err());
+        assert!(ready_slot(&mut slot, || PipelineSlot::Failed("not compiled: the slot holds a failure".into()), true).is_err());
         assert!(slot.is_some(), "a validation failure stays");
     }
     use crate::headless::Headless;

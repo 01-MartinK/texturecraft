@@ -91,7 +91,7 @@ impl ProceduralInputs {
         }
     }
 
-    /// The side-table table of one image per UV tile, read by `tile_image_at` in WGSL: the
+    /// The side-table table of one image per UV tile, read by `uv_tile_image` in WGSL: the
     /// grid's columns and rows, then each atlas block's image record row by row (filled when the
     /// atlas is laid out, `u32::MAX` while the image is missing), [`TILE_IMAGE_ABSENT`] where the
     /// block's UV tile has no image: a fill covers nothing there. A classic set is the one tile

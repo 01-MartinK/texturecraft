@@ -320,7 +320,7 @@ const DECAL_ALPHA_LIST: u32 = 0x80000000u;
 
 // The image record of the UV tile whose atlas block holds `uv` in tile-image table `table`: the
 // grid's columns and rows, then each block's image row by row (compose Texel::tile_image)
-fn tile_image_at(table: u32, uv: vec2<f32>) -> u32 {
+fn uv_tile_image(table: u32, uv: vec2<f32>) -> u32 {
     let grid = max(vec2(srgb[table], srgb[table + 1u]), vec2(1u));
     let pixel = vec2<u32>(uv * vec2<f32>(params.source.xy));
     let block = min(pixel / max(params.source.xy / grid, vec2(1u)), grid - 1u);
@@ -338,7 +338,7 @@ fn decal_alpha_image(word: u32, uv: vec2<f32>) -> u32 {
     for (var i = 0u; i < srgb[list]; i++) {
         var image = srgb[list + 1u + i];
         if image < TILE_IMAGE_ABSENT && (image & DECAL_ALPHA_LIST) != 0u {
-            image = tile_image_at(image & ~DECAL_ALPHA_LIST, uv);
+            image = uv_tile_image(image & ~DECAL_ALPHA_LIST, uv);
         }
         if image < TILE_IMAGE_ABSENT {
             return image;
@@ -351,7 +351,7 @@ fn fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> {
     // One image per UV tile: the texel's tile's image, and nothing where its tile has none (compose Texel::fill_texel)
     var tiled = layer;
     if layer.ids.y == IMAGE_SOURCE_OPCODE && layer.ext.w != 0u {
-        tiled.ids.z = tile_image_at(layer.ext.w, uv);
+        tiled.ids.z = uv_tile_image(layer.ext.w, uv);
         if tiled.ids.z == TILE_IMAGE_ABSENT {
             return vec4(0.0);
         }
