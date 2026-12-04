@@ -54,6 +54,20 @@ struct Params {
     // A layer thumbnail's channel slot and display encoding (0 sRGB, 1 signed, 2 as stored); a
     // pickup source's slots, encodings and channel count (`pickup_texel`)
     thumb: vec4<u32>,
+    // Tiling (BandedInputs): the first set row the UV surface and coverage inputs hold, the
+    // first bake row and rows per block the bake input holds (0: the whole bake), and the bake's
+    // full height
+    inputs: vec4<u32>,
+}
+
+// A set texel's place in the UV surface input, which may hold only a band's rows
+fn surface_texel(pixel: vec2<u32>) -> vec2<i32> {
+    return vec2<i32>(vec2(pixel.x, pixel.y - params.inputs.x));
+}
+
+// The first coverage word of a set row, whose input may hold only a band's rows
+fn coverage_row(row: u32) -> u32 {
+    return (row - params.inputs.x) * params.coverage.y;
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -122,7 +136,7 @@ fn surface_at(pixel: vec2<u32>) -> Surface {
         return NO_SURFACE;
     }
 
-    let hit = textureLoad(surface_uv, vec2<i32>(pixel), 0).xy;
+    let hit = textureLoad(surface_uv, surface_texel(pixel), 0).xy;
     if hit.x == 0xffffffffu {
         return NO_SURFACE;
     }
@@ -153,10 +167,24 @@ fn surface_at(pixel: vec2<u32>) -> Surface {
     return Surface(position, unit, true, vec4(direction, select(1.0, -1.0, ta.w < 0.0)));
 }
 
-// A zero block height selects the entire bake texture
+// A zero block height selects the entire bake texture; a banded bake names its full height
 fn bake_block_size() -> vec2<u32> {
     let size = textureDimensions(bake_maps);
+    if params.inputs.z != 0u {
+        return vec2(size.x, params.inputs.w);
+    }
+
     return vec2(size.x, select(params.id_bake.z, size.y, params.id_bake.z == 0u));
+}
+
+// A bake texel of block `block` in the bake input, which may hold only a band's rows per block
+fn bake_texel(at: vec2<u32>, block: u32) -> vec2<i32> {
+    if params.inputs.z == 0u {
+        return vec2<i32>(at + vec2(0u, block * bake_block_size().y));
+    }
+
+    let row = min(at.y - min(at.y, params.inputs.y), params.inputs.z - 1u);
+    return vec2<i32>(vec2(at.x, row + block * params.inputs.z));
 }
 
 fn bake_pixel_at(pixel: vec2<u32>) -> vec2<u32> {
@@ -187,8 +215,7 @@ fn baked_block_at(pixel: vec2<u32>, block: u32) -> vec4<u32> {
         return udim_separate_bake(pixel, block);
     }
 
-    let at = bake_pixel_at(pixel) + vec2(0u, block * bake_block_size().y);
-    return textureLoad(bake_maps, vec2<i32>(at), 0);
+    return textureLoad(bake_maps, bake_texel(bake_pixel_at(pixel), block), 0);
 }
 
 fn baked_at(pixel: vec2<u32>) -> vec4<u32> {
@@ -760,7 +787,7 @@ fn geometry_allows(offset: u32, triangle: u32) -> bool {
 }
 
 fn uv_texel_covered(pixel: vec2<u32>) -> bool {
-    let word = uv_coverage[pixel.y * params.coverage.y + pixel.x / 32u];
+    let word = uv_coverage[coverage_row(pixel.y) + pixel.x / 32u];
     return (word & (1u << (pixel.x % 32u))) != 0u;
 }
 
@@ -816,7 +843,7 @@ fn padded_source(pixel: vec2<u32>) -> vec2<u32> {
             continue;
         }
 
-        let index = row * pitch + start_word;
+        let index = coverage_row(row) + start_word;
         var bits = uv_coverage[index] >> start_bit;
         if right / 32u != start_word {
             bits |= uv_coverage[index + 1u] << (32u - start_bit);
@@ -984,7 +1011,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     var mask_value = 1.0;
     var triangle = 0xffffffffu;
     if covered && (params.coverage.w & GEOMETRY_MASKS) != 0u {
-        triangle = textureLoad(surface_uv, vec2<i32>(pixel), 0).x;
+        triangle = textureLoad(surface_uv, surface_texel(pixel), 0).x;
     }
     var group_depth = 0u;
     var thumb_value = vec3(0.0);

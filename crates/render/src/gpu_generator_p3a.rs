@@ -392,4 +392,62 @@ mod tests {
             assert_generator_matches(&mut gpu, &mesh, &baked, (generator, BlendMode::Normal, 1.0), Tolerance::POINT, label);
         }
     }
+
+    /// Tiling: a set whose baked maps (World Normal adds a second row block) are taller than
+    /// the device's texture side, and one whose UV coverage exceeds its storage binding, composite
+    /// on the GPU in row bands that upload only their rows, as the CPU does: a blurred mask
+    /// reads across the band edges, and a partial update across them matches the full one (the
+    /// mask preview is compared in the coverage case: a blurred mask's preview differs today)
+    #[test]
+    fn inputs_larger_than_the_device_composite_in_bands() {
+        use texturecraft_core::Filter;
+
+        use crate::gpu_composite::{BANDED_UPLOADS, CompositeRegion};
+
+        let tightened = |side: u32, binding: u64| {
+            Headless::for_tests_with_limits(move |adapter| wgpu::Limits {
+                max_texture_dimension_2d: side,
+                max_storage_buffer_binding_size: binding,
+                ..crate::device_limits(adapter)
+            })
+        };
+        let world_normal = |side: u32| {
+            let stored = (0..side * side).flat_map(|index| [(index % side) as f32 / side as f32, 0.3 + 0.4 * ((index / side) % 7) as f32 / 6.0, 0.8]).collect();
+            BakedMaps { resolution: side, maps: BTreeMap::from([(BakedMap::WorldNormal, Arc::new(stored))]) }
+        };
+        let axes = [
+            AxisLayer { invert: true, blend: AxisBlend::Multiply, weight: 0.6 },
+            AxisLayer { invert: false, blend: AxisBlend::Normal, weight: 1.0 },
+            AxisLayer { invert: false, blend: AxisBlend::Max, weight: 0.4 },
+        ];
+        let generator = Generator { section: Some(neutral_section(axes)), ..Generator::new(GeneratorKind::WorldSpaceNormals) };
+        let (pixels, images) = (PixelStore::default(), ImageStore::default());
+
+        // The bake: 512 rows per block, two blocks, on a device whose texture side is 512
+        let Ok(mut gpu) = tightened(512, 1 << 30) else { return };
+        let (mut project, owner) = generator_project(generator.clone(), BlendMode::Normal, 1.0);
+        project.texture_sets[0].resolution = 512;
+        let blur = Effect::new(project.alloc_id(), EffectKind::Filter(Filter::Blur { radius: 6.0, wrap: false }));
+        if let Some(mask) = project.layers.get_mut(&owner).and_then(|layer| layer.mask.as_mut()) {
+            mask.effects.push(blur);
+        }
+        let (mesh, baked) = (stretched_sphere(), world_normal(512));
+        let mut case = OracleCase::new(&project, &pixels, &baked, &images, &mesh);
+        case.region = Some(CompositeRegion { min: [0, 200], max: [512, 330] });
+        BANDED_UPLOADS.set(0);
+        assert_matches_cpu(&mut gpu, &case, Tolerance::NEIGHBOURHOOD, "bake taller than the device");
+        assert!(BANDED_UPLOADS.get() >= 3, "the bake composited in {} bands", BANDED_UPLOADS.get());
+
+        // The coverage: 1024 rows of 32 words (128 KiB), on a device binding 40 KiB per storage buffer
+        let Ok(mut gpu) = tightened(1024, 40 << 10) else { return };
+        let (mut project, owner) = generator_project(generator, BlendMode::Normal, 1.0);
+        project.texture_sets[0].resolution = 1024;
+        let mesh = Arc::new(primitives::sphere(1.0, 16, 8));
+        let baked = BakedMaps::default();
+        let mut case = OracleCase::new(&project, &pixels, &baked, &images, &mesh);
+        case.mask_owner = Some(owner);
+        BANDED_UPLOADS.set(0);
+        assert_matches_cpu(&mut gpu, &case, Tolerance::POINT, "coverage larger than a binding");
+        assert!(BANDED_UPLOADS.get() >= 3, "the coverage composited in {} bands", BANDED_UPLOADS.get());
+    }
 }

@@ -50,7 +50,11 @@ const PACKAGE_SLOTS: usize = 48;
 /// `whole_rect`), after the package vec4s.
 pub(super) const WHOLE_SET: usize = PACKAGE_SLOTS + 8 * 4;
 /// Words of the band uniform.
-pub(super) const UNIFORM_WORDS: usize = THUMB + 4;
+pub(super) const UNIFORM_WORDS: usize = INPUTS + 4;
+/// Tiling (`inputs` in composite.wgsl, `BandedInputs`): the first set row of the UV surface and
+/// coverage inputs, the first bake row, the bake rows per block (0: the whole bake) and the
+/// bake's full height.
+pub(super) const INPUTS: usize = THUMB + 4;
 /// A layer thumbnail's output (`thumb` in composite.wgsl, `CompositeProgram::set_thumbnail`):
 /// the channel's destination slot and its display encoding.
 pub(super) const THUMB: usize = MASK_VIEW + 4;

@@ -106,6 +106,7 @@ const MAX_ID_UPLOAD_BYTES: usize = 64 << 20;
 mod anchor_inputs;
 mod bake_cache;
 mod baked_inputs;
+mod banded_inputs;
 mod composite_program;
 mod composite_region;
 mod curvature_cache;
@@ -130,6 +131,7 @@ mod whole_set_pass;
 use anchor_inputs::AnchorInputs;
 use bake_cache::BakeCache;
 use baked_inputs::BakedInputs;
+use banded_inputs::{BandInputs, BandedInputs};
 pub use composite_program::CompositeProgram;
 pub use composite_region::CompositeRegion;
 use curvature_cache::CurvatureCache;
@@ -1064,6 +1066,8 @@ thread_local! {
     pub(crate) static PRE_PASS_TEST_PAINT_WORDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Tests: the per-chunk paint windows the pre-pass uploaded
     pub(crate) static PRE_PASS_CHUNK_WINDOWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: the chunks that uploaded banded inputs (`BandedInputs::upload`)
+    pub(crate) static BANDED_UPLOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Bound scratch by the adapter limits and the shader's 32-bit word addressing.
@@ -1129,10 +1133,19 @@ fn composite_band_size(width: u32, tile_work_per_pixel: u64) -> (u32, u32) {
     (width, rows)
 }
 
+/// The set rows [low, high) whose row-addressed inputs (`BandedInputs`) the display rows of
+/// `chunk` read: its source rows and `reach` texels around them, within the set
+fn input_rows(chunk: CompositeRegion, shift: u32, reach: u32, height: u32) -> [u32; 2] {
+    let low = (chunk.min[1] << shift).saturating_sub(reach).min(height);
+    let high = (chunk.max[1] << shift).saturating_add(reach).min(height);
+    [low, high.max(low)]
+}
+
 /// Split only when the paint for this viewport window exceeds the device budget. Include a
 /// source halo because the UV padding shader can choose a texel from an adjoining window.
 /// `sampled`: the composite reads paint only at its display texels (every 2^shift-th texel), so
-/// the windows hold only those texels.
+/// the windows hold only those texels. `inputs` says whether the banded inputs of a chunk's
+/// input rows ([`input_rows`]) fit the device; chunks whose inputs do not split by rows.
 fn paint_windows(
     program: &CompositeProgram,
     region: CompositeRegion,
@@ -1140,10 +1153,24 @@ fn paint_windows(
     (shift, sampled): (u32, bool),
     radius: u32,
     limit: usize,
+    inputs: &dyn Fn(CompositeRegion) -> bool,
 ) -> Result<Vec<(CompositeRegion, CompositePaintWindow, usize)>, String> {
     let mut work = vec![region];
     let mut windows = Vec::new();
     while let Some(chunk) = work.pop() {
+        if !inputs(chunk) {
+            // Tiling: the band's UV and baked inputs exceed the device, so it splits by rows
+            let length = chunk.max[1] - chunk.min[1];
+            if length < 2 {
+                return Err("The UV and baked inputs of one row of GPU texels exceed the adapter's limits.".into());
+            }
+
+            let middle = chunk.min[1] + length / 2;
+            work.push(CompositeRegion { min: [chunk.min[0], middle], max: chunk.max });
+            work.push(CompositeRegion { min: chunk.min, max: [chunk.max[0], middle] });
+            continue;
+        }
+
         let mut source = CompositeRegion { min: chunk.min.map(|p| p << shift), max: chunk.max.map(|p| p << shift) }.expanded(radius);
         if program.filters.wraps() {
             // A wrapping program's fields read the far side of the set across a crossed edge
@@ -3191,7 +3218,7 @@ mod paint_window_tests {
         let region = CompositeRegion { min: [0, 0], max: [4096, 4096] };
         let limits = wgpu::Limits { max_storage_buffer_binding_size: 1 << 30, max_buffer_size: 1 << 30, ..wgpu::Limits::default() };
 
-        let windows = paint_windows(&program, region, (4096, 4096), (0, false), 0, max_paint_words(&limits)).unwrap();
+        let windows = paint_windows(&program, region, (4096, 4096), (0, false), 0, max_paint_words(&limits), &|_| true).unwrap();
 
         assert_eq!(windows.len(), 1, "the whole set's paint fits one upload");
         assert!(windows[0].2 * 4 > 64 << 20, "the window holds more than 64 MB");
@@ -3209,14 +3236,14 @@ mod paint_window_tests {
         }
         let program = program_of(paint);
         let region = CompositeRegion { min: [0, 0], max: [32, 32] };
-        let full = paint_windows(&program, region, (256, 256), (3, false), 0, usize::MAX).unwrap();
-        let sampled = paint_windows(&program, region, (256, 256), (3, true), 0, usize::MAX).unwrap();
+        let full = paint_windows(&program, region, (256, 256), (3, false), 0, usize::MAX, &|_| true).unwrap();
+        let sampled = paint_windows(&program, region, (256, 256), (3, true), 0, usize::MAX, &|_| true).unwrap();
         assert!(sampled[0].2 * 32 < full[0].2, "{} of {} words", sampled[0].2, full[0].2);
 
         // The shader's lookup (composite.wgsl stored_sample) of a sampled texel, as packed
         for (step, region) in [(8u32, region), (128, CompositeRegion { min: [0, 0], max: [2, 2] })] {
             let shift = step.ilog2();
-            let windows = paint_windows(&program, region, (256, 256), (shift, true), 0, usize::MAX).unwrap();
+            let windows = paint_windows(&program, region, (256, 256), (shift, true), 0, usize::MAX, &|_| true).unwrap();
             let (_, window, words) = &windows[0];
             let [origin_x, origin_y, columns, _] = window.params();
             assert_ne!(columns & (1 << 31), 0, "the window is flagged sampled");
@@ -3249,7 +3276,7 @@ mod paint_window_tests {
         let program = program_of(paint);
         let region = CompositeRegion { min: [0, 0], max: [128, 128] };
         let limit = 6 * 64 * 64 * 2 + 32;
-        let windows = paint_windows(&program, region, (256, 256), (1, false), 8, limit).unwrap();
+        let windows = paint_windows(&program, region, (256, 256), (1, false), 8, limit, &|_| true).unwrap();
         assert!(windows.len() > 1);
         let mut coverage = vec![0; 128 * 128];
         for (chunk, window, words) in windows {

@@ -3,13 +3,13 @@ use super::PRE_PASS_CHUNK_WINDOWS;
 use super::{FIRST_GENERATOR, MaterialUnderlay, generator_p2, generator_p3a, p3b};
 
 use super::{
-    Arc, BAKE_ROW_MAPS, BTreeMap, BakeCache, BakedInputs, COLOR_SELECTION_OPCODE, CompositePaintWindow, CompositePipelines, CompositeProgram, CompositeRegion,
-    Cow, CurvatureCache, CurvatureGpu, CurvatureInput, CurvatureLevels, CurvatureResources, DECAL_PROJECTION, DeviceExt, DisplayKind, ENVIRONMENT_WORDS,
-    FIELD_WORDS, GPU_PIPELINES_PENDING, GpuStencil, IMAGE_SOURCE_OPCODE, INPUT2, IdBake, IdBakeCache, IndexedParallelIterator, IntoParallelIterator,
-    IntoParallelRefIterator, LOOKUP_WORDS, LateEnvironment, MAX_ID_UPLOAD_BYTES, MAX_TILE_WORK_PER_SUBMISSION, Mesh, NeighbourhoodFilter, NeighbourhoodGpu,
-    NeighbourhoodRegion, Operation, ParallelIterator, ParallelSlice, ROWS, SEPARATE_MAPS, SurfaceCache, TILE_GENERATOR_OPCODE, TileImageAtlas, UvGBuffer, Vec3,
-    WORKGROUP, Weak, WholeSetPass, Zeroable, channel_slot, check_texel_work, chunk_paint, composite_band_size, coverage_word, encode_baked_normal,
-    field_bounds, input_texture, max_paint_words, packages, paint_windows, pipelines, pre_pass_budget, pre_pass_paint_words, scratch_limit, udim,
+    Arc, BTreeMap, BakeCache, BakedInputs, BandInputs, BandedInputs, COLOR_SELECTION_OPCODE, CompositePaintWindow, CompositePipelines, CompositeProgram,
+    CompositeRegion, Cow, CurvatureCache, CurvatureGpu, CurvatureInput, CurvatureLevels, CurvatureResources, DECAL_PROJECTION, DeviceExt, DisplayKind,
+    ENVIRONMENT_WORDS, FIELD_WORDS, GPU_PIPELINES_PENDING, GpuStencil, IMAGE_SOURCE_OPCODE, INPUT2, IdBake, IdBakeCache, IndexedParallelIterator,
+    IntoParallelIterator, IntoParallelRefIterator, LOOKUP_WORDS, LateEnvironment, MAX_ID_UPLOAD_BYTES, MAX_TILE_WORK_PER_SUBMISSION, Mesh, NeighbourhoodFilter,
+    NeighbourhoodGpu, NeighbourhoodRegion, Operation, ParallelIterator, ParallelSlice, ROWS, SEPARATE_MAPS, SurfaceCache, TILE_GENERATOR_OPCODE,
+    TileImageAtlas, UvGBuffer, Vec3, WORKGROUP, Weak, WholeSetPass, Zeroable, channel_slot, check_texel_work, chunk_paint, composite_band_size, coverage_word,
+    field_bounds, input_rows, input_texture, max_paint_words, packages, paint_windows, pipelines, pre_pass_budget, pre_pass_paint_words, scratch_limit, udim,
     validate_triangle_grid, write_input, write_separate_bakes,
 };
 
@@ -275,15 +275,39 @@ impl GpuCompositor {
             return Ok((view.clone(), vertices.clone()));
         }
 
-        let limits = device.limits();
-
-        // Two vec4 per vertex, then the tangents two per 32-byte element (`surface_tangent` in WGSL)
-        let vertex_bytes = (mesh.indices.len() as u64 + (mesh.indices.len() as u64).div_ceil(2)) * 32;
-        if gbuf.width.max(gbuf.height) > limits.max_texture_dimension_2d || vertex_bytes > limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) {
+        if gbuf.width.max(gbuf.height) > device.limits().max_texture_dimension_2d {
             return Err("UV surface data exceeds the GPU limits".into());
         }
 
         self.surfaces.retain(|cache| !cache.gbuf.ptr_eq(&key));
+        let vertices = Self::surface_vertices(device, mesh)?;
+        let texture = input_texture(device, "tc_composite_uv_surface", (gbuf.width, gbuf.height), 1, wgpu::TextureFormat::Rg32Uint);
+        let stride = (gbuf.width * ROWS) as usize;
+        let mut pixels = Vec::new();
+        for (band, (tri, bary)) in gbuf.tri.chunks(stride).zip(gbuf.bary.chunks(stride)).enumerate() {
+            tri.par_iter()
+                .zip(bary)
+                .map(|(&tri, &[u, v])| {
+                    let pack = |x: f32| u32::from(texturecraft_texel::to_u16(x));
+                    [tri, pack(u) | (pack(v) << 16)]
+                })
+                .collect_into_vec(&mut pixels);
+            write_input(queue, &texture, (gbuf.width, tri.len() as u32 / gbuf.width), (band as u32 * ROWS, 0), &pixels);
+        }
+        let view = texture.create_view(&Default::default());
+        self.surfaces.push(SurfaceCache { gbuf: key, view: view.clone(), vertices: Some(vertices.clone()) });
+        Ok((view, vertices))
+    }
+
+    /// The surface vertices of `mesh` the UV surface's triangles index
+    pub(super) fn surface_vertices(device: &wgpu::Device, mesh: &Mesh) -> Result<wgpu::Buffer, String> {
+        // Two vec4 per vertex, then the tangents two per 32-byte element (`surface_tangent` in WGSL)
+        let limits = device.limits();
+        let vertex_bytes = (mesh.indices.len() as u64 + (mesh.indices.len() as u64).div_ceil(2)) * 32;
+        if vertex_bytes > limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) {
+            return Err("UV surface data exceeds the GPU limits".into());
+        }
+
         let (lo, hi) = mesh.bounds();
         let center = (lo + hi) * 0.5;
         let radius = ((hi - lo).length() * 0.5).max(1e-4);
@@ -304,24 +328,7 @@ impl GpuCompositor {
             contents: bytemuck::cast_slice(&vertex_data),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        drop(vertex_data);
-
-        let texture = input_texture(device, "tc_composite_uv_surface", (gbuf.width, gbuf.height), 1, wgpu::TextureFormat::Rg32Uint);
-        let stride = (gbuf.width * ROWS) as usize;
-        let mut pixels = Vec::new();
-        for (band, (tri, bary)) in gbuf.tri.chunks(stride).zip(gbuf.bary.chunks(stride)).enumerate() {
-            tri.par_iter()
-                .zip(bary)
-                .map(|(&tri, &[u, v])| {
-                    let pack = |x: f32| u32::from(texturecraft_texel::to_u16(x));
-                    [tri, pack(u) | (pack(v) << 16)]
-                })
-                .collect_into_vec(&mut pixels);
-            write_input(queue, &texture, (gbuf.width, tri.len() as u32 / gbuf.width), (band as u32 * ROWS, 0), &pixels);
-        }
-        let view = texture.create_view(&Default::default());
-        self.surfaces.push(SurfaceCache { gbuf: key, view: view.clone(), vertices: Some(vertices.clone()) });
-        Ok((view, vertices))
+        Ok(vertices)
     }
 
     /// Tests: whether the baked inputs cached under `ts` include `map`
@@ -565,34 +572,11 @@ impl GpuCompositor {
         }
 
         let mut texels = Vec::new();
-        let value = |map: usize, i: usize, fallback: f32| baked.maps[map].as_ref().and_then(|data| data.get(i).copied()).unwrap_or(fallback);
-        for top in (0..size.1).step_by(ROWS as usize) {
-            let end = (top + ROWS).min(size.1);
-            let indices = top as usize * size.0 as usize..end as usize * size.0 as usize;
-            indices
-                .into_par_iter()
-                .map(|i| {
-                    let normal = if baked.maps[1].is_some() {
-                        encode_baked_normal([value(1, i * 3, 0.5), value(1, i * 3 + 1, 0.5), value(1, i * 3 + 2, 1.0)])
-                    } else {
-                        0
-                    };
-                    [value(0, i, 1.0).to_bits(), value(2, i, 0.5).to_bits(), value(3, i, 1.0).to_bits(), normal]
-                })
-                .collect_into_vec(&mut texels);
-            write_input(queue, &texture, (size.0, end - top), (top, 0), &texels);
-        }
-        if baked.blocks() > 1 {
-            // Height in x, the stored world normal in yzw; zeros where a map is not baked
-            let row = |map: usize, i: usize, component: usize| {
-                let components = BAKE_ROW_MAPS[map].components();
-                baked.rows[map].as_ref().and_then(|data| data.get(i * components + component).copied()).unwrap_or(0.0).to_bits()
-            };
+        for block in 0..baked.blocks() {
             for top in (0..size.1).step_by(ROWS as usize) {
                 let end = (top + ROWS).min(size.1);
-                let indices = top as usize * size.0 as usize..end as usize * size.0 as usize;
-                indices.into_par_iter().map(|i| [row(0, i, 0), row(1, i, 0), row(1, i, 1), row(1, i, 2)]).collect_into_vec(&mut texels);
-                write_input(queue, &texture, (size.0, end - top), (size.1 + top, 0), &texels);
+                super::banded_inputs::pack_bake_rows(baked, block, [top, end], &mut texels);
+                write_input(queue, &texture, (size.0, end - top), (block * size.1 + top, 0), &texels);
             }
         }
         let view = texture.create_view(&Default::default());
@@ -771,6 +755,9 @@ impl GpuCompositor {
         let whole = program.filters.whole_set();
         let halo = radius.saturating_add(program.filters.band_reach(whole.as_ref()));
         let limits = device.limits();
+
+        // Tiling: row-addressed inputs the device cannot hold whole upload per chunk of rows
+        let banded = BandedInputs::plan(&limits, program, whole.is_some())?;
         let underlay = match &program.underlay {
             Some(material) => {
                 let bytes = (material.words.len() * size_of::<u32>()) as u64;
@@ -806,9 +793,20 @@ impl GpuCompositor {
             self.filter_gpu.get_or_insert_with(|| NeighbourhoodGpu::for_device(device, shared));
         }
         let (pipeline, prepare) = self.pipelines().get(device, &self.pipeline_layout, program, self.asynchronous)?.ok_or(GPU_PIPELINES_PENDING)?;
-        let coverage = self.coverage_buffer(device, program.coverage.as_ref().map(|(map, _)| map))?;
-        let (surface, vertices) = self.surface_inputs(device, queue, program)?;
-        let baked = self.baked_input(device, queue, ts, program.baked.as_ref())?;
+        let coverage =
+            if banded.coverage { self.uniform_coverage.clone() } else { self.coverage_buffer(device, program.coverage.as_ref().map(|(map, _)| map))? };
+        let (surface, vertices) = match &program.surface {
+            Some((mesh, gbuf)) if banded.surface => {
+                validate_triangle_grid(gbuf)?;
+                if program.needs_surface && gbuf.bary.len() != gbuf.tri.len() {
+                    return Err("The UV surface is missing barycentric data.".into());
+                }
+                let vertices = if program.needs_surface { Self::surface_vertices(device, mesh)? } else { self.default_vertices.clone() };
+                (self.default_surface.clone(), vertices)
+            }
+            _ => self.surface_inputs(device, queue, program)?,
+        };
+        let baked = if banded.bake { self.default_baked.clone() } else { self.baked_input(device, queue, ts, program.baked.as_ref())? };
         let curvature = self.curvature_inputs(device, queue, ts, program, &baked)?;
 
         // P2: a generator's micro details, texture or grunge need P2's bindings, which come with the curvature levels
@@ -1026,10 +1024,13 @@ impl GpuCompositor {
         // only filter stages (fields, anchors, captures) build elsewhere. A reduced composite
         // (a thumbnail) then uploads only those texels.
         let sampled = (shift, shift > 0 && halo == 0 && program.filters.stages.is_empty());
-        let windows = match paint_windows(program, region, source_size, sampled, halo, max_words) {
+        // The UV padding of a field texel reaches its radius past the field's halo
+        let reach = halo.saturating_add(radius);
+        let inputs_fit = |chunk| !banded.any() || banded.fit(&limits, program, source_size.1, input_rows(chunk, shift, reach, source_size.1));
+        let windows = match paint_windows(program, region, source_size, sampled, halo, max_words, &inputs_fit) {
             Err(_) if max_words < device_words => {
                 max_words = device_words;
-                paint_windows(program, region, source_size, sampled, halo, max_words)?
+                paint_windows(program, region, source_size, sampled, halo, max_words, &inputs_fit)?
             }
             windows => windows?,
         };
@@ -1095,7 +1096,10 @@ impl GpuCompositor {
                 packages::write_band_uniform(program, &mut values);
                 values
             };
-        let make_bindings = |values: &[u32], paint: &wgpu::Buffer| {
+        let make_bindings = |values: &[u32], paint: &wgpu::Buffer, band: Option<&BandInputs>| {
+            let coverage = band.and_then(|band| band.coverage.as_ref()).unwrap_or(&coverage);
+            let surface = band.and_then(|band| band.surface.as_ref()).unwrap_or(&surface);
+            let baked = band.and_then(|band| band.baked.as_ref()).unwrap_or(&baked);
             let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tc_composite_band"),
                 contents: bytemuck::cast_slice(values),
@@ -1108,19 +1112,19 @@ impl GpuCompositor {
                 wgpu::BindGroupEntry { binding: 3, resource: scratch.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: paint.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 5, resource: coverage.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&surface) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(surface) },
                 wgpu::BindGroupEntry { binding: 7, resource: vertices.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&baked) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(baked) },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(brush_alpha) },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(tile_images) },
                 wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(&brush_stencil.image) },
                 wgpu::BindGroupEntry { binding: 12, resource: brush_stencil.uniforms.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(curvature.as_ref().map_or(&baked, |levels| &levels.image)) },
+                wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(curvature.as_ref().map_or(baked, |levels| &levels.image)) },
                 wgpu::BindGroupEntry {
                     binding: 14,
                     resource: curvature.as_ref().map_or_else(|| lookup.as_entire_binding(), |levels| levels.layout.as_entire_binding()),
                 },
-                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(id_bake.as_ref().unwrap_or(&baked)) },
+                wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(id_bake.as_ref().unwrap_or(baked)) },
             ];
             let mut count = if curvature.is_some() { 15 } else { 13 };
             if id_bake.is_some() {
@@ -1274,7 +1278,7 @@ impl GpuCompositor {
                             let mut source = stage_values(paint_params);
                             source[28..32].copy_from_slice(&chunk);
                             let paint = self.paint_upload.as_ref().ok_or("paint upload buffer is missing")?;
-                            let source_bindings = make_bindings(&source, paint);
+                            let source_bindings = make_bindings(&source, paint, None);
                             let mut compute =
                                 encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tc_whole_set_source"), timestamp_writes: None });
                             compute.set_pipeline(prepare);
@@ -1357,6 +1361,10 @@ impl GpuCompositor {
             }
             let paint = self.paint_upload.as_ref().ok_or("paint upload buffer is missing")?;
             queue.write_buffer(paint, 0, bytemuck::cast_slice(&packed));
+
+            // Tiling: this chunk's rows of the inputs the device cannot hold whole
+            let band_inputs =
+                if banded.any() { Some(banded.upload(gpu, program, source_size.1, input_rows(chunk, shift, reach, source_size.1))?) } else { None };
             let mut encoder = make_encoder();
             let mut work = 0u64;
             let mut bounds: Option<CompositeRegion> = None;
@@ -1385,10 +1393,11 @@ impl GpuCompositor {
                 // Only wrapping stages may sample field-local texels across a set edge
                 let set_bounds = field_bounds(field_rect, source_size);
                 let mut values = band_values((width, rows, top, left), [paint_x, paint_y, paint_columns, paint_rows], field_rect, field_base);
+                BandInputs::write_uniform(band_inputs.as_ref().map_or(BandInputs::WHOLE, |band| band.words), &mut values);
                 if let Some(whole) = &whole {
                     whole.write_uniform(&mut values, whole_base);
                 }
-                let bindings = |values: &[u32]| make_bindings(values, paint);
+                let bindings = |values: &[u32]| make_bindings(values, paint, band_inputs.as_ref());
                 if let (Some(prepare), Some(kernels)) = (&prepare, &self.filter_gpu) {
                     let fields = program.filters.stages.len() as u32;
                     let field_words = field_rect[2] * field_rect[3] * texel_words;

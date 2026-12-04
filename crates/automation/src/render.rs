@@ -457,6 +457,50 @@ mod tests {
         assert!(on_gpu.chunks(4).any(|pixel| pixel[0] > pixel[2] + 40), "the orange fill shows");
     }
 
+    /// Tiling: a set whose UV coverage exceeds the device's storage binding composites on the
+    /// GPU in row bands (no CPU tile), with the Base Color a device holding it whole composites
+    #[test]
+    fn a_set_larger_than_a_gpu_binding_renders_on_the_gpu_in_bands() {
+        // UVs inset in the tile, so the set has uncovered texels and composites with UV padding
+        let mut mesh = texturecraft_engine::geom::primitives::plane(2.0, 1);
+        for uv in &mut mesh.uvs {
+            *uv = *uv * 0.5 + texturecraft_engine::geom::glam::Vec2::splat(0.25);
+        }
+        let mut session = Session::new_project("Test", mesh, "plane", None, 1024).unwrap();
+        session.doc.project.display.taa = false;
+        execute(&mut session, "layer.add.fill", &json!({"color": [0.75, 0.42, 0.23], "roughness": 0.3, "metallic": 0.4})).unwrap();
+
+        // 1024 rows of 32 coverage words (128 KiB) on a device binding 40 KiB per storage buffer
+        let mut render = |binding: Option<u64>| {
+            let limits = |adapter: &texturecraft_render::wgpu::Adapter| {
+                let limits = texturecraft_render::device_limits(adapter);
+                texturecraft_render::wgpu::Limits { max_storage_buffer_binding_size: binding.unwrap_or(limits.max_storage_buffer_binding_size), ..limits }
+            };
+            let headless = texturecraft_render::headless::Headless::for_tests_with_limits(limits).ok()?;
+            let mut gpu = Gpu {
+                h: headless,
+                mesh_id: 0,
+                sets: Vec::new(),
+                env: Default::default(),
+                tracer: None,
+                gpu_compositing: true,
+                composited: Vec::new(),
+                gpu_views: true,
+            };
+            let camera = session.camera;
+            gpu.render(&mut session, ViewKind::Scene, [96, 64], camera).unwrap();
+            assert!(gpu.composited[0].as_ref().is_some_and(|done| done.on_gpu), "the GPU refused the set");
+            assert!(!session.caches[0].dirty.is_empty(), "the CPU composited the set");
+            let texture = gpu.h.renderer.display_textures()[0][0];
+            texturecraft_render::readback::Readback::blocking(&gpu.h.device, &gpu.h.queue, texture).map(|(_, _, texels)| texels)
+        };
+        let Some(banded) = render(Some(40 << 10)) else { return };
+        let Some(whole) = render(None) else { return };
+        assert!(banded.len() >= 1024 * 1024 * 4, "the set's Base Color was not composited");
+        let differing = banded.iter().zip(&whole).filter(|(banded, whole)| banded != whole).count();
+        assert_eq!(differing, 0, "the banded Base Color differs from the whole set's");
+    }
+
     /// A GPU error that outlasts the renderer's one retry fails the render with that error; the
     /// CPU does not composite the set instead
     #[test]

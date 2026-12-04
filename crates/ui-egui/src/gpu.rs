@@ -2070,6 +2070,50 @@ pub(crate) mod tests {
         assert_ne!(link.compositor_status().0, "Layers: CPU", "the set does not move to the CPU");
     }
 
+    /// Tiling: a set whose UV coverage exceeds the device's storage binding stays on the GPU in
+    /// the viewport (row bands, UV padding across their edges) and shows what a device holding
+    /// it whole shows
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_set_larger_than_a_gpu_binding_composites_on_the_gpu_in_bands() {
+        use texturecraft_render::{headless::Headless, readback::Readback, wgpu};
+        let mut mesh = primitives::plane(1.0, 1);
+        for uv in &mut mesh.uvs {
+            *uv = *uv * 0.5 + Vec2::splat(0.25);
+        }
+        let mut session = Session::new_project("inset UVs", mesh, "builtin:plane", None, 2048).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"color":[1.0,0.0,0.0]})).unwrap();
+        execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+        let layer = session.selected_layer().unwrap();
+        let paint = session.doc.pixels.layer_mut(layer, Channel::BaseColor, (2048, 2048));
+        for y in 500..1560 {
+            paint.set(512 + y / 3, y, &[0, 0, 65535, 65535]);
+        }
+
+        // 2048 rows of 64 coverage words (512 KiB) on a device binding 256 KiB per storage buffer
+        let mut composite = |binding: Option<u64>| {
+            let limits = |adapter: &wgpu::Adapter| {
+                let limits = texturecraft_render::device_limits(adapter);
+                wgpu::Limits { max_storage_buffer_binding_size: binding.unwrap_or(limits.max_storage_buffer_binding_size), ..limits }
+            };
+            let mut headless = Headless::for_tests_with_limits(limits).ok()?;
+            let mut link = link();
+            link.gpu_composite_enabled = true;
+            let scene = link.sync(&mut session, None, None, 0, 0.0);
+            let (_, errors, _) = scene.apply_display(&mut headless.renderer, &headless.device, &headless.queue);
+            assert!(errors.is_empty(), "{errors:?}");
+            assert!(!link.compositors[0].failed.load(Ordering::Acquire), "the GPU refused the set");
+            assert_eq!(link.compositor_status().0, "Layers: GPU");
+            Readback::blocking(&headless.device, &headless.queue, headless.renderer.display_textures()[0][0]).map(|(_, _, image)| image)
+        };
+        let Some(banded) = composite(Some(256 << 10)) else { return };
+        let Some(whole) = composite(None) else { return };
+        assert!(banded.chunks(4).any(|texel| texel[0] > 200 && texel[2] < 50), "the red fill shows");
+        assert!(banded.chunks(4).any(|texel| texel[2] > 200 && texel[0] < 50), "the blue paint shows");
+        let differing = banded.iter().zip(&whole).filter(|(banded, whole)| banded != whole).count();
+        assert_eq!(differing, 0, "bands differ from the whole set");
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn gpu_layers_cover_uv_islands_and_their_padding() {
