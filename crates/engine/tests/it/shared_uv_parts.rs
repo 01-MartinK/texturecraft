@@ -193,8 +193,14 @@ fn a_world_stencil_samples_the_hit_wall_for_preview_and_commit() {
             execute(&mut session, "tool.material", &json!({"channel": "baseColor", "color": [0.0, 1.0, 0.0]})).unwrap();
         }
         execute(&mut session, "tool.stencil", &json!({"image": name, "scale": 1.0, "tile": false})).unwrap();
+        let device_starts = Arc::new(AtomicUsize::new(0));
+        session.brush_device =
+            Some(BrushBackend { device: Arc::new(BrushStartCounter(device_starts.clone())), surface: Arc::downgrade(&session.caches[0].gbuf) });
         session.begin_stroke(pixel, session.viewport, 1.0).unwrap();
         session.update();
+
+        // The device samples a stencil at the owner surface only
+        assert_eq!(device_starts.load(Ordering::Relaxed), 0, "a shared-UV stencil stroke stays on the CPU, projection={projection}");
 
         assert!(red_at_uv(&session, hit.uv), "live preview on the hit wall, projection={projection}");
 

@@ -173,9 +173,18 @@ pub struct ResizeOutput {
     log: crate::log::SessionLog,
     project_id: u64,
     from: (u64, u64),
+    /// The task's brush device, kept for a rerun when edits arrived while it ran
+    brush: Option<Arc<dyn crate::brush_device::BrushDevice>>,
 }
 
 impl ResizeTask {
+    /// Repaint recorded strokes on `brush` (the app's GPU brush, also outside paint views); None
+    /// repaints them on the CPU
+    pub fn with_brush_device(mut self, brush: Option<Arc<dyn crate::brush_device::BrushDevice>>) -> Self {
+        self.brush = brush;
+        self
+    }
+
     /// Repaint recorded strokes at the new size, resample the other images, and build the set's
     /// caches. Progress goes from 0 to 1.
     pub fn run(self, progress: &texturecraft_bake::Progress) -> Result<ResizeOutput> {
@@ -201,6 +210,7 @@ impl ResizeTask {
         crate::session::check_size(set)?;
         let size = set.size();
         let scene = ReplayScene { mesh: &mesh, bvh: &bvh, material: set.material, brush: brush.as_deref(), depth: depth.as_deref() };
+        let kept_brush = brush.clone();
         let mut log = crate::log::SessionLog::new();
         let mut gpu_ms = 0;
         let mut gpu_images = 0;
@@ -287,7 +297,7 @@ impl ResizeTask {
             gpu_ms,
             if cache.is_some() { format!("{} ms", cache_built.duration_since(resampled).as_millis()) } else { "rebuilt on apply".into() }
         ));
-        Ok(ResizeOutput { ts, resolution, height, doc, cache, log, project_id, from })
+        Ok(ResizeOutput { ts, resolution, height, doc, cache, log, project_id, from, brush: kept_brush })
     }
 }
 
@@ -338,8 +348,9 @@ impl Session {
             let (ts, width, height) = (out.ts, out.resolution, out.height);
 
             // Release the stale pixels and cache before building their replacement
+            let brush = out.brush.take();
             drop(out);
-            out = self.resize_task_to(ts, width, height)?.run(&texturecraft_bake::Progress::new())?;
+            out = self.resize_task_to(ts, width, height)?.with_brush_device(brush).run(&texturecraft_bake::Progress::new())?;
         }
 
         let ResizeOutput { ts, resolution, height, doc, cache, log, .. } = out;

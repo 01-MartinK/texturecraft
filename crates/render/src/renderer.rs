@@ -1659,7 +1659,8 @@ impl Renderer {
         queue: &wgpu::Queue,
         input: crate::gpu_brush::BrushInput,
     ) -> Result<crate::gpu_brush::GpuBrushStroke, String> {
-        if !GpuCompositor::supports(device) {
+        // The brush binds one storage buffer more than the compositor (surface covers)
+        if !GpuCompositor::supports(device) || device.limits().max_storage_buffers_per_shader_stage < 7 {
             return Err("adapter limits do not support the GPU brush".into());
         }
 

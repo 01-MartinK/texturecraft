@@ -727,6 +727,10 @@ impl Session {
         stroke.display_tiles.extend(&stroke.canvas.dirty);
         stroke.canvas.recent.extend(&stroke.canvas.dirty);
         if let Some(reason) = preview_fallback {
+            // The rest of the stroke rasterizes on the CPU, which needs the library tip's image
+            if stroke.image_alpha.is_none() {
+                stroke.library_alpha = stroke.stroke.settings.library_alpha_image();
+            }
             self.log.performance(format!("Brush: CPU ({reason})"));
             self.stroke_painted();
         }
@@ -1271,6 +1275,10 @@ mod tests {
             let stroke = s.stroke.as_ref().unwrap();
             assert_eq!(stroke.device.is_some(), device);
             assert_eq!(stroke.library_alpha.is_some(), !device, "device stroke: {device}");
+
+            // A stroke the viewport moves to the CPU mid-way gets the image for its remaining dabs
+            s.materialize_device_stroke(Some("a test"));
+            assert!(s.stroke.as_ref().unwrap().library_alpha.is_some(), "device stroke: {device}");
             s.cancel_stroke();
         }
     }

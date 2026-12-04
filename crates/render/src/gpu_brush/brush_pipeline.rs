@@ -4,6 +4,7 @@ use super::{
 };
 use super::{IMAGE_ALPHA_KIND, LIBRARY_ALPHA_KIND};
 use crate::gpu_alpha::AlphaGenerator;
+use rayon::slice::ParallelSliceMut;
 use texturecraft_paint::alphas::{LibraryAlpha, LibraryAlphaParams};
 
 pub(crate) struct BrushPipeline {
@@ -204,7 +205,7 @@ impl BrushPipeline {
 
         self.covers = None;
         let mut covers = texturecraft_paint::non_owner_covers(&input.mesh, input.material, &input.uv);
-        covers.sort_by_key(|&(texel, triangle, _)| (texel, triangle));
+        covers.par_sort_unstable_by_key(|&(texel, triangle, _)| (texel, triangle));
         let limits = device.limits();
         let bytes = (covers.len().max(1) * 3 * size_of::<u32>()) as u64;
         if bytes > limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) || covers.len() >= LAST_COVER as usize / 3 {
