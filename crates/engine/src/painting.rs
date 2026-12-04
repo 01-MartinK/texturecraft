@@ -421,7 +421,7 @@ impl Session {
                 && let Some(pickup) = canvas.pickup.as_mut()
             {
                 self.log.performance(format!("GPU clone or smudge source composited on the CPU: {reason}"));
-                self.read_whole_smudge_source(ts, pickup)?;
+                self.read_whole_pickup_source(ts, pickup)?;
                 pickup.evaluate_whole();
                 started = brush.start(crate::brush_device::BrushSurface { smudge: pickup.smudge_source(), clone: pickup.clone_source(), ..surface });
             }
@@ -445,7 +445,7 @@ impl Session {
         if device.is_none()
             && let Some(pickup) = canvas.pickup.as_mut()
         {
-            self.read_whole_smudge_source(ts, pickup)?;
+            self.read_whole_pickup_source(ts, pickup)?;
         }
 
         // The device generates library tips itself: only a CPU stroke renders the CPU image
@@ -484,7 +484,7 @@ impl Session {
     }
 
     /// A clone or smudge evaluating the document's composite lazily reads it whole instead
-    fn read_whole_smudge_source(&self, ts: usize, pickup: &mut Pickup) -> Result<()> {
+    fn read_whole_pickup_source(&self, ts: usize, pickup: &mut Pickup) -> Result<()> {
         if pickup.composites_lazily() {
             let cache = self.caches.get(ts).ok_or_else(|| EngineError::Other("texture set not ready".into()))?;
             let whole = self.document_composite(ts, &cache.covered_tiles).ok_or_else(|| EngineError::Other("texture set not ready".into()))?;
@@ -1327,12 +1327,12 @@ mod tests {
 
     /// Starts an idle stroke and notes whether each start's clone or smudge source was left to the
     /// GPU compositor; refuses those when `refuse` (a material the GPU compositor cannot take)
-    struct SmudgeSourceRecorder {
+    struct PickupSourceRecorder {
         refuse: bool,
         composited: std::sync::Mutex<Vec<bool>>,
     }
 
-    impl crate::brush_device::BrushDevice for SmudgeSourceRecorder {
+    impl crate::brush_device::BrushDevice for PickupSourceRecorder {
         fn start(&self, surface: crate::brush_device::BrushSurface) -> Result<Box<dyn crate::brush_device::DeviceStroke>, crate::gpu_failure::GpuFailure> {
             let composited = surface.smudge.as_ref().is_some_and(|source| source.composited.is_some())
                 || surface.clone.as_ref().is_some_and(|source| source.composited.is_some());
@@ -1374,7 +1374,7 @@ mod tests {
             s.update();
 
             for refuse in [false, true] {
-                let recorder = std::sync::Arc::new(SmudgeSourceRecorder { refuse, composited: Default::default() });
+                let recorder = std::sync::Arc::new(PickupSourceRecorder { refuse, composited: Default::default() });
                 s.brush_device = Some(crate::brush_device::BrushBackend { device: recorder.clone(), surface: std::sync::Arc::downgrade(&s.caches[0].gbuf) });
                 s.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
                 let expected = if refuse { vec![true, false] } else { vec![true] };

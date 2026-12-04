@@ -35,8 +35,8 @@ mod clone_source;
 mod dab;
 mod gpu_brush_stroke;
 mod parameters;
+mod pickup_source;
 mod smudge;
-mod smudge_source;
 mod visibility;
 
 pub use brush_input::BrushInput;
@@ -45,7 +45,7 @@ use brush_pipeline::SurfaceCovers;
 use dab::Dab;
 pub use gpu_brush_stroke::GpuBrushStroke;
 use parameters::Parameters;
-pub(crate) use smudge_source::composite_pickup_source;
+pub(crate) use pickup_source::composite_pickup_source;
 use visibility::Visibility;
 
 // Clip the triangle to the dab's enclosing volume before binning its projected texels
