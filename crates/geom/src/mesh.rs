@@ -289,7 +289,7 @@ impl Mesh {
 
         if welded_count != self.vertex_count() {
             let face_at = |triangle| corners_at(triangle).map(|(corners, positions)| (corners, welded_face::triangle_area(positions)));
-            return welded_normal::smooth_welded_normals(&welded_vertices, welded_count, triangles, face_at);
+            return welded_normal::smooth_welded_normals(&self.positions, &welded_vertices, welded_count, triangles, face_at);
         }
 
         // With one source index per weld, the normal only needs its own incident faces
@@ -1070,6 +1070,39 @@ mod tests {
         for (corner, &normal) in normals.iter().enumerate() {
             let expected = if corner < 4 { front } else { -front };
             assert!(normal.abs_diff_eq(expected, 1e-5), "corner {corner}: {normal:?}");
+        }
+    }
+
+    #[test]
+    fn smooth_normals_keep_a_translated_card_split_across_different_diagonals() {
+        let across = Vec3::new(1.0, 0.1, 0.1);
+        let up = Vec3::new(0.1, 1.0, 0.1);
+        let front = across.cross(up).normalize();
+        let corners = [Vec3::ZERO, across, across + up, up].map(|corner| Vec3::splat(1000.0) + corner);
+        let mut card = Mesh { positions: corners.repeat(2), indices: vec![0, 1, 2, 0, 2, 3, 4, 7, 5, 5, 7, 6], ..Mesh::default() };
+
+        for _ in 0..4 {
+            let normals = card.smooth_normals();
+
+            for (corner, &normal) in normals.iter().enumerate() {
+                let expected = if corner < 4 { front } else { -front };
+                assert!(normal.dot(expected) > 0.999, "corner {corner}: {normal:?}");
+            }
+
+            card.indices.rotate_left(3);
+        }
+    }
+
+    #[test]
+    fn smooth_normals_keep_a_resolvable_nearly_closed_fold_smooth() {
+        let offset = Vec3::splat(1000.0);
+        let corners = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::ZERO, Vec3::X, Vec3::Y + Vec3::Z / 128.0];
+        let fold = Mesh { positions: corners.map(|corner| offset + corner).to_vec(), indices: vec![0, 1, 2, 4, 3, 5], ..Mesh::default() };
+
+        let normals = fold.smooth_normals();
+
+        for corner in [0, 1, 3, 4] {
+            assert!(normals[corner].dot(Vec3::Y) > 0.999, "hinge corner {corner}: {:?}", normals[corner]);
         }
     }
 
