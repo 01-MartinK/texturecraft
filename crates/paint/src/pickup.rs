@@ -300,6 +300,7 @@ impl Pickup {
         let PickupMode::Clone { offset } = self.mode else { return };
         let (w, h) = (i64::from(self.source.resolution), i64::from(self.source.height));
         let mut texels = Vec::with_capacity(TILE_AREA);
+        let mut reads = Vec::with_capacity(TILE_AREA);
         for (tile_x, tile_y) in tiles {
             if self.carried_paint.values().next().is_some_and(|paint| paint.is_allocated(tile_x, tile_y)) {
                 continue;
@@ -308,33 +309,40 @@ impl Pickup {
             texels.clear();
             texels.extend((0..TILE_AREA as u32).map(|index| (tile_x * TILE + index % TILE, tile_y * TILE + index / TILE, 1.0)));
             self.load_tiles(&texels, offset);
-            for &(x, y, _) in &texels {
+
+            // The texels of the tile whose source is read, with their source texel
+            reads.clear();
+            for (index, &(x, y, _)) in texels.iter().enumerate() {
                 let (sx, sy) = (i64::from(x).saturating_add(offset[0]), i64::from(y).saturating_add(offset[1]));
                 if !((0..w).contains(&sx) && (0..h).contains(&sy) && covered(&self.gbuf, sx as u32, sy as u32)) {
                     continue;
                 }
 
                 let (sx, sy) = (sx as u32, sy as u32);
-                if self.coverage.as_ref().is_some_and(|coverage| coverage.get(sx, sy)[0] == 0) {
-                    continue;
-                }
-
-                for (channel, image) in &mut self.values {
-                    let value = self.source.value(*channel, sx, sy);
-                    put(image, *channel, x, y, value);
-                    let paint = self.carried_paint.entry(*channel).or_insert_with(|| TileImage::new(image.width(), image.height(), channel.components() + 1));
-                    let mut texel = [0u16; 4];
-                    let stored = image.get(x, y);
-                    texel[..channel.components()].copy_from_slice(&stored[..channel.components()]);
-                    texel[channel.components()] = u16::MAX;
-                    paint.set(x, y, &texel[..=channel.components()]);
+                if self.coverage.as_ref().is_none_or(|coverage| coverage.get(sx, sy)[0] != 0) {
+                    reads.push((index, sx, sy));
                 }
             }
 
-            // A tile whose source has nothing to read is still done
-            for (channel, image) in &self.values {
-                let paint = self.carried_paint.entry(*channel).or_insert_with(|| TileImage::new(image.width(), image.height(), channel.components() + 1));
-                paint.tile_mut(tile_x, tile_y, &[]);
+            // One tile per channel; a tile whose source has nothing to read is still done
+            for (channel, image) in &mut self.values {
+                let (components, kind) = (channel.components(), channel.kind());
+                let paint = self.carried_paint.entry(*channel).or_insert_with(|| TileImage::new(image.width(), image.height(), components + 1));
+                let Some(paint_tile) = paint.tile_mut(tile_x, tile_y, &[]) else { continue };
+                if reads.is_empty() {
+                    continue;
+                }
+
+                let Some(value_tile) = image.tile_mut(tile_x, tile_y, &[]) else { continue };
+                for &(index, sx, sy) in &reads {
+                    let value = self.source.value(*channel, sx, sy);
+                    for (component, &v) in value.iter().take(components).enumerate() {
+                        let encoded = enc(kind, v);
+                        value_tile[index * components + component] = encoded;
+                        paint_tile[index * (components + 1) + component] = encoded;
+                    }
+                    paint_tile[index * (components + 1) + components] = u16::MAX;
+                }
             }
         }
     }

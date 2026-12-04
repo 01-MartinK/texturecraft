@@ -4214,7 +4214,7 @@ pub(crate) mod tests {
             let stroke = |session: &mut Session| {
                 assert!(session.begin_stroke(screen[0], session.viewport, 1.0).unwrap());
                 for point in &screen[1..] {
-                    session.continue_stroke(*point, 1.0);
+                    assert!(session.continue_stroke(*point, 1.0));
                 }
             };
             let (mut session, layer) = clone_session(size, mask_view, from_layer, pattern);
