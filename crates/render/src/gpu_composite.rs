@@ -21,7 +21,7 @@ use texturecraft_geom::{Mesh, NO_TRI, UvGBuffer, glam::Vec3};
 use texturecraft_texel::{TILE, TileImage};
 
 use crate::gpu_curvature::{self, CurvatureGpu, CurvatureInput, CurvatureLevels};
-use crate::gpu_image_source::{DECAL_PROJECTION, IMAGE_SOURCE_OPCODE, ImageUse, MaterialImages};
+use crate::gpu_image_source::{DECAL_PROJECTION, DecalAlpha, IMAGE_SOURCE_OPCODE, ImageUse, MaterialImages};
 use crate::gpu_neighbourhood::{self, FIELD_WORDS, NeighbourhoodFilter, NeighbourhoodGpu, NeighbourhoodRegion};
 use crate::gpu_stencil::GpuStencil;
 use crate::gpu_tile_pattern::{TILE_GENERATOR_OPCODE, TileImageAtlas, TilePatterns};
@@ -500,9 +500,9 @@ fn content_deposit(
 
     let mut op = if let EffectKind::Material(fill) = &effect.kind {
         let Some(source) = fill.sources.get(&channel) else { return Ok(None) };
-        let mut op = source_operation(Some(source), &placed(around, &fill.projection), fill.sampling, channel.default_value(), channel.kind(), procedural)
+        let mut op = fill_source_operation(Some(source), &placed(around, &fill.projection), fill.sampling, channel.default_value(), channel.kind(), procedural)
             .ok_or("A content material source or projection uses CPU compositing.")?;
-        if let Some(decal) = register_decal(fill, &mut procedural.materials)? {
+        if let Some(decal) = register_decal(fill, procedural)? {
             op.uv[0] = decal as f32;
         }
         bind_tile_source(&mut op, Some(source), tile_patterns);
@@ -537,10 +537,10 @@ fn compile_mask(
     for effect in mask.effects.iter().filter(|e| e.visible) {
         let mut op = match &effect.kind {
             EffectKind::Fill { source, projection, sampling } => {
-                let mut operation = source_operation(Some(source), &placed(around, projection), *sampling, [0.0; 3], ChannelKind::Scalar, procedural)
+                let mut operation = fill_source_operation(Some(source), &placed(around, projection), *sampling, [0.0; 3], ChannelKind::Scalar, procedural)
                     .ok_or("A mask fill source or projection uses CPU compositing.")?;
                 if let Some(frame) = projection.frame() {
-                    operation.uv[0] = procedural.materials.register_decal(*frame, std::iter::once(source), *sampling) as f32;
+                    operation.uv[0] = register_frame(*frame, std::iter::once(source), *sampling, procedural)? as f32;
                 }
                 operation
             }
@@ -694,9 +694,55 @@ fn bind_tile_source(op: &mut Operation, source: Option<&Source>, patterns: &mut 
 
 /// The frame record of a placed planar or warp fill (its first image's alpha also controls the
 /// non-image channels), as `op.uv[0]` of its operations.
-fn register_decal(fill: &texturecraft_core::Fill, materials: &mut MaterialImages) -> Result<Option<u32>, &'static str> {
+fn register_decal(fill: &texturecraft_core::Fill, inputs: &mut ProceduralInputs) -> Result<Option<u32>, &'static str> {
     let Some(frame) = fill.projection.frame() else { return Ok(None) };
-    Ok(Some(materials.register_decal(*frame, fill.sources.values(), fill.sampling)))
+    register_frame(*frame, fill.sources.values(), fill.sampling, inputs).map(Some)
+}
+
+/// The frame record of `frame` cropped by the alpha of the first of `sources` with an image
+/// there (`Texel::shape_cover`): an image, or the texel's UV tile's image of one image per UV
+/// tile. Bilinear HQ `sampling` reads the alpha's halved levels.
+fn register_frame<'a>(
+    frame: texturecraft_core::Decal,
+    sources: impl Iterator<Item = &'a Source>,
+    sampling: Sampling,
+    inputs: &mut ProceduralInputs,
+) -> Result<u32, &'static str> {
+    let usage = if sampling.filtering == texturecraft_core::Filtering::BilinearHq { ImageUse::MipmappedAlpha } else { ImageUse::Material };
+    let mut alphas = Vec::new();
+    for source in sources {
+        match source {
+            Source::Image { name, .. } => alphas.push(DecalAlpha::Image(inputs.materials.register_image(name, usage))),
+            Source::ImageTiles { tiles, .. } => {
+                alphas.push(DecalAlpha::Tiles(inputs.pack_tile_images(tiles, usage).ok_or("The GPU parameter table is full.")?));
+            }
+            Source::Uniform(_) | Source::Procedural { .. } | Source::Anchor { .. } => {}
+        }
+    }
+    Ok(inputs.materials.register_decal(frame, alphas))
+}
+
+/// [`source_operation`] for a fill (a fill layer's channel, a content material or a mask fill),
+/// which also reads one image per UV tile: a [`Source::ImageTiles`] compiles as an image source
+/// whose `ext[3]` holds its tile-image table (`ProceduralInputs::pack_tile_images`); `fill_value`
+/// in WGSL reads the texel's tile's image from it, and the fill covers nothing where that tile
+/// has none, as the CPU's `Texel::fill_texel`.
+fn fill_source_operation(
+    source: Option<&Source>,
+    projection: &Projection,
+    sampling: Sampling,
+    default: [f32; 3],
+    channel: ChannelKind,
+    inputs: &mut ProceduralInputs,
+) -> Option<Operation> {
+    let Some(Source::ImageTiles { tiles, normal_format }) = source else {
+        return source_operation(source, projection, sampling, default, channel, inputs);
+    };
+
+    let first = Source::Image { name: tiles.values().next().cloned().unwrap_or_default(), normal_format: *normal_format };
+    let mut op = source_operation(Some(&first), projection, sampling, default, channel, inputs)?;
+    op.ext[3] = inputs.pack_tile_images(tiles, fill_projection::image_use(sampling, channel))?;
+    Some(op)
 }
 
 fn source_operation(
@@ -728,7 +774,7 @@ fn source_operation(
             fill_projection::place_image(projection, sampling, &mut op, inputs)?;
         }
 
-        // One image per UV tile is read by the CPU compositor
+        // One image per UV tile only where a fill reads it (`fill_source_operation`)
         Some(Source::ImageTiles { .. }) => return None,
         Some(Source::Anchor { anchor, channel: read_channel, ramp }) => {
             let (reference, is_mask) = inputs.anchors.read(*anchor, *read_channel);

@@ -8,7 +8,7 @@ use super::{
     LOOKUP_WORDS, LateEnvironment, LayerId, LayerKind, LiveBrush, MaterialImages, Mesh, NO_TRI, NOOP_EFFECT_OPCODE, Operation, PaintInputs, PixelStore,
     ProceduralInputs, Project, Source, StackWork, TILE_GENERATOR_OPCODE, TileImage, TilePatterns, UvGBuffer, Zeroable, bind_generator_sources,
     bind_input_sources, bind_tile_source, blend_code, blends_per_channel, channel_filter, channel_slot, compile_mask, content_depends_on_channel,
-    content_deposit, content_filter, content_paint, display_bit, fill_projection, groups, needs_surface, packages, placed, register_decal, source_operation,
+    content_deposit, content_filter, content_paint, display_bit, fill_projection, fill_source_operation, groups, needs_surface, packages, placed, register_decal,
     sparse_channel, stack, udim,
 };
 
@@ -522,7 +522,7 @@ impl CompositeProgram {
                 LayerKind::Paint => None,
                 _ => return Err("A group or another layer type uses CPU compositing."),
             };
-            let decal = fill.map(|fill| register_decal(fill, &mut procedural.materials)).transpose()?.flatten();
+            let decal = fill.map(|fill| register_decal(fill, &mut procedural)).transpose()?.flatten();
 
             let height = layer.height_mask;
             let height_params = if height.enabled && mask_count != 0 {
@@ -608,7 +608,7 @@ impl CompositeProgram {
                     let carried = brush.as_ref().filter(|_| brush_value.is_some()).and_then(|brush| brush.carried_slot(channel));
                     content_paint(layer.id, channel, painted, brush_value, stencil_pigment, carried, &mut paint)
                 } else {
-                    fill.and_then(|fill| source_operation(source, &placed(around, &fill.projection), fill.sampling, default, channel.kind(), &mut procedural))
+                    fill.and_then(|fill| fill_source_operation(source, &placed(around, &fill.projection), fill.sampling, default, channel.kind(), &mut procedural))
                         .ok_or("A fill source or projection uses CPU compositing.")?
                 };
                 if let Some(decal) = decal {

@@ -313,9 +313,54 @@ fn value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec3<f32> {
     return procedural_value(layer, uv, surface);
 }
 
+// A UV tile without its image in a tile-image table (TILE_IMAGE_ABSENT in Rust)
+const TILE_IMAGE_ABSENT: u32 = 0xfffffffeu;
+// A decal alpha word naming a list of alpha candidates, or a list entry naming a tile-image table (DECAL_ALPHA_LIST in Rust)
+const DECAL_ALPHA_LIST: u32 = 0x80000000u;
+
+// The image record of the UV tile whose atlas block holds `uv` in tile-image table `table`: the
+// grid's columns and rows, then each block's image row by row (compose Texel::tile_image)
+fn tile_image_at(table: u32, uv: vec2<f32>) -> u32 {
+    let grid = max(vec2(srgb[table], srgb[table + 1u]), vec2(1u));
+    let pixel = vec2<u32>(uv * vec2<f32>(params.source.xy));
+    let block = min(pixel / max(params.source.xy / grid, vec2(1u)), grid - 1u);
+    return srgb[table + 2u + block.y * grid.x + block.x];
+}
+
+// The image whose alpha crops a framed fill at `uv`: the frame's alpha word, or the first image
+// there of its list of candidates (compose Texel::shape_cover)
+fn decal_alpha_image(word: u32, uv: vec2<f32>) -> u32 {
+    if word == 0xffffffffu || (word & DECAL_ALPHA_LIST) == 0u {
+        return word;
+    }
+
+    let list = word & ~DECAL_ALPHA_LIST;
+    for (var i = 0u; i < srgb[list]; i++) {
+        var image = srgb[list + 1u + i];
+        if image < TILE_IMAGE_ABSENT && (image & DECAL_ALPHA_LIST) != 0u {
+            image = tile_image_at(image & ~DECAL_ALPHA_LIST, uv);
+        }
+        if image < TILE_IMAGE_ABSENT {
+            return image;
+        }
+    }
+    return 0xffffffffu;
+}
+
 fn fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> {
+    // One image per UV tile: the texel's tile's image, and nothing where its tile has none (compose Texel::fill_texel)
+    var tiled = layer;
+    if layer.ids.y == IMAGE_SOURCE_OPCODE && layer.ext.w != 0u {
+        tiled.ids.z = tile_image_at(layer.ext.w, uv);
+        if tiled.ids.z == TILE_IMAGE_ABSENT {
+            return vec4(0.0);
+        }
+
+        tiled.ext.w = 0u;
+    }
+
     // P8: a reduced pattern's texels per repeat follow the UV tile at the texel
-    let placed = udim_placed(layer, uv);
+    let placed = udim_placed(tiled, uv);
 
     // P1 (composite_projection.wgsl) evaluates fills that carry projection or sampling flags
     if placed.ext.y != 0u {

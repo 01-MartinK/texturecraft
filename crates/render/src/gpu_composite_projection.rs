@@ -1293,8 +1293,7 @@ mod tests {
         use texturecraft_compose::PixelStore;
         use texturecraft_core::{Channel, Decal, Fill, Layer, LayerKind, Project, Projection, Source, TextureSet};
 
-        use crate::gpu_composite::{CompositeProgram, register_decal};
-        use crate::gpu_image_source::MaterialImages;
+        use crate::gpu_composite::{CompositeProgram, ProceduralInputs, register_decal};
 
         let frame = Decal {
             center: [0.1, 0.0, 0.05],
@@ -1312,10 +1311,10 @@ mod tests {
             projection,
             ..Default::default()
         };
-        let mut materials = MaterialImages::default();
-        assert_eq!(register_decal(&fill(Projection::default()), &mut materials), Ok(None));
-        assert_eq!(register_decal(&fill(Projection::decal(frame)), &mut materials), Ok(Some(0)));
-        assert_eq!(register_decal(&fill(Projection::warp(frame)), &mut materials), Ok(Some(0)), "the same frame and image share a record");
+        let mut inputs = ProceduralInputs::new(64);
+        assert_eq!(register_decal(&fill(Projection::default()), &mut inputs), Ok(None));
+        assert_eq!(register_decal(&fill(Projection::decal(frame)), &mut inputs), Ok(Some(0)));
+        assert_eq!(register_decal(&fill(Projection::warp(frame)), &mut inputs), Ok(Some(0)), "the same frame and image share a record");
 
         let mut project = Project::new("Warp", "builtin:plane");
         project.texture_sets.push(TextureSet::new("Plane", 0, 64));
