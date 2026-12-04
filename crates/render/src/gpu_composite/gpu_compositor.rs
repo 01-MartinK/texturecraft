@@ -1021,8 +1021,10 @@ impl GpuCompositor {
         let device_words = max_paint_words(&limits);
         let mut max_words = device_words.min(self.paint_word_limit.unwrap_or(usize::MAX));
         // Without UV padding (a coverage of radius 0 only hides uncovered texels) or filter
-        // fields the composite reads paint only at its display texels: a reduced composite (a
-        // thumbnail) uploads only those
+        // stages the composite reads paint only at its display texels: paint is read only through
+        // `base_content(texel)`, whose texel the main pass builds at `display_pixel * step` and
+        // only filter stages (fields, anchors, captures) build elsewhere. A reduced composite
+        // (a thumbnail) then uploads only those texels.
         let sampled = (shift, shift > 0 && halo == 0 && program.filters.stages.is_empty());
         let windows = match paint_windows(program, region, source_size, sampled, halo, max_words) {
             Err(_) if max_words < device_words => {

@@ -3062,6 +3062,18 @@ pub(crate) mod tests {
         assert!(arrived && device.composited.load(Ordering::Relaxed) > 0, "the overview arrives from the device");
         let base = &gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize];
         assert_eq!((base.width(), base.height()), (size / 8, size / 8), "the set shows the overview before its composite");
+
+        // Then its composite replaces the overview
+        for _ in 0..6000 {
+            link.sync(&mut session, None, None, 0, 0.0).apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
+            if gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize].width() == size {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let base = &gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize];
+        assert_eq!((base.width(), base.height()), (size, size), "the composite replaces the overview");
+        assert!(link.overview_job.is_none() && !link.pending_overviews.contains(&0), "no overview waits once the composite is accepted");
     }
 
     /// Dropping an overview job (a reset, a shift change, the preview turned off, the set's
