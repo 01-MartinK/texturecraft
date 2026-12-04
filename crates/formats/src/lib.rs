@@ -415,7 +415,7 @@ pub fn write_batch_atomic<'a>(entries: impl IntoIterator<Item = (&'a std::path::
 
 /// [`write_batch_atomic`] confined to `root` so nested targets and temporary files cannot follow
 /// symlink escapes out of the output directory (tests; exports stage through `StagedExport`).
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, unix))]
 pub(crate) fn write_batch_atomic_in_dir<'a>(root: &cap_std::fs::Dir, entries: impl IntoIterator<Item = (&'a std::path::Path, &'a [u8])>) -> Result<()> {
     write_batch_atomic_with_root(BatchRoot::Dir(root), entries, |_, _| Ok(()))
 }
