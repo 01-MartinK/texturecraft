@@ -50,12 +50,17 @@ fn tile_resolution(session: &mut Session, params: &Value) -> Result<Value> {
         return Err(bad(COMMAND, format!("texture set \"{}\" has no UV tile {tile} (tiles: {:?})", texture_set.name, texture_set.uv_tiles)));
     }
 
+    if texture_set.resolution_height.is_some() && resolution != texture_set.resolution {
+        return Err(bad(COMMAND, format!("UV tiles of a non-square texture set (\"{}\") can't have their own size", texture_set.name)));
+    }
+
     let removes_override = resolution == texture_set.resolution && texture_set.tile_resolutions.contains_key(&tile);
     if texture_set.tile_resolution(tile) == resolution && !removes_override {
         return Ok(json!({ "ts": texture_set_index, "tile": tile, "resolution": resolution, "size": texture_set.size() }));
     }
 
     session.cancel_stroke();
+    let mut warnings = crate::SessionLog::new();
     let size = session.edit("UV tile resolution", |session| {
         let texture_set = session.doc.project.texture_set_mut(texture_set_index)?;
         let previous = texture_set.clone();
@@ -67,10 +72,11 @@ fn tile_resolution(session: &mut Session, params: &Value) -> Result<Value> {
         check_size(texture_set)?;
         let size = texture_set.size();
         if previous.tile_resolution(tile) != resolution {
-            relayout(&mut session.doc, texture_set_index, &previous, &mut session.log)?;
+            relayout(&mut session.doc, texture_set_index, &previous, &mut warnings)?;
         }
         Ok(size)
     })?;
+    session.log.append(warnings);
     Ok(json!({ "ts": texture_set_index, "tile": tile, "resolution": resolution, "size": size }))
 }
 
@@ -80,7 +86,7 @@ fn uv_tiles(session: &mut Session, params: &Value) -> Result<Value> {
     let enabled = boolp(params, "enabled").ok_or_else(|| bad(COMMAND, "`enabled` (true or false) is required"))?;
     let texture_set = session.doc.project.texture_set(texture_set_index)?;
     let tiles = if enabled {
-        detect_uv_tiles(&session.source, texture_set.material, Some(true), &mut Vec::new())
+        detect_uv_tiles(&session.source, texture_set.material, Some(true), &mut crate::log::SessionLog::new())
             .map_err(|error| bad(COMMAND, format!("texture set \"{}\": {error}", texture_set.name)))?
     } else {
         Vec::new()
@@ -92,6 +98,7 @@ fn uv_tiles(session: &mut Session, params: &Value) -> Result<Value> {
     // Leaving UV tile mode keeps tile 1001, the area a classic set paints
     let dropped: Vec<u32> = texture_set.uv_tiles.iter().copied().filter(|tile| !enabled && *tile != 1001).collect();
     session.cancel_stroke();
+    let mut warnings = crate::SessionLog::new();
     session.edit(if enabled { "Use UV tiles" } else { "Stop using UV tiles" }, |session| {
         let texture_set = session.doc.project.texture_set_mut(texture_set_index)?;
         let previous = texture_set.clone();
@@ -99,8 +106,9 @@ fn uv_tiles(session: &mut Session, params: &Value) -> Result<Value> {
         texture_set.bake_excluded_tiles.retain(|tile| tiles.contains(tile));
         texture_set.uv_tiles = tiles.clone();
         check_size(texture_set)?;
-        relayout(&mut session.doc, texture_set_index, &previous, &mut session.log)
+        relayout(&mut session.doc, texture_set_index, &previous, &mut warnings)
     })?;
+    session.log.append(warnings);
     Ok(json!({ "ts": texture_set_index, "uvTiles": tiles, "dropped": dropped }))
 }
 
@@ -128,7 +136,7 @@ fn from_layout(set: &TextureSet, a: [f32; 2]) -> Option<[f32; 2]> {
 }
 
 /// Move painted images into the working layout and baked maps only when the tile grid changes
-pub(crate) fn relayout(doc: &mut Document, ts: usize, old: &TextureSet, log: &mut Vec<String>) -> Result<()> {
+pub(crate) fn relayout(doc: &mut Document, ts: usize, old: &TextureSet, log: &mut crate::log::SessionLog) -> Result<()> {
     let new = doc.project.texture_set(ts)?.clone();
     let map = |uv: [f32; 2]| from_layout(&new, uv).and_then(|mesh_uv| to_layout(old, mesh_uv));
     let (old_size, new_size) = (old.size(), new.size());
@@ -155,7 +163,7 @@ pub(crate) fn relayout(doc: &mut Document, ts: usize, old: &TextureSet, log: &mu
             None => {
                 doc.baked.remove(&ts);
                 doc.project.texture_set_mut(ts)?.baked.clear();
-                log.push(format!("Texture set \"{}\": the baked mesh maps no longer fit; bake them again", new.name));
+                log.warn("Project", format!("Texture set \"{}\": the baked mesh maps no longer fit; bake them again", new.name));
             }
         }
     }
@@ -295,6 +303,11 @@ mod tests {
         }
     }
 
+    /// Width and height of a PNG file, read from its header
+    fn png_size(bytes: &[u8]) -> (u32, u32) {
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png).into_dimensions().unwrap()
+    }
+
     /// Mean painted alpha over the covered texels of the set's current layout.
     fn painted_fraction(s: &Session) -> f64 {
         let id = s.doc.project.texture_sets[0].stack[0];
@@ -370,13 +383,39 @@ mod tests {
         execute(&mut s, "textureSet.tile.resolution", &json!({"tile": 1002, "resolution": 128})).unwrap();
         let opts = crate::file_cmds::export_options(&s, &json!({"preset": "Document channels + Normal + AO", "format": "png"}), "t").unwrap();
         let files = s.export_files(&[0], &opts).unwrap();
-        // PNG: width and height are the big-endian words after the IHDR tag.
-        let png_size = |b: &[u8]| (u32::from_be_bytes(b[16..20].try_into().unwrap()), u32::from_be_bytes(b[20..24].try_into().unwrap()));
         assert!(files.len() >= 4);
         for f in &files {
             let want = if f.name.contains("1002") { 128 } else { 256 };
             assert_eq!(png_size(&f.bytes), (want, want), "{}", f.name);
         }
+    }
+
+    #[test]
+    fn non_square_sets_keep_their_paint_export_wide_tiles_and_refuse_tile_sizes() {
+        let mut s = udim_session();
+        paint_all(&mut s, 50000);
+        execute(&mut s, "textureSet.resolution", &json!({"resolution": 256, "height": 128})).unwrap();
+        s.update();
+        let (w, h) = s.doc.project.texture_sets[0].size();
+        assert!(w > 2 * h, "two tiles side by side, each wider than tall: {:?}", (w, h));
+        assert_eq!((s.caches[0].gbuf.width, s.caches[0].gbuf.height), (w, h));
+        assert!(painted_fraction(&s) > 0.97);
+        let inspect = execute(&mut s, "textureSet.inspect", &json!({})).unwrap();
+        assert!(inspect["height"].as_u64() < inspect["resolution"].as_u64());
+
+        let opts = crate::file_cmds::export_options(&s, &json!({"preset": "Document channels + Normal + AO", "format": "png"}), "t").unwrap();
+        for f in &s.export_files(&[0], &opts).unwrap() {
+            let (fw, fh) = png_size(&f.bytes);
+            assert!(fw > fh, "{} is {fw}x{fh}", f.name);
+        }
+
+        assert!(execute(&mut s, "textureSet.tile.resolution", &json!({"tile": 1002, "resolution": 128})).is_err());
+        s.undo().unwrap();
+        assert_eq!(s.doc.project.texture_sets[0].size(), (512, 256));
+
+        // A set whose tiles have their own sizes stays square
+        execute(&mut s, "textureSet.tile.resolution", &json!({"tile": 1002, "resolution": 128})).unwrap();
+        assert!(execute(&mut s, "textureSet.resolution", &json!({"resolution": 256, "height": 128})).is_err());
     }
 
     /// Paint channel `c` of the first layer over every covered texel as `f(u)`, `u` the texel's

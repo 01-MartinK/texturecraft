@@ -2,7 +2,7 @@
 //! frame-budgeted compositor, through engine commands.
 
 use serde_json::{Value, json};
-use texturecraft_engine::core::{Channel, LayerId, LayerKind};
+use texturecraft_engine::core::{Channel, Fill, LayerId, LayerKind, Source};
 use texturecraft_engine::geom::glam::Vec2;
 use texturecraft_engine::geom::primitives;
 use texturecraft_engine::{Session, execute};
@@ -207,6 +207,52 @@ fn edits_invalidate_only_the_sets_they_change() {
 }
 
 #[test]
+fn importing_images_invalidates_only_sets_with_newly_resolved_references() {
+    use std::sync::Arc;
+
+    let mut session = session();
+    let referenced_layer = session.doc.project.texture_sets[1].stack[0];
+    session
+        .edit("Reference missing image", |session| {
+            let mut fill = Fill::default();
+            fill.sources.insert(Channel::BaseColor, Source::image("later.png"));
+            session.doc.project.layer_mut(referenced_layer).unwrap().kind = LayerKind::Fill(fill);
+            Ok(())
+        })
+        .unwrap();
+    session.update();
+
+    let mut image_bytes = Vec::new();
+    let image = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
+    image.write_to(&mut std::io::Cursor::new(&mut image_bytes), image::ImageFormat::Png).unwrap();
+    session.import_resource_bytes("later.png", image_bytes.clone()).unwrap();
+    assert!(session.caches[0].dirty.is_empty(), "unrelated set stays clean");
+    assert!(!session.caches[1].dirty.is_empty(), "newly resolved image invalidates its set");
+    session.update();
+    let (x, y) = covered(&session, 1);
+    assert!(session.caches[1].composite.value(Channel::BaseColor, x, y)[0] > 0.9);
+    let imported_image = Arc::downgrade(&session.images["later.png"]);
+
+    session.undo().unwrap();
+    assert!(!session.caches[0].dirty.is_empty(), "resource removal retains broad invalidation");
+    assert!(!session.caches[1].dirty.is_empty());
+    assert!(imported_image.upgrade().is_none(), "undo releases the decoded image even while encoded bytes remain in history");
+    session.update();
+    session.redo().unwrap();
+    assert!(session.caches[0].dirty.is_empty());
+    assert!(!session.caches[1].dirty.is_empty());
+    assert!(!imported_image.ptr_eq(&Arc::downgrade(&session.images["later.png"])), "redo decodes a new image allocation");
+    session.update();
+
+    session.import_resource_bytes("unused.png", image_bytes).unwrap();
+    assert!(session.caches.iter().all(|cache| cache.dirty.is_empty()), "unused image leaves every set clean");
+
+    let resolved_image = Arc::downgrade(&session.images["later.png"]);
+    session.sync_images();
+    assert!(resolved_image.ptr_eq(&Arc::downgrade(&session.images["later.png"])), "sync reuses already decoded images");
+}
+
+#[test]
 fn budgeted_updates_spread_work_and_end_identical() {
     let mut s = session();
     execute(&mut s, "textureSet.resolution", &json!({"ts": 0, "resolution": 1024})).unwrap();
@@ -229,4 +275,38 @@ fn budgeted_updates_spread_work_and_end_identical() {
     assert!(calls > 1, "the work was spread over calls");
     assert!(s.caches[0].composite == full, "chunked compositing gives the same pixels");
     assert!(s.memory().composites > 0);
+}
+
+#[test]
+fn a_resampled_instance_refreshes_when_its_source_stroke_commits() {
+    let mut s = session();
+    let paint = s.selected_layer().unwrap();
+    execute(&mut s, "textureSet.resolution", &json!({"ts": 1, "resolution": 128})).unwrap();
+    execute(&mut s, "layer.instance", &json!({"layer": paint.0, "ts": 1})).unwrap();
+    execute(&mut s, "textureSet.select", &json!({"ts": 0})).unwrap();
+    execute(&mut s, "layer.select", &json!({"layer": paint.0})).unwrap();
+    s.update();
+    s.begin_stroke_uv([0.5, 0.5].into(), 1.0).unwrap();
+    assert!(s.stroke_tiles() > 0);
+    assert!(s.caches[1].dirty.is_empty(), "only equal-size instances display live paint");
+    s.end_stroke().unwrap();
+    assert!(!s.caches[1].dirty.is_empty(), "committed source pixels must be resampled");
+}
+
+#[test]
+fn an_inherited_mask_effect_moves_from_another_texture_set_with_no_layer_selected() {
+    let mut s = session();
+    let source = id(execute(&mut s, "layer.add.fill", &Value::Null).unwrap(), "layer");
+    execute(&mut s, "mask.add.black", &json!({"layer": source.0})).unwrap();
+    let add = |s: &mut Session| id(execute(s, "effect.add.fill", &json!({"layer": source.0, "target": "mask", "value": 0.5})).unwrap(), "effect");
+    let (lower, upper) = (add(&mut s), add(&mut s));
+    execute(&mut s, "layer.instance", &json!({"layer": source.0, "ts": 1})).unwrap();
+    s.active_set = 1;
+    s.selected.clear();
+
+    execute(&mut s, "effect.move", &json!({"effect": lower.0, "index": 1})).unwrap();
+
+    let order: Vec<LayerId> = s.doc.project.layer(source).unwrap().mask.as_ref().unwrap().effects.iter().map(|effect| effect.id).collect();
+    assert_eq!(order, [upper, lower]);
+    assert_eq!(s.selected_layer(), None, "the selection stays as it was");
 }

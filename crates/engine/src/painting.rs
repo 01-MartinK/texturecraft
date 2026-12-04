@@ -1,53 +1,54 @@
 //! Interactive painting on the session: strokes (begin / continue / end / cancel), polygon fill
-//! and the color picker. The UI, CLI and agents all go through these.
+//! and the material picker. The UI, CLI and agents all go through these.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use texturecraft_compose::PaintTarget;
-use texturecraft_core::{Channel, Effect, EffectKind, LayerId, LayerKind, Mask, MaskBackground};
+use texturecraft_compose::{MaskGray, PaintTarget};
+use texturecraft_core::{Channel, Effect, EffectKind, LayerId, LayerKind, Mask, MaskBackground, Source};
 use texturecraft_geom::glam::Vec2;
 use texturecraft_paint::{
-    CommitSource, EyeDepth, PickCtx, Pickup, PickupMode, RasterCtx, Shape, Staging, Stroke, StrokeCanvas, SurfaceHit, commit_layer, commit_mask, pick,
-    rasterize,
+    CommitSource, PickCtx, Pickup, PickupMode, RasterCtx, Shape, Staging, Stamp, Stroke, StrokeCanvas, SurfaceHit, commit_layer, commit_mask, pick,
+    pick_filtered, rasterize,
 };
+use texturecraft_texel::{TILE, TILE_AREA};
 
-use crate::session::{ActiveStroke, CloneFrom, Session, StackTarget, Tool};
-use crate::uv_stroke_state::UvStrokeState;
+use crate::brush_device::{BrushTiles, DeviceStroke, DeviceStrokePreview, ProjectedTiles};
+use crate::path_tool::SurfaceSample;
+use crate::session::{
+    ActiveStroke, CloneFrom, DisplayStrokeEnd, QUICK_MASK_STROKE_LABEL, ReleasedDab, Session, StackTarget, Tool, history_label, next_mesh_id, stroke_template,
+};
+use crate::stroke_replay::{PaintPlacement, RecordedPaint, StrokeReplays, WorldPaint, record_sample, record_uv_dabs};
+use crate::uv_stroke_state::{UV_STAMP_BATCH, UvStrokeState};
+use crate::uv_symmetry::UvMirror;
 use crate::{EngineError, Result};
 
-/// Shortest distance between 2D view stamps, so a stamp with no radius (a pen at zero pressure) can't stall a stroke.
-const MIN_UV_STAMP_STEP: f32 = 1e-5;
+/// The brush size (as in `BrushSettings::size`) at which a brush material's pattern has its natural size; a smaller brush makes the pattern smaller in proportion
+pub const BRUSH_PATTERN_SIZE: f32 = 0.1;
 
-/// 2D view stamps rasterized together, bounding the memory of one batch.
-const UV_STAMP_BATCH: usize = 4096;
+/// Brush size floor for the pattern scale
+const MIN_PATTERN_BRUSH_SIZE: f32 = 0.0005;
 
-/// Covers a UV diagonal at the minimum step (about 142k stamps), including light pen pressure, while bounding hostile coordinates
-const MAX_UV_STAMPS_PER_SAMPLE: usize = 150_000;
+/// Limit CPU-side storage for projected color to one readback batch.
+const PROJECTION_READBACK_BATCH: usize = 128;
 
 impl Session {
-    /// Camera visibility for a stroke at `viewport` (cached until the camera, size or mesh change).
-    fn eye_depth(&mut self, viewport: Vec2) -> std::sync::Arc<EyeDepth> {
-        let size = ((viewport.x / 2.0).max(64.0) as u32, (viewport.y / 2.0).max(64.0) as u32);
-        if let Some((cam, sz, mesh, depth)) = &self.depth_cache
-            && *cam == self.camera
-            && *sz == size
-            && *mesh == self.mesh_id
-        {
-            return depth.clone();
-        }
-        let depth = std::sync::Arc::new(EyeDepth::render(&self.mesh, &self.camera, size.0, size.1));
-        self.depth_cache = Some((self.camera, size, self.mesh_id, depth.clone()));
-        depth
-    }
-
     pub fn pick(&self, screen: Vec2, viewport: Vec2) -> Option<SurfaceHit> {
         let ctx = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &self.camera, viewport };
-        pick(&ctx, screen)
+        let sets = &self.doc.project.texture_sets;
+        if sets.iter().all(|set| set.visible) {
+            pick(&ctx, screen)
+        } else {
+            pick_filtered(&ctx, screen, &|triangle| {
+                let material = self.mesh.material_of(triangle as usize).unwrap_or(0);
+                sets.iter().rfind(|set| set.material == material).is_none_or(|set| set.visible)
+            })
+        }
     }
 
     /// The texture set that paints mesh material `material` (a [`SurfaceHit::material`])
     pub fn texture_set_of_material(&self, material: usize) -> Option<usize> {
-        self.doc.project.texture_sets.iter().position(|t| t.material == material)
+        self.doc.project.texture_sets.iter().rposition(|t| t.material == material)
     }
 
     /// The texture set of the surface under viewport pixel `screen`
@@ -59,7 +60,8 @@ impl Session {
     /// when painting a mask. Must run inside the stroke's history snapshot.
     fn paint_target(&mut self) -> Result<PaintTarget> {
         let id = self.selected_layer().ok_or_else(|| EngineError::Other("select a layer to paint on".into()))?;
-        // Painting an instance paints its source (its own mask when it overrides the mask).
+
+        // Painting an instance paints its source unless its own mask overrides the mask
         let p = &self.doc.project;
         let id = if self.target == StackTarget::Mask { p.mask_owner(id) } else { p.content_layer(id).map_or(id, |l| l.id) };
         match self.target {
@@ -72,12 +74,13 @@ impl Session {
                 }
             }
             StackTarget::Effect(e) => match self.doc.project.effect(e) {
-                // Content paint effects hold channel pixels like a paint layer.
+                // Content paint effects hold channel pixels like a paint layer
                 Some((owner, eff)) if matches!(eff.kind, EffectKind::Paint) => {
                     let content = self.doc.project.layer(owner)?.content_effects.iter().any(|x| x.id == e);
                     Ok(if content { PaintTarget::Layer(e) } else { PaintTarget::Mask(e) })
                 }
-                // Path sublayers are painted only from their stored paths.
+
+                // Path sublayers are painted only from their stored paths
                 Some((owner, eff)) if matches!(eff.kind, EffectKind::Path(_)) && self.painting_paths => {
                     let content = self.doc.project.layer(owner)?.content_effects.iter().any(|x| x.id == e);
                     Ok(if content { PaintTarget::Layer(e) } else { PaintTarget::Mask(e) })
@@ -85,8 +88,8 @@ impl Session {
                 Some((_, eff)) if matches!(eff.kind, EffectKind::Path(_)) => {
                     Err(EngineError::Other("a path sublayer holds paths only: edit them with the Path tool, or paint on a paint sublayer".into()))
                 }
-                // A filter (or another effect) is selected, e.g. just added from the shelf: paint
-                // what lies beneath it, so the new paint goes through it.
+
+                // Paint below a selected non-paint effect so new paint passes through it
                 Some((owner, _)) => self.paint_target_below(owner, e),
                 None => Err(EngineError::Other("the selected effect is not a paint effect".into())),
             },
@@ -97,8 +100,22 @@ impl Session {
                 if let Some(top) = mask.effects.last().filter(|e| matches!(e.kind, EffectKind::Paint)) {
                     return Ok(PaintTarget::Mask(top.id));
                 }
+
                 mask.effects.push(Effect::new(eid, EffectKind::Paint));
                 Ok(PaintTarget::Mask(eid))
+            }
+        }
+    }
+
+    /// Whether the stroke the selection starts paints a mask (the layer's mask, or a paint or
+    /// filter sublayer inside it).
+    fn paints_mask(&self) -> bool {
+        match self.target {
+            StackTarget::Content => false,
+            StackTarget::Mask => true,
+            StackTarget::Effect(effect) => {
+                let project = &self.doc.project;
+                project.effect(effect).and_then(|(owner, _)| project.layers.get(&owner)).is_some_and(|l| !l.content_effects.iter().any(|e| e.id == effect))
             }
         }
     }
@@ -133,11 +150,53 @@ impl Session {
         Ok(PaintTarget::Mask(eid))
     }
 
+    /// The pattern of the brush's material (`tool.material`) as a pickup over the texture, for the
+    /// channels in `values`: the material's fill, evaluated with the compose fill code tri-planar
+    /// in world space, so it stays fixed to the surface and continuous across stamps and strokes.
+    /// Its size follows the brush size ([`BRUSH_PATTERN_SIZE`] is the natural size). Channels the
+    /// material lacks carry the tool's value. None without a brush material.
+    fn brush_pattern(&self, values: &BTreeMap<Channel, [f32; 3]>) -> Option<Pickup> {
+        let id = self.tool.material.clone()?;
+        let mut sources = crate::materials::brush_sources(&id)?;
+        sources.retain(|(channel, _)| values.contains_key(channel));
+        for (channel, value) in values {
+            if !sources.iter().any(|(set, _)| set == channel) {
+                sources.push((*channel, Source::Uniform(*value)));
+            }
+        }
+        let ts = self.ts();
+        let set = self.doc.project.texture_sets.get(ts)?;
+        let mut project = crate::material_lib::one_set_document(set, "Brush material").project;
+        let layer_id = project.alloc_id();
+        let scale = BRUSH_PATTERN_SIZE / self.tool.brush.size.max(MIN_PATTERN_BRUSH_SIZE);
+        project.insert_layer(0, crate::materials::brush_fill(layer_id, sources, scale), None, false).ok()?;
+        let snapshot = texturecraft_paint::pickup::PickupSnapshot {
+            project,
+            ts: 0,
+            target: PaintTarget::Layer(layer_id),
+            mesh: self.mesh.clone(),
+            bounds: self.mesh.bounds(),
+            pixels: Default::default(),
+            baked: self.doc.baked.get(&ts).cloned().unwrap_or_default(),
+            images: Default::default(),
+        };
+        Some(Pickup::from_snapshot(PickupMode::Clone { offset: [0; 2] }, snapshot, self.caches.get(ts)?.gbuf.clone(), values.keys().copied()))
+    }
+
+    /// What mask strokes paint: the tool's image while it is loaded, else its gray
+    pub fn mask_gray(&self) -> MaskGray {
+        let image = self.tool.mask_image.as_ref().and_then(|name| Some((name, self.images.get(name)?)));
+        match image {
+            Some((name, image)) => MaskGray::Image { name: name.clone(), image: image.clone() },
+            None => MaskGray::Value(self.tool.mask_value),
+        }
+    }
+
     fn stroke_values(&self, target: PaintTarget) -> BTreeMap<Channel, [f32; 3]> {
         let ts = self.ts();
         let Ok(set) = self.doc.project.texture_set(ts) else { return BTreeMap::new() };
         let layer_channels = match target {
-            // A content paint effect paints its owner layer's channels.
+            // A content paint effect paints its owner layer's channels
             PaintTarget::Layer(id) => {
                 let owner = self.doc.project.effect(id).map(|(owner, _)| owner).unwrap_or(id);
                 self.doc.project.layer(owner).map(|l| l.channels.keys().copied().collect::<BTreeSet<_>>()).unwrap_or_default()
@@ -152,65 +211,80 @@ impl Session {
             .collect()
     }
 
-    /// Common setup of 3D and 2D strokes. `first_uv` is where the stroke starts on the mesh
-    /// (the Clone tool's destination anchor).
-    fn start_stroke(&mut self, viewport: Vec2, uv_mode: bool, first_uv: Option<Vec2>) -> Result<()> {
+    /// Set up a stroke and use `first_uv` as the Clone tool's destination anchor.
+    fn start_stroke(&mut self, viewport: Vec2, uv_mode: bool, first_uv: Option<Vec2>, allow_device: bool) -> Result<()> {
+        // Texture size a stroke paints at before the texture set has a cache
+        const FALLBACK_TEXTURE_SIZE: (u32, u32) = (1024, 1024);
+
         self.refuse_while_baking()?;
         let tool = self.tool.tool;
         let erase = tool == Tool::Eraser;
         let quick_mask = self.quick_mask.editing;
         let ts = self.ts();
-        let size = self.caches.get(ts).map(|c| c.size).unwrap_or((1024, 1024));
+        let size = self.caches.get(ts).map_or(FALLBACK_TEXTURE_SIZE, |cache| cache.size);
         let pickup = if quick_mask { None } else { self.pickup_mode(first_uv)? };
-        if pickup.is_some() {
-            // Clone and smudge read the composite: bring it up to date first.
+        let composite_pickup = tool == Tool::Smudge || (tool == Tool::Clone && self.tool.clone_from == CloneFrom::Composite);
+        if pickup.is_some() && composite_pickup && !self.paints_mask() && self.solo.is_none() {
+            // Only a composite pickup reads the viewport cache
             self.update();
         }
-        // Cloning from the selected layer reads that layer alone.
+
+        // Cloning from the selected layer reads that layer alone
         let layer_source = match self.selected_layer() {
-            Some(id) if pickup.is_some() && tool == Tool::Clone && self.tool.clone_from == CloneFrom::Layer => {
+            Some(id) if pickup.is_some() && tool == Tool::Clone && self.tool.clone_from == CloneFrom::Layer && !self.paints_mask() => {
                 Some(self.flatten(ts, id).ok_or_else(|| EngineError::Other("clone from a paint or fill layer (folders have no content of their own)".into()))?)
             }
             _ => None,
         };
+
         let before = self.doc.clone();
         let target = if quick_mask {
             None
         } else {
             match self.paint_target() {
-                Ok(t) => Some(t),
-                Err(e) => {
+                Ok(target) => Some(target),
+                Err(error) => {
                     self.doc = before;
-                    return Err(e);
+                    return Err(error);
                 }
             }
         };
-        let values = target.map(|t| self.stroke_values(t)).unwrap_or_default();
-        let stencil = if tool == Tool::Projection && !quick_mask { self.capture_stencil(viewport) } else { None };
+
+        let values = target.map(|target| self.stroke_values(target)).unwrap_or_default();
+
+        // Clone and smudge on a mask read the mask as it was before the stroke
+        let mask_owner = match target {
+            Some(PaintTarget::Mask(effect)) if pickup.is_some() => self.doc.project.effect(effect).map(|(owner, _)| owner),
+            _ => None,
+        };
+
+        // The 2D view doesn't show the stencil, so there it shapes only the Projection tool
+        let stencil = if !quick_mask && tool.uses_stencil() && (tool == Tool::Projection || !uv_mode) { self.capture_stencil(viewport) } else { None };
         let problem = if !erase && values.is_empty() && matches!(target, Some(PaintTarget::Layer(_))) {
             Some("no channel enabled to paint: enable channels in the tool's material")
-        } else if pickup.is_some() && matches!(target, Some(PaintTarget::Mask(_))) {
-            Some("the Clone and Smudge tools paint layer content: select the layer instead of its mask")
         } else if tool == Tool::Projection && !quick_mask && stencil.is_none() && !uv_mode {
             Some("the Projection tool needs a stencil: pick an image in the tool properties (tool.stencil)")
         } else {
             None
         };
-        if let Some(msg) = problem {
+
+        if let Some(message) = problem {
             self.doc = before;
-            return Err(EngineError::Other(msg.into()));
+            return Err(EngineError::Other(message.into()));
         }
-        let depth = (!uv_mode).then(|| self.eye_depth(viewport));
-        let mut brush = self.tool.brush.clone();
-        if tool == Tool::Smudge {
-            // shortcut: smudge drags one stamp trail; mirrored trails would need one pickup each.
-            brush.symmetry = Default::default();
-        }
-        let stroke = Stroke::new(&brush, &self.mesh);
-        let mut canvas = StrokeCanvas::new(size.0, size.1);
+
+        let (bvh, depth) = if uv_mode {
+            (self.bvh.clone(), None)
+        } else {
+            let (bvh, depth) = self.stroke_visibility(viewport);
+            (bvh, Some(depth))
+        };
+        let stroke = Stroke::new(&self.tool.brush, &self.mesh);
+        let mut canvas = StrokeCanvas::new(size.0, size.1).with_stamp_blending(stroke.settings.stamp_blending);
         if !quick_mask {
             canvas.limit = self.stroke_limit(ts, size);
         }
+
         if let Some((mode, offset)) = pickup
             && let Some(cache) = self.caches.get(ts)
         {
@@ -218,44 +292,154 @@ impl Session {
                 PickupMode::Clone { .. } => {
                     PickupMode::Clone { offset: [(offset[0] * size.0 as f32).round() as i64, (offset[1] * size.1 as f32).round() as i64] }
                 }
-                m => m,
+                other_mode => other_mode,
             };
-            canvas.pickup = Some(match &layer_source {
-                Some(flat) => Pickup::from_layer(mode, flat, size, cache.gbuf.clone(), values.keys().copied()),
-                None => Pickup::new(mode, cache.composite.clone(), cache.gbuf.clone(), values.keys().copied()),
-            });
+            let mut pickup = match (&layer_source, mask_owner) {
+                // On a mask the stroke reads the mask's own values
+                (_, Some(owner)) => {
+                    let snapshot = texturecraft_paint::pickup::PickupSnapshot {
+                        project: self.doc.project.clone(),
+                        ts,
+                        target: PaintTarget::Mask(owner),
+                        mesh: self.mesh.clone(),
+                        bounds: self.mesh.bounds(),
+                        pixels: self.doc.pixels.clone(),
+                        baked: self.doc.baked.get(&ts).cloned().unwrap_or_default(),
+                        images: self.images.clone(),
+                    };
+                    Pickup::from_snapshot(mode, snapshot, cache.gbuf.clone(), [])
+                }
+                (Some(flat), None) => Pickup::from_layer(mode, flat, size, cache.gbuf.clone(), values.keys().copied()),
+                (None, None) => Pickup::new(
+                    mode,
+                    self.document_composite(ts, &cache.covered_tiles).ok_or_else(|| EngineError::Other("texture set not ready".into()))?.into_owned(),
+                    cache.gbuf.clone(),
+                    values.keys().copied(),
+                ),
+            };
+            if tool == Tool::Smudge && stroke.settings.symmetry.any() {
+                // Every mirrored copy of a smudge drags its own trail, in the 3D and the 2D view
+                pickup.isolate_copies();
+            }
+            canvas.pickup = Some(pickup);
             if tool == Tool::Clone
-                && let Some(src) = self.tool.clone_source.as_mut()
+                && self.tool.clone_aligned
+                && let Some(clone_source) = self.tool.clone_source.as_mut()
             {
-                src.offset.get_or_insert(offset);
+                clone_source.offset.get_or_insert(offset);
             }
         }
+
+        if canvas.pickup.is_none() && tool == Tool::Paint && matches!(target, Some(PaintTarget::Layer(_))) {
+            canvas.pickup = self.brush_pattern(&values);
+        }
+
         let label = if quick_mask {
-            "Quick mask stroke"
-        } else if erase {
-            "Eraser stroke"
-        } else if matches!(target, Some(PaintTarget::Mask(_))) {
-            "Mask stroke"
+            QUICK_MASK_STROKE_LABEL.to_string()
         } else {
-            "Paint stroke"
+            let on_mask = matches!(target, Some(PaintTarget::Mask(_)));
+            history_label(stroke_template(tool, on_mask), &self.stroke_layer_name())
         };
+
+        let settings = &stroke.settings;
+        let image_alpha = settings.alpha_image.as_ref().and_then(|name| self.images.get(name)).cloned();
+        let library_alpha = if image_alpha.is_none() { settings.library_alpha_image() } else { None };
+
+        // Resolved once: staging, both previews and the commit paint this gray
+        let mask_gray = self.mask_gray();
+
+        // A replay repaints one recorded gray, so a mask stroke painting a mask image is not recorded
+        let can_record = matches!(tool, Tool::Paint | Tool::Eraser)
+            && stencil.is_none()
+            && canvas.limit.is_none()
+            && canvas.pickup.is_none()
+            && !settings.symmetry.any()
+            && settings.alpha_image.is_none()
+            && !matches!((target, &mask_gray), (Some(PaintTarget::Mask(_)), MaskGray::Image { .. }))
+            && target.is_some_and(|target| StrokeReplays::can_record(&self.doc.project, target, ts));
+        let replay = if !can_record {
+            None
+        } else if uv_mode {
+            Some(PaintPlacement::Uv { samples: Vec::new(), dabs: Some(Vec::new()) })
+        } else {
+            self.stroke_visibility.as_ref().zip(self.doc.project.texture_sets.get(ts)).map(|(scene, set)| PaintPlacement::World {
+                world: WorldPaint { view: Arc::new(scene.view.clone()), dabs: Vec::new(), material: set.material },
+            })
+        };
+
+        // Paths rasterize their outlines through the brush backend
+        let gpu_tool = matches!(tool, Tool::Paint | Tool::Eraser | Tool::Projection | Tool::Path);
+
+        // The world shader only evaluates the surface that owns each texel
+        let device = if allow_device
+            && gpu_tool
+            && canvas.pickup.is_none()
+            && stencil.as_ref().is_none_or(|stencil| stencil.colors)
+            && let Some(backend) = &self.brush_device
+            && let Some(cache) = self.caches.get(ts)
+            && (uv_mode || !cache.gbuf.shared_surfaces)
+            && backend.surface.ptr_eq(&std::sync::Arc::downgrade(&cache.gbuf))
+        {
+            let surface = crate::brush_device::BrushSurface {
+                mesh: self.mesh.clone(),
+                bvh: bvh.clone(),
+                uv: cache.gbuf.clone(),
+                material: self.doc.project.texture_set(ts)?.material,
+                depth: depth.clone(),
+                settings: settings.clone(),
+                alpha_image: image_alpha.clone(),
+                stencil: stencil.clone(),
+                limit: canvas.limit.clone(),
+            };
+            match backend.device.start(surface) {
+                Ok(device) => Some(device),
+                Err(error) => {
+                    self.log.performance(format!("GPU brush could not start: {error}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if device.is_some() {
+            let detail = if stencil.is_some() { "stroke coverage, stencil sampling and live paint" } else { "stroke coverage and live paint" };
+            self.log.performance(format!("Brush: GPU ({detail})"));
+        }
         self.stroke = Some(ActiveStroke {
+            display_id: next_mesh_id(),
+            display_tiles: BTreeSet::new(),
             ts,
             target,
             stroke,
+            image_alpha,
+            library_alpha,
             canvas,
+            bvh,
             depth,
             uv: uv_mode.then(UvStrokeState::default),
             camera: self.camera,
             viewport,
             values,
+            mask_gray,
             erase,
             stencil,
             before,
-            label: label.to_string(),
+            start_revision: self.revision,
+            label,
             staging: Staging::default(),
+            device,
+            device_uv_stamps: Vec::new(),
+            replay,
         });
         Ok(())
+    }
+
+    /// The name of the layer a stroke paints on (the owner layer when an effect is selected)
+    fn stroke_layer_name(&self) -> String {
+        let p = &self.doc.project;
+        let Some(id) = self.selected_layer() else { return String::new() };
+        let owner = p.effect(id).map_or(id, |(owner, _)| owner);
+        p.layer(owner).map(|l| l.name.clone()).unwrap_or_default()
     }
 
     /// Clone / smudge pickup for the current tool, with the clone offset (source minus
@@ -266,35 +450,39 @@ impl Session {
             Tool::Clone => {
                 let src =
                     self.tool.clone_source.ok_or_else(|| EngineError::Other("set a clone source first: V + click on the mesh (tool.cloneSource)".into()))?;
-                let offset = match (src.offset, first_uv) {
+
+                // Not aligned: every stroke measures the offset from its own first point
+                let kept = if self.tool.clone_aligned { src.offset } else { None };
+                let offset = match (kept, first_uv) {
                     (Some(o), _) => o,
                     (None, Some(p)) => [src.uv[0] - p.x, src.uv[1] - p.y],
                     (None, None) => return Err(EngineError::Other("start the clone stroke on the mesh".into())),
                 };
+
                 Ok(Some((PickupMode::Clone { offset: [0; 2] }, offset)))
             }
             _ => Ok(None),
         }
     }
 
-    /// The brush shape: the alpha image when one is set and loaded, else the library alpha when
-    /// one is set, else the procedural alpha.
-    fn shape<'a>(images: &'a texturecraft_compose::ImageStore, b: &texturecraft_paint::BrushSettings) -> Shape<'a> {
-        Shape {
-            alpha: b.alpha,
-            image: b.alpha_image.as_ref().and_then(|n| images.get(n)).map(|i| &**i),
-            library: b.alpha_library.as_deref().and_then(texturecraft_paint::alphas::find).map(|a| a.image()),
-            level: 0,
-        }
-    }
-
-    /// The stencil placed for the current camera and viewport.
+    /// The stencil placed for the current camera and viewport
     fn capture_stencil(&self, viewport: Vec2) -> Option<texturecraft_compose::Stencil> {
-        let st = self.tool.stencil.as_ref()?;
-        let image = self.images.get(&st.image)?.clone();
+        let stencil_state = self.tool.stencil.as_ref()?;
+        let image = self.images.get(&stencil_state.image)?.clone();
         let aspect = viewport.x.max(1.0) / viewport.y.max(1.0);
-        let (center, half, rotation) = st.placement(image.width as f32 / image.height.max(1) as f32, aspect);
-        Some(texturecraft_compose::Stencil { image, view_proj: self.camera.view_proj(aspect), center, half, rotation, tile: st.tile })
+        let (center, half, rotation) = stencil_state.placement(image.width as f32 / image.height.max(1) as f32, aspect);
+        let colors = self.tool.tool == Tool::Projection;
+
+        Some(texturecraft_compose::Stencil {
+            image,
+            view_proj: self.camera.view_proj(aspect),
+            center,
+            half,
+            rotation,
+            tile: stencil_state.tile,
+            colors,
+            surface_samples: None,
+        })
     }
 
     /// Painting is paused while a bake preview shows the baked maps instead of the material.
@@ -317,7 +505,7 @@ impl Session {
             _ => {}
         }
         let first_uv = if self.tool.tool == Tool::Clone { self.pick(screen, viewport).map(|h| h.uv) } else { None };
-        self.start_stroke(viewport, false, first_uv)?;
+        self.start_stroke(viewport, false, first_uv, true)?;
         Ok(self.continue_stroke(screen, pressure))
     }
 
@@ -331,7 +519,7 @@ impl Session {
             _ => {}
         }
 
-        self.start_stroke(self.viewport, true, Some(uv))?;
+        self.start_stroke(self.viewport, true, Some(uv), true)?;
         self.continue_stroke_uv(uv, pressure);
         Ok(())
     }
@@ -341,72 +529,105 @@ impl Session {
         let Some(active) = self.stroke.as_mut() else { return };
         let Some(progress) = active.uv.as_mut() else { return };
         let Some(cache) = self.caches.get_mut(active.ts) else { return };
+        record_sample(&mut active.replay, uv, pressure);
 
         let settings = &active.stroke.settings;
-        let pressure = pressure.clamp(0.0, 1.0);
-        let size_scale = if pressure < 1.0 { settings.min_size + (1.0 - settings.min_size) * pressure } else { 1.0 };
-        let radius = settings.size * 2.0 * size_scale;
-        let step = (settings.spacing * 2.0 * radius).max(MIN_UV_STAMP_STEP);
+        let shape = Shape::new(settings.alpha, active.image_alpha.as_deref(), active.library_alpha.as_deref(), settings.alpha_params);
 
-        // Follow path: turn the stamp with the stroke direction (y up on screen, v grows down)
-        let angle = match progress.last {
-            Some(previous) if settings.follow_path && uv != previous => settings.angle + (previous.y - uv.y).atan2(uv.x - previous.x).to_degrees() - 90.0,
-            _ => settings.angle,
-        };
-
-        // The first sample is one stamp; a later one stamps every `step` along the segment from the previous
-        let (start, segment, mut distance) = match progress.last.replace(uv) {
-            None => (uv, Vec2::ZERO, 0.0),
-            // Pressure can shrink the step below the carry from the preceding sample
-            Some(previous) => (previous, uv - previous, (step - progress.carry).max(0.0)),
-        };
-        let length = segment.length();
-        let shape = Self::shape(&self.images, settings);
-        let mut batch = Vec::new();
-        let mut stamped = 0;
-        while distance <= length && stamped < MAX_UV_STAMPS_PER_SAMPLE {
-            let batch_size = UV_STAMP_BATCH.min(MAX_UV_STAMPS_PER_SAMPLE - stamped);
-            batch.clear();
-            while distance <= length && batch.len() < batch_size {
-                let center = start + segment * (distance / length.max(f32::MIN_POSITIVE));
-                let seed = progress.stamps.wrapping_add((stamped + batch.len()) as u32);
-                batch.push(texturecraft_paint::UvStamp { center, radius, angle, flow: settings.flow, hardness: settings.hardness, seed });
-                distance += step;
+        // The copies of each dab: the Clone tool's pickup offset is fixed, so it paints none
+        let material = self.doc.project.texture_sets.get(active.ts).map(|t| t.material).unwrap_or(0);
+        let mirror = (self.tool.tool != Tool::Clone)
+            .then(|| UvMirror::new(&settings.symmetry, active.stroke.center(), &self.mesh, &self.bvh, &cache.gbuf, material))
+            .flatten();
+        progress.sample(settings, uv, pressure, |batch| {
+            record_uv_dabs(&mut active.replay, batch);
+            if let Some(mirror) = &mirror {
+                for index in 0..batch.len() {
+                    if let Some(stamp) = batch.get(index).copied() {
+                        mirror.add_copies(&stamp, batch);
+                    }
+                }
             }
-
-            stamped += batch.len();
-            texturecraft_paint::rasterize_uv(&mut active.canvas, &cache.gbuf, shape, &batch);
-        }
-
-        // At most one step, so a segment cut off at the stamp limit can't push the next one's stamps backwards
-        progress.carry = (length - (distance - step)).min(step);
-        progress.stamps = progress.stamps.wrapping_add(stamped as u32);
+            if let Some(device) = &mut active.device {
+                active.device_uv_stamps.extend(batch.iter().copied());
+                match device.append_uv(batch) {
+                    Ok(tiles) => {
+                        active.display_tiles.extend(&tiles);
+                        active.canvas.dirty.extend(tiles);
+                    }
+                    Err(error) => {
+                        active.device = None;
+                        active.display_tiles.append(&mut active.canvas.dirty);
+                        self.log.performance(format!("GPU brush switched to CPU: {error}"));
+                        for stamps in std::mem::take(&mut active.device_uv_stamps).chunks(UV_STAMP_BATCH) {
+                            texturecraft_paint::rasterize_uv(&mut active.canvas, &cache.gbuf, shape, stamps);
+                        }
+                    }
+                }
+            } else {
+                texturecraft_paint::rasterize_uv(&mut active.canvas, &cache.gbuf, shape, batch);
+            }
+        });
         self.stroke_painted();
     }
 
     /// Add a pointer sample to the active stroke. Returns whether it hit the mesh.
     pub fn continue_stroke(&mut self, screen: Vec2, pressure: f32) -> bool {
-        let Some(st) = self.stroke.as_mut() else { return false };
-        let Some(cache) = self.caches.get_mut(st.ts) else { return false };
-        let material = self.doc.project.texture_sets.get(st.ts).map(|t| t.material).unwrap_or(0);
-        let ctx = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &st.camera, viewport: st.viewport };
-        let stamps = st.stroke.add(&ctx, screen, pressure);
-        let hit = st.stroke.last_hit().is_some();
+        self.continue_stroke_with(true, |stroke, context| stroke.add(context, screen, pressure))
+    }
+
+    /// Generate a batch with the same view policy, then rasterize it.
+    fn continue_stroke_with(&mut self, use_view: bool, add: impl FnOnce(&mut Stroke, &PickCtx) -> Vec<Stamp>) -> bool {
+        let Some(active) = self.stroke.as_mut() else { return false };
+        let Some(cache) = self.caches.get_mut(active.ts) else { return false };
+        let material = self.doc.project.texture_sets.get(active.ts).map(|set| set.material).unwrap_or(0);
+        let pick_context = PickCtx { mesh: &self.mesh, bvh: &active.bvh, camera: &active.camera, viewport: active.viewport };
+        let stamps = add(&mut active.stroke, &pick_context);
+        let hit = active.stroke.last_hit().is_some();
+
         if stamps.is_empty() {
             return hit;
         }
-        let rctx = RasterCtx {
+
+        let raster_context = RasterCtx {
             mesh: &self.mesh,
-            bvh: &self.bvh,
+            bvh: &active.bvh,
             gbuf: &cache.gbuf,
             material,
-            depth: st.depth.as_deref(),
-            eye: st.camera.eye(),
-            backface_culling: st.stroke.settings.backface_culling,
-            angle_fade: st.stroke.settings.angle_fade,
-            shape: Self::shape(&self.images, &st.stroke.settings),
+            depth: active.depth.as_deref().filter(|_| use_view),
+            eye: active.camera.eye(),
+            backface_culling: use_view && active.stroke.settings.backface_culling,
+            angle_fade: active.stroke.settings.angle_fade,
+            shape: Shape::new(
+                active.stroke.settings.alpha,
+                active.image_alpha.as_deref(),
+                active.library_alpha.as_deref(),
+                active.stroke.settings.alpha_params,
+            ),
         };
-        rasterize(&mut st.canvas, &rctx, &stamps);
+
+        if let Some(device) = &mut active.device {
+            match device.append_world(&stamps) {
+                Ok(tiles) => {
+                    active.display_tiles.extend(&tiles);
+                    active.canvas.dirty.extend(tiles);
+                    if active.target.is_none() {
+                        self.quick_mask.revision = self.quick_mask.revision.wrapping_add(1);
+                    }
+                    return hit;
+                }
+
+                Err(error) => {
+                    active.device = None;
+                    active.display_tiles.append(&mut active.canvas.dirty);
+                    self.log.performance(format!("GPU brush switched to CPU: {error}"));
+                    rasterize(&mut active.canvas, &raster_context, &active.stroke.stamps);
+                }
+            }
+        } else {
+            texturecraft_paint::raster::rasterize_with_stencil(&mut active.canvas, &raster_context, &stamps, active.stencil.as_mut());
+        }
+
         self.stroke_painted();
         hit
     }
@@ -414,76 +635,363 @@ impl Session {
     /// After stamps were rasterized: prepare the tiles the commit will write (so it only swaps
     /// them in) and mark the touched tiles for the live preview.
     fn stroke_painted(&mut self) {
-        let Some(st) = self.stroke.as_mut() else { return };
-        let recent = std::mem::take(&mut st.canvas.recent);
-        let (ts, target) = (st.ts, st.target);
-        let Some(t) = target else {
+        let Some(stroke) = self.stroke.as_mut() else { return };
+        let recent = std::mem::take(&mut stroke.canvas.recent);
+        let (ts, target) = (stroke.ts, stroke.target);
+        let Some(paint_target) = target else {
             self.quick_mask.revision = self.quick_mask.revision.wrapping_add(1);
             return;
         };
+
         let gbuf = self.caches.get(ts).map(|c| c.gbuf.clone());
-        let (pixels, mask_value) = (&self.doc.pixels, self.tool.mask_value);
-        let mut staging = std::mem::take(&mut st.staging);
-        with_commit_source(st, gbuf.as_deref(), &self.mesh, &recent, |src| match t {
-            PaintTarget::Layer(id) => staging.stage_layer(pixels, id, &st.values, &src),
-            PaintTarget::Mask(eid) => staging.stage_mask(pixels, eid, mask_value, &src),
+        let pixels = &self.doc.pixels;
+        let mut staging = std::mem::take(&mut stroke.staging);
+        with_commit_source(stroke, gbuf.as_deref(), &self.mesh, &recent, None, |src| match paint_target {
+            PaintTarget::Layer(id) => staging.stage_layer(pixels, id, &stroke.values, &src),
+            PaintTarget::Mask(effect) => staging.stage_mask(pixels, effect, &stroke.mask_gray, &src),
         });
-        st.staging = staging;
-        self.mark_painted(ts, target, recent);
+        stroke.staging = staging;
+        stroke.display_tiles.extend(recent.iter().copied());
+        self.mark_painted(ts, target, recent, false);
     }
 
     pub fn stroke_active(&self) -> bool {
         self.stroke.is_some()
     }
 
+    pub fn stroke_texture_set(&self) -> Option<usize> {
+        self.stroke.as_ref().map(|stroke| stroke.ts)
+    }
+
+    /// The layer whose content or mask the active stroke changes.
+    pub fn stroke_paint_owner(&self) -> Option<LayerId> {
+        self.stroke.as_ref()?.target.map(|target| self.paint_owner(target))
+    }
+
+    pub fn stroke_mask_owner(&self) -> Option<LayerId> {
+        let Some(PaintTarget::Mask(effect)) = self.stroke.as_ref()?.target else { return None };
+        self.doc.project.effect(effect).map(|(layer, _)| layer)
+    }
+
+    /// The live material compositor uses the device's coverage directly while the stroke is active.
+    pub fn device_stroke(&self) -> Option<DeviceStrokePreview<'_>> {
+        let stroke = self.stroke.as_ref()?;
+
+        // The gray resolved when the stroke began: one value, or an image's gray per texel
+        let mask_value = match &stroke.mask_gray {
+            MaskGray::Value(value) => value.clamp(0.0, 1.0),
+            MaskGray::Image { .. } => 0.0,
+        };
+        Some(DeviceStrokePreview {
+            ts: stroke.ts,
+            target: stroke.target?,
+            values: &stroke.values,
+            mask_value,
+            mask_image: stroke.mask_gray.image_name(),
+            opacity: stroke.stroke.settings.opacity,
+            erase: stroke.erase,
+            stroke: stroke.device.as_deref()?,
+        })
+    }
+
+    /// Finish the GPU coverage when committing or switching to a CPU-only preview.
+    pub fn materialize_device_stroke(&mut self, preview_fallback: Option<&str>) {
+        let _ = self.take_device_stroke(preview_fallback);
+    }
+
+    fn take_device_stroke(&mut self, preview_fallback: Option<&str>) -> Option<Box<dyn DeviceStroke>> {
+        let stroke = self.stroke.as_mut()?;
+        let device = stroke.device.take()?;
+        let valid = match device.read_alpha(&stroke.canvas.dirty) {
+            Ok(alpha) => {
+                stroke.canvas.dirty = alpha.allocated().collect();
+                stroke.canvas.alpha = alpha;
+                true
+            }
+            Err(error) => {
+                stroke.display_tiles.append(&mut stroke.canvas.dirty);
+                self.log.performance(format!("GPU stroke readback failed, replaying stroke on CPU: {error}"));
+                let cache = self.caches.get(stroke.ts)?;
+                let settings = &stroke.stroke.settings;
+                let shape = Shape::new(settings.alpha, stroke.image_alpha.as_deref(), stroke.library_alpha.as_deref(), settings.alpha_params);
+                if stroke.uv.is_some() {
+                    for stamps in stroke.device_uv_stamps.chunks(UV_STAMP_BATCH) {
+                        texturecraft_paint::rasterize_uv(&mut stroke.canvas, &cache.gbuf, shape, stamps);
+                    }
+                } else {
+                    let context = RasterCtx {
+                        mesh: &self.mesh,
+                        bvh: &stroke.bvh,
+                        gbuf: &cache.gbuf,
+                        material: self.doc.project.texture_sets.get(stroke.ts).map_or(0, |set| set.material),
+                        depth: stroke.depth.as_deref(),
+                        eye: stroke.camera.eye(),
+                        backface_culling: stroke.stroke.settings.backface_culling,
+                        angle_fade: stroke.stroke.settings.angle_fade,
+                        shape,
+                    };
+                    rasterize(&mut stroke.canvas, &context, &stroke.stroke.stamps);
+                }
+                false
+            }
+        };
+        stroke.device_uv_stamps.clear();
+        stroke.display_tiles.extend(&stroke.canvas.dirty);
+        stroke.canvas.recent.extend(&stroke.canvas.dirty);
+        if let Some(reason) = preview_fallback {
+            self.log.performance(format!("Brush: CPU ({reason})"));
+            self.stroke_painted();
+        }
+        valid.then_some(device)
+    }
+
+    /// Identity and tiles of a supported live stroke since the display last drew it, on its own
+    /// texture set or another one it feeds. A pickup (clone, smudge, brush material) shows
+    /// through [`Session::display_stroke_pixels`].
+    pub fn pending_display_stroke(&self, ts: usize) -> Option<(u64, &BTreeSet<(u32, u32)>)> {
+        let stroke = self.stroke.as_ref()?;
+        let tiles = &stroke.display_tiles;
+        let can_preview = stroke.stencil.is_none() || stroke.device.is_some();
+        (self.stroke_feeds(ts) && stroke.target.is_some() && can_preview).then_some((stroke.display_id, tiles))
+    }
+
+    /// Whether texture set `ts` shows the active stroke live: the set it paints, or another set of
+    /// the same size drawing the painted layer (an instance), whose texels are the same pixels. A
+    /// stencil is sampled at the painted set's surface, which another set's texels do not share.
+    fn stroke_feeds(&self, ts: usize) -> bool {
+        self.stroke.as_ref().is_some_and(|stroke| self.feeds(stroke, ts))
+    }
+
+    /// Whether `stroke` shows live on texture set `ts` (see [`Session::stroke_feeds`]).
+    fn feeds(&self, stroke: &ActiveStroke, ts: usize) -> bool {
+        if stroke.ts == ts {
+            return true;
+        }
+
+        if stroke.stencil.is_some() {
+            return false;
+        }
+
+        let size = |set: usize| self.caches.get(set).map(|cache| cache.size);
+        let same_size = size(ts).is_some() && size(ts) == size(stroke.ts);
+        same_size && stroke.target.is_some_and(|target| self.doc.project.sets_drawing(self.paint_owner(target)).contains(&ts))
+    }
+
+    /// Copy-on-write material pixels for display. The staged blends are the same tiles the
+    /// completed stroke will install. The live viewport does not change the document or Undo.
+    pub fn display_stroke_pixels(&self, ts: usize, texel_bounds: Option<([u32; 2], [u32; 2])>) -> Option<texturecraft_compose::PixelStore> {
+        self.pending_display_stroke(ts)?;
+        let stroke = self.stroke.as_ref()?;
+        if stroke.device.is_some() {
+            return None;
+        }
+
+        let tiles_in_bounds;
+        let touched = if let Some((min, max)) = texel_bounds {
+            tiles_in_bounds = stroke
+                .canvas
+                .dirty
+                .iter()
+                .copied()
+                .filter(|&(x, y)| {
+                    let (x, y) = (x * TILE, y * TILE);
+                    x >= min[0] && x < max[0] && y >= min[1] && y < max[1]
+                })
+                .collect();
+            &tiles_in_bounds
+        } else {
+            &stroke.canvas.dirty
+        };
+        let size = (stroke.canvas.alpha.width(), stroke.canvas.alpha.height());
+        let mut pixels = self.doc.pixels.clone();
+        let mut staging = stroke.staging.snapshot(touched);
+        with_commit_source(stroke, None, &self.mesh, touched, None, |source| match stroke.target {
+            Some(PaintTarget::Layer(id)) => commit_layer(&mut pixels, id, size, &stroke.values, source, &mut staging),
+            Some(PaintTarget::Mask(id)) => commit_mask(&mut pixels, id, size, &stroke.mask_gray, source, &mut staging),
+            None => {}
+        });
+        Some(pixels)
+    }
+
+    pub fn clear_display_stroke_tiles(&mut self) {
+        if let Some(stroke) = self.stroke.as_mut() {
+            stroke.display_tiles.clear();
+        }
+    }
+
+    pub fn finished_display_stroke(&self, ts: usize, id: u64, previous_revision: u64) -> Option<&BTreeSet<(u32, u32)>> {
+        let end = self.display_stroke_end.as_ref()?;
+        let revision = self.caches.get(ts)?.material_revision;
+        let own = end.ts == ts && end.previous_revision == previous_revision && end.revision == revision;
+        let fed = end.fed.contains(&(ts, previous_revision, revision));
+        (end.id == id && (own || fed)).then_some(&end.tiles)
+    }
+
+    /// The texture sets other than its own that `stroke` feeds, with their material revisions.
+    fn fed_revisions(&self, stroke: &ActiveStroke) -> Vec<(usize, u64)> {
+        let fed = |&(set, _): &(usize, &crate::session::SetCache)| set != stroke.ts && self.feeds(stroke, set);
+        self.caches.iter().enumerate().filter(fed).map(|(set, cache)| (set, cache.material_revision)).collect()
+    }
+
     /// Commit the active stroke (one undo step).
     pub fn end_stroke(&mut self) -> Result<()> {
-        let Some(mut st) = self.stroke.take() else { return Ok(()) };
-        let size = (st.canvas.alpha.width(), st.canvas.alpha.height());
-        if st.canvas.dirty.is_empty() {
-            // Nothing painted: drop any mask effect the stroke created.
-            self.doc = st.before;
+        let device = self.take_device_stroke(None);
+        let brush_tile = self.tile_demand(None).brush;
+        let Some(mut stroke) = self.stroke.take() else { return Ok(()) };
+
+        let size = (stroke.canvas.alpha.width(), stroke.canvas.alpha.height());
+        if stroke.canvas.dirty.is_empty() {
+            // A fully masked dab can leave no dirty tiles
+            if stroke.stencil.is_some() {
+                self.discard_unused_stroke_mask(&stroke);
+            } else {
+                self.doc = stroke.before;
+            }
+
             return Ok(());
         }
-        let gbuf = self.caches.get(st.ts).map(|c| c.gbuf.clone());
+
+        if self.painting_paths {
+            self.path_tiles.extend(stroke.canvas.dirty.iter().copied());
+        }
+
+        let gbuf = self.caches.get(stroke.ts).map(|c| c.gbuf.clone());
+        if stroke.stencil.is_some() && !with_commit_source(&stroke, gbuf.as_deref(), &self.mesh, &stroke.canvas.dirty, None, stencil_allows_stroke) {
+            self.mark_painted(stroke.ts, stroke.target, stroke.canvas.dirty.iter().copied(), false);
+            self.discard_unused_stroke_mask(&stroke);
+            return Ok(());
+        }
+
         let mesh = self.mesh.clone();
-        let mut staging = std::mem::take(&mut st.staging);
-        let mask_value = self.tool.mask_value;
-        match st.target {
-            Some(PaintTarget::Layer(id)) => {
-                let pixels = &mut self.doc.pixels;
-                with_commit_source(&st, gbuf.as_deref(), &mesh, &st.canvas.dirty, |src| commit_layer(pixels, id, size, &st.values, src, &mut staging));
+        let mut staging = std::mem::take(&mut stroke.staging);
+        let Some(target) = stroke.target else {
+            with_commit_source(&stroke, gbuf.as_deref(), &mesh, &stroke.canvas.dirty, None, |src| self.commit_quick_mask(stroke.ts, size, src));
+            return Ok(());
+        };
+
+        let pixels = &mut self.doc.pixels;
+        let mut commit = |tiles: &BrushTiles, projection: Option<&ProjectedTiles>| {
+            with_commit_source(&stroke, gbuf.as_deref(), &mesh, tiles, projection, |src| match target {
+                PaintTarget::Layer(id) => commit_layer(pixels, id, size, &stroke.values, src, &mut staging),
+                PaintTarget::Mask(eid) => commit_mask(pixels, eid, size, &stroke.mask_gray, src, &mut staging),
+            });
+        };
+        if let Some(device) = device.as_deref().filter(|_| stroke.stencil.is_some()) {
+            let tiles: Vec<_> = stroke.canvas.dirty.iter().copied().collect();
+            let mut gpu_readback = Some(device);
+            for batch in tiles.chunks(PROJECTION_READBACK_BATCH) {
+                let tiles: BrushTiles = batch.iter().copied().collect();
+                let projection = gpu_readback.and_then(|device| match device.read_projection(&tiles) {
+                    Ok(samples) if tiles.iter().all(|tile| samples.get(tile).is_some_and(|data| data.len() == TILE_AREA)) => Some(samples),
+                    Ok(_) => {
+                        self.log.performance("GPU stencil readback missed tiles, sampling remaining tiles on CPU");
+                        gpu_readback = None;
+                        None
+                    }
+                    Err(error) => {
+                        self.log.performance(format!("GPU stencil readback failed, sampling remaining tiles on CPU: {error}"));
+                        gpu_readback = None;
+                        None
+                    }
+                });
+                commit(&tiles, projection.as_ref());
             }
-            Some(PaintTarget::Mask(eid)) => {
-                let pixels = &mut self.doc.pixels;
-                with_commit_source(&st, gbuf.as_deref(), &mesh, &st.canvas.dirty, |src| commit_mask(pixels, eid, size, mask_value, src, &mut staging));
-            }
-            None => {
-                with_commit_source(&st, gbuf.as_deref(), &mesh, &st.canvas.dirty, |src| self.commit_quick_mask(st.ts, size, src));
-                return Ok(());
-            }
+        } else {
+            commit(&stroke.canvas.dirty, None);
         }
-        self.undo.push((st.label.clone(), st.before));
-        if self.undo.len() > crate::session::MAX_HISTORY {
-            self.undo.remove(0);
+        let fed_before = self.fed_revisions(&stroke);
+
+        // A layer stroke paints channel values, and a mask stroke painting an image is never recorded
+        let mask_value = match &stroke.mask_gray {
+            MaskGray::Value(value) => value.clamp(0.0, 1.0),
+            MaskGray::Image { .. } => 0.0,
+        };
+        let operation = stroke.replay.take().map(|mut placement| {
+            if let PaintPlacement::World { world } = &mut placement {
+                world.dabs = std::mem::take(&mut stroke.stroke.stamps);
+            }
+            RecordedPaint { settings: Arc::new(stroke.stroke.settings.clone()), placement, values: stroke.values.clone(), mask_value, erase: stroke.erase }
+        });
+        let material = self.doc.project.texture_sets.get(stroke.ts).map_or(0, |set| set.material);
+        if self.doc.stroke_replays.commit(target, operation, &stroke.before.pixels, &self.doc.pixels, &self.mesh, material) {
+            self.note_raster_paint();
         }
+        self.add_step(stroke.label, stroke.before);
         self.redo.clear();
-        self.modified = true;
-        self.revision = self.revision.wrapping_add(1);
-        // The live preview already shows the committed result: the stroke's tiles recomposite
-        // from the committed pixels at low priority, without holding up this frame.
-        self.mark_settle(st.ts, st.target, st.canvas.dirty.iter().copied());
+        self.mark_modified();
+
+        let previous_revision = self.caches.get(stroke.ts).map_or(0, |cache| cache.material_revision);
+
+        // Recompute committed tiles at low priority because the live preview already shows them
+        self.mark_settle(stroke.ts, stroke.target, stroke.canvas.dirty.iter().copied());
+        let revision_of = |set: usize| self.caches.get(set).map_or(0, |cache| cache.material_revision);
+        let fed = fed_before.into_iter().map(|(set, before)| (set, before, revision_of(set))).collect();
+        if let Some(cache) = self.caches.get_mut(stroke.ts) {
+            self.display_stroke_end = Some(DisplayStrokeEnd {
+                id: stroke.display_id,
+                ts: stroke.ts,
+                previous_revision,
+                revision: cache.material_revision,
+                tiles: stroke.display_tiles,
+                fed,
+            });
+            cache.finished_dab = brush_tile
+                .filter(|tile| stroke.canvas.dirty.contains(tile) && (cache.dirty.contains(tile) || cache.upload.contains(tile) || cache.settle.contains(tile)))
+                .map(ReleasedDab::new);
+        }
         Ok(())
+    }
+
+    fn discard_unused_stroke_mask(&mut self, stroke: &ActiveStroke) {
+        // An intervening edit may already have recorded the mask effect
+        if self.revision != stroke.start_revision {
+            return;
+        }
+
+        self.doc.project.next_id = stroke.before.project.next_id;
+        if let Some(PaintTarget::Mask(effect)) = stroke.target
+            && let Some((owner, _)) = self.doc.project.effect(effect)
+            && let Some(previous_layer) = stroke.before.project.layers.get(&owner)
+            && !previous_layer.mask.iter().flat_map(|mask| &mask.effects).any(|previous| previous.id == effect)
+            && let Some(layer) = self.doc.project.layers.get_mut(&owner)
+        {
+            layer.mask = previous_layer.mask.clone();
+
+            // The rolled-back effect ID can be handed out again, on another owner, with another blur reach
+            for cache in &mut self.caches {
+                cache.invalidate_paint_margin();
+            }
+
+            // Removing a new mask background can change texels outside the dabs
+            if previous_layer.mask.is_none() {
+                for texture_set in self.doc.project.sets_drawing(owner) {
+                    if let Some(cache) = self.caches.get_mut(texture_set) {
+                        cache.invalidate_all();
+                    }
+                }
+            }
+        }
     }
 
     /// Abandon the active stroke (Esc).
     pub fn cancel_stroke(&mut self) {
         if let Some(st) = self.stroke.take() {
-            self.mark_painted(st.ts, st.target, st.canvas.dirty.iter().copied());
+            let fed = self.fed_revisions(&st).into_iter().map(|(set, revision)| (set, revision, revision)).collect();
+            self.mark_painted(st.ts, st.target, st.canvas.dirty.iter().copied(), false);
             if st.target.is_none() {
                 self.quick_mask.revision = self.quick_mask.revision.wrapping_add(1);
             }
             self.doc = st.before;
+
+            // A paint effect created by the stroke can get the same ID on a different owner
+            for cache in &mut self.caches {
+                cache.invalidate_paint_margin();
+            }
+            if let Some(cache) = self.caches.get(st.ts) {
+                let revision = cache.material_revision;
+                self.display_stroke_end =
+                    Some(DisplayStrokeEnd { id: st.display_id, ts: st.ts, previous_revision: revision, revision, tiles: st.canvas.dirty, fed });
+            }
         }
     }
 
@@ -503,6 +1011,43 @@ impl Session {
         Ok(stamps)
     }
 
+    /// Paint a 3D path in one stroke, using camera visibility only for screen-space samples.
+    pub(crate) fn stroke_surface_points(&mut self, samples: impl Iterator<Item = SurfaceSample>, viewport: Vec2, all_visible: bool) -> Result<usize> {
+        self.cancel_stroke();
+
+        // A mixed stroke needs one CPU canvas because the device applies view tests to every dab
+        self.start_stroke(viewport, false, None, all_visible)?;
+        let mut stamp_count = 0usize;
+        for sample in samples {
+            match sample {
+                SurfaceSample::Screen(screen) => {
+                    self.continue_stroke(screen, 1.0);
+                }
+                SurfaceSample::World(Some(hit)) => {
+                    self.continue_stroke_with(false, |stroke, context| stroke.add_surface(context, hit, 1.0));
+                }
+                SurfaceSample::World(None) => {
+                    if let Some(active) = self.stroke.as_mut() {
+                        active.stroke.lift();
+                    }
+                }
+            }
+
+            // CPU paths need only the count once a batch is rasterized
+            if let Some(active) = self.stroke.as_mut()
+                && active.device.is_none()
+                && active.replay.is_none()
+            {
+                stamp_count = stamp_count.saturating_add(active.stroke.stamps.len());
+                active.stroke.stamps.clear();
+            }
+        }
+
+        let remaining = self.stroke.as_ref().map_or(0, |active| active.stroke.stamps.len());
+        self.end_stroke()?;
+        Ok(stamp_count.saturating_add(remaining))
+    }
+
     /// Paint a whole 2D view stroke through texture coordinates. Returns the touched tiles.
     pub fn stroke_uv_points(&mut self, points: &[Vec2]) -> Result<usize> {
         let Some(first) = points.first() else { return Err(EngineError::Other("a stroke needs at least one point".into())) };
@@ -510,6 +1055,7 @@ impl Session {
         for q in points.iter().skip(1) {
             self.continue_stroke_uv(*q, 1.0);
         }
+        self.materialize_device_stroke(None);
         let tiles = self.stroke_tiles();
         self.end_stroke()?;
         Ok(tiles)
@@ -527,20 +1073,23 @@ impl Session {
     }
 
     /// Commit a one-shot fill with the tool's material (one undo step), or into the quick mask.
-    pub(crate) fn commit_fill(&mut self, label: &str, ts: usize, canvas: &StrokeCanvas) -> Result<()> {
+    pub(crate) fn commit_fill(&mut self, label: &str, ts: usize, canvas: &StrokeCanvas, gray: &MaskGray) -> Result<()> {
+        if self.painting_paths {
+            self.path_tiles.extend(canvas.dirty.iter().copied());
+        }
         if self.quick_mask.editing {
-            return self.paint_fill(ts, canvas);
+            return self.paint_fill(ts, canvas, gray);
         }
 
         // Each fill is its own step, never merged into a box drag's step of the same label
-        self.edit_merging(label, false, |session| session.paint_fill(ts, canvas))
+        self.edit_merging(label, false, |session| session.paint_fill(ts, canvas, gray))
     }
 
     /// Paint a one-shot fill with the tool's material into the paint target, or into the quick mask while it is edited (no undo step)
-    pub(crate) fn paint_fill(&mut self, ts: usize, canvas: &StrokeCanvas) -> Result<()> {
+    pub(crate) fn paint_fill(&mut self, ts: usize, canvas: &StrokeCanvas, gray: &MaskGray) -> Result<()> {
         let size = (canvas.alpha.width(), canvas.alpha.height());
         let opacity = self.tool.brush.opacity;
-        let source = CommitSource { alpha: &canvas.alpha, tiles: &canvas.dirty, opacity, erase: false, per_texel: None, carried: None };
+        let source = CommitSource { alpha: &canvas.alpha, tiles: &canvas.dirty, opacity, erase: false, per_texel: None, carried: None, carried_mask: None };
         if self.quick_mask.editing {
             self.commit_quick_mask(ts, size, source);
             return Ok(());
@@ -550,25 +1099,29 @@ impl Session {
         let values = self.stroke_values(target);
         match target {
             PaintTarget::Layer(id) => commit_layer(&mut self.doc.pixels, id, size, &values, source, &mut Staging::default()),
-            PaintTarget::Mask(effect) => commit_mask(&mut self.doc.pixels, effect, size, self.tool.mask_value, source, &mut Staging::default()),
+            PaintTarget::Mask(effect) => commit_mask(&mut self.doc.pixels, effect, size, gray, source, &mut Staging::default()),
         }
         Ok(())
     }
 
-    /// Color picker: copy the material under the cursor into the tool's paint values.
+    /// Material picker: copy the material under the cursor into the tool's paint values
     pub fn color_pick(&mut self, screen: Vec2, viewport: Vec2) -> Result<BTreeMap<Channel, [f32; 3]>> {
+        let picked = self.color_at(screen, viewport)?;
+        self.tool.values.extend(&picked);
+        self.tool.material = None;
+        Ok(picked)
+    }
+
+    /// The composited value of every channel on the surface under `screen`, changing nothing (an eyedropper's read)
+    pub fn color_at(&self, screen: Vec2, viewport: Vec2) -> Result<BTreeMap<Channel, [f32; 3]>> {
         let hit = self.pick(screen, viewport).ok_or_else(|| EngineError::Other("nothing under the cursor".into()))?;
-        let ts = self.texture_set_of_material(hit.material).unwrap_or(self.ts());
-        let cache = self.caches.get(ts).ok_or_else(|| EngineError::Other("texture set not ready".into()))?;
-        let (w, h) = (cache.size.0 as f32, cache.size.1 as f32);
-        let (x, y) = ((hit.uv.x * w).clamp(0.0, w - 1.0) as u32, (hit.uv.y * h).clamp(0.0, h - 1.0) as u32);
-        let mut out = BTreeMap::new();
-        for c in cache.composite.channels.keys() {
-            let v = cache.composite.value(*c, x, y);
-            self.tool.values.insert(*c, v);
-            out.insert(*c, v);
-        }
-        Ok(out)
+        let texture_set = self.texture_set_of_material(hit.material).unwrap_or(self.ts());
+        let cache = self.caches.get(texture_set).ok_or_else(|| EngineError::Other("texture set not ready".into()))?;
+
+        let (width, height) = (cache.size.0 as f32, cache.size.1 as f32);
+        let (x, y) = ((hit.uv.x * width).clamp(0.0, width - 1.0) as u32, (hit.uv.y * height).clamp(0.0, height - 1.0) as u32);
+
+        self.document_sample(texture_set, x, y).ok_or_else(|| EngineError::Other("texture set not ready".into()))
     }
 
     /// The stroke canvas alpha of the active stroke (for overlays and tests).
@@ -576,17 +1129,30 @@ impl Session {
         self.stroke.as_ref().map(|s| s.canvas.dirty.len()).unwrap_or(0)
     }
 
-    /// Where the Clone tool reads for destination `at` (texture coordinates) as a surface
-    /// point: the source itself until the first stroke fixes the offset, or when `at` is None.
-    pub fn clone_source_point(&self, at: Option<Vec2>) -> Option<texturecraft_geom::glam::Vec3> {
+    /// Where the Clone tool reads for destination `at` (texture coordinates), in texture
+    /// coordinates: the source itself until the first stroke fixes the offset, or when `at` is
+    /// None. None without a source or when that spot is outside the texture. The far edge
+    /// (1.0) counts as inside, so the 2D marker shows a source set on the edge; reads of the
+    /// surface use `clone_source_uv`, which stays half-open.
+    pub fn clone_source_marker_uv(&self, at: Option<Vec2>) -> Option<Vec2> {
         let src = self.tool.clone_source?;
         let uv = match (src.offset, at) {
             (Some(o), Some(p)) => Vec2::new(p.x + o[0], p.y + o[1]),
             _ => Vec2::from(src.uv),
         };
-        if !((0.0..1.0).contains(&uv.x) && (0.0..1.0).contains(&uv.y)) {
-            return None;
-        }
+        ((0.0..=1.0).contains(&uv.x) && (0.0..=1.0).contains(&uv.y)).then_some(uv)
+    }
+
+    /// Like `clone_source_marker_uv`, but half-open: None on the far edge, where the G-buffer
+    /// has no texel.
+    pub fn clone_source_uv(&self, at: Option<Vec2>) -> Option<Vec2> {
+        self.clone_source_marker_uv(at).filter(|uv| uv.x < 1.0 && uv.y < 1.0)
+    }
+
+    /// Where the Clone tool reads for destination `at` (texture coordinates) as a surface
+    /// point: the source itself until the first stroke fixes the offset, or when `at` is None.
+    pub fn clone_source_point(&self, at: Option<Vec2>) -> Option<texturecraft_geom::glam::Vec3> {
+        let uv = self.clone_source_uv(at)?;
         let g = &self.caches.get(self.ts())?.gbuf;
         let (x, y) = ((uv.x * g.width as f32) as usize, (uv.y * g.height as f32) as usize);
         Some(g.surface(&self.mesh, y * g.width as usize + x)?.pos)
@@ -597,21 +1163,114 @@ impl Session {
     }
 }
 
-/// Run `f` with stroke `st` as a commit source over `tiles` (the Projection tool's stencil
-/// colors and alpha come from the surface under each texel).
+/// Check that some rasterized paint survives the stencil before writing tiles or history.
+fn stencil_allows_stroke(source: CommitSource) -> bool {
+    use texturecraft_texel::{TILE, from_u16};
+
+    let Some(sample_stencil) = source.per_texel else { return true };
+    let opacity = source.opacity.clamp(0.0, 1.0);
+    source.tiles.iter().any(|&(tile_x, tile_y)| {
+        source.alpha.tile(tile_x, tile_y).is_some_and(|alpha| {
+            alpha.iter().enumerate().any(|(index, &coverage)| {
+                let weight = from_u16(coverage) * opacity;
+                if weight <= 0.0 {
+                    return false;
+                }
+
+                let x = tile_x * TILE + index as u32 % TILE;
+                let y = tile_y * TILE + index as u32 / TILE;
+                sample_stencil(x, y).is_some_and(|(_, factor)| weight * factor > 0.0)
+            })
+        })
+    })
+}
+
+/// Run `f` with `stroke` as a commit source over `tiles` (the stencil's alpha and, on the Projection tool, its colors come from the surface under each texel)
 fn with_commit_source<R>(
-    st: &ActiveStroke,
-    gbuf: Option<&texturecraft_geom::UvGBuffer>,
+    stroke: &ActiveStroke,
+    gbuffer: Option<&texturecraft_geom::UvGBuffer>,
     mesh: &texturecraft_geom::Mesh,
     tiles: &BTreeSet<(u32, u32)>,
+    projection: Option<&ProjectedTiles>,
     f: impl FnOnce(CommitSource) -> R,
 ) -> R {
-    let stencil_fn = |x: u32, y: u32| -> Option<([f32; 3], f32)> {
-        let g = gbuf?;
-        let p = g.surface(mesh, (y * g.width + x) as usize)?.pos;
-        st.stencil.as_ref()?.sample_world(p)
+    let stencil_fn = |x: u32, y: u32| -> Option<(Option<[f32; 3]>, f32)> {
+        if let Some(projection) = projection {
+            let tile = projection.get(&(x / TILE, y / TILE))?;
+            let offset = ((y % TILE) * TILE + x % TILE) as usize;
+            let &[red, green, blue, alpha] = tile.get(offset)?;
+            return Some((Some([red, green, blue]), alpha));
+        }
+
+        stroke.stencil.as_ref()?.paint_texel(x, y, || {
+            let gbuffer = gbuffer?;
+            Some(gbuffer.surface(mesh, (y * gbuffer.width + x) as usize)?.pos)
+        })
     };
-    let per_texel: Option<texturecraft_paint::TexelFn> = if st.stencil.is_some() { Some(&stencil_fn) } else { None };
-    let carried = st.canvas.pickup.as_ref().map(|p| &p.values);
-    f(CommitSource { alpha: &st.canvas.alpha, tiles, opacity: st.stroke.settings.opacity, erase: st.erase, per_texel, carried })
+    let per_texel: Option<texturecraft_paint::TexelFn> = if stroke.stencil.is_some() { Some(&stencil_fn) } else { None };
+
+    let carried = stroke.canvas.pickup.as_ref().map(|pickup| &pickup.values);
+    let carried_mask = stroke.canvas.pickup.as_ref().and_then(|pickup| pickup.mask_values());
+    f(CommitSource { alpha: &stroke.canvas.alpha, tiles, opacity: stroke.stroke.settings.opacity, erase: stroke.erase, per_texel, carried, carried_mask })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use texturecraft_core::{Channel, LayerId};
+    use texturecraft_geom::glam::Vec2;
+
+    use crate::{Session, StackTarget, execute};
+
+    /// A mask stroke the stencil rejects rolls its new paint effect back; the paint margin cached
+    /// for that effect must go too, since the ID is handed out again on another layer
+    #[test]
+    fn a_stencil_rejected_mask_stroke_does_not_reuse_its_paint_margin() {
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::plane(1.0, 1), "builtin:plane", None, 256).unwrap();
+        execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+        let plain = s.selected_layer().unwrap();
+        execute(&mut s, "mask.add.black", &Value::Null).unwrap();
+        execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+        let blurred = s.selected_layer().unwrap();
+        execute(&mut s, "mask.add.black", &Value::Null).unwrap();
+        let filter = execute(&mut s, "effect.add.filter", &json!({"filter": "blur", "radius": 32.0})).unwrap();
+        let filter = LayerId(filter["effect"].as_u64().unwrap());
+        s.tool.brush.size = 0.01;
+        s.tool.mask_value = 1.0;
+        s.update();
+
+        // A fully transparent stencil rejects every dab of the Projection tool
+        let blocked = image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 0, 0]));
+        let mut png = Vec::new();
+        blocked.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let name = s.import_resource_bytes("blocked.png", png).unwrap();
+
+        let uv = Vec2::new(58.0 / 256.0, 96.0 / 256.0);
+        execute(&mut s, "layer.select", &json!({"layer": plain.0})).unwrap();
+        s.target = StackTarget::Mask;
+        execute(&mut s, "tool.select", &json!({"tool": "projection"})).unwrap();
+        execute(&mut s, "tool.stencil", &json!({"image": name, "scale": 1.0, "tile": true})).unwrap();
+        let history = s.history_labels();
+        s.begin_stroke_uv(uv, 1.0).unwrap();
+        s.update();
+        s.end_stroke().unwrap();
+        s.update();
+        assert_eq!(s.history_labels(), history, "the rejected stroke left no history");
+        execute(&mut s, "tool.select", &json!({"tool": "paint"})).unwrap();
+
+        execute(&mut s, "layer.select", &json!({"layer": blurred.0})).unwrap();
+        s.target = StackTarget::Effect(filter);
+        s.begin_stroke_uv(uv, 1.0).unwrap();
+        assert_eq!(s.stroke_tiles(), 1, "the brush stays on one side of the tile boundary");
+        s.end_stroke().unwrap();
+        s.update();
+        let incremental = s.caches[0].composite.clone();
+
+        s.caches[0].invalidate_all();
+        s.update();
+        let recomposited = s.caches[0].composite.clone();
+        assert!(recomposited.value(Channel::BaseColor, 64, 96)[0] > 0.5, "the blur reaches the neighbouring tile");
+        assert_eq!(incremental.value(Channel::BaseColor, 64, 96), recomposited.value(Channel::BaseColor, 64, 96));
+        assert!(incremental == recomposited, "the complete cache matches a full recomposite");
+    }
 }

@@ -27,6 +27,10 @@ pub struct QuickMask {
     pub revision: u64,
 }
 
+mod quick_mask_stroke;
+
+pub use quick_mask_stroke::QuickMaskStroke;
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!("viewport.quickMask", "Enable quick mask", ["Viewport"], Some("Y"), "{enabled?: bool} — toggles when omitted", always, enable),
@@ -35,49 +39,58 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit quick mask",
             ["Viewport"],
             Some("U"),
-            "{editing?: bool} — toggles when omitted; editing enables the mask",
-            always,
+            "{editing?: bool} — toggles when omitted; needs the quick mask enabled",
+            mask_enabled,
             edit
         ),
-        cmd!("viewport.quickMask.invert", "Invert quick mask", ["Viewport"], Some("Ctrl+Shift+I"), "{}", always, invert),
+        cmd!("viewport.quickMask.invert", "Invert quick mask", ["Viewport"], Some("Ctrl+Shift+I"), "{}", mask_enabled, invert),
     ]
 }
 
-fn state(s: &Session) -> Value {
-    let q = &s.quick_mask;
+fn mask_enabled(session: &Session) -> std::result::Result<(), String> {
+    if session.quick_mask.enabled { Ok(()) } else { Err("enable the quick mask first".into()) }
+}
+
+fn state(session: &Session) -> Value {
+    let mask = &session.quick_mask;
     json!({
-        "enabled": q.enabled, "editing": q.editing, "inverted": q.inverted,
-        "paintedTiles": q.masks.get(&s.ts()).map(TileImage::allocated_count).unwrap_or(0),
+        "enabled": mask.enabled, "editing": mask.editing, "inverted": mask.inverted,
+        "paintedTiles": mask.masks.get(&session.ts()).map(TileImage::allocated_count).unwrap_or(0),
     })
 }
 
-fn changed(s: &mut Session) -> Result<Value> {
-    s.quick_mask.revision = s.quick_mask.revision.wrapping_add(1);
-    s.revision = s.revision.wrapping_add(1);
-    Ok(state(s))
+fn changed(session: &mut Session) -> Result<Value> {
+    session.quick_mask.revision = session.quick_mask.revision.wrapping_add(1);
+    session.revision = session.revision.wrapping_add(1);
+    Ok(state(session))
 }
 
-fn enable(s: &mut Session, p: &Value) -> Result<Value> {
-    s.quick_mask.enabled = boolp(p, "enabled").unwrap_or(!s.quick_mask.enabled);
-    changed(s)
+fn enable(session: &mut Session, params: &Value) -> Result<Value> {
+    let enabled = boolp(params, "enabled").unwrap_or(!session.quick_mask.enabled);
+    if !enabled && session.quick_mask.editing {
+        session.cancel_stroke();
+        session.quick_mask.editing = false;
+    }
+
+    session.quick_mask.enabled = enabled;
+    changed(session)
 }
 
-fn edit(s: &mut Session, p: &Value) -> Result<Value> {
-    s.cancel_stroke();
-    let q = &mut s.quick_mask;
-    q.editing = boolp(p, "editing").unwrap_or(!q.editing);
-    q.enabled |= q.editing;
-    changed(s)
+fn edit(session: &mut Session, params: &Value) -> Result<Value> {
+    session.cancel_stroke();
+    let quick_mask = &mut session.quick_mask;
+    quick_mask.editing = boolp(params, "editing").unwrap_or(!quick_mask.editing);
+    changed(session)
 }
 
-fn invert(s: &mut Session, _: &Value) -> Result<Value> {
-    s.quick_mask.inverted = !s.quick_mask.inverted;
-    changed(s)
+fn invert(session: &mut Session, _: &Value) -> Result<Value> {
+    session.quick_mask.inverted = !session.quick_mask.inverted;
+    changed(session)
 }
 
 impl Session {
     /// The quick mask of texture set `ts` at `size` (empty when never painted).
-    fn quick_mask_image(&self, ts: usize, (w, h): (u32, u32)) -> TileImage {
+    pub fn quick_mask_image(&self, ts: usize, (w, h): (u32, u32)) -> TileImage {
         match self.quick_mask.masks.get(&ts) {
             Some(m) if (m.width(), m.height()) == (w, h) => m.clone(),
             Some(m) => m.resampled(w, h, &[0]),
@@ -86,10 +99,10 @@ impl Session {
     }
 
     /// What limits a paint stroke on `ts`: the mask and whether it is inverted (None when the
-    /// quick mask is off or being edited).
+    /// quick mask is off or being edited, and for paths, which repaint from what they store).
     pub(crate) fn stroke_limit(&self, ts: usize, size: (u32, u32)) -> Option<(TileImage, bool)> {
         let q = &self.quick_mask;
-        (q.enabled && !q.editing).then(|| (self.quick_mask_image(ts, size), q.inverted))
+        (q.enabled && !q.editing && !self.painting_paths).then(|| (self.quick_mask_image(ts, size), q.inverted))
     }
 
     /// Commit a stroke into the quick mask of `ts`.
@@ -98,6 +111,12 @@ impl Session {
         commit_coverage(&mut mask, src);
         self.quick_mask.masks.insert(ts, mask);
         self.quick_mask.revision = self.quick_mask.revision.wrapping_add(1);
+    }
+
+    /// Active quick-mask stroke for the viewport's selected texture set.
+    pub fn quick_mask_stroke(&self, ts: usize) -> Option<QuickMaskStroke<'_>> {
+        let stroke = self.stroke.as_ref().filter(|stroke| stroke.ts == ts && stroke.target.is_none())?;
+        Some(QuickMaskStroke { alpha: &stroke.canvas.alpha, device: stroke.device.as_deref(), opacity: stroke.stroke.settings.opacity, erase: stroke.erase })
     }
 
     /// RGBA8 overlay of texture set `ts` while editing the quick mask (`size²` stretched over

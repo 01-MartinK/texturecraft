@@ -146,7 +146,7 @@ The full list of what's in it is in [`docs/features.md`](docs/features.md).
 git clone https://github.com/storytold/texturecraft
 cd texturecraft
 
-cargo run --release -p texturecraft                          # desktop app (opens a sample project)
+cargo run --release -p texturecraft                          # desktop app (starts with no project)
 cargo run --release -p texturecraft -- model.glb             # a new project from a mesh
 cargo run --release -p texturecraft -- --control 7878        # + JSON control channel
 cargo run --release -p texturecraft-cli -- mcp               # MCP server (stdio)
@@ -154,11 +154,11 @@ cargo run --release -p texturecraft-cli -- new builtin:crate crate.tcraft --samp
 cargo run --release -p texturecraft-cli -- render crate.tcraft crate.png --samples 256   # path traced
 cargo run --release -p texturecraft-cli -- export crate.tcraft textures                 # headless export
 cd apps/texturecraft-web && trunk serve                      # web build
-cargo xtask ci                                               # fmt, clippy, tests, layering, wasm
+cargo xtask ci                                               # fmt, clippy, tests, layering, wasm (not on Windows)
 ```
 
-You need Rust 1.95 or newer. The app opens with a baked sample project and a start window (new project, open, recent projects); **File ▸ New project** starts
-from a built-in mesh, a project template or your own mesh file (UVs are generated if it has none).
+You need Rust 1.95 or newer. The app opens with no project (**File ▸ Open sample project** loads a baked one, and **File ▸ Close** returns to the empty state).
+**File ▸ New project** starts from your own mesh file and a project template. TextureCraft generates UVs if the mesh has none.
 
 Japanese, Chinese, Korean and Arabic interface text uses the fonts of
 [storytold/craft-fonts](https://github.com/storytold/craft-fonts) where it has them, an optional
@@ -172,16 +172,16 @@ On a machine with several GPUs, `--gpu <part of the name>` or `--power-pref high
 
 ### Use it from Claude Code and other agents
 
-Register the MCP server with Claude Code, giving it the folders it may read and write:
+Turn on **ArtCraft Launcher ▸ Settings ▸ AI agents**: the launcher adds one entry to Claude
+Desktop, Claude Code, Cursor and LM Studio, and agents then work in the open TextureCraft window,
+with files in `Documents/ArtCraft/Agents/TextureCraft` (**Edit ▸ Settings ▸ AI Agents** sets other
+folders and what happens while TextureCraft is closed).
+
+Without the launcher, register a headless MCP server with Claude Code, giving it the folders it may
+read and write:
 
 ```sh
-claude mcp add texturecraft -- /path/to/texturecraft-cli mcp --read-root /work/project --write-root /work/project
-```
-
-To drive the running app instead, start it with `--control 7878` and bridge to it:
-
-```sh
-claude mcp add texturecraft-app -- /path/to/texturecraft-cli mcp --bridge 7878
+claude mcp add texturecraft -- /path/to/texturecraft-cli mcp --headless --read-root /work/project --write-root /work/project
 ```
 
 The details are in [`docs/control-protocol.md`](docs/control-protocol.md).
@@ -239,7 +239,7 @@ are built, signed and published. Every bundled asset is listed with its licence 
 | Build | File | Notes |
 |---|---|---|
 | App, universal (Apple silicon + Intel) | `texturecraft-<ver>-macos-universal.dmg` | Signed and notarized |
-| Command-line tool, universal | `texturecraft-cli-<ver>-macos-universal.zip` | Signed and notarized |
+| Command-line tool, universal | `texturecraft-cli-<ver>-macos-universal.zip` | Signed and notarized; the app also carries it as `TextureCraft.app/Contents/MacOS/texturecraft-cli` |
 
 ### Linux
 
@@ -256,6 +256,7 @@ are built, signed and published. Every bundled asset is listed with its licence 
 | Build | File |
 |---|---|
 | x86_64 | `texturecraft-<ver>-freebsd-x86_64.tar.gz` |
+| aarch64 (ARM64) | `texturecraft-<ver>-freebsd-aarch64.tar.gz` |
 
 ### Web (WebAssembly)
 

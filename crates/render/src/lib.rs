@@ -13,27 +13,54 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod bake_overlay;
 pub mod bake_visualization;
+pub mod cage_geometry;
 mod cage_gpu;
 pub mod displace;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpu_bake;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod gpu_brush;
+pub mod gpu_composite;
+mod gpu_curvature;
+mod gpu_image_source;
+mod gpu_neighbourhood;
+pub mod gpu_quick_mask;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod gpu_resize;
+pub mod gpu_stencil;
+mod gpu_tile_pattern;
 pub mod gpu_trace;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod headless;
 mod high_poly_gpu;
 pub mod ibl;
+pub mod material_underlay;
 pub mod mesh_maps;
+mod mips_dirty;
+mod missing_seam_gpu;
+pub mod neutral_material;
 pub mod overlay_quad;
+mod paint_window;
 pub mod readback;
 pub mod renderer;
 pub mod set_highlight;
 mod subdivide;
 pub mod trace;
-mod uv_seam_gpu;
 
+pub use bake_overlay::BakeOverlay;
 pub use bake_visualization::BakeVisualization;
+pub use cage_geometry::CageGeometry;
+pub use neutral_material::NeutralMaterial;
 pub use overlay_quad::OverlayQuad;
-pub use renderer::{COLOR_FORMAT, Frame, MSAA, Renderer, Shade, ViewKind, aux_size, uv_view_scale};
+pub use renderer::{
+    COLOR_FORMAT, DEFAULT_BACKGROUND, Frame, MSAA, Renderer, Shade, UV_VIEW_MAX_ZOOM, UV_VIEW_MIN_ZOOM, ViewKind, aux_size, mask_view_extent, uv_view_scale,
+};
 pub use set_highlight::SetHighlight;
 pub use wgpu;
+
+/// Request the adapter's full limits so the compositor can size bands and working buffers for the device.
+pub fn device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+    adapter.limits()
+}
