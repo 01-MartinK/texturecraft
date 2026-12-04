@@ -451,7 +451,7 @@ impl Headless {
             "2d" | "uv" => ViewKind::Uv { ts: session.ts(), zoom: 1.0, pan: [0.0, 0.0], rotation: 0.0 },
             other => return Err(bad(format!("unknown view `{other}` (3d, 2d or uv)"))),
         };
-        // The GPU's own texture limit bounds GPU renders; the CPU path tracer clamps each side to 8192
+        // The GPU's own texture limit bounds GPU renders; the CPU path tracer takes any size memory allows
         let checked_side = |v: Option<u32>, d: f32| {
             let v = v.unwrap_or(d.round() as u32);
             if v >= MIN_RENDER_SIDE { Ok(v) } else { Err(bad(format!("render size {v} must be at least {MIN_RENDER_SIDE} pixels"))) }
@@ -501,7 +501,7 @@ impl Headless {
             }
             let (w, h, rgba) = match traced {
                 Some(px) => px,
-                None => crate::render::path_trace(&mut self.session, size, camera, samples, &settings, background),
+                None => crate::render::path_trace(&mut self.session, size, camera, samples, &settings, background).map_err(AutomationError::Other)?,
             };
             let png = encode_png(w, h, rgba)?;
             if !self.trusted() {
@@ -517,7 +517,9 @@ impl Headless {
 
         let max_side = gpu.max_texture_side();
         if let Some(&side) = size.iter().find(|&&side| side > max_side) {
-            return Err(bad(format!("render size {side} is more than this GPU's {max_side} pixels; path tracing (`samples`) with `cpu` takes up to 8192")));
+            return Err(bad(format!(
+                "render size {side} is more than this GPU's {max_side} pixels; path tracing (`samples`) with `cpu` takes any size that fits in memory"
+            )));
         }
 
         // Last-resort guard: wgpu panics on device errors; drop the device and report instead

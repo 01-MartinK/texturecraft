@@ -4177,6 +4177,13 @@ impl<'a, 'b> Texel<'a, 'b> {
                 EffectKind::Fill { source, projection, sampling } => {
                     let projection = effect.projection.as_ref().unwrap_or(projection);
                     let once = |texel: &mut Self| {
+                        // A UV tile without its image covers nothing, as in a fill layer
+                        if let Source::ImageTiles { tiles, .. } = source
+                            && texel.tile_image(tiles).is_empty()
+                        {
+                            return ([0.0; 3], 0.0);
+                        }
+
                         let fill = texel.source(source, projection, *sampling, ChannelKind::Scalar);
                         let cover = if effect.covers_all { 1.0 } else { texel.cover(std::iter::once(source), projection, *sampling, effect.depth.as_deref()) };
                         (fill, cover)

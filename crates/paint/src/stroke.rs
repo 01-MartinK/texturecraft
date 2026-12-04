@@ -489,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn stamps_after_a_capped_run_start_on_the_next_segment() {
+    fn a_long_run_stamps_to_its_end_and_the_next_segment_goes_on_from_there() {
         let mesh = primitives::plane(2.0, 1);
         let bvh = Bvh::new(&mesh);
         let camera = OrbitCamera::default();
@@ -500,10 +500,11 @@ mod tests {
         let join = hit(0.2);
         stroke.add_surface(&context, hit(-0.6), 1.0);
 
-        let capped = stroke.add_surface(&context, join, 1.0);
+        let long = stroke.add_surface(&context, join, 1.0);
         let next = stroke.add_surface(&context, hit(0.25), 1.0);
 
-        assert!(capped.last().is_some_and(|stamp| stamp.center.x < 0.0), "the first segment hit the stamp cap");
+        let spacing = long.windows(2).map(|pair| pair[0].center.distance(pair[1].center)).fold(0.0, f32::max);
+        assert!(long.last().is_some_and(|stamp| join.pos.x - stamp.center.x <= spacing * 1.01), "the first segment is stamped all the way to its end");
         assert!(!next.is_empty(), "the next segment still paints");
         assert!(next.iter().all(|stamp| stamp.center.x >= join.pos.x - 1e-6), "the next segment never backtracks");
     }

@@ -50,6 +50,12 @@ pub struct BelowCache {
     /// the composites that follow, instead of filtering each small chunk's surroundings again.
     pub ahead: Vec<(u32, u32)>,
     pub(crate) held: Option<HeldFields>,
+    /// When the cache was last used before the composite in progress ([`CacheLedger::age`]):
+    /// caches nothing has read since then are room it may grow into. An evicted cache keeps the
+    /// age it had, so the caches that pushed it out keep their room; None until its first use.
+    ///
+    /// [`CacheLedger::age`]: crate::cache_budget::CacheLedger::age
+    colder_than: Option<u64>,
 }
 
 impl Default for BelowCache {
@@ -62,6 +68,7 @@ impl Default for BelowCache {
             tiles: HashMap::new(),
             order: VecDeque::new(),
             clock: 0,
+            colder_than: None,
             bytes: 0,
             budget: None,
             ledger: LedgerShare::default(),
@@ -401,12 +408,12 @@ impl BelowCache {
 
     /// The byte limit: the fixed budget (for the top level and as much again for a hot layer
     /// nested in folders, whose tiles hold the stack at two or more levels), or what the cache
-    /// holds plus what the cache ledger can still take, the room of caches used less recently
-    /// than this one included (they are evicted as it grows).
+    /// holds plus what the cache ledger can still take, the room of caches nothing has read since
+    /// this one was last used before this composite included (they are evicted as it grows).
     pub fn limit(&self) -> usize {
         match self.budget {
             Some(budget) => budget.saturating_mul(self.levels.clamp(1, 2)),
-            None => self.bytes.saturating_add(self.ledger.ledger().headroom_beside(self.ledger.entry())),
+            None => self.bytes.saturating_add(self.ledger.ledger().headroom_beside(self.colder_than.unwrap_or_default())),
         }
     }
 
@@ -481,6 +488,9 @@ impl BelowCache {
     /// live stroke). Empties the cache when what the cached part reads changed.
     pub(crate) fn prepare(&mut self, inp: &Inputs) -> Option<Vec<Level>> {
         self.release_if_evicted();
+        if self.ledger.entry().is_some() || self.colder_than.is_none() {
+            self.colder_than = Some(self.ledger.ledger().age(self.ledger.entry()));
+        }
         let hot = self.hot?;
         let project = inp.project;
         let set = project.texture_set(inp.ts).ok()?;

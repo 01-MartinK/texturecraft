@@ -250,7 +250,7 @@ pub struct RenderParams {
     /// `3d` (default) or `2d` (the UV view of the active texture set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<String>,
-    /// Pixels, at least 16: up to the GPU's largest texture side, or 8192 for the CPU path tracer, which clamps larger sides (default: the session viewport, the space `paint_stroke` points use).
+    /// Pixels, at least 16: up to the GPU's largest texture side; the CPU path tracer takes any size that fits in memory (default: the session viewport, the space `paint_stroke` points use).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -607,7 +607,7 @@ impl TexturecraftMcp {
     }
 
     #[tool(description = "Headless: render the 3D view (or the 2D UV view) as a PNG image, up to the GPU's largest texture side \
-        (path tracing on the CPU up to 8192 pixels a side, clamping larger sides; the PNG has the size rendered). Camera yaw/pitch \
+        (path tracing on the CPU at any size that fits in memory). Camera yaw/pitch \
         apply to this render only. In bridge mode use viewport_screenshot.")]
     async fn viewport_render(&self, Parameters(p): Parameters<RenderParams>) -> Result<CallToolResult, McpError> {
         let note = format!("render {}", params(&p));

@@ -240,14 +240,20 @@ impl CacheLedger {
         self.room(held, pending, 0, cap, ram_percent)
     }
 
-    /// [`Self::headroom`] for the cache whose entry is `entry` (None: it has none yet), counting
-    /// the entries used less recently than it as room too: its growth evicts them first, so a
-    /// cache in use is not kept small by caches nothing has read for longer
-    pub fn headroom_beside(&self, entry: Option<u64>) -> usize {
+    /// When `entry` was last used (None, or an entry the ledger no longer has: now), for
+    /// [`Self::headroom_beside`]
+    pub fn age(&self, entry: Option<u64>) -> u64 {
+        let state = self.lock();
+        entry.and_then(|id| state.ages.get(&id).copied()).unwrap_or(state.clock.saturating_add(1))
+    }
+
+    /// [`Self::headroom`] for a cache last used at `age` ([`Self::age`]), counting the entries
+    /// used less recently than that as room too: its growth evicts them first, so a cache in use
+    /// is not kept small by caches nothing has read since, while caches read since keep theirs
+    pub fn headroom_beside(&self, age: u64) -> usize {
         let (held, pending, reclaimable, cap, ram_percent) = {
             let state = self.lock();
-            let own_age = entry.and_then(|id| state.ages.get(&id).copied()).unwrap_or(u64::MAX);
-            let reclaimable = state.by_age.range(..own_age).fold(0usize, |sum, (_, slot)| sum.saturating_add(slot.bytes));
+            let reclaimable = state.by_age.range(..age).fold(0usize, |sum, (_, slot)| sum.saturating_add(slot.bytes));
             (state.held, state.pending_bytes, reclaimable, state.cap, state.ram_percent)
         };
         self.room(held, pending, reclaimable, cap, ram_percent)
@@ -440,10 +446,10 @@ mod tests {
         let hot_id = hot.lock().unwrap()[0].0.id;
 
         assert_eq!(ledger.headroom(), 0, "the cap is full");
-        assert_eq!(ledger.headroom_beside(None) as u64, 4 * GIB, "a new cache counts every older entry as room");
-        assert_eq!(ledger.headroom_beside(Some(hot_id)) as u64, 3 * GIB, "the hot cache counts the cold entry, not itself");
+        assert_eq!(ledger.headroom_beside(ledger.age(None)) as u64, 4 * GIB, "a new cache counts every entry as room");
+        assert_eq!(ledger.headroom_beside(ledger.age(Some(hot_id))) as u64, 3 * GIB, "the hot cache counts the cold entry, not itself");
         let cold_id = cold.lock().unwrap()[0].0.id;
-        assert_eq!(ledger.headroom_beside(Some(cold_id)), 0, "the cold cache counts no newer entry");
+        assert_eq!(ledger.headroom_beside(ledger.age(Some(cold_id))), 0, "the cold cache counts no entry used since");
     }
 
     #[test]

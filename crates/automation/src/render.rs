@@ -206,13 +206,13 @@ pub fn path_trace(
     samples: u32,
     settings: &TraceSettings,
     background: [[f32; 3]; 2],
-) -> (u32, u32, Vec<u8>) {
+) -> Result<(u32, u32, Vec<u8>), String> {
     let (scene, display) = trace_inputs(s, background);
-    let mut tracer = Tracer::new(size[0], size[1]);
+    let mut tracer = Tracer::try_new(size[0], size[1])?;
     for _ in 0..samples {
         tracer.pass(&scene, &camera, settings);
     }
-    (tracer.width, tracer.height, tracer.rgba8(&display))
+    Ok((tracer.width, tracer.height, tracer.rgba8(&display)))
 }
 
 /// How the viewport shades the session (the app's `viewport::shade`).
@@ -358,7 +358,7 @@ mod tests {
                 return;
             }
         };
-        let (_, _, c) = path_trace(&mut s, size, cam, 384, &settings, texturecraft_render::DEFAULT_BACKGROUND);
+        let (_, _, c) = path_trace(&mut s, size, cam, 384, &settings, texturecraft_render::DEFAULT_BACKGROUND).unwrap();
 
         // Block averages absorb the expected variation between individual traced samples
         let lum = |img: &[u8], x: usize, y: usize| {

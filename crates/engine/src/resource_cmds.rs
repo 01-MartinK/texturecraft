@@ -90,6 +90,7 @@ impl Session {
 
     /// [`Self::import_resource_bytes`] while the bytes and the decoded pixels fit in `budget` bytes
     /// (Max RAM for file work), checked from the image header before any pixel is decoded
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn import_resource_bytes_within(&mut self, file_name: &str, bytes: Vec<u8>, budget: u64) -> Result<String> {
         let max_texels = budget.saturating_sub(bytes.len() as u64) / DECODED_TEXEL_BYTES;
         self.edit("Import resource", |session| session.add_image_resource_prefixed("", file_name, bytes, max_texels))

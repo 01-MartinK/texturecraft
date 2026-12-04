@@ -354,9 +354,21 @@ pub struct Tracer {
 }
 
 impl Tracer {
+    /// A view of `width × height` pixels (at least 1 a side)
     pub fn new(width: u32, height: u32) -> Tracer {
-        let (w, h) = (width.clamp(1, 8192), height.clamp(1, 8192));
-        Tracer { width: w, height: h, samples: 0, row: 0, acc: vec![Px::default(); (w * h) as usize] }
+        let (w, h) = (width.max(1), height.max(1));
+        Tracer { width: w, height: h, samples: 0, row: 0, acc: vec![Px::default(); w as usize * h as usize] }
+    }
+
+    /// [`Tracer::new`] that reports a view too large for memory instead of aborting
+    pub fn try_new(width: u32, height: u32) -> Result<Tracer, String> {
+        let (w, h) = (width.max(1), height.max(1));
+        let too_large = || format!("Not enough memory to path trace {w} x {h} pixels on the CPU");
+        let pixels = usize::try_from(u64::from(w) * u64::from(h)).map_err(|_| too_large())?;
+        let mut acc = Vec::new();
+        acc.try_reserve_exact(pixels).map_err(|_| too_large())?;
+        acc.resize(pixels, Px::default());
+        Ok(Tracer { width: w, height: h, samples: 0, row: 0, acc })
     }
 
     /// Add one sample per pixel.
@@ -1141,6 +1153,14 @@ mod tests {
         cam.target = Vec3::ZERO;
         cam.distance = 4.0;
         cam
+    }
+
+    #[test]
+    fn a_cpu_trace_keeps_a_size_above_8192_and_reports_one_beyond_memory() {
+        let wide = Tracer::try_new(9000, 1).unwrap();
+
+        assert_eq!((wide.width, wide.height), (9000, 1), "no side is clamped");
+        assert!(Tracer::try_new(u32::MAX, u32::MAX).is_err(), "too large for memory is an error, not an abort");
     }
 
     #[test]

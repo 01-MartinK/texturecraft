@@ -16,9 +16,6 @@ use crate::{Result, Session, cmd};
 
 /// Longest template name.
 const MAX_NAME: usize = 128;
-/// Largest template file read.
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_FILE_BYTES: u64 = 64 * 1024;
 
 /// What a new project takes from a template.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -255,12 +252,9 @@ impl Session {
         let mut template_files = std::collections::BTreeMap::new();
         for path in files {
             let read = || -> std::result::Result<ProjectTemplate, String> {
-                let len = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
-                if len > MAX_FILE_BYTES {
-                    return Err(format!("larger than {MAX_FILE_BYTES} bytes"));
-                }
-
-                let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                // Read within Max RAM for file work, like the other files a session opens
+                let budget = texturecraft_formats::configured_ram_budget();
+                let bytes = crate::resource_cmds::read_resource_file("project.templates", &path, budget).map_err(|e| e.to_string())?;
                 validated(serde_json::from_slice(&bytes).map_err(|e| e.to_string())?)
             };
 
@@ -471,6 +465,27 @@ mod tests {
         assert_eq!(held(&fresh, Channel::Roughness), held(&s, Channel::Roughness));
         assert_eq!(held(&fresh, Channel::Metallic), held(&s, Channel::Metallic), "the other channels keep 16 bits");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_template_file_larger_than_64_kib_loads() {
+        const LARGE_TEMPLATE_BYTES: usize = 70 * 1024;
+        let dir = std::env::temp_dir().join(format!("tc_templates_large_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        s.load_templates(dir.clone());
+        let out = execute(&mut s, "project.template.save", &json!({"name": "Large"})).unwrap();
+        let path = std::path::PathBuf::from(out["path"].as_str().unwrap());
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str(&" ".repeat(LARGE_TEMPLATE_BYTES));
+        std::fs::write(&path, text).unwrap();
+
+        let mut fresh = Session::new_project("f", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        let warnings = fresh.load_templates(dir.clone());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(fresh.template("Large").is_some());
     }
 
     #[test]
