@@ -1622,6 +1622,7 @@ mod procedural_tests {
             mask_gray: texturecraft_compose::MaskGray::Value(1.0),
             stencil: None,
             carried: BTreeMap::new(),
+            carried_alpha: BTreeMap::new(),
             carried_mask: None,
         };
         let mut dense_alpha = vec![0; (SIZE * SIZE) as usize];
