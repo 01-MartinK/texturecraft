@@ -276,8 +276,23 @@ fn a_failed_render_saves_the_image_it_shows() {
     draw_gpu(&mut app, &context, MOTION_SETTLE_S + 0.11).drop_without_applying_deltas();
     assert!(app.render.gpu_failure.is_some());
 
+    // "Save render..." asks for the copy: it holds the retained image
+    *app.render.gpu.as_ref().unwrap().read.lock().unwrap() = super::Read::Wanted;
+    draw_gpu(&mut app, &context, MOTION_SETTLE_S + 0.12).drop_without_applying_deltas();
     let view = app.render.gpu.as_ref().unwrap();
-    assert_eq!((view.shown_texture().width(), view.shown_texture().height()), retained, "the save copies the image on screen");
+    let read = view.read.lock().unwrap();
+    let readback = match &*read {
+        super::Read::Copied(readback) => {
+            readback.map();
+            readback
+        }
+        super::Read::Mapping(readback) => readback,
+        _ => panic!("the failed render copies its image for the save"),
+    };
+    let device = &app.render_state.as_ref().unwrap().device;
+    device.poll(texturecraft_render::wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+    let (width, height, _) = readback.take().flatten().expect("the copy maps");
+    assert_eq!((width, height), retained, "the save copies the image on screen");
 }
 
 /// An error of the scene traced before a change is not held against the changed scene,

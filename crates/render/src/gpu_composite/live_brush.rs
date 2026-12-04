@@ -65,14 +65,16 @@ impl LiveBrush {
             LiveBrushTarget::Mask { value, .. } => value.is_finite(),
         };
         let fits = |view: &wgpu::TextureView| (view.texture().width(), view.texture().height()) == size;
-        // The descriptor holds 12 bits of a value layer and 15 of an alpha layer; an alpha layer
-        // must also exist in the bound scalar map
+        // The descriptor holds 12 bits of a value layer and 15 of an alpha layer; both layers
+        // must also exist in the bound maps (an alpha layer in the scalar one)
         let carried_fits = self.carried.as_ref().is_none_or(|carried| {
             fits(&carried.scalars)
                 && fits(&carried.colors)
                 && carried.channels.iter().all(|(channel, slot)| {
+                    let values = if slot.color { &carried.colors } else { &carried.scalars };
                     slot.color == (channel.components() == 3)
                         && slot.layer < 1 << 12
+                        && slot.layer < values.texture().depth_or_array_layers()
                         && slot.alpha.is_none_or(|layer| layer < 1 << 15 && layer < carried.scalars.texture().depth_or_array_layers())
                 })
         });
@@ -109,10 +111,10 @@ mod tests {
     use super::*;
     use crate::headless::Headless;
 
-    /// A carried alpha layer the bound scalar map does not have is refused (the shader would load
-    /// a layer that does not exist); one it has is accepted
+    /// A carried value or alpha layer its bound map does not have is refused (the shader would
+    /// load a layer that does not exist); one it has is accepted
     #[test]
-    fn a_carried_alpha_layer_must_exist_in_the_scalar_map() {
+    fn carried_layers_must_exist_in_their_maps() {
         let Some(gpu) = Headless::for_required_tests() else { return };
         let view = |layers, format| {
             let size = wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: layers };
@@ -129,7 +131,7 @@ mod tests {
             });
             texture.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() })
         };
-        let brush = |scalar_layers, alpha| LiveBrush {
+        let brush = |scalar_layers, layer, alpha| LiveBrush {
             target: LiveBrushTarget::Mask { effect: LayerId(1), value: 1.0, image: None },
             opacity: 1.0,
             erase: false,
@@ -139,11 +141,12 @@ mod tests {
                 scalars: view(scalar_layers, wgpu::TextureFormat::R16Uint),
                 colors: view(1, wgpu::TextureFormat::Rgba16Uint),
                 offset: [0; 2],
-                channels: BTreeMap::from([(Channel::Roughness, CarriedSlot { color: false, layer: 0, component: 0, alpha })]),
+                channels: BTreeMap::from([(Channel::Roughness, CarriedSlot { color: false, layer, component: 0, alpha })]),
             }),
         };
 
-        assert!(brush(1, Some(1)).validate((4, 4)).is_err(), "layer 1 of a one-layer map");
-        assert!(brush(2, Some(1)).validate((4, 4)).is_ok(), "layer 1 of a two-layer map");
+        assert!(brush(1, 0, Some(1)).validate((4, 4)).is_err(), "alpha layer 1 of a one-layer map");
+        assert!(brush(1, 1, None).validate((4, 4)).is_err(), "value layer 1 of a one-layer map");
+        assert!(brush(2, 1, Some(1)).validate((4, 4)).is_ok(), "layers 1 of a two-layer map");
     }
 }

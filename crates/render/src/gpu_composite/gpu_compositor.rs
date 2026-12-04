@@ -29,6 +29,9 @@ pub(crate) struct GpuCompositor {
     /// The UV grids (surface and coverage) each texture set's last composite read, so the memory
     /// budget counts and evicts them with the set's other inputs
     pub(super) grids: BTreeMap<usize, Vec<Weak<UvGBuffer>>>,
+    /// UV grids still cached that no set's last composite reads: counted, and freed first when
+    /// a chosen budget is exceeded
+    pub(super) orphan_grids: Vec<Weak<UvGBuffer>>,
     pub(super) baked: BTreeMap<usize, BakeCache>,
     /// Bytes the texture sets' cached inputs may hold before the least recently used are evicted
     /// (`GpuMemoryBudget::bytes`)
@@ -188,6 +191,7 @@ impl GpuCompositor {
             coverage: Vec::new(),
             surfaces: Vec::new(),
             grids: BTreeMap::new(),
+            orphan_grids: Vec::new(),
             baked: BTreeMap::new(),
             memory_budget: crate::gpu_memory::GpuMemoryBudget::default().bytes(),
             last_use: BTreeMap::new(),
@@ -354,19 +358,22 @@ impl GpuCompositor {
         key_bytes(ts) + key_bytes(usize::MAX - ts)
     }
 
-    /// Bytes every resident UV surface (its vertices included) and coverage buffer holds on the
-    /// device, each once however many sets read it
+    /// Bytes the UV surfaces (their vertices included) and coverage buffers of the tracked grids
+    /// (read by a set's last composite, or orphaned) hold on the device, each grid once however
+    /// many sets read it
     fn grid_bytes(&self) -> u64 {
+        let tracked = |grid: &Weak<UvGBuffer>| self.grids.values().flatten().chain(&self.orphan_grids).any(|known| known.ptr_eq(grid));
         let surfaces: u64 = self
             .surfaces
             .iter()
+            .filter(|cache| tracked(&cache.gbuf))
             .map(|cache| {
                 let texture = cache.view.texture();
                 let texel = texture.format().block_copy_size(None).map_or(0, u64::from);
                 u64::from(texture.width()) * u64::from(texture.height()) * texel + cache.vertices.as_ref().map_or(0, wgpu::Buffer::size)
             })
             .sum();
-        let coverage: u64 = self.coverage.iter().map(|(_, buffer)| buffer.size()).sum();
+        let coverage: u64 = self.coverage.iter().filter(|(grid, _)| tracked(grid)).map(|(_, buffer)| buffer.size()).sum();
         surfaces + coverage
     }
 
@@ -376,7 +383,7 @@ impl GpuCompositor {
     }
 
     /// Free the UV surfaces and coverage buffers of `grids` that no texture set's last composite
-    /// reads any more
+    /// reads
     fn release_unread_grids(&mut self, grids: &[Weak<UvGBuffer>]) {
         let read = |grid: &Weak<UvGBuffer>| self.grids.values().flatten().any(|other| other.ptr_eq(grid));
         let unused: Vec<Weak<UvGBuffer>> = grids.iter().filter(|grid| !read(grid)).cloned().collect();
@@ -385,8 +392,18 @@ impl GpuCompositor {
         self.coverage.retain(|(grid, _)| !unused(grid));
     }
 
-    /// Record the UV grids texture set `ts`'s composite reads, each once: a grid it read before
-    /// and no set reads now is freed, so every resident grid stays counted and evictable
+    /// Track grids no set reads any more as orphans, so they stay counted and evictable
+    fn orphan(&mut self, grids: Vec<Weak<UvGBuffer>>) {
+        for grid in grids {
+            let read = self.grids.values().flatten().chain(&self.orphan_grids).any(|known| known.ptr_eq(&grid));
+            if !read && grid.strong_count() != 0 {
+                self.orphan_grids.push(grid);
+            }
+        }
+    }
+
+    /// Record the UV grids texture set `ts`'s composite reads, each once; a grid it read before
+    /// that no set reads now stays counted as an orphan until a chosen budget frees it
     pub(super) fn set_grids(&mut self, ts: usize, grids: impl IntoIterator<Item = Weak<UvGBuffer>>) {
         let mut read: Vec<Weak<UvGBuffer>> = Vec::new();
         for grid in grids {
@@ -394,8 +411,9 @@ impl GpuCompositor {
                 read.push(grid);
             }
         }
+        self.orphan_grids.retain(|orphan| !read.iter().any(|grid| grid.ptr_eq(orphan)));
         let previous = self.grids.insert(ts, read).unwrap_or_default();
-        self.release_unread_grids(&previous);
+        self.orphan(previous);
     }
 
     /// Free every texture set's cached inputs and working buffers after the GPU ran out of memory,
@@ -411,6 +429,7 @@ impl GpuCompositor {
         self.surfaces.clear();
         self.coverage.clear();
         self.grids.clear();
+        self.orphan_grids.clear();
         self.scratch = None;
         self.paint_upload = None;
         self.last_use.clear();
@@ -429,6 +448,13 @@ impl GpuCompositor {
         self.last_use.insert(ts, self.use_count);
         let budget = self.memory_budget;
         while self.held_bytes() > budget {
+            // Grids no set reads go first
+            if !self.orphan_grids.is_empty() {
+                let orphans = std::mem::take(&mut self.orphan_grids);
+                self.release_unread_grids(&orphans);
+                continue;
+            }
+
             let oldest = self.last_use.iter().filter(|&(&set, _)| set != ts).min_by_key(|&(_, &used)| used).map(|(&set, _)| set);
             let Some(oldest) = oldest else { break };
 
@@ -442,7 +468,9 @@ impl GpuCompositor {
 
     pub(crate) fn retain_texture_sets(&mut self, count: usize) {
         self.last_use.retain(|&ts, _| ts < count);
+        let removed: Vec<Weak<UvGBuffer>> = self.grids.range(count..).flat_map(|(_, grids)| grids.iter().cloned()).collect();
         self.grids.retain(|&ts, _| ts < count);
+        self.orphan(removed);
         self.release_unused_surfaces();
         self.baked.retain(|&ts, _| ts < count);
         self.id_bakes.retain(|&ts, _| ts < count);
@@ -469,6 +497,7 @@ impl GpuCompositor {
         self.underlays.retain(|_, (material, _)| material.strong_count() != 0);
         self.surfaces.retain(|cache| cache.gbuf.strong_count() != 0);
         self.coverage.retain(|(grid, _)| grid.strong_count() != 0);
+        self.orphan_grids.retain(|grid| grid.strong_count() != 0);
         self.id_bakes.retain(|_, cache| cache.data.strong_count() != 0);
         if let Some(curvature) = &mut self.curvature {
             curvature.cache.retain(|_, cache| cache.map.strong_count() != 0 && cache.gbuf.strong_count() != 0);
@@ -1721,18 +1750,20 @@ mod tests {
         assert!(compositor.last_use.contains_key(&0) && compositor.last_use.contains_key(&1), "neither set is evicted");
     }
 
-    /// A UV grid a set's composite no longer reads, and no other set does, is freed rather than
-    /// left resident outside the budget
+    /// A UV grid a set's composite no longer reads, and no other set does, stays counted: a
+    /// chosen budget below its bytes frees it
     #[test]
-    fn a_uv_grid_no_set_reads_any_more_is_freed() {
+    fn a_uv_grid_no_set_reads_any_more_stays_counted() {
         let Some(gpu) = Headless::for_required_tests() else { return };
         let mesh = Arc::new(primitives::plane(1.0, 1));
         let grid = Arc::new(UvGBuffer::new(&mesh, 0, 256, 256));
         let mut compositor = GpuCompositor::new(&gpu.device);
+        compositor.memory_budget = 1;
         compositor.uv_surface(&gpu.device, &gpu.queue, &mesh, &grid).unwrap();
         compositor.set_grids(0, [Arc::downgrade(&grid)]);
         compositor.set_grids(0, []);
-        assert!(compositor.surfaces.is_empty(), "the unread UV surface is freed");
+        compositor.make_room(0);
+        assert!(compositor.surfaces.is_empty(), "the unread UV surface is freed under the budget");
     }
 
     /// Auto evicts nothing by size: only the GPU's refusal of an allocation frees cached inputs
