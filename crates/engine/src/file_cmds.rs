@@ -25,6 +25,10 @@ use crate::{EngineError, Result, cmd};
 /// export.preview's picture width when the params name none
 const DEFAULT_PREVIEW_SIDE_PIXELS: u32 = 128;
 
+/// Export dilation in pixels: the default and the widest a command may ask for
+const DEFAULT_DILATION_PIXELS: u32 = 16;
+const MAX_DILATION_PIXELS: u64 = 256;
+
 type BakePaintMaps = BTreeMap<(usize, texturecraft_core::BakePaintTarget), Arc<texturecraft_bake::BakePaintMap>>;
 
 /// Recorded strokes the archive saves, with the mesh their world strokes were painted on
@@ -405,21 +409,75 @@ impl Session {
         self.render_export_jobs(jobs, |_, plans| plans)
     }
 
+    /// Render texture files in batches sized by the native file-work settings, passing ownership
+    /// to the sink after each batch. The caller controls where the files are staged and published.
     #[cfg(not(target_arch = "wasm32"))]
-    fn render_export_files(
+    pub fn stream_export_files(
         &mut self,
         sets: &[usize],
         options: &ExportOptions,
+        mut sink: impl FnMut(Vec<ExportedFile>) -> texturecraft_formats::Result<()> + Send,
+    ) -> Result<()> {
+        let working_budget_bytes = texturecraft_formats::configured_ram_budget();
+        texturecraft_formats::file_work::run_file_work(|| {
+            self.render_export_jobs_to(sets.iter().map(|&set| (set, options)), |_, plans| plans, working_budget_bytes, &mut sink)
+        })
+    }
+
+    /// Render the export files of `sets` and stage each batch in `dir` as soon as it is encoded, so
+    /// the encoded files never sit in memory together: only as many files render in parallel as the
+    /// "Max RAM for file work" share allows. The files are published together, and none if one fails.
+    /// Returns the published paths in export order and the files' warnings.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn export_files_to_dir(
+        &mut self,
+        sets: &[usize],
+        options: &ExportOptions,
+        dir: &std::path::Path,
         select: impl FnMut(usize, Vec<PlannedFile>) -> Vec<PlannedFile>,
-    ) -> Result<Vec<ExportedFile>> {
-        self.render_export_jobs(sets.iter().map(|&set| (set, options)), select)
+    ) -> Result<(Vec<std::path::PathBuf>, Vec<String>)> {
+        let mut export = texturecraft_formats::export::StagedExport::new(dir).map_err(fe)?;
+        let mut file_warnings = Vec::new();
+
+        self.render_export_jobs_to(sets.iter().map(|&set| (set, options)), select, texturecraft_formats::configured_ram_budget(), &mut |files| {
+            for file in files {
+                export.stage(&file)?;
+                file_warnings.extend(file.warnings);
+            }
+
+            Ok(())
+        })?;
+
+        let written = export.publish().map_err(fe)?;
+
+        Ok((written, file_warnings))
     }
 
     fn render_export_jobs<'a>(
         &mut self,
         jobs: impl IntoIterator<Item = (usize, &'a ExportOptions)>,
-        mut select: impl FnMut(usize, Vec<PlannedFile>) -> Vec<PlannedFile>,
+        select: impl FnMut(usize, Vec<PlannedFile>) -> Vec<PlannedFile>,
     ) -> Result<Vec<ExportedFile>> {
+        let mut rendered = Vec::new();
+
+        // The caller keeps every file, so there is no memory to share: one file at a time
+        self.render_export_jobs_to(jobs, select, 0, &mut |files| {
+            rendered.extend(files);
+            Ok(())
+        })?;
+
+        Ok(rendered)
+    }
+
+    /// Render the files of `jobs` and hand them to `sink` a batch at a time, in export order. A batch
+    /// holds as many files as render and encode together within `working_budget_bytes`.
+    fn render_export_jobs_to<'a>(
+        &mut self,
+        jobs: impl IntoIterator<Item = (usize, &'a ExportOptions)>,
+        mut select: impl FnMut(usize, Vec<PlannedFile>) -> Vec<PlannedFile>,
+        working_budget_bytes: u64,
+        sink: &mut dyn FnMut(Vec<ExportedFile>) -> texturecraft_formats::Result<()>,
+    ) -> Result<()> {
         let project = &self.doc.project;
         let mesh_name = stem_of(project.mesh.trim_start_matches("builtin:"));
         let mut pending = Vec::new();
@@ -453,19 +511,17 @@ impl Session {
             self.update();
         }
 
-        let mut out = Vec::new();
         for (set_index, options, plans) in pending {
-            let files = self.with_export_input(
+            self.with_export_input(
                 set_index,
                 &mesh_name,
                 options.padding != Padding::None,
                 |grid| Cow::Owned(grid.coverage_mask()),
-                |input| texturecraft_formats::export::render_planned_maps(input, options, plans).map_err(fe),
+                |input| texturecraft_formats::export::render_planned_maps_streaming(input, options, plans, working_budget_bytes, &mut *sink).map_err(fe),
             )?;
-            out.extend(files);
         }
 
-        Ok(out)
+        Ok(())
     }
 
     /// Run `with` on texture set `set_index`'s export input: its document composite, coverage and baked maps
@@ -547,7 +603,7 @@ pub fn export_options(session: &Session, params: &Value, cmd: &str) -> Result<Ex
         options.bit_depth_override = Some(depth.min(32) as u8);
     }
     options.dither = params.get("dithering").and_then(Value::as_bool).unwrap_or(false);
-    let dilation_pixels = u64p(params, "dilation").map(|v| v.min(256) as u32).unwrap_or(16);
+    let dilation_pixels = u64p(params, "dilation").map(|v| v.min(MAX_DILATION_PIXELS) as u32).unwrap_or(DEFAULT_DILATION_PIXELS);
     if let Some(pad) = strp(params, "padding") {
         options.padding = match pad {
             "none" => Padding::None,
@@ -575,6 +631,7 @@ pub fn export_options(session: &Session, params: &Value, cmd: &str) -> Result<Ex
         // A value of the wrong type is an error, not the format's default space
         Some(other) => return Err(bad(cmd, format!("`colorSpace` is a name (sRGB, Linear Rec.709, ACEScg or ACES2065-1), not {other}"))),
     }
+
     Ok(options)
 }
 
@@ -924,6 +981,12 @@ impl Session {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn export_textures(session: &mut Session, params: &Value) -> Result<Value> {
+    // Rendering and encoding the maps leave the cores kept for the UI free
+    texturecraft_formats::file_work::run_file_work(|| export_texture_files(session, params))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn export_texture_files(session: &mut Session, params: &Value) -> Result<Value> {
     let dir = std::path::Path::new(native::path_param(params, "dir", "file.exportTextures")?);
     let options = export_options(session, params, "file.exportTextures")?;
     let sets = sets_param(session, params, "file.exportTextures")?;
@@ -941,18 +1004,16 @@ fn export_textures(session: &mut Session, params: &Value) -> Result<Value> {
         let (fallback, selected_inputs, fallback_inputs) = material_map_options(&options, session.doc.project.normal_format)?;
         let mut textures = BTreeMap::new();
 
-        let selected = session.render_export_files(&sets, &options, |set, mut plans| {
+        let (mut written, selected_warnings) = session.export_files_to_dir(&sets, &options, dir, |set, mut plans| {
             let blocked = reserve_export_names(set, &mut plans, &mut taken_names, &reserved_patterns, &mut warnings, false);
             collect_material_maps(&options, &selected_inputs, &plans, &blocked, textures.entry(set).or_default(), &mut warnings);
             plans
         })?;
 
-        append_export_warnings(&mut warnings, &selected);
-        let mut written = texturecraft_formats::write_files(&selected, dir).map_err(fe)?;
-        drop(selected);
+        append_export_warnings(&mut warnings, selected_warnings);
 
         if !fallback_inputs.is_empty() {
-            let maps = session.render_export_files(&sets, &fallback, |set, mut plans| {
+            let (fallback_written, fallback_warnings) = session.export_files_to_dir(&sets, &fallback, dir, |set, mut plans| {
                 let blocked = reserve_export_names(set, &mut plans, &mut taken_names, &reserved_patterns, &mut warnings, true);
                 collect_material_maps(&fallback, &fallback_inputs, &plans, &blocked, textures.entry(set).or_default(), &mut warnings);
                 plans
@@ -969,23 +1030,23 @@ fn export_textures(session: &mut Session, params: &Value) -> Result<Value> {
                 );
             }
 
-            append_export_warnings(&mut warnings, &maps);
-            written.extend(texturecraft_formats::write_files(&maps, dir).map_err(fe)?);
+            append_export_warnings(&mut warnings, fallback_warnings);
+            written.extend(fallback_written);
         }
 
         written.extend(write_materialx(session, &sets, &mut textures, dir, &mut taken_names, &mut warnings, &mut udim_patterns)?);
         written
     } else if taken_names.is_empty() {
-        let files = session.export_files(&sets, &options)?;
-        warnings.extend(files.iter().flat_map(|file| file.warnings.iter().cloned()));
-        texturecraft_formats::write_files(&files, dir).map_err(fe)?
+        let (written, file_warnings) = session.export_files_to_dir(&sets, &options, dir, |_, plans| plans)?;
+        warnings.extend(file_warnings);
+        written
     } else {
-        let files = session.render_export_files(&sets, &options, |set, mut plans| {
+        let (written, file_warnings) = session.export_files_to_dir(&sets, &options, dir, |set, mut plans| {
             reserve_export_names(set, &mut plans, &mut taken_names, &reserved_patterns, &mut warnings, false);
             plans
         })?;
-        append_export_warnings(&mut warnings, &files);
-        texturecraft_formats::write_files(&files, dir).map_err(fe)?
+        append_export_warnings(&mut warnings, file_warnings);
+        written
     };
 
     if let Some(exports) = &usd_asset {
@@ -996,7 +1057,7 @@ fn export_textures(session: &mut Session, params: &Value) -> Result<Value> {
         let path = dir.join(&name);
         let parameters = crate::shader_parameters::shader_parameters(&session.doc.project, &shader_sets);
 
-        // Check the name against this command's files and the earlier commands' `reservedNames`, as the web download and headless export do
+        // Reserve names across the whole export, including earlier commands
         let roots = written.iter().filter_map(|written| written.strip_prefix(dir).ok()?.components().next()?.as_os_str().to_str());
         let checked = crate::shader_parameters::check_shader_parameters_name(&name, roots.chain(taken_names.keys().map(String::as_str)));
 
@@ -1182,10 +1243,10 @@ fn udim_matches(pattern: &str, filename: &str) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn append_export_warnings(warnings: &mut Vec<String>, files: &[ExportedFile]) {
-    for warning in files.iter().flat_map(|file| &file.warnings) {
-        if !warnings.contains(warning) {
-            warnings.push(warning.clone());
+fn append_export_warnings(warnings: &mut Vec<String>, file_warnings: Vec<String>) {
+    for warning in file_warnings {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
         }
     }
 }
@@ -1404,21 +1465,28 @@ fn write_materialx(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn export_mesh(s: &mut Session, p: &Value) -> Result<Value> {
-    let path = native::path_param(p, "path", "file.exportMesh")?;
-    let out = s.mesh_export_with_normals(path, strp(p, "format"), crate::commands::boolp(p, "recomputeNormals").unwrap_or(false))?;
-    let dir = std::path::Path::new(&out.path).parent().unwrap_or(std::path::Path::new(""));
-    let texture_paths: Vec<std::path::PathBuf> = out.textures.iter().map(|(name, _)| dir.join(name)).collect();
-    let main_path = std::path::PathBuf::from(&out.path);
+fn export_mesh(session: &mut Session, params: &Value) -> Result<Value> {
+    let path = native::path_param(params, "path", "file.exportMesh")?;
+    let recompute_normals = match params.get("recomputeNormals") {
+        None | Some(Value::Null) => false,
+        Some(value) => value.as_bool().ok_or_else(|| bad("file.exportMesh", "`recomputeNormals` must be true or false"))?,
+    };
+
+    let output = session.mesh_export_with_normals(path, strp(params, "format"), recompute_normals)?;
+    let directory = std::path::Path::new(&output.path).parent().unwrap_or(std::path::Path::new(""));
+    let texture_paths: Vec<std::path::PathBuf> = output.textures.iter().map(|(name, _)| directory.join(name)).collect();
+    let main_path = std::path::PathBuf::from(&output.path);
     let entries = texture_paths
         .iter()
-        .zip(&out.textures)
+        .zip(&output.textures)
         .map(|(file, (_, bytes))| (file.as_path(), bytes.as_slice()))
-        .chain(std::iter::once((main_path.as_path(), out.bytes.as_slice())));
-    texturecraft_formats::write_batch_atomic(entries).map_err(|e| bad("file.exportMesh", format!("cannot write {}: {e}", out.path)))?;
+        .chain(std::iter::once((main_path.as_path(), output.bytes.as_slice())));
+    texturecraft_formats::write_batch_atomic(entries).map_err(|e| bad("file.exportMesh", format!("cannot write {}: {e}", output.path)))?;
+
     let textures = texture_paths.into_iter().map(|file| file.display().to_string()).collect();
-    s.log.info("Exporter", format!("Exported mesh to {}", out.path));
-    Ok(out.reply(textures))
+    session.log.info("Exporter", format!("Exported mesh to {}", output.path));
+
+    Ok(output.reply(textures))
 }
 
 /// The mesh formats `file.exportMesh` writes.
@@ -1736,6 +1804,28 @@ f 1/1 2/2 3/3
             assert!(normals.len() >= 2, "{point:?}: the UV seam must still have two exported vertices");
             assert!(normals.windows(2).all(|pair| (pair[0] - pair[1]).length() < 1e-5), "{point:?}: UV split normals disagree: {normals:?}");
         }
+    }
+
+    #[test]
+    fn mesh_export_rejects_non_boolean_recompute_normals() {
+        use texturecraft_geom::glam::Vec3;
+
+        let mut session = Session::new_project("t", primitives::cube(1.0), "builtin:cube", None, 128).unwrap();
+        std::sync::Arc::make_mut(&mut session.mesh).normals.fill(Vec3::Y);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cube.glb");
+
+        for invalid_value in [json!("true"), json!(1)] {
+            let error = crate::execute(&mut session, "file.exportMesh", &json!({ "path": path, "recomputeNormals": invalid_value })).unwrap_err();
+
+            assert!(error.to_string().contains("`recomputeNormals` must be true or false"), "{error}");
+            assert!(!path.exists(), "invalid option must not write a file");
+        }
+
+        crate::execute(&mut session, "file.exportMesh", &json!({ "path": path, "recomputeNormals": Value::Null })).unwrap();
+        let stored = texturecraft_formats::import_mesh_bytes("cube.glb", &std::fs::read(&path).unwrap()).unwrap().mesh;
+
+        assert!(stored.normals.iter().all(|normal| normal.dot(Vec3::Y) > 0.999), "null keeps the project's stored normals");
     }
 
     #[test]

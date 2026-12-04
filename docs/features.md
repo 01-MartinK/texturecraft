@@ -19,7 +19,9 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
 - **Tools:** paint, eraser, **projection** (paints an image's colors), a **stencil** every brush tool
   paints through (its gray masks the stroke; hold S to move, turn and scale it; painting the quick mask,
   or in the 2D UV view with any tool but projection, ignores the stencil), polygon fill (triangle, UV island or the whole mesh), **path** (Shift+click places a corner point for hard edges), **lasso fill**,
-  **smudge**, **clone** (V + click sets the source, marked in the 3D and 2D views;
+  **smudge** (drags paint from the selected paint layer or sublayer before its filters and mask;
+  when every painted channel of a paint layer is Pass through, it smears the visible stack),
+  **clone** (V + click sets the source, marked in the 3D and 2D views;
   an Aligned option keeps or restarts the offset per stroke), material picker, Shift+click straight
   lines (Ctrl+Shift+click snaps them to 15 degree steps), and painting directly in the **2D UV view**.
   Brush, symmetry and the other tool settings stay when you open another project and when you
@@ -343,8 +345,8 @@ Everything TextureCraft does today, by area. What's still missing is in [`ROADMA
 - A **Settings window** (Edit › Settings) with General, Shortcuts and Libraries pages; changes
   apply on OK and Cancel drops them. General holds the language (or the system's), the 3D view's
   rotation, zoom and wheel speeds with inverse directions, GPU or CPU bake rays, resource limits
-  (worker threads, cores kept for the UI, RAM while saving, project size on open) and the autosave
-  interval. Reset UI restores the system language. The General page also controls the automatic
+  (worker threads, cores kept for the UI, RAM for file work, project size on open, undo history
+  steps) and the autosave interval; the preview options hold the local cache budget. Reset UI restores the system language. The General page also controls the automatic
   Bake mode map preview. Shortcuts rebinds any command in the sections Actions, Mouse shortcuts and Modifiers shortcuts (Delete clears a binding, a shared shortcut warns and keeps OK disabled, Reset all to default restores every key); the window reopens on the page it was closed on. Libraries adds or removes folders whose saved smart
   materials and masks the shelf lists.
 - The **shortcut list** (Settings › Shortcuts and Help › Shortcuts list) names the actions as the reference does and starts with its default keys (Switch to baking mode F8, Select next and previous camera `>` and `<`, Viewers layout F1 to F4); Show mesh wireframe is a bindable command.

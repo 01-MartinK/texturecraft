@@ -6121,6 +6121,7 @@ version = "0.6.1"
 dependencies = [
  "half",
  "rayon",
+ "sysinfo",
  "texturecraft-core",
  "texturecraft-geom",
  "texturecraft-texel",

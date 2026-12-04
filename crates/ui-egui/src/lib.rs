@@ -953,6 +953,7 @@ impl TextureCraftApp {
                     self.session.bake_preview_map(set_index, map);
                     return;
                 }
+
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
             }
@@ -975,6 +976,7 @@ impl TextureCraftApp {
                     self.end_failed_bake(set_index, &error.to_string());
                     return;
                 }
+
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.end_failed_bake(set_index, i18n::tr("The bake worker stopped"));
@@ -1015,11 +1017,14 @@ impl TextureCraftApp {
                 let worker_done = maps_done.clone();
                 let (sender, maps) = std::sync::mpsc::channel();
                 let receiver = spawn_worker("texturecraft-bake", move || {
-                    task.run_streaming(&worker_progress, &mut |map| {
-                        worker_done.fetch_add(1, Ordering::Relaxed);
-                        if sender.send(map).is_err() {
-                            worker_progress.cancel();
-                        }
+                    // The bake leaves the cores kept for the UI free
+                    texturecraft_engine::formats::file_work::run_file_work(|| {
+                        task.run_streaming(&worker_progress, &mut |map| {
+                            worker_done.fetch_add(1, Ordering::Relaxed);
+                            if sender.send(map).is_err() {
+                                worker_progress.cancel();
+                            }
+                        })
                     })
                 });
 
@@ -1650,12 +1655,26 @@ pub fn local_cache_folder(pref: &str) -> std::path::PathBuf {
         return chosen.to_path_buf();
     }
 
-    let cache = if has_data_root() {
+    default_cache_folder().join("previews")
+}
+
+/// Where large temporary files go (cooked material maps, MaterialCraft hand-offs): `work` in the
+/// chosen local cache directory, else in the app's default cache folder
+#[cfg(not(target_arch = "wasm32"))]
+pub fn work_cache_folder(pref: &str) -> std::path::PathBuf {
+    let chosen = std::path::Path::new(pref.trim());
+    let cache = if chosen.is_absolute() { chosen.to_path_buf() } else { default_cache_folder() };
+    cache.join("work")
+}
+
+/// The app's cache folder under the user's cache directory, or the Nightly profile's
+#[cfg(not(target_arch = "wasm32"))]
+fn default_cache_folder() -> std::path::PathBuf {
+    if has_data_root() {
         data_dir().join("cache")
     } else {
         craft_update::Paths::per_user(UPDATE_APP.id).map_or_else(|_| data_dir().join("cache"), |paths| paths.cache)
-    };
-    cache.join("previews")
+    }
 }
 
 /// The Nightly profile's data folder, or the folder chosen in Settings › Files.

@@ -11,11 +11,9 @@ use std::sync::Arc;
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 use serde_json::Value;
+use texturecraft_engine::formats::MeshReference;
 
 use crate::{AutomationError, bad};
-
-/// Largest file read through automation (the mesh importer's own limit).
-pub const MAX_READ_BYTES: u64 = texturecraft_engine::formats::mesh_import::MAX_MESH_FILE_BYTES;
 
 /// Separate read and write directory capabilities. A missing authority fails closed.
 #[derive(Clone, Default)]
@@ -76,7 +74,8 @@ impl AuthorizedWorkspace {
         self.check_guard(self.write_path.as_deref(), rel.parent().unwrap_or(Path::new("")), path)
     }
 
-    /// Read one regular file below the read root.
+    /// Read one regular file below the read root, whole: the file is what the caller opens (a mesh,
+    /// a project, an image), so no share of RAM bounds it; memory the system cannot give is an error.
     pub fn read(&self, path: &str) -> Result<Vec<u8>, AutomationError> {
         let rel = relative_path(path)?;
         let root = self.read.as_ref().ok_or_else(|| denied("read"))?;
@@ -86,12 +85,45 @@ impl AuthorizedWorkspace {
         if !meta.is_file() {
             return Err(bad(format!("not a regular file: `{path}`")));
         }
-        if meta.len() > MAX_READ_BYTES {
-            return Err(bad(format!("`{path}` is {} bytes (limit {MAX_READ_BYTES})", meta.len())));
+
+        read_file(file, meta.len(), path)
+    }
+
+    /// File `rel` a mesh in folder `dir` (below the read root, `.` for the root itself) references:
+    /// the folder is opened first and the file resolved beneath it, so a link that leaves the
+    /// mesh's folder is Outside, even when it stays inside the read root.
+    pub fn read_reference(&self, dir: &str, rel: &str) -> MeshReference {
+        self.read_reference_within(dir, rel, u64::MAX).unwrap_or_else(|error| MeshReference::Failed(error.to_string()))
+    }
+
+    /// Refuse a reference that cannot fit before reserving storage for its contents.
+    pub(crate) fn read_reference_within(&self, dir: &str, rel: &str, limit: u64) -> texturecraft_formats::Result<MeshReference> {
+        let Some(root) = self.read.as_ref() else { return Ok(MeshReference::Missing) };
+        let folder = if dir == "." { root.try_clone().ok() } else { relative_path(dir).ok().and_then(|dir| root.open_dir(dir).ok()) };
+        let Some(folder) = folder else { return Ok(MeshReference::Missing) };
+        let Ok(rel) = relative_path(rel) else { return Ok(MeshReference::Outside) };
+
+        let reference = Path::new(dir).join(&rel);
+        if self.check_guard(self.read_path.as_deref(), &reference, &reference.to_string_lossy()).is_err() {
+            return Ok(MeshReference::Outside);
         }
-        let mut bytes = Vec::new();
-        file.take(MAX_READ_BYTES).read_to_end(&mut bytes).map_err(|e| file_error("read", path, e))?;
-        Ok(bytes)
+
+        let file = match folder.open(&rel) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(MeshReference::Outside),
+            Err(_) => return Ok(MeshReference::Missing),
+        };
+
+        Ok(match file.metadata() {
+            Ok(meta) if meta.is_file() && meta.len() > limit => {
+                return Err(texturecraft_formats::FormatError::TooLarge(format!("{} exceeds the remaining Max RAM for file work allowance", rel.display())));
+            }
+
+            Ok(meta) if meta.is_file() => {
+                read_file(file, meta.len(), &rel.display().to_string()).map_or_else(|error| MeshReference::Failed(error.to_string()), MeshReference::Read)
+            }
+            _ => MeshReference::Missing,
+        })
     }
 
     /// Create or replace one file below the write root: a temporary file beside the target,
@@ -124,6 +156,21 @@ impl AuthorizedWorkspace {
         let root = self.write.as_ref().ok_or_else(|| denied("write"))?;
         self.check_write_guard(&rel, path)?;
         root.create_dir_all(&rel).map_err(|e| file_error("create", path, e))
+    }
+
+    pub(crate) fn open_export_dir(&self, path: &str) -> Result<Dir, AutomationError> {
+        let root = self.write.as_ref().ok_or_else(|| denied("write"))?;
+        if path == "." {
+            self.check_guard(self.write_path.as_deref(), Path::new(""), path)?;
+            return root.try_clone().map_err(|error| file_error("open", path, error));
+        }
+
+        self.create_dir_all(path)?;
+        root.open_dir(relative_path(path)?).map_err(|error| file_error("open", path, error))
+    }
+
+    pub(crate) fn check_export_target(&self, path: &str) -> Result<(), AutomationError> {
+        self.check_write_guard(&relative_path(path)?, path)
     }
 }
 
@@ -244,6 +291,15 @@ fn names_host_path(params: &Value) -> bool {
     HOST_PATH_KEYS.iter().any(|key| params.get(key).is_some_and(|value| !value.is_null()))
 }
 
+/// All of `file`'s `len` bytes; memory the system cannot give is an error, not an abort
+pub(crate) fn read_file(file: impl Read, len: u64, path: &str) -> Result<Vec<u8>, AutomationError> {
+    // A file that grows or shrinks during the read is an error, never part of it
+    texturecraft_engine::formats::read_whole(file, len, Path::new(path)).map_err(|e| match e {
+        texturecraft_engine::formats::FormatError::Io(e) => AutomationError::Io(format!("cannot read {path}: {e}")),
+        e => bad(e.to_string()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +313,14 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         let ws = AuthorizedWorkspace::new(Some(&inside), Some(&inside)).unwrap();
         (inside, outside, ws)
+    }
+
+    /// A file that grows while it is read is an error, not the part read so far
+    #[test]
+    fn a_file_that_grows_while_it_is_read_is_an_error() {
+        let error = read_file(&b"pixels and more"[..], 6, "map.png").unwrap_err();
+
+        assert!(error.to_string().contains("changed while it was read"), "{error}");
     }
 
     #[test]

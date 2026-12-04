@@ -1,6 +1,6 @@
 //! The editing session: document, mesh, per-texture-set caches, history, tool state.
 
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -19,8 +19,6 @@ use crate::{EngineError, Result};
 
 /// Padding (texels) applied to composites for display.
 pub const DISPLAY_PADDING: u32 = 8;
-/// Undo steps kept.
-pub const MAX_HISTORY: usize = 200;
 
 /// Everything that undo/redo restores. Pixel data is copy-on-write, so snapshots are cheap.
 #[derive(Clone, Debug)]
@@ -79,13 +77,21 @@ pub struct SetCache {
 }
 
 impl SetCache {
-    pub(crate) fn new(mesh: &Arc<Mesh>, ts: &TextureSet) -> SetCache {
+    /// Fails with a plain message when the set's UV buffers do not fit in memory
+    pub(crate) fn new(mesh: &Arc<Mesh>, ts: &TextureSet) -> Result<SetCache> {
+        #[cfg(test)]
+        if failing_caches::fails_now() {
+            return Err(EngineError::Other("Not enough memory (injected)".into()));
+        }
+
         let (w, h) = ts.size();
-        let gbuf = Arc::new(UvGBuffer::new(mesh, ts.material, w, h));
+        let gbuf = UvGBuffer::try_new(mesh, ts.material, w, h).map_err(|_| EngineError::Other(format!("Not enough memory for a {w} x {h} texture set")))?;
+        let gbuf = Arc::new(gbuf);
         let covered = covered_tiles(&gbuf);
         let dilation = DisplayPadding::new(mesh, ts, &gbuf, !covered.is_empty(), ts.block_size());
         let all: BTreeSet<(u32, u32)> = texturecraft_compose::all_tiles(w, h).into_iter().collect();
-        SetCache {
+
+        Ok(SetCache {
             size: (w, h),
             gbuf,
             dilation,
@@ -102,7 +108,7 @@ impl SetCache {
             below: BelowCache::default(),
             chunk: 0,
             paint_margin: None,
-        }
+        })
     }
 
     /// Replay a lost or recreated GPU texture. Tiles still awaiting composition will be
@@ -585,7 +591,7 @@ pub struct Session {
     /// Original mesh file (saved inside the project); None for built-in meshes.
     pub mesh_source: Option<(String, Arc<Vec<u8>>)>,
     pub caches: Vec<SetCache>,
-    pub(crate) undo: Vec<(String, Document)>,
+    pub(crate) undo: VecDeque<(String, Document)>,
     pub(crate) redo: Vec<(String, Document)>,
     /// New undo steps so far: it moves even when a full history keeps its length
     steps_added: u64,
@@ -644,7 +650,7 @@ pub struct Session {
     /// A new path's live preview: the path becomes an undo step only when it is applied
     pub(crate) path_draft: Option<crate::path_draft::PathDraft>,
     /// Point changes of the path being edited: (earlier states for undo, undone states for redo)
-    pub(crate) path_steps: (Vec<crate::path_tool::PathState>, Vec<crate::path_tool::PathState>),
+    pub(crate) path_steps: (VecDeque<crate::path_tool::PathState>, VecDeque<crate::path_tool::PathState>),
     pub path: Option<String>,
     /// False in the empty state (the app at start, or after File > Close): the document is a
     /// tiny placeholder that panels do not show. Project-independent commands remain available
@@ -689,7 +695,7 @@ impl Session {
         let mut camera = OrbitCamera { yaw: 0.6, pitch: 0.25, ..OrbitCamera::default() };
         let (bounds_min, bounds_max) = mesh.bounds();
         camera.frame(bounds_min, bounds_max);
-        let caches = doc.project.texture_sets.iter().map(|texture_set| SetCache::new(&mesh, texture_set)).collect();
+        let caches = doc.project.texture_sets.iter().map(|texture_set| SetCache::new(&mesh, texture_set)).collect::<Result<_>>()?;
         let selected = doc.project.texture_sets.iter().enumerate().filter_map(|(index, texture_set)| texture_set.stack.last().map(|id| (index, *id))).collect();
 
         Ok(Session {
@@ -706,7 +712,7 @@ impl Session {
             bvh: Arc::new(bvh),
             mesh_source: mesh_source.map(|(extension, bytes)| (extension, Arc::new(bytes))),
             caches,
-            undo: Vec::new(),
+            undo: VecDeque::new(),
             redo: Vec::new(),
             steps_added: 0,
             merge_edits: false,
@@ -866,9 +872,6 @@ impl Session {
         self.selected.get(&ts).copied().filter(|id| self.doc.project.locate(*id).is_some_and(|(t, _, _)| t == ts))
     }
 
-    // -----------------------------------------------------------------------------------------
-    // History
-
     /// Run an undoable edit. On error, or if `f` panics, the document is left untouched (other
     /// session state, such as the selection, is not restored).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
@@ -886,9 +889,8 @@ impl Session {
         self.end_polygon_fill_box();
 
         let before = self.doc.clone();
-        // A panic inside `change` must not leave a half-edited document behind: the automation
-        // servers catch panics and keep serving this session. (On wasm a panic aborts, so
-        // there is nothing to restore.)
+
+        // Native edits can unwind and restore the document before automation resumes
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| change(self)));
         let result = match ran {
             Ok(result) => result,
@@ -907,7 +909,7 @@ impl Session {
         match result {
             Ok((value, changed)) => {
                 if changed {
-                    self.record(label, before, merge);
+                    self.try_record(label, before, merge)?;
                 }
 
                 Ok(value)
@@ -935,6 +937,29 @@ impl Session {
     /// A change from `before`: a new undo step `label`, or with `merge` part of the previous one when it has the same label
     fn record(&mut self, label: &str, before: Document, merge: bool) {
         self.invalidate_changed(&before);
+        self.record_invalidated(label, before, merge);
+    }
+
+    /// [`Session::record`] for a change that can resize a set. A set that no longer fits in memory
+    /// fails the change and leaves the document as it was.
+    fn try_record(&mut self, label: &str, before: Document, merge: bool) -> Result<()> {
+        if let Err(error) = self.try_invalidate_changed(&before) {
+            self.restore_after_failed_edit(before);
+            return Err(error);
+        }
+
+        self.record_invalidated(label, before, merge);
+
+        Ok(())
+    }
+
+    /// [`Session::try_record`] for a finished change that is not made in an edit (a resized set)
+    pub(crate) fn try_push_history(&mut self, label: &str, before: Document) -> Result<()> {
+        self.try_record(label, before, false)
+    }
+
+    /// [`Session::record`] after the caches followed the change
+    fn record_invalidated(&mut self, label: &str, before: Document, merge: bool) {
         if self.doc.stroke_replays.discard_stale(&self.doc.project, &self.doc.pixels, &self.mesh) {
             self.note_raster_paint();
         }
@@ -960,7 +985,7 @@ impl Session {
         }
 
         self.mark_modified();
-        if !(merge && self.undo.last().is_some_and(|(l, _)| l == label)) {
+        if !(merge && self.undo.back().is_some_and(|(l, _)| l == label)) {
             self.add_step(label.to_string(), before);
         }
 
@@ -969,8 +994,8 @@ impl Session {
 
     /// Append an undo step, dropping the oldest ones from a full history
     pub(crate) fn add_step(&mut self, label: String, before: Document) {
-        self.undo.push((label, before));
-        let over = self.undo.len().saturating_sub(MAX_HISTORY);
+        self.undo.push_back((label, before));
+        let over = crate::history_limit::excess_steps(self.undo.len());
         self.undo.drain(..over);
 
         // A repaint of paths runs strokes on a temporary history, none of which is a step
@@ -987,9 +1012,20 @@ impl Session {
 
     /// Mark dirty every texture set whose composite differs between the previous and current
     /// document (after an edit, undo or redo).
+    ///
+    /// For changes that keep every set's size and UV layout (paint, effects, bakes, paths): their
+    /// caches are not rebuilt, so nothing can run out of memory. A change that can resize a set
+    /// goes through [`Session::try_invalidate_changed`].
     pub(crate) fn invalidate_changed(&mut self, previous_document: &Document) {
-        self.follow_uv_layouts(&previous_document.project);
-        self.sync_caches();
+        if let Err(error) = self.try_invalidate_changed(previous_document) {
+            self.log.error("Texture set", error.to_string());
+        }
+    }
+
+    /// [`Session::invalidate_changed`] that returns the error when a rebuilt set's cache does not fit in memory
+    pub(crate) fn try_invalidate_changed(&mut self, previous_document: &Document) -> Result<()> {
+        self.follow_uv_layouts(&previous_document.project)?;
+        self.sync_caches()?;
 
         // Removed path effects must release their cached painted tiles
         if self.path_cache.as_ref().is_some_and(|cache| self.paths(cache.eid).is_none()) {
@@ -1013,7 +1049,7 @@ impl Session {
                 cache.invalidate_all();
             }
 
-            return;
+            return Ok(());
         }
 
         let added_resource_names: BTreeSet<&str> =
@@ -1081,33 +1117,54 @@ impl Session {
                 None => cache.invalidate_all(),
             }
         }
+
+        Ok(())
     }
 
     /// After the UV tile layout of a texture set changed (UV tiles on or off, tile
     /// resolutions) between `before` and the current project, map the mesh's UVs into the new
     /// atlas and rebuild those sets' caches.
-    fn follow_uv_layouts(&mut self, before: &Project) {
+    fn follow_uv_layouts(&mut self, before: &Project) -> Result<()> {
         let layout = |p: &Project, ts: usize| p.texture_sets.get(ts).map(uv_layout);
         let changed: Vec<usize> = (0..self.doc.project.texture_sets.len()).filter(|ts| layout(before, *ts) != layout(&self.doc.project, *ts)).collect();
-        if changed.is_empty() && before.texture_sets.len() == self.doc.project.texture_sets.len() {
-            return;
-        }
+        let new_layout = !changed.is_empty() || before.texture_sets.len() != self.doc.project.texture_sets.len();
+        let mesh = if new_layout { tiled_mesh(&self.source, &self.doc.project) } else { self.mesh.clone() };
 
-        self.mesh = tiled_mesh(&self.source, &self.doc.project);
-        self.mesh_id = next_mesh_id();
-        self.stroke_visibility = None;
-        self.projector_depth_cache = Default::default();
-        for ts in changed {
-            if let (Some(c), Some(set)) = (self.caches.get_mut(ts), self.doc.project.texture_sets.get(ts)) {
-                *c = SetCache::new(&self.mesh, set);
+        // Keep every previous cache until the entire restored layout fits
+        let mut rebuilt = Vec::new();
+        for (index, set) in self.doc.project.texture_sets.iter().enumerate() {
+            if changed.binary_search(&index).is_ok() || self.caches.get(index).is_none_or(|cache| cache.size != set.size()) {
+                rebuilt.push((index, SetCache::new(&mesh, set)?));
             }
         }
+
+        if new_layout {
+            self.mesh = mesh;
+            self.mesh_id = next_mesh_id();
+            self.stroke_visibility = None;
+            self.projector_depth_cache = Default::default();
+        }
+
+        for (index, cache) in rebuilt {
+            if let Some(slot) = self.caches.get_mut(index) {
+                *slot = cache;
+            } else {
+                self.caches.push(cache);
+            }
+        }
+
+        Ok(())
     }
 
     /// Mark the document changed and every texture set dirty.
     pub fn touched(&mut self) {
         self.mark_modified();
-        self.sync_caches();
+
+        // The edit around this call fails with the same error when its caches are still out of step
+        if let Err(error) = self.sync_caches() {
+            self.log.error("Texture set", error.to_string());
+        }
+
         for c in &mut self.caches {
             c.invalidate_all();
         }
@@ -1123,8 +1180,9 @@ impl Session {
         }
     }
 
-    /// Make caches agree with the project's texture sets (resolution or channel changes).
-    pub fn sync_caches(&mut self) {
+    /// Make caches agree with the project's texture sets (resolution or channel changes). Fails,
+    /// leaving that set's old cache in place, when a resized set does not fit in memory.
+    pub fn sync_caches(&mut self) -> Result<()> {
         let sets = &self.doc.project.texture_sets;
         self.caches.truncate(sets.len());
         for (index, set) in sets.iter().enumerate() {
@@ -1151,7 +1209,7 @@ impl Session {
                     }
                 }
                 _ => {
-                    let cache = SetCache::new(&self.mesh, set);
+                    let cache = SetCache::new(&self.mesh, set)?;
                     if index < self.caches.len() {
                         self.caches[index] = cache;
                     } else {
@@ -1160,6 +1218,8 @@ impl Session {
                 }
             }
         }
+
+        Ok(())
     }
 
     /// Whether a point edit, an uncommitted path preview, or a document edit can be undone
@@ -1177,7 +1237,8 @@ impl Session {
         if self.path_draft.is_some() || self.path_step_pending(true) {
             return Some(crate::path_tool::NEW_PATH_LABEL);
         }
-        self.undo.last().map(|(l, _)| l.as_str())
+
+        self.undo.back().map(|(l, _)| l.as_str())
     }
 
     /// Label of the next redo action, giving an active path's point history priority
@@ -1185,6 +1246,7 @@ impl Session {
         if self.path_step_pending(false) {
             return Some(crate::path_tool::NEW_PATH_LABEL);
         }
+
         self.redo.last().map(|(l, _)| l.as_str())
     }
 
@@ -1232,12 +1294,16 @@ impl Session {
 
         self.stop_path_edit();
 
-        let (label, restored) = self.undo.pop().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
-        let current = std::mem::replace(&mut self.doc, restored);
-        self.after_history(&current);
+        let (label, mut current) = self.undo.pop_back().ok_or_else(|| EngineError::Other("nothing to undo".into()))?;
+        if let Err(error) = self.switch_document(&mut current) {
+            self.undo.push_back((label, current));
+            return Err(error);
+        }
+
         self.forget_replaced_images(&current);
         self.redo.push((label.clone(), current));
         self.sync_images();
+
         Ok(label)
     }
 
@@ -1253,16 +1319,34 @@ impl Session {
 
         self.stop_path_edit();
 
-        let (label, restored) = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
-        let current = std::mem::replace(&mut self.doc, restored);
-        self.after_history(&current);
+        let (label, mut current) = self.redo.pop().ok_or_else(|| EngineError::Other("nothing to redo".into()))?;
+        if let Err(error) = self.switch_document(&mut current) {
+            self.redo.push((label, current));
+            return Err(error);
+        }
+
         self.forget_replaced_images(&current);
-        self.undo.push((label.clone(), current));
+        self.undo.push_back((label.clone(), current));
         self.sync_images();
+
         Ok(label)
     }
 
-    fn after_history(&mut self, other: &Document) {
+    /// Exchange a history snapshot with the live document, preserving both on failure.
+    fn switch_document(&mut self, snapshot: &mut Document) -> Result<()> {
+        std::mem::swap(&mut self.doc, snapshot);
+        if let Err(error) = self.after_history(snapshot) {
+            std::mem::swap(&mut self.doc, snapshot);
+            return Err(error);
+        }
+
+        Ok(())
+    }
+
+    /// Bookkeeping after an undo or redo moved the document from `other` to the current one: mark it
+    /// modified, invalidate what changed, and keep the paint target valid.
+    fn after_history(&mut self, other: &Document) -> Result<()> {
+        self.try_invalidate_changed(other)?;
         self.follow_renamed_resources(other);
 
         // Pending operations may still hold layer IDs from the discarded snapshot
@@ -1271,7 +1355,6 @@ impl Session {
 
         // Layers picked together belong to the stack they were picked in
         self.multi.clear();
-        self.invalidate_changed(other);
 
         // An undone add or duplicate takes the selected effect away
         if let StackTarget::Effect(effect_id) = self.target
@@ -1285,8 +1368,40 @@ impl Session {
             self.target = if content { StackTarget::Content } else { StackTarget::Mask };
         }
 
-        let has_mask = self.selected_layer().and_then(|lid| self.doc.project.layer(self.doc.project.mask_owner(lid)).ok()).is_some_and(|l| l.mask.is_some());
-        if self.target == StackTarget::Mask && !has_mask {
+        self.settle_mask_target(other);
+
+        Ok(())
+    }
+
+    /// Reconcile the live paint target with the selected layer's mask after a history step.
+    fn settle_mask_target(&mut self, other: &Document) {
+        let Some(layer_id) = self.selected_layer() else {
+            if self.target == StackTarget::Mask {
+                self.target = StackTarget::Content;
+            }
+
+            return;
+        };
+
+        let current_project = &self.doc.project;
+        let previous_project = &other.project;
+        let has_resolved_mask = |project: &Project| project.layers.get(&project.mask_owner(layer_id)).is_some_and(|owner| owner.mask.is_some());
+        let has_own_mask = current_project.layers.get(&layer_id).is_some_and(|layer| layer.mask.is_some());
+        let has_current_mask = has_own_mask || has_resolved_mask(current_project);
+
+        // A layer that just reappeared has no prior mask state to compare
+        if let Some(previous_layer) = previous_project.layers.get(&layer_id) {
+            self.target = match (previous_layer.mask.is_some(), has_own_mask) {
+                (false, true) => StackTarget::Mask,
+
+                // Removing an override returns to content even if the source has a mask
+                (true, false) if self.target == StackTarget::Mask => StackTarget::Content,
+                (false, false) if has_current_mask && !has_resolved_mask(previous_project) => StackTarget::Mask,
+                _ => self.target,
+            };
+        }
+
+        if self.target == StackTarget::Mask && !has_current_mask {
             self.target = StackTarget::Content;
         }
     }
@@ -1323,9 +1438,6 @@ impl Session {
         }
     }
 
-    // -----------------------------------------------------------------------------------------
-    // Compositing
-
     /// Recomposite dirty tiles of every texture set (with the live stroke preview). Returns
     /// whether anything changed.
     pub fn update(&mut self) -> bool {
@@ -1349,6 +1461,14 @@ impl Session {
 
     /// Maintain CPU display caches for the sets the viewport is composing on the CPU.
     pub fn update_for_view_where(&mut self, budget_ms: f64, clock: impl Fn() -> f64, demand: crate::TileDemand, include: impl Fn(usize) -> bool) -> bool {
+        // Free the layers-below tiles the cache ledger evicted for memory, also of sets not in view
+        for cache in &mut self.caches {
+            cache.below.release_if_evicted();
+        }
+        if self.path_cache.as_ref().is_some_and(|cache| cache.ledger.evicted()) {
+            self.path_cache = None;
+        }
+
         let active = self.ts();
         if active != self.cache_active {
             // A third material replaces the parked one even when its turn falls in a later slice
@@ -1364,7 +1484,10 @@ impl Session {
             self.cache_active = active;
         }
         let changed = self.update_tiles(budget_ms, clock, active, demand, include);
-        if let Some(previous) = self.cache_previous.filter(|&ts| self.caches.get(ts).is_some_and(|c| !c.below.is_empty())) {
+
+        // Parked bands still count toward the ledger and can be evicted under pressure
+        let fixed_budget = self.caches.get(active).is_some_and(|c| c.below.budget.is_some());
+        if fixed_budget && let Some(previous) = self.cache_previous.filter(|&ts| self.caches.get(ts).is_some_and(|c| !c.below.is_empty())) {
             // Only the active material can claim the full band budget
             let allowance = self.caches.get(active).map_or(0, |c| c.below.limit());
 
@@ -1402,6 +1525,7 @@ impl Session {
                 stencil: stroke.stencil.clone(),
                 carried_mask: stroke.canvas.pickup.as_ref().and_then(|pickup| pickup.mask_values()).cloned(),
                 carried: stroke.canvas.pickup.as_ref().map(|pickup| pickup.values.clone()).unwrap_or_default(),
+                carried_alpha: stroke.canvas.pickup.as_ref().and_then(|pickup| pickup.channel_alphas()).cloned().unwrap_or_default(),
             })
         });
 
@@ -1739,24 +1863,24 @@ fn tiles_ahead(dirty: &BTreeSet<(u32, u32)>, chunk: &[(u32, u32)]) -> Vec<(u32, 
 
 /// Valid texture set resolutions: powers of two from 128 to 8192.
 pub fn check_resolution(r: u32) -> Result<u32> {
-    if (128..=8192).contains(&r) && r.is_power_of_two() {
+    use texturecraft_core::{MAX_RESOLUTION, MIN_RESOLUTION};
+
+    if (MIN_RESOLUTION..=MAX_RESOLUTION).contains(&r) && r.is_power_of_two() {
         Ok(r)
     } else {
-        Err(EngineError::Other(format!("resolution {r} must be a power of two between 128 and 8192")))
+        Err(EngineError::Other(format!("resolution {r} must be a power of two between {MIN_RESOLUTION} and {MAX_RESOLUTION}")))
     }
 }
 
-/// A texture set's texels over all its UV tiles must stay within what bakes and caches hold.
+/// A texture set's texels over all its UV tiles must be addressable on this system; memory, not a
+/// texel count, bounds how many UV tiles a set holds.
 pub fn check_size(ts: &TextureSet) -> Result<()> {
     let (w, h) = ts.size();
-    if u64::from(w) * u64::from(h) > texturecraft_bake::MAX_TEXELS {
-        return Err(EngineError::Other(format!(
-            "{} UV tiles at {} exceed {} texels: lower the resolution",
-            ts.uv_tiles.len(),
-            ts.resolution,
-            texturecraft_bake::MAX_TEXELS
-        )));
+    let addressable = u64::from(w).checked_mul(u64::from(h)).and_then(|texels| usize::try_from(texels).ok());
+    if addressable.is_none() {
+        return Err(EngineError::Other(format!("Not enough memory for a {w} x {h} texture set: lower the resolution or use fewer UV tiles")));
     }
+
     Ok(())
 }
 
@@ -1814,4 +1938,81 @@ fn tiled_mesh(source: &Arc<Mesh>, project: &Project) -> Arc<Mesh> {
         }
     }
     Arc::new(mesh)
+}
+
+/// Tests make set caches fail from a chosen build on, as when memory runs out
+#[cfg(test)]
+mod failing_caches {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Builds left before every further build fails (None: none fails)
+        static BUILDS_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    /// Let `builds` more set caches build on this thread, then fail every one after them
+    pub(super) fn fail_after(builds: usize) {
+        BUILDS_LEFT.set(Some(builds));
+    }
+
+    pub(super) fn fails_now() -> bool {
+        match BUILDS_LEFT.get() {
+            Some(0) => true,
+            Some(left) => {
+                BUILDS_LEFT.set(Some(left - 1));
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod uv_layout_tests {
+    use super::*;
+
+    #[test]
+    fn failed_history_resize_preserves_saved_state_and_can_retry() {
+        let mut session = Session::new_project("Resize", texturecraft_geom::primitives::cube(1.0), "builtin:cube", None, 128).unwrap();
+        session
+            .edit("Resize", |session| {
+                session.doc.project.texture_set_mut(0)?.set_size(256, 256);
+                Ok(())
+            })
+            .unwrap();
+        session.modified = false;
+        let revision = session.revision;
+
+        failing_caches::fail_after(0);
+        let result = session.undo();
+        failing_caches::fail_after(usize::MAX);
+
+        assert!(result.is_err());
+        assert!(!session.modified, "the saved document is still current");
+        assert_eq!(session.revision, revision);
+        assert_eq!(session.caches[0].size, (256, 256));
+        assert_eq!(session.undo().unwrap(), "Resize");
+        assert_eq!(session.caches[0].size, (128, 128));
+    }
+
+    /// A set that runs out of memory after another set's new cache was built leaves the mesh and every cache as they were
+    #[test]
+    fn a_layout_change_that_runs_out_of_memory_keeps_the_old_mesh_and_caches() {
+        let mut session = Session::new_project("Two sets", texturecraft_geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+
+        assert_eq!(session.caches.len(), 2);
+        let before = session.doc.project.clone();
+        let (mesh_id, old_buffers) = (session.mesh_id, session.caches.iter().map(|cache| cache.gbuf.clone()).collect::<Vec<_>>());
+        for set in &mut session.doc.project.texture_sets {
+            set.uv_tiles = vec![1001, 1002];
+        }
+
+        failing_caches::fail_after(1);
+        let result = session.follow_uv_layouts(&before);
+        failing_caches::fail_after(usize::MAX);
+
+        assert!(result.is_err());
+        assert_eq!(session.mesh_id, mesh_id, "the old mesh stays");
+        assert!(session.caches.iter().zip(&old_buffers).all(|(cache, old)| Arc::ptr_eq(&cache.gbuf, old)), "every old cache stays");
+    }
 }

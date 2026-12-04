@@ -452,21 +452,31 @@ The UI's `prefs.project_open_limit_gib` sets the maximum decompressed project da
 (default 8 GiB, minimum 1 GiB). Set it with `ui.set {"prefs":{"project_open_limit_gib":16}}`;
 it takes effect before the next control request, without waiting for a frame, and persists with
 the UI preferences. Individual entry limits still apply. This controls opening only, independently
-of `prefs.reserved_cores` and `prefs.save_ram_percent` for saving.
+of `prefs.reserved_cores` and `prefs.save_ram_percent` ("Cores kept for the UI" and "Max RAM for
+file work"). Saving, export, PBR and mesh map imports, bakes and previews leave the kept cores free;
+saving and the imports keep to the RAM share. Native texture export, including headless export,
+uses it to size encoding batches and stages each batch to disk before encoding the next. A file
+whose estimate exceeds the share runs on its own.
 Settings bounds the reserved-core input to the available logical CPU count and shows the estimated
 save budget in GiB beside the RAM percentage. The readout refreshes once a second from currently
 available RAM; a save calculates its budget when it starts.
 
 Other preferences set through `ui.set {"prefs": {...}}`: `language` (`""` follows the system
 language), `work_threads` (worker threads for painting, baking and export; 0 uses every logical
-CPU; read at startup), `rotation_speed` (default 2), `zoom_speed` and `wheel_speed` (default 1,
+CPU; read at startup), `undo_history_steps` (undo steps kept, default 200, 0 keeps every step),
+`cache_budget_mib` (null, the default, is Auto: the rebuildable caches keep their maps while the
+system has memory to spare and drop the least recently used across all caches when it gets tight
+or they pass `save_ram_percent` of the system's memory. Auto uses a shared 256 MiB allowance
+when native memory readings are unavailable. A number sets an explicit cap in MiB),
+`rotation_speed` (default 2), `zoom_speed` and `wheel_speed` (default 1,
 each from 0.1 to 10) with `zoom_inverse` and `wheel_inverse`, `gpu_raytracing` (false keeps bake
 rays on the CPU), `show_world_axes` (the 3D view's X, Y and Z corner, default true) and `libraries`
 (the folders the shelf scans for saved smart materials and masks). `live_preview_baking` enables
 the automatic Bake mode map preview when the panel's Map Preview switch is also on.
-`show_keyboard_helper`, `only_selected_material_when_painting`, `save_preprocessed_scene_files` and
-`local_cache_directory` are stored preferences for future use. For `local_cache_directory`, an
-empty or relative path selects the app's per-user cache directory, or the profile cache for Nightly.
+`show_keyboard_helper`, `only_selected_material_when_painting` and `save_preprocessed_scene_files`
+are stored preferences for future use. Cooked material maps and packages for MaterialCraft go to
+the `work` folder of `local_cache_directory`; an empty or relative path selects the app's per-user
+cache directory, or the profile cache for Nightly.
 For example, the `libraries` field can contain `[{"name": "Studio", "path": "/assets/studio"}]`.
 Use an absolute path on the host running TextureCraft. To change one preference, read `state.prefs`
 with `ui.inspect`, update that field and send the full `prefs` object to `ui.set`.
@@ -532,7 +542,7 @@ With `rebuildUvs: true`, the project file saves the generated layout. Reopening 
 | `textures_export` | `{dir, preset?, ts?, format?, padding?, size?}` | Writes files below the write root |
 | `bake` | `{ts?, resolution?, maps?, cpu?}` | Mesh maps for generators and smart materials; rays on the GPU when there is one (`cpu: true`: on the CPU). Per-map ray settings (`ao`, `thickness`, `bentNormal`: rays, maxDistance, spread, distribution; AO ignoreBackface, selfOcclusion) are `bake.settings` parameters |
 | `paint_stroke` | `{points, viewport?, color?, roughness?, metallic?, height?, size?, hardness?}` | Paint tool + brush material + `tool.stroke`; points in viewport pixels |
-| `viewport_render` | `{view?: "3d" \| "2d", width?, height?, yaw?, pitch?, samples?, bounces?, cpu?}` | Headless: PNG image (≤ 2048 px a side); yaw/pitch in degrees for this render only; `samples` (1–4096) path traces the 3D view instead, on the GPU when it has compute shaders, else (or with `cpu: true`) on the CPU (no GPU needed) |
+| `viewport_render` | `{view?: "3d" \| "2d", width?, height?, yaw?, pitch?, samples?, bounces?, cpu?}` | Headless: PNG image (at least 16 px a side; the viewport and the GPU path tracer up to the GPU's largest texture side, the CPU path tracer at any size that fits in memory); yaw/pitch in degrees for this render only; `samples` (1–16384) path traces the 3D view instead, on the GPU when it has compute shaders, else (or with `cpu: true`) on the CPU (no GPU needed) |
 | `viewport_screenshot` | `{view?}` | Open window or bridge: the app's 3D or 2D view |
 | `ui_screenshot` | | Open window or bridge: the whole window (downscaled to 2048 px) |
 | `ui_inspect` | | Open window or bridge: UI state, with `agents` (`port`, `launchFlags`, `error`, `mcpFlag`, `allowed`) |
@@ -728,12 +738,12 @@ Maps are found by file name, case-insensitively, from the last known word in the
   A blank `name` uses the same source-derived default as an omitted name.
 - **Channels** the texture set doesn't have are skipped with a warning. Projection defaults to UV
   (`scale` 1); `projection: triplanar` is the option for models without good UVs.
-- **Hostile input.** Links, pipes and devices are rejected as sources. A scan admits at most 4096
-  directory entries (including subdirectories), selected files, or ZIP entries. Folder traversal is
-  limited to four levels below the root; exceeding a scan limit returns an error instead of a partial list.
-  A file or ZIP entry is at most 256 MiB, an archive 512 MiB, an image 64 Mi texels (320 Mi per import).
-  Actual reads are capped even if a file grows. Decoded sources and outputs also share an estimated
-  memory budget: one quarter of available memory, capped at 4 GiB (1 GiB for the byte API on the web).
+- **Hostile input.** Links, pipes and devices are rejected as sources. Folder traversal is limited to
+  four levels below the root; going deeper returns an error instead of a partial list. There is no
+  limit on the number of files. Files, ZIP entries and the archive are read within the
+  "Max RAM for file work" setting (Settings), even if a file grows while it is read. Decoded sources
+  and outputs share the same memory budget; on the web, where available memory cannot be read, only a
+  failed allocation stops an import. An image edge is at most 16384 pixels.
   Compressed inputs already held by the caller and existing project/GPU memory are outside that estimate.
   An image that exceeds the budget or cannot decode is skipped with a warning; if none decodes the
   import is an error that changes nothing. `maps` describes detection; `channels` and `resources`
@@ -847,7 +857,7 @@ tangent-space form.
 
 The project's swatches (`Project.swatches`, linear RGB, stored in the `.tcraft` file; projects without any
 save none) are the Swatches row under the colour picker. `swatch.list` lists them, `swatch.add {color}`
-(`[r, g, b]` linear or `"#rrggbb"`, clamped to 0..1, at most 64) adds one at the end and
+(`[r, g, b]` linear or `"#rrggbb"`, clamped to 0..1) adds one at the end and
 `swatch.remove {index}` removes one; `project.inspect` shows them as `swatches`. Applying a swatch is an
 ordinary colour edit (`layer.fill.set {color}`).
 
@@ -951,6 +961,15 @@ steps or an object with an optional input and output (paths relative to the curr
   "save": "rusty.tcraft"
 }
 ```
+
+Every subcommand, `mcp` and `serve` work with the desktop app's saved settings (`ui.json` in the
+app's settings folder, or `TEXTURECRAFT_DATA_DIR`): the project open limit, worker threads, the
+cores and RAM share kept for file work, GPU raytracing for bakes, undo history steps, the cache
+budget, the background color of renders and the local cache directory. A local run also loads the
+brushes, project templates and export templates of the data folder (`mcp` and `serve` with roots
+keep to their roots). `--no-prefs` starts from the defaults instead; `--data-folder`, `--threads`,
+`--reserved-cores`, `--ram-percent`, `--open-limit-gib`, `--cache-budget-mib` (MiB or `auto`), `--undo-steps` and
+`--gpu-raytracing true|false` override single settings.
 
 The CLI is a console program and never opens a window; `render` needs a GPU or software adapter, unless it path
 traces (`--samples`). Like the desktop app, it takes the high-performance GPU; `WGPU_ADAPTER_NAME`

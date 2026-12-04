@@ -26,6 +26,7 @@ use texturecraft_texel::{ColorSpace, linear_to_srgb};
 
 use crate::{FormatError, MAX_IMAGE_SIZE, Result};
 
+mod encode_batches;
 mod encoding;
 mod layered_psd;
 mod map_override;
@@ -34,12 +35,17 @@ mod map_renderer;
 mod planned_layer;
 mod psd_budget;
 mod rendered_map;
+#[cfg(not(target_arch = "wasm32"))]
+mod staged_export;
+use encode_batches::plan_encode_batches;
 use encoding::Encoding;
 pub use map_override::MapOverride;
 pub use map_preview::{MAX_PREVIEW_SIDE, MapPreview};
 use map_renderer::MapRenderer;
 pub use planned_layer::PlannedLayer;
 use psd_budget::PsdBudget;
+#[cfg(not(target_arch = "wasm32"))]
+pub use staged_export::StagedExport;
 
 /// Height-to-normal slope: with strength 1, a height change of 1 across 1/16 of the texture
 /// width tilts the normal 45°, at any resolution.
@@ -1339,11 +1345,12 @@ pub fn check_psd_batch(set: &TextureSet, options: &ExportOptions, planned: &[Pla
 fn check_psd_batch_within(set: &TextureSet, options: &ExportOptions, planned: &[PlannedFile], total_bytes: &mut u64, budget: PsdBudget) -> Result<()> {
     let mut estimate = *total_bytes;
     for file in planned.iter().filter(|file| file.format == FileFormat::Psd) {
-        let (_, file_bytes) = layered_psd::preflight(set, options, file.tile, file.bit_depth, file.layers.iter(), budget.working_bytes)?;
+        let (_, file_bytes, _) = layered_psd::preflight(set, options, file.tile, file.bit_depth, file.layers.iter(), budget.working_bytes)?;
         add_psd_batch_bytes(&mut estimate, file_bytes, budget.batch_bytes)?;
     }
 
     *total_bytes = estimate;
+
     Ok(())
 }
 
@@ -1364,11 +1371,45 @@ pub fn render_planned_maps(input: &ExportInput, options: &ExportOptions, planned
 
 /// [`render_planned_maps`] with the PSD memory limits of `budget`
 fn render_planned_maps_within(input: &ExportInput, options: &ExportOptions, planned: Vec<PlannedFile>, budget: PsdBudget) -> Result<Vec<ExportedFile>> {
+    let mut rendered = Vec::new();
+
+    // The caller keeps every file, so one at a time costs nothing
+    render_planned_maps_streaming_within(input, options, planned, budget, 0, &mut |files| {
+        rendered.extend(files);
+        Ok(())
+    })?;
+
+    Ok(rendered)
+}
+
+/// Render the retained plans like [`render_planned_maps`], but hand the files to `sink` in order,
+/// a batch at a time, and keep none of them. A batch holds as many files as render and encode
+/// together within `working_budget_bytes` (one file when a single file needs more), and its files
+/// run in parallel. Nothing renders after `sink` or a file fails.
+pub fn render_planned_maps_streaming(
+    input: &ExportInput,
+    options: &ExportOptions,
+    planned: Vec<PlannedFile>,
+    working_budget_bytes: u64,
+    sink: &mut dyn FnMut(Vec<ExportedFile>) -> Result<()>,
+) -> Result<()> {
+    render_planned_maps_streaming_within(input, options, planned, PsdBudget::TARGET, working_budget_bytes, sink)
+}
+
+fn render_planned_maps_streaming_within(
+    input: &ExportInput,
+    options: &ExportOptions,
+    planned: Vec<PlannedFile>,
+    budget: PsdBudget,
+    working_budget_bytes: u64,
+    sink: &mut dyn FnMut(Vec<ExportedFile>) -> Result<()>,
+) -> Result<()> {
     if planned.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
-    let mut psd_sizes = Vec::new();
+    // Per file: its PSD canvas size and peak working bytes (None for every other format)
+    let mut psd_plans = Vec::new();
     if planned.iter().any(|file| file.format == FileFormat::Psd) {
         let set = input.project.texture_set(input.ts)?;
         let expected = set.size();
@@ -1383,31 +1424,57 @@ fn render_planned_maps_within(input: &ExportInput, options: &ExportOptions, plan
         let mut psd_bytes = 0;
         for file in &planned {
             if file.format == FileFormat::Psd {
-                let (size, file_bytes) = layered_psd::preflight(set, options, file.tile, file.bit_depth, file.layers.iter(), budget.working_bytes)?;
+                let (size, file_bytes, working_bytes) =
+                    layered_psd::preflight(set, options, file.tile, file.bit_depth, file.layers.iter(), budget.working_bytes)?;
                 add_psd_batch_bytes(&mut psd_bytes, file_bytes, budget.batch_bytes)?;
-                psd_sizes.push(Some(size));
+                psd_plans.push(Some((size, working_bytes)));
             } else {
-                psd_sizes.push(None);
+                psd_plans.push(None);
             }
         }
     }
 
     let renderer = MapRenderer::new(input, options, &planned)?;
-    planned
-        .into_iter()
-        .zip(psd_sizes.into_iter().chain(std::iter::repeat(None)))
-        .map(|(planned_file, psd_size)| {
-            if let Some(size) = psd_size {
-                return layered_psd::render_psd(&renderer, planned_file, size);
-            }
 
-            let map = renderer.render(planned_file.map, planned_file.tile, planned_file.format, planned_file.bit_depth)?;
-            let mut warnings = planned_file.warnings;
-            let encoding = Encoding { format: planned_file.format, depth: planned_file.bit_depth, dither: planned_file.dither };
-            let bytes = encode(encoding, map.size, map.component_count, map.data, &map.srgb, map.embed, &mut warnings)?;
-            Ok(ExportedFile { name: planned_file.name, bytes, width: map.size.0, height: map.size.1, warnings })
-        })
-        .collect()
+    // What each file holds while it renders and encodes
+    let mut working_bytes = Vec::with_capacity(planned.len());
+    for (index, file) in planned.iter().enumerate() {
+        working_bytes.push(match psd_plans.get(index).copied().flatten() {
+            Some((_, psd_working_bytes)) => psd_working_bytes,
+            None => renderer.working_bytes(file.map, file.tile, file.format, file.bit_depth)?,
+        });
+    }
+
+    let batches = plan_encode_batches(&working_bytes, working_budget_bytes);
+    let mut files = planned.into_iter().enumerate().map(|(index, file)| (file, psd_plans.get(index).copied().flatten().map(|(size, _)| size)));
+    for batch in batches {
+        let jobs: Vec<_> = files.by_ref().take(batch.len()).collect();
+
+        // A lone file leaves the parallel work to its own rows
+        let rendered: Vec<Result<ExportedFile>> = if jobs.len() > 1 {
+            jobs.into_par_iter().map(|(file, psd_size)| render_planned_file(&renderer, file, psd_size)).collect()
+        } else {
+            jobs.into_iter().map(|(file, psd_size)| render_planned_file(&renderer, file, psd_size)).collect()
+        };
+
+        // The first failing file in export order is the error
+        sink(rendered.into_iter().collect::<Result<Vec<_>>>()?)?;
+    }
+
+    Ok(())
+}
+
+fn render_planned_file(renderer: &MapRenderer, planned_file: PlannedFile, psd_size: Option<(u32, u32)>) -> Result<ExportedFile> {
+    if let Some(size) = psd_size {
+        return layered_psd::render_psd(renderer, planned_file, size);
+    }
+
+    let map = renderer.render(planned_file.map, planned_file.tile, planned_file.format, planned_file.bit_depth)?;
+    let mut warnings = planned_file.warnings;
+    let encoding = Encoding { format: planned_file.format, depth: planned_file.bit_depth, dither: planned_file.dither };
+    let bytes = encode(encoding, map.size, map.component_count, map.data, &map.srgb, map.embed, &mut warnings)?;
+
+    Ok(ExportedFile { name: planned_file.name, bytes, width: map.size.0, height: map.size.1, warnings })
 }
 
 fn tile_side(set: &TextureSet, tile: u32, block_resolution: u32) -> u32 {
@@ -1986,35 +2053,31 @@ fn keep_first_names<T>(files: impl IntoIterator<Item = T>, name: impl Fn(&T) -> 
     kept
 }
 
-/// Write exported files into `dir` (created if missing) via [`crate::write_batch_atomic`]:
+/// Refuse a file name that is not a file name or a relative path of sanitized folder names
+#[cfg(not(target_arch = "wasm32"))]
+fn check_export_file_name(name: &str) -> Result<()> {
+    // Cap the sanitized stem before adding the extension
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    if name.is_empty() || stem != sanitize_file_path(stem) || !ext.chars().all(|c| c.is_ascii_alphanumeric()) || name.trim_matches('.').is_empty() {
+        return Err(FormatError::Invalid(format!("\"{name}\" is not a file name or a relative path")));
+    }
+
+    Ok(())
+}
+
+/// Write exported files into `dir` (created if missing) through a [`StagedExport`]:
 /// all filenames are validated and staged before any rename, and a later rename failure rolls
 /// back earlier publications (concurrent readers may briefly observe a mixed generation during
 /// the rename loop). Names are file names, or relative paths with `/` between sanitized folder
 /// names; the folders are created inside `dir`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn write_files(files: &[ExportedFile], dir: &std::path::Path) -> Result<Vec<std::path::PathBuf>> {
-    let mut seen_files = BTreeSet::new();
-    let mut seen_dirs = BTreeSet::new();
-    let mut rel_targets = Vec::with_capacity(files.len());
-    for f in files {
-        // Cap the sanitized stem before adding the extension
-        let (stem, ext) = f.name.rsplit_once('.').unwrap_or((&f.name, ""));
-        if f.name.is_empty() || stem != sanitize_file_path(stem) || !ext.chars().all(|c| c.is_ascii_alphanumeric()) || f.name.trim_matches('.').is_empty() {
-            return Err(FormatError::Invalid(format!("\"{}\" is not a file name or a relative path", f.name)));
-        }
-
-        claim_path(&mut seen_files, &mut seen_dirs, &f.name)?;
-        rel_targets.push((std::path::Path::new(&f.name), f.bytes.as_slice()));
+    let mut export = StagedExport::new(dir)?;
+    for file in files {
+        export.stage(file)?;
     }
 
-    // Open the output directory once and keep every subfolder creation, staging temp file and rename inside that handle
-    std::fs::create_dir_all(dir)?;
-    let root_dir = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())?;
-    for (rel, _) in &rel_targets {
-        create_export_folders(&root_dir, rel)?;
-    }
-    crate::write_batch_atomic_in_dir(&root_dir, rel_targets)?;
-    Ok(files.iter().map(|f| dir.join(&f.name)).collect())
+    export.publish()
 }
 
 /// Create each folder in `rel` beneath `root`, refusing a component that is a symbolic link so two

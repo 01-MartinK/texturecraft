@@ -61,16 +61,18 @@ impl StrokeView {
     }
 
     /// Identical triangle selection for cursor rays, exact occlusion and camera depth.
-    pub(crate) fn visibility(&self, mesh: &Mesh, full_bvh: &Arc<Bvh>, previous: Option<(&Self, &Arc<Bvh>)>) -> (Arc<Bvh>, EyeDepth) {
+    pub(crate) fn visibility(&self, mesh: &Mesh, full_bvh: &Arc<Bvh>, previous: Option<(&Self, &Arc<Bvh>)>) -> crate::Result<(Arc<Bvh>, EyeDepth)> {
         let (width, height) = self.size;
         if self.hidden_materials.is_empty() {
-            (full_bvh.clone(), EyeDepth::render(mesh, &self.camera, width, height))
+            let depth = EyeDepth::try_rasterize(mesh, &self.camera, width, height, false, |_| true).map_err(crate::EngineError::Other)?;
+            Ok((full_bvh.clone(), depth))
         } else {
             let shown = visible_triangle_mask(mesh, &self.hidden_materials);
             let include = |triangle| shown.get(triangle).copied().unwrap_or(false);
             let existing = previous.filter(|(view, _)| self.hidden_materials == view.hidden_materials);
             let bvh = existing.map_or_else(|| Arc::new(Bvh::new_filtered(mesh, include)), |(_, bvh)| bvh.clone());
-            (bvh, EyeDepth::render_filtered(mesh, &self.camera, width, height, include))
+            let depth = EyeDepth::try_rasterize(mesh, &self.camera, width, height, false, include).map_err(crate::EngineError::Other)?;
+            Ok((bvh, depth))
         }
     }
 }

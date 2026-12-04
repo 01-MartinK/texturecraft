@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use texturecraft_compose::{MaskGray, PaintTarget};
-use texturecraft_core::{Channel, Effect, EffectKind, LayerId, LayerKind, Mask, MaskBackground, Source};
+use texturecraft_core::{BlendMode, Channel, Effect, EffectKind, LayerId, LayerKind, Mask, MaskBackground, Source};
 use texturecraft_geom::glam::Vec2;
 use texturecraft_paint::{
     CommitSource, PickCtx, Pickup, PickupMode, RasterCtx, Shape, Staging, Stamp, Stroke, StrokeCanvas, SurfaceHit, commit_layer, commit_mask, pick,
@@ -223,13 +223,8 @@ impl Session {
         let ts = self.ts();
         let size = self.caches.get(ts).map_or(FALLBACK_TEXTURE_SIZE, |cache| cache.size);
         let pickup = if quick_mask { None } else { self.pickup_mode(first_uv)? };
-        let composite_pickup = tool == Tool::Smudge || (tool == Tool::Clone && self.tool.clone_from == CloneFrom::Composite);
-        if pickup.is_some() && composite_pickup && !self.paints_mask() && self.solo.is_none() {
-            // Only a composite pickup reads the viewport cache
-            self.update();
-        }
 
-        // Cloning from the selected layer reads that layer alone
+        // Layer Clone reads the selected layer as it appears in isolation
         let layer_source = match self.selected_layer() {
             Some(id) if pickup.is_some() && tool == Tool::Clone && self.tool.clone_from == CloneFrom::Layer && !self.paints_mask() => Some(
                 self.flatten(ts, id)?.ok_or_else(|| EngineError::Other("clone from a paint or fill layer (folders have no content of their own)".into()))?,
@@ -251,6 +246,15 @@ impl Session {
         };
 
         let values = target.map(|target| self.stroke_values(target)).unwrap_or_default();
+        let smudge_target = match target {
+            Some(PaintTarget::Layer(id)) if tool == Tool::Smudge && !self.smudge_reads_stack(id, &values) => Some(id),
+            _ => None,
+        };
+        let composite_pickup = matches!(target, Some(PaintTarget::Layer(_))) && pickup.is_some() && layer_source.is_none() && smudge_target.is_none();
+        if composite_pickup && self.solo.is_none() {
+            // Composite pickup reads the viewport cache
+            self.update();
+        }
 
         // Clone and smudge on a mask read the mask as it was before the stroke
         let mask_owner = match target {
@@ -276,7 +280,14 @@ impl Session {
         let (bvh, depth) = if uv_mode {
             (self.bvh.clone(), None)
         } else {
-            let (bvh, depth) = self.stroke_visibility(viewport);
+            let (bvh, depth) = match self.stroke_visibility(viewport) {
+                Ok(visibility) => visibility,
+                Err(error) => {
+                    self.doc = before;
+                    return Err(error);
+                }
+            };
+
             (bvh, Some(depth))
         };
         let stroke = Stroke::new(&self.tool.brush, &self.mesh);
@@ -294,23 +305,26 @@ impl Session {
                 }
                 other_mode => other_mode,
             };
-            let mut pickup = match (&layer_source, mask_owner) {
+            let snapshot = |target| texturecraft_paint::pickup::PickupSnapshot {
+                project: self.doc.project.clone(),
+                ts,
+                target,
+                mesh: self.mesh.clone(),
+                bounds: self.mesh.bounds(),
+                pixels: before.pixels.clone(),
+                baked: before.baked.get(&ts).cloned().unwrap_or_default(),
+                images: self.images.clone(),
+            };
+            let mut pickup = match (&layer_source, mask_owner, smudge_target) {
                 // On a mask the stroke reads the mask's own values
-                (_, Some(owner)) => {
-                    let snapshot = texturecraft_paint::pickup::PickupSnapshot {
-                        project: self.doc.project.clone(),
-                        ts,
-                        target: PaintTarget::Mask(owner),
-                        mesh: self.mesh.clone(),
-                        bounds: self.mesh.bounds(),
-                        pixels: self.doc.pixels.clone(),
-                        baked: self.doc.baked.get(&ts).cloned().unwrap_or_default(),
-                        images: self.images.clone(),
-                    };
-                    Pickup::from_snapshot(mode, snapshot, cache.gbuf.clone(), [])
+                (_, Some(owner), _) => Pickup::from_snapshot(mode, snapshot(PaintTarget::Mask(owner)), cache.gbuf.clone(), []),
+                (Some(flat), None, _) => Pickup::from_layer(mode, flat, size, cache.gbuf.clone(), values.keys().copied()),
+                (None, None, Some(id)) => {
+                    let pixels: BTreeMap<_, _> =
+                        values.keys().filter_map(|&channel| before.pixels.layer(id, channel).map(|image| (channel, image.clone()))).collect();
+                    Pickup::from_paint(mode, pixels, cache.gbuf.clone(), values.keys().copied())
                 }
-                (Some(flat), None) => Pickup::from_layer(mode, flat, size, cache.gbuf.clone(), values.keys().copied()),
-                (None, None) => Pickup::new(
+                (None, None, None) => Pickup::new(
                     mode,
                     self.document_composite(ts, &cache.covered_tiles).ok_or_else(|| EngineError::Other("texture set not ready".into()))?.into_owned(),
                     cache.gbuf.clone(),
@@ -431,7 +445,19 @@ impl Session {
             device_uv_stamps: Vec::new(),
             replay,
         });
+
         Ok(())
+    }
+
+    /// A Pass through paint layer can smear the stack without blending it twice.
+    /// `id` is the resolved stroke target, including the source of an instance.
+    fn smudge_reads_stack(&self, id: LayerId, values: &BTreeMap<Channel, [f32; 3]>) -> bool {
+        !values.is_empty()
+            && self
+                .doc
+                .project
+                .layer(id)
+                .is_ok_and(|layer| values.keys().all(|channel| layer.blend(*channel).is_some_and(|blend| blend.mode == BlendMode::Passthrough)))
     }
 
     /// The name of the layer a stroke paints on (the owner layer when an effect is selected)
@@ -1089,7 +1115,16 @@ impl Session {
     pub(crate) fn paint_fill(&mut self, ts: usize, canvas: &StrokeCanvas, gray: &MaskGray) -> Result<()> {
         let size = (canvas.alpha.width(), canvas.alpha.height());
         let opacity = self.tool.brush.opacity;
-        let source = CommitSource { alpha: &canvas.alpha, tiles: &canvas.dirty, opacity, erase: false, per_texel: None, carried: None, carried_mask: None };
+        let source = CommitSource {
+            alpha: &canvas.alpha,
+            tiles: &canvas.dirty,
+            opacity,
+            erase: false,
+            per_texel: None,
+            carried: None,
+            carried_alpha: None,
+            carried_mask: None,
+        };
         if self.quick_mask.editing {
             self.commit_quick_mask(ts, size, source);
             return Ok(());
@@ -1101,6 +1136,7 @@ impl Session {
             PaintTarget::Layer(id) => commit_layer(&mut self.doc.pixels, id, size, &values, source, &mut Staging::default()),
             PaintTarget::Mask(effect) => commit_mask(&mut self.doc.pixels, effect, size, gray, source, &mut Staging::default()),
         }
+
         Ok(())
     }
 
@@ -1211,7 +1247,17 @@ fn with_commit_source<R>(
 
     let carried = stroke.canvas.pickup.as_ref().map(|pickup| &pickup.values);
     let carried_mask = stroke.canvas.pickup.as_ref().and_then(|pickup| pickup.mask_values());
-    f(CommitSource { alpha: &stroke.canvas.alpha, tiles, opacity: stroke.stroke.settings.opacity, erase: stroke.erase, per_texel, carried, carried_mask })
+    let carried_alpha = stroke.canvas.pickup.as_ref().and_then(|pickup| pickup.channel_alphas());
+    f(CommitSource {
+        alpha: &stroke.canvas.alpha,
+        tiles,
+        opacity: stroke.stroke.settings.opacity,
+        erase: stroke.erase,
+        per_texel,
+        carried,
+        carried_alpha,
+        carried_mask,
+    })
 }
 
 #[cfg(test)]
