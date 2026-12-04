@@ -47,10 +47,48 @@ const STATE_UV_CENTER: u32 = 10u;
 const NO_DISTANCE: f32 = 3.402823466e38;
 // Lower bound when normalizing a nearly transparent pickup (MIN_BLEND_WEIGHT)
 const MIN_BLEND_WEIGHT: f32 = 1e-6;
+// How close (in squared texels of the triangle) a texel comes to the nearest and still ties with
+// it, the first row-major tied texel being the center (texturecraft_paint raster CENTER_TIE)
+const CENTER_TIE: f32 = 0.0625;
+
+// A triangle's tie allowance in squared world units: CENTER_TIE times its world area per texel
+fn center_tie(triangle: u32) -> f32 {
+    let v = triangle * 3u;
+    let a = vertices[v];
+    let b = vertices[v + 1u];
+    let c = vertices[v + 2u];
+    let size = vec2<f32>(textureDimensions(uv_surface));
+    let uv_area = abs(edge(vec2(a.position.w, a.normal.w), vec2(b.position.w, b.normal.w), vec2(c.position.w, c.normal.w))) * size.x * size.y;
+    if !(uv_area > 0.0) { return 0.0; }
+    let world_area = length(cross(b.position.xyz - a.position.xyz, c.position.xyz - a.position.xyz)) * params.mesh.w * params.mesh.w;
+    return CENTER_TIE * world_area / uv_area;
+}
+
+// The owner's surface point at the texel center from full-precision barycentrics, as the CPU's
+// G-buffer has them (the packed ones are off by up to the triangle's texel extent / 65535)
+fn owner_point(pixel: vec2<u32>, hit: vec2<u32>) -> vec3<f32> {
+    let v = hit.x * 3u;
+    let a = vertices[v];
+    let b = vertices[v + 1u];
+    let c = vertices[v + 2u];
+    let size = vec2<f32>(textureDimensions(uv_surface));
+    let uv_a = vec2(a.position.w, a.normal.w) * size;
+    let uv_b = vec2(b.position.w, b.normal.w) * size;
+    let uv_c = vec2(c.position.w, c.normal.w) * size;
+    let area = edge(uv_a, uv_b, uv_c);
+    let xy = unpack2x16unorm(hit.y);
+    var weights = vec3(max(0.0, 1.0 - xy.x - xy.y), xy);
+    if abs(area) >= 1e-12 {
+        let center = vec2<f32>(pixel) + 0.5;
+        let full = vec2(edge(uv_c, uv_a, center), edge(uv_a, uv_b, center)) * (1.0 / area);
+        weights = vec3(1.0 - full.x - full.y, full);
+    }
+    return (a.position.xyz * weights.x + b.position.xyz * weights.y + c.position.xyz * weights.z) * params.mesh.w + params.mesh.xyz;
+}
 
 // The squared distance from the dab center of a surface point inside the dab's volume
-fn volume_distance(dab: Dab, surface: TexelSurface) -> f32 {
-    let offset = surface.point - dab.center.xyz;
+fn volume_distance(dab: Dab, point: vec3<f32>) -> f32 {
+    let offset = point - dab.center.xyz;
     let local = vec2(dot(offset, dab.tangent.xyz), dot(offset, dab.bitangent.xyz)) / dab.center.w;
     if dot(local, local) > 2.0 || abs(dot(offset, dab.normal.xyz)) > dab.center.w * dab.normal.w {
         return NO_DISTANCE;
@@ -59,9 +97,12 @@ fn volume_distance(dab: Dab, surface: TexelSurface) -> f32 {
     return dot(offset, offset);
 }
 
-// The nearest in-volume distance over the texel's owner and the other surfaces sharing it
-fn texel_distance(dab: Dab, pixel: vec2<u32>, hit: vec2<u32>) -> f32 {
-    var nearest = volume_distance(dab, owner_surface(pixel, hit));
+// The nearest in-volume squared distance over the texel's owner and the other surfaces sharing
+// it, and the least of their distances less their triangle's tie allowance (NO_DISTANCE outside)
+fn texel_distance(dab: Dab, pixel: vec2<u32>, hit: vec2<u32>) -> vec2<f32> {
+    var nearest = volume_distance(dab, owner_point(pixel, hit));
+    var reach = NO_DISTANCE;
+    if nearest < NO_DISTANCE { reach = nearest - center_tie(hit.x); }
     if shared_surfaces {
         let first = textureLoad(cover_first, vec2<i32>(pixel), 0).x;
         if first != 0u {
@@ -70,29 +111,35 @@ fn texel_distance(dab: Dab, pixel: vec2<u32>, hit: vec2<u32>) -> f32 {
                 let triangle = covers[entry * 3u];
                 let second = bitcast<f32>(covers[entry * 3u + 1u]);
                 let third = bitcast<f32>(covers[entry * 3u + 2u]);
-                nearest = min(nearest, volume_distance(dab, texel_surface(triangle & ~LAST_COVER, vec3(1.0 - second - third, second, third))));
+                let surface = triangle & ~LAST_COVER;
+                let distance = volume_distance(dab, texel_surface(surface, vec3(1.0 - second - third, second, third)).point);
+                if distance < NO_DISTANCE {
+                    nearest = min(nearest, distance);
+                    reach = min(reach, distance - center_tie(surface));
+                }
                 if (triangle & LAST_COVER) != 0u { break; }
                 entry++;
             }
         }
     }
-    return nearest;
+    return vec2(nearest, reach);
 }
 
 // The stamp's opacity at `pixel` as the CPU raster gathers it (before the quick mask), and its
-// nearest in-volume distance (NO_DISTANCE outside) for the center
+// nearest in-volume distance less the tie allowance (NO_DISTANCE outside) for the center
 fn smudge_texel(pixel: vec2<u32>, first: u32) -> vec2<f32> {
     let hit = textureLoad(uv_surface, vec2<i32>(pixel), 0).xy;
     if hit.x == NONE { return vec2(0.0, NO_DISTANCE); }
     let dab = dabs[tiles[first]];
     var opacity = 0.0;
-    var distance = NO_DISTANCE;
+    var reach = NO_DISTANCE;
     if params.flags.x != 0u {
         opacity = uv_opacity(dab, pixel);
     } else {
-        distance = texel_distance(dab, pixel, hit);
-        if distance < NO_DISTANCE {
-            atomicMin(&stamp_state[STATE_DISTANCE], bitcast<u32>(distance));
+        let distance = texel_distance(dab, pixel, hit);
+        reach = distance.y;
+        if distance.x < NO_DISTANCE {
+            atomicMin(&stamp_state[STATE_DISTANCE], bitcast<u32>(distance.x));
         }
         let owner = owner_surface(pixel, hit);
         var tested = false;
@@ -111,11 +158,11 @@ fn smudge_texel(pixel: vec2<u32>, first: u32) -> vec2<f32> {
         atomicMax(&stamp_state[STATE_MAX_X], pixel.x);
         atomicMax(&stamp_state[STATE_MAX_X + 1u], pixel.y);
     }
-    return vec2(max(opacity, 0.0), distance);
+    return vec2(max(opacity, 0.0), reach);
 }
 
 // The scratch: per tile the opacity per texel, and from the tile header's last word the
-// distance per texel, which the center compares exactly as measured
+// distance less the tie allowance per texel, which the center compares with the nearest
 @compute @workgroup_size(8, 8)
 fn smudge_measure(@builtin(global_invocation_id) id: vec3<u32>) {
     let header = id.z * 6u;
@@ -131,7 +178,7 @@ fn smudge_measure(@builtin(global_invocation_id) id: vec3<u32>) {
     alpha_out[distances + 1u] = bitcast<u32>(b.y);
 }
 
-// The first texel (row-major) at the nearest distance, the CPU raster's stamp center
+// The first texel (row-major) tied with the nearest distance, the CPU raster's stamp center
 @compute @workgroup_size(8, 8)
 fn smudge_center(@builtin(global_invocation_id) id: vec3<u32>) {
     let header = id.z * 6u;
@@ -140,7 +187,7 @@ fn smudge_center(@builtin(global_invocation_id) id: vec3<u32>) {
     let distances = tiles[header + 5u] + id.y * 64u + id.x * 2u;
     for (var k = 0u; k < 2u; k++) {
         let pixel = vec2(tiles[header], tiles[header + 1u]) + vec2(id.x * 2u + k, id.y);
-        if nearest != bitcast<u32>(NO_DISTANCE) && alpha_out[distances + k] == nearest {
+        if nearest != bitcast<u32>(NO_DISTANCE) && bitcast<f32>(alpha_out[distances + k]) <= bitcast<f32>(nearest) {
             atomicMin(&stamp_state[STATE_CENTER], pixel.y * width + pixel.x);
         }
     }

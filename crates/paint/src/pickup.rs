@@ -375,13 +375,12 @@ impl Pickup {
         }
     }
 
-    /// A smudge stroke's source for a GPU brush; None for a clone. The document's composite
-    /// evaluated lazily is composited by the GPU from its snapshot. A mask's values stay a CPU
-    /// stroke: the GPU smudge's trail on a mask does not yet match the CPU's.
+    /// A smudge stroke's source for a GPU brush; None for a clone. The document's composite or a
+    /// mask's values evaluated lazily are composited by the GPU from their snapshot.
     pub fn smudge_source(&self) -> Option<SmudgeSource> {
         let PickupMode::Smudge { strength } = self.mode else { return None };
         let Some(snapshot) = &self.snapshot else { return self.loaded_smudge_source(strength) };
-        if snapshot.target.is_some() {
+        if matches!(snapshot.target, Some(PaintTarget::Layer(_))) {
             return None;
         }
 
@@ -404,17 +403,25 @@ impl Pickup {
         }
     }
 
+    /// A pickup evaluating a mask's values lazily evaluates every covered tile now: a smudge whose
+    /// source the GPU compositor does not write reads them whole.
+    pub fn evaluate_mask_whole(&mut self) {
+        let Some(snapshot) = &self.snapshot else { return };
+        let Some(PaintTarget::Mask(owner)) = snapshot.target else { return };
+        let missing: Vec<(u32, u32)> = covered_tiles(&self.gbuf).into_iter().filter(|tile| !self.loaded.contains(tile)).collect();
+        if !missing.is_empty()
+            && let Some(inputs) = snapshot.inputs(&self.gbuf)
+            && let Some(output) = self.source.channels.get_mut(&MASK_CHANNEL)
+        {
+            texturecraft_compose::eval::mask_values_into(&inputs, owner, &missing, output);
+        }
+        self.snapshot = None;
+        self.loaded.clear();
+    }
+
     /// The smudge source from the values loaded so far, every tile with covered texels present
     fn loaded_smudge_source(&self, strength: f32) -> Option<SmudgeSource> {
-        // Tiles with texels on the UV islands, the only ones a smudge reads
-        let (tiles_x, tiles_y) = (self.gbuf.width.div_ceil(TILE), self.gbuf.height.div_ceil(TILE));
-        let mut covered_tiles = vec![false; (tiles_x * tiles_y) as usize];
-        for (texel, triangle) in self.gbuf.tri.iter().enumerate() {
-            if *triangle != NO_TRI {
-                let (x, y) = (texel as u32 % self.gbuf.width, texel as u32 / self.gbuf.width);
-                covered_tiles[((y / TILE) * tiles_x + x / TILE) as usize] = true;
-            }
-        }
+        let tiles = covered_tiles(&self.gbuf);
         let channels = self
             .values
             .keys()
@@ -429,8 +436,7 @@ impl Pickup {
                     .unwrap_or_else(|| TileImage::new(self.source.resolution, self.source.height, components));
                 let default: Vec<u16> = channel.default_value().iter().take(components).map(|value| enc(kind, *value)).collect();
                 let default_tile = Arc::new(default.iter().copied().cycle().take(TILE_AREA * components).collect::<Vec<u16>>());
-                for (index, _) in covered_tiles.iter().enumerate().filter(|(_, covered)| **covered) {
-                    let (tile_x, tile_y) = (index as u32 % tiles_x, index as u32 / tiles_x);
+                for &(tile_x, tile_y) in &tiles {
                     if !image.is_allocated(tile_x, tile_y) {
                         image.set_tile(tile_x, tile_y, Some(default_tile.clone()));
                     }
@@ -519,6 +525,19 @@ impl Pickup {
         self.lanes.extend(lane);
         painted
     }
+}
+
+/// Tiles with texels on the UV islands, the only ones a smudge reads
+fn covered_tiles(gbuf: &UvGBuffer) -> Vec<(u32, u32)> {
+    let (tiles_x, tiles_y) = (gbuf.width.div_ceil(TILE), gbuf.height.div_ceil(TILE));
+    let mut covered = vec![false; (tiles_x * tiles_y) as usize];
+    for (texel, triangle) in gbuf.tri.iter().enumerate() {
+        if *triangle != NO_TRI {
+            let (x, y) = (texel as u32 % gbuf.width, texel as u32 / gbuf.width);
+            covered[((y / TILE) * tiles_x + x / TILE) as usize] = true;
+        }
+    }
+    covered.iter().enumerate().filter(|(_, covered)| **covered).map(|(index, _)| (index as u32 % tiles_x, index as u32 / tiles_x)).collect()
 }
 
 fn covered(gbuf: &UvGBuffer, x: u32, y: u32) -> bool {

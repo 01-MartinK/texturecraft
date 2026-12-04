@@ -412,8 +412,8 @@ impl Session {
             let composited = surface.smudge.as_ref().is_some_and(|source| source.composited.is_some());
             let mut started = brush.start(surface.clone());
 
-            // A material the GPU compositor refuses: the CPU composite is the smudge's source,
-            // the GPU brush still drags it
+            // A material the GPU compositor refuses: the CPU composite (or the mask's values) is
+            // the smudge's source, the GPU brush still drags it
             if composited
                 && let Err(crate::gpu_failure::GpuFailure::Refused(reason)) = &started
                 && reason.starts_with(texturecraft_paint::SMUDGE_SOURCE_REFUSED)
@@ -421,6 +421,7 @@ impl Session {
             {
                 self.log.performance(format!("GPU smudge source composited on the CPU: {reason}"));
                 self.read_whole_smudge_source(ts, pickup)?;
+                pickup.evaluate_mask_whole();
                 started = brush.start(crate::brush_device::BrushSurface { smudge: pickup.smudge_source(), ..surface });
             }
             match started {
@@ -1345,23 +1346,32 @@ mod tests {
         }
     }
 
-    /// A GPU smudge leaves its source to the GPU compositor (the CPU composites none of it);
-    /// when the device refuses to composite the material, the CPU evaluates the source and the
-    /// GPU brush still drags it
+    /// A GPU smudge leaves its source to the GPU compositor (the CPU composites none of it), on
+    /// a layer and on a mask; when the device refuses to composite the material, the CPU
+    /// evaluates the source and the GPU brush still drags it
     #[test]
     fn a_gpu_smudge_leaves_its_source_to_the_gpu_compositor() {
-        let mut s = Session::new_project("t", texturecraft_geom::primitives::plane(1.0, 1), "builtin:plane", None, 256).unwrap();
-        execute(&mut s, "layer.add.paint", &Value::Null).unwrap();
-        execute(&mut s, "tool.smudge", &json!({})).unwrap();
-        s.update();
+        for mask in [false, true] {
+            let mut s = Session::new_project("t", texturecraft_geom::primitives::plane(1.0, 1), "builtin:plane", None, 256).unwrap();
+            if mask {
+                execute(&mut s, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+                execute(&mut s, "mask.add.black", &json!({})).unwrap();
+            } else {
+                execute(&mut s, "layer.add.paint", &Value::Null).unwrap();
+            }
+            execute(&mut s, "tool.smudge", &json!({})).unwrap();
+            s.update();
 
-        for refuse in [false, true] {
-            let recorder = std::sync::Arc::new(SmudgeSourceRecorder { refuse, composited: Default::default() });
-            s.brush_device = Some(crate::brush_device::BrushBackend { device: recorder.clone(), surface: std::sync::Arc::downgrade(&s.caches[0].gbuf) });
-            s.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
-            let expected = if refuse { vec![true, false] } else { vec![true] };
-            assert_eq!(*recorder.composited.lock().unwrap(), expected, "refused {refuse}");
-            s.cancel_stroke();
+            for refuse in [false, true] {
+                let recorder = std::sync::Arc::new(SmudgeSourceRecorder { refuse, composited: Default::default() });
+                s.brush_device = Some(crate::brush_device::BrushBackend { device: recorder.clone(), surface: std::sync::Arc::downgrade(&s.caches[0].gbuf) });
+                s.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
+                let expected = if refuse { vec![true, false] } else { vec![true] };
+                assert_eq!(*recorder.composited.lock().unwrap(), expected, "mask {mask}, refused {refuse}");
+                let refused = s.log.entries().iter().any(|entry| entry.message.starts_with("GPU brush could not start"));
+                assert!(!refused, "mask {mask}, refused {refuse}: the GPU brush drags it");
+                s.cancel_stroke();
+            }
         }
     }
 

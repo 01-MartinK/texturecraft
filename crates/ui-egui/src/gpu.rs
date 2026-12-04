@@ -4282,8 +4282,9 @@ pub(crate) mod tests {
     }
 
     /// Smudge strokes drag the composite on the GPU brush, stamp by stamp, and show live and
-    /// committed what the CPU smudge does: across the edge of a soft blob, and with symmetry,
-    /// where every copy drags its own trail. The GPU compositor writes the source.
+    /// committed what the CPU smudge does: across the edge of a soft blob, with symmetry, where
+    /// every copy drags its own trail, and on a mask. The GPU compositor writes the source. The
+    /// stroke runs along a texel edge, where each stamp's center is a tie.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn gpu_smudge_strokes_match_the_cpu() {
@@ -4294,10 +4295,10 @@ pub(crate) mod tests {
         let size = 128;
         let screen: Vec<Vec2> = (0..9).map(|i| Vec2::new(132.0 + i as f32 * 4.0, 200.0)).collect();
         let probes: Vec<Vec2> = (0..15).flat_map(|i| [Vec2::new(128.0 + i as f32 * 4.0, 200.0), Vec2::new(272.0 - i as f32 * 4.0, 200.0)]).collect();
-        for (symmetry, switch) in [(false, false), (true, false), (true, true)] {
-            let case = format!("symmetry {symmetry}, switch to the CPU {switch}");
+        for (symmetry, switch, mask_view) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true)] {
+            let case = format!("symmetry {symmetry}, switch to the CPU {switch}, mask view {mask_view}");
             let smudge_session = || {
-                let (mut session, _) = clone_session(size, false, true, false);
+                let (mut session, _) = clone_session(size, mask_view, true, false);
                 execute(&mut session, "tool.smudge", &json!({})).unwrap();
                 execute(&mut session, "tool.brush", &json!({"size": 8, "hardness": 60, "spacing": 10, "smudgeStrength": 80, "symmetryX": symmetry})).unwrap();
                 session
@@ -4313,6 +4314,8 @@ pub(crate) mod tests {
                 }
             };
             let mut session = smudge_session();
+            let layer = session.selected_layer().unwrap();
+            let aux = mask_view.then_some(AuxView::Mask(layer));
             let texels: Vec<(u32, u32)> = probes
                 .iter()
                 .map(|point| {
@@ -4324,14 +4327,14 @@ pub(crate) mod tests {
             link.gpu_composite_enabled = true;
             link.brush_device = Some(brush.clone());
             let display = |link: &mut GpuLink, session: &mut Session| -> Vec<[u8; 4]> {
-                let scene = link.sync(session, None, None, 0, 0.0);
+                let scene = link.sync(session, aux, None, 0, 0.0);
                 let gpu = &mut *brush.0.lock().unwrap();
                 if let Some((mesh, id)) = &scene.mesh {
                     gpu.renderer.set_mesh(&gpu.device, &gpu.queue, mesh, *id);
                 }
                 let (_, errors, _) = scene.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
                 assert!(errors.is_empty(), "{case}: {errors:?}");
-                let texture = gpu.renderer.display_textures()[0][0];
+                let texture = if mask_view { gpu.renderer.aux_texture(0).unwrap() } else { gpu.renderer.display_textures()[0][0] };
                 texels.iter().map(|&(x, y)| read_pixel(gpu, texture, x, y)).collect()
             };
             let baseline = display(&mut link, &mut session);
@@ -4350,15 +4353,39 @@ pub(crate) mod tests {
             assert!(cpu.device_stroke().is_none());
             cpu.end_stroke().unwrap();
             cpu.update();
-            let expected: Vec<[u8; 4]> = texels
-                .iter()
-                .map(|&(x, y)| {
-                    let tile =
-                        display_tile_bytes(&cpu.caches[0].composite, &Default::default(), AoMixing::Multiply, DisplayKind::BaseColor, x / TILE, y / TILE, 0);
-                    tile[((y % TILE * TILE + x % TILE) * 4) as usize..][..4].try_into().unwrap()
-                })
-                .collect();
+            let expected: Vec<[u8; 4]> = if mask_view {
+                let rgba = cpu.mask_view_rgba(layer, (size, size)).unwrap();
+                texels.iter().map(|&(x, y)| rgba[((y * size + x) * 4) as usize..][..4].try_into().unwrap()).collect()
+            } else {
+                texels
+                    .iter()
+                    .map(|&(x, y)| {
+                        let tile = display_tile_bytes(
+                            &cpu.caches[0].composite,
+                            &Default::default(),
+                            AoMixing::Multiply,
+                            DisplayKind::BaseColor,
+                            x / TILE,
+                            y / TILE,
+                            0,
+                        );
+                        tile[((y % TILE * TILE + x % TILE) * 4) as usize..][..4].try_into().unwrap()
+                    })
+                    .collect()
+            };
             assert_ne!(expected, baseline, "{case}: the CPU smudge changes the probes");
+
+            // Every committed texel, off the probes' rows too, within 2/255
+            let target = |session: &Session| {
+                let image = if mask_view { session.doc.pixels.masks.values().next() } else { session.doc.pixels.layer(layer, Channel::BaseColor) };
+                image.cloned().unwrap()
+            };
+            let (gpu_pixels, cpu_pixels) = (target(&session), target(&cpu));
+            for (x, y) in (0..size).flat_map(|y| (0..size).map(move |x| (x, y))) {
+                let (gpu_value, cpu_value) = (gpu_pixels.get(x, y), cpu_pixels.get(x, y));
+                let near = gpu_value.iter().zip(&cpu_value).all(|(a, b)| a.abs_diff(*b) <= 2 * 257);
+                assert!(near, "{case}: committed texel ({x}, {y}) {gpu_value:?}, CPU {cpu_value:?}");
+            }
             for (index, ((live, committed), expected)) in live.iter().zip(&committed).zip(&expected).enumerate() {
                 let near = |actual: &[u8; 4]| actual.iter().zip(expected).all(|(a, b)| a.abs_diff(*b) <= 2);
                 assert!(near(live) && near(committed), "{case}, probe {index}: live {live:?}, committed {committed:?}, CPU {expected:?}");

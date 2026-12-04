@@ -52,7 +52,6 @@ fn compose_source(compositor: &mut GpuCompositor, (device, queue): (&wgpu::Devic
         let first = *channels.first().ok_or("A smudge source pass has no channel.")?;
         let mut program = match snapshot.target {
             None => CompositeProgram::try_compile_thumbnail(&snapshot.project, &snapshot.pixels, snapshot.ts, first, false),
-            // Ready for the mask smudge, which stays a CPU stroke until its GPU trail matches
             Some(PaintTarget::Mask(owner)) => CompositeProgram::try_compile_mask_preview(&snapshot.project, &snapshot.pixels, snapshot.ts, owner, None, None),
             Some(PaintTarget::Layer(_)) => Err("A layer pickup is not a smudge source."),
         }?;

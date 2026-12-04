@@ -247,13 +247,9 @@ pub fn rasterize_with_stencil(canvas: &mut StrokeCanvas, context: &RasterCtx, st
         });
 
         // The footprint texel nearest the stamp center supplies the pickup's center
-        let mut center = ([0.0f32; 2], f32::MAX);
+        let center = Nearest::center(parts.iter().map(|(_, nearest, _)| nearest), context.gbuf.width);
         let mut has_non_owner_coverage = false;
-        for (texels, nearest, non_owner_coverage) in parts {
-            if nearest.1 < center.1 {
-                center = nearest;
-            }
-
+        for (texels, _, non_owner_coverage) in parts {
             has_non_owner_coverage |= non_owner_coverage;
             canvas.texels.extend(texels);
         }
@@ -264,7 +260,7 @@ pub fn rasterize_with_stencil(canvas: &mut StrokeCanvas, context: &RasterCtx, st
             canvas.texels.dedup_by_key(|t| (t.0, t.1));
         }
 
-        canvas.add_stamp(center.0, stamp.source);
+        canvas.add_stamp(center, stamp.source);
     }
 }
 
@@ -286,7 +282,7 @@ fn add_projected_stamp(
     parts: Vec<TriTexels<ProjectedDab>>,
     source: Option<StampSource>,
 ) {
-    let center = parts.iter().map(|(_, nearest, _)| nearest).min_by(|a, b| a.1.total_cmp(&b.1)).map_or([0.0; 2], |nearest| nearest.0);
+    let center = Nearest::center(parts.iter().map(|(_, nearest, _)| nearest), context.gbuf.width);
     let shared = parts.iter().any(|(_, _, non_owner)| *non_owner);
     if !shared && stencil.surface_samples.is_none() {
         // The owner can be sampled on demand throughout preview and commit
@@ -341,10 +337,48 @@ fn add_projected_stamp(
     });
 }
 
-/// Texels of one triangle a stamp covers, and the one nearest the stamp center.
+/// Texels of one triangle a stamp covers, and those nearest the stamp center.
 /// The flag is set when some painted texels are owned by another triangle in the G-buffer
 /// (the mesh has parts sharing UVs).
-type TriTexels<T> = (Vec<(u32, u32, T)>, ([f32; 2], f32), bool);
+type TriTexels<T> = (Vec<(u32, u32, T)>, Nearest, bool);
+
+/// How close (in squared texels of the triangle) a texel's squared distance to a stamp center may
+/// come to the nearest one and still count as tied with it. Of tied texels the first row-major is
+/// the center, so a stamp centered on a texel edge or corner picks the same texel whatever the
+/// rounding (the GPU smudge finds the same one).
+const CENTER_TIE: f32 = 1.0 / 16.0;
+
+/// The footprint texels nearest a stamp center in one triangle's volume: the nearest squared
+/// distance, and the texels (row-major index) that may tie with the nearest of all triangles,
+/// with their squared distance less the tie allowance.
+#[derive(Debug)]
+struct Nearest {
+    distance: f32,
+    candidates: Vec<(u64, f32)>,
+}
+
+impl Nearest {
+    fn new() -> Self {
+        Nearest { distance: f32::MAX, candidates: Vec::new() }
+    }
+
+    fn add(&mut self, index: u64, distance: f32, tie: f32) {
+        self.distance = self.distance.min(distance);
+
+        // A texel beyond this triangle's nearest by more than its allowance never ties
+        if distance - tie <= self.distance {
+            self.candidates.push((index, distance - tie));
+        }
+    }
+
+    /// The texel center (in texels) of the first row-major texel tied with the nearest of
+    /// `parts`; the origin when no texel lies in the volume
+    fn center<'a>(parts: impl Iterator<Item = &'a Nearest> + Clone, width: u32) -> [f32; 2] {
+        let nearest = parts.clone().map(|part| part.distance).fold(f32::MAX, f32::min);
+        let first = parts.flat_map(|part| &part.candidates).filter(|(_, reach)| *reach <= nearest).map(|(index, _)| *index).min();
+        first.map_or([0.0; 2], |index| [(index % u64::from(width)) as f32 + 0.5, (index / u64::from(width)) as f32 + 0.5])
+    }
+}
 
 /// A texel-space triangle with less double area than this (texels squared) has no usable barycentrics.
 const MIN_UV_TRIANGLE_AREA: f32 = 1e-12;
@@ -377,13 +411,16 @@ fn scan_triangle<T>(
     let world_area = world_cross.length();
     let shape = context.shape.at_radius(stamp.radius * (uv_area / world_area).sqrt());
 
+    // The center's tie allowance in squared world units
+    let tie = if uv_area > 0.0 { CENTER_TIE * world_area / uv_area } else { 0.0 };
+
     // Layouts without UV overlaps only scan texels owned by this triangle
     let shared_uvs = context.gbuf.shared_surfaces;
     let texel_size = Vec2::new(width as f32, height as f32);
     let uv_texels = [*uv_a * texel_size, *uv_b * texel_size, *uv_c * texel_size];
 
     let mut texels = Vec::new();
-    let mut center = ([0.0f32; 2], f32::MAX);
+    let mut center = Nearest::new();
     let mut has_non_owner_coverage = false;
 
     for y in top..bottom {
@@ -416,10 +453,7 @@ fn scan_triangle<T>(
                 continue;
             }
 
-            let distance_squared = offset.length_squared();
-            if distance_squared < center.1 {
-                center = ([x as f32 + 0.5, y as f32 + 0.5], distance_squared);
-            }
+            center.add(u64::from(y) * u64::from(width) + u64::from(x), offset.length_squared(), tie);
 
             let normal = (*normal_a * b0 + *normal_b * b1 + *normal_c * b2).try_normalize().unwrap_or(stamp.normal);
             if normal.dot(stamp.normal) <= 0.0 {
@@ -454,7 +488,7 @@ fn scan_triangle<T>(
         }
     }
 
-    (center.1 < f32::MAX || !texels.is_empty()).then_some((texels, center, has_non_owner_coverage))
+    (center.distance < f32::MAX || !texels.is_empty()).then_some((texels, center, has_non_owner_coverage))
 }
 
 /// Whether this cover sits on the indexed edge shared with the G-buffer owner.
