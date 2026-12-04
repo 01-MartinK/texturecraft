@@ -3083,6 +3083,59 @@ pub(crate) mod tests {
         assert!(s.doc.pixels.layer(layer, Channel::BaseColor).is_none());
     }
 
+    /// A resize repaints recorded world and texture-space strokes on the GPU brush as the CPU
+    /// replay does
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn recorded_strokes_repaint_on_the_gpu_as_on_the_cpu() {
+        /// Counts the strokes the GPU brush started
+        struct Started(HeadlessBrush, std::sync::atomic::AtomicUsize);
+
+        impl brush_device::BrushDevice for Started {
+            fn start(&self, surface: brush_device::BrushSurface) -> Result<Box<dyn brush_device::DeviceStroke>, texturecraft_engine::gpu_failure::GpuFailure> {
+                let stroke = self.0.start(surface)?;
+                self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(stroke)
+            }
+        }
+
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let started = Arc::new(Started(HeadlessBrush(Mutex::new(gpu)), Default::default()));
+        let brush: Arc<dyn brush_device::BrushDevice> = started.clone();
+        let paint = || {
+            let mut session = Session::new_project("GPU replay", primitives::sphere(1.0, 32, 16), "builtin:sphere", None, 128).unwrap();
+            execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+            execute(&mut session, "tool.material", &json!({"channel": "baseColor", "solo": true, "color": [1.0, 0.0, 0.0]})).unwrap();
+            let viewport = Vec2::splat(400.0);
+            session.stroke_points(&[viewport * 0.4, viewport * 0.6], viewport).unwrap();
+            session.begin_stroke_uv(Vec2::new(0.2, 0.3), 1.0).unwrap();
+            session.continue_stroke_uv(Vec2::new(0.4, 0.35), 0.6);
+            session.end_stroke().unwrap();
+            session
+        };
+
+        let [cpu, gpu] = [None, Some(brush)].map(|device| {
+            let mut session = paint();
+            let layer = session.selected_layer().unwrap();
+            session.brush_device = device.map(|device| brush_device::BrushBackend { device, surface: std::sync::Weak::new() });
+            let out = session.resize_task(0, 256).unwrap().run(&texturecraft_engine::bake::Progress::new()).unwrap();
+            session.apply_resize(out).unwrap();
+            session.doc.pixels.layer(layer, Channel::BaseColor).unwrap().clone()
+        });
+
+        let (mut covered, mut differing) = (0, 0);
+        for y in 0..256 {
+            for x in 0..256 {
+                let (expected, actual) = (cpu.get(x, y), gpu.get(x, y));
+                covered += usize::from(expected.iter().chain(&actual).any(|&value| value != 0));
+                differing += usize::from(expected.iter().zip(&actual).any(|(a, b)| a.abs_diff(*b) > 257));
+            }
+        }
+        assert_eq!(started.1.load(std::sync::atomic::Ordering::Relaxed), 2, "both strokes repaint on the GPU");
+        assert!(covered > 500, "both strokes repaint ({covered} texels)");
+        assert!(differing * 200 <= covered, "{differing} of {covered} texels differ");
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn gpu_brush_previews_empty_layer_and_survives_switch_to_cpu() {

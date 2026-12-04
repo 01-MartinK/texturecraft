@@ -157,6 +157,9 @@ pub struct ResizeTask {
     project_id: u64,
     /// The revision and mesh used to calculate this result.
     from: (u64, u64),
+    /// The session's brush and depth devices: recorded strokes repaint on the GPU when present
+    brush: Option<Arc<dyn crate::brush_device::BrushDevice>>,
+    depth: Option<Arc<dyn crate::depth_device::DepthDevice>>,
 }
 
 /// What [`ResizeTask::run`] computed.
@@ -187,7 +190,7 @@ impl ResizeTask {
         mut accelerate: impl FnMut(&texturecraft_texel::TileImage, (u32, u32), &[u16]) -> Option<std::result::Result<texturecraft_texel::TileImage, String>>,
     ) -> Result<ResizeOutput> {
         let start = Instant::now();
-        let ResizeTask { ts, resolution, height, mut doc, mesh, bvh, project_id, from } = self;
+        let ResizeTask { ts, resolution, height, mut doc, mesh, bvh, project_id, from, brush, depth } = self;
         let set = doc.project.texture_set_mut(ts)?;
         let old = set.clone();
         set.set_size(resolution, height);
@@ -197,7 +200,7 @@ impl ResizeTask {
 
         crate::session::check_size(set)?;
         let size = set.size();
-        let scene = ReplayScene { mesh: &mesh, bvh: &bvh, material: set.material };
+        let scene = ReplayScene { mesh: &mesh, bvh: &bvh, material: set.material, brush: brush.as_deref(), depth: depth.as_deref() };
         let mut log = crate::log::SessionLog::new();
         let mut gpu_ms = 0;
         let mut gpu_images = 0;
@@ -319,6 +322,8 @@ impl Session {
             bvh: self.bvh.clone(),
             project_id: self.project_id,
             from: (self.revision, self.mesh_id),
+            brush: self.brush_device.as_ref().map(|backend| backend.device.clone()),
+            depth: self.depth_device.clone(),
         })
     }
 

@@ -110,6 +110,83 @@ mod tests {
 
     use crate::{Session, execute};
 
+    /// Full coverage on the tile under each texture-space dab, or a GPU error for every append
+    struct TileBrush {
+        fail: bool,
+    }
+
+    struct TileStroke {
+        size: (u32, u32),
+        fail: bool,
+    }
+
+    impl crate::brush_device::BrushDevice for TileBrush {
+        fn start(&self, surface: crate::brush_device::BrushSurface) -> Result<Box<dyn crate::brush_device::DeviceStroke>, crate::gpu_failure::GpuFailure> {
+            Ok(Box::new(TileStroke { size: (surface.uv.width, surface.uv.height), fail: self.fail }))
+        }
+    }
+
+    impl crate::brush_device::DeviceStroke for TileStroke {
+        fn append_world(&mut self, _: &[texturecraft_paint::Stamp]) -> Result<crate::brush_device::BrushTiles, String> {
+            Err("texture-space strokes only".into())
+        }
+
+        fn append_uv(&mut self, stamps: &[texturecraft_paint::UvStamp]) -> Result<crate::brush_device::BrushTiles, String> {
+            use texturecraft_texel::TILE;
+            if self.fail {
+                return Err("The GPU reported an error in a test".into());
+            }
+
+            Ok(stamps.iter().map(|stamp| ((stamp.center.x * self.size.0 as f32) as u32 / TILE, (stamp.center.y * self.size.1 as f32) as u32 / TILE)).collect())
+        }
+
+        fn read_alpha(&self, tiles: &crate::brush_device::BrushTiles) -> Result<texturecraft_texel::TileImage, String> {
+            let mut alpha = texturecraft_texel::TileImage::new(self.size.0, self.size.1, 1);
+            for &(x, y) in tiles {
+                alpha.set_tile(x, y, Some(std::sync::Arc::new(vec![u16::MAX; texturecraft_texel::TILE_AREA])));
+            }
+            Ok(alpha)
+        }
+
+        fn read_projection(&self, _: &crate::brush_device::BrushTiles) -> Result<crate::brush_device::ProjectedTiles, String> {
+            Err("no projection".into())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A resize repaints recorded strokes through the brush device; its error fails the resize
+    /// (no CPU repaint), and without a device the CPU repaints them
+    #[test]
+    fn recorded_strokes_repaint_through_the_brush_device() {
+        for device in [None, Some(false), Some(true)] {
+            let mut session = Session::new_project("Device replay", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+            execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+            execute(&mut session, "tool.material", &json!({"channel": "baseColor", "solo": true, "color": [1.0, 0.0, 0.0]})).unwrap();
+            session.begin_stroke_uv(Vec2::new(0.25, 0.5), 1.0).unwrap();
+            session.continue_stroke_uv(Vec2::new(0.3, 0.5), 1.0);
+            session.end_stroke().unwrap();
+            let layer = session.selected_layer().unwrap();
+            session.brush_device =
+                device.map(|fail| crate::brush_device::BrushBackend { device: std::sync::Arc::new(TileBrush { fail }), surface: std::sync::Weak::new() });
+
+            let resized = session.resize_task(0, 256).unwrap().run(&texturecraft_bake::Progress::new());
+
+            if device == Some(true) {
+                let error = resized.err().map(|error| error.to_string()).unwrap_or_default();
+                assert!(error.contains("The GPU reported an error in a test"), "{error}");
+                continue;
+            }
+            session.apply_resize(resized.unwrap()).unwrap();
+
+            // The tile corner lies beyond the brush: only the device's full tile paints it
+            let corner = session.doc.pixels.layer(layer, Channel::BaseColor).unwrap().get(126, 190);
+            assert_eq!(corner.iter().any(|&value| value != 0), device.is_some(), "device {device:?}: {corner:?}");
+        }
+    }
+
     #[test]
     fn a_mask_stroke_painting_a_mask_image_is_not_recorded() {
         let mut session = Session::new_project("Mask image replay", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
