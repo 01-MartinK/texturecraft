@@ -2419,6 +2419,12 @@ impl Renderer {
         Ok(())
     }
 
+    /// Tests: the side of the library alpha the GPU brush generated last
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn library_tip_side(&self) -> Option<u32> {
+        self.brush.as_ref().and_then(crate::gpu_brush::BrushPipeline::library_tip_side)
+    }
+
     /// Tests: make the next `attempts` composites, mask previews, aux views or GPU brush starts
     /// run out of GPU memory (two outlast the one retry)
     #[cfg(any(test, feature = "test-support"))]

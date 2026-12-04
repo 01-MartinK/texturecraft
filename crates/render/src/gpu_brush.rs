@@ -9,7 +9,7 @@ use texturecraft_geom::{
     Bvh, Mesh, UvGBuffer,
     glam::{Mat4, Vec2},
 };
-use texturecraft_paint::{BrushAlpha, BrushSettings, EyeDepth, Stamp, UvStamp, alphas::AlphaImage};
+use texturecraft_paint::{BrushAlpha, BrushSettings, EyeDepth, Stamp, UvStamp};
 use texturecraft_texel::{TILE, TileImage};
 use wgpu::util::DeviceExt;
 
@@ -549,6 +549,23 @@ mod tests {
         let (cpu, actual) = world_brush_coverage(&mut gpu, mesh, settings, Some(looking_down), &[copy]);
         assert_coverage_matches(&cpu, &actual, "source behind its surface");
         assert!(actual.get(64, 64)[0] > 0, "the copy paints the visible texel");
+    }
+
+    /// A library alpha is generated on the GPU at the texture set's side (past the CPU image's
+    /// 512 texels), not at a fixed size
+    #[test]
+    fn a_library_tip_is_generated_at_the_sets_side() {
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let size = 2048;
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let bvh = Arc::new(Bvh::new(&mesh));
+        let uv = Arc::new(UvGBuffer::new(&mesh, 0, size, size));
+        let settings = BrushSettings { alpha_library: Some("scratches".into()), ..Default::default() };
+        let input = BrushInput { mesh, bvh, uv, material: 0, depth: None, settings, alpha_image: None, stencil: None, limit: None };
+
+        gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).unwrap();
+
+        assert_eq!(gpu.renderer.library_tip_side(), Some(size.min(gpu.device.limits().max_texture_dimension_2d)));
     }
 
     #[test]

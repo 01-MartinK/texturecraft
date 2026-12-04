@@ -1,8 +1,10 @@
-use super::{AlphaImage, IMAGE_ALPHA_KIND, LIBRARY_ALPHA_KIND};
 use super::{
     Arc, BTreeMap, BrushAlpha, BrushInput, Bvh, EyeDepth, GpuBrushStroke, GpuStencil, ImageRes, Mat4, Parameters, SpareAlpha, TILE, Tiles, Visibility, Weak,
     clear_tiles, extent, gpu_stencil, storage, texture,
 };
+use super::{IMAGE_ALPHA_KIND, LIBRARY_ALPHA_KIND};
+use crate::gpu_alpha::AlphaGenerator;
+use texturecraft_paint::alphas::{LibraryAlpha, LibraryAlphaParams};
 
 pub(crate) struct BrushPipeline {
     pub(super) shader: wgpu::ShaderModule,
@@ -11,7 +13,9 @@ pub(crate) struct BrushPipeline {
     pub(super) rays: Option<(Weak<Bvh>, wgpu::Buffer, wgpu::Buffer)>,
     pub(super) depth: Option<(Weak<EyeDepth>, wgpu::TextureView)>,
     pub(super) stencil_image: Option<(Weak<ImageRes>, wgpu::TextureView)>,
-    pub(super) library_tip: Option<(Weak<AlphaImage>, wgpu::TextureView)>,
+    /// The library alpha generated on the GPU: its id, settings and side, and its texture
+    pub(super) library_tip: Option<((String, LibraryAlphaParams, u32), wgpu::TextureView)>,
+    pub(super) alpha_generator: Option<AlphaGenerator>,
     pub(super) image_tip: Option<(Weak<ImageRes>, wgpu::TextureView)>,
     pub(super) blank_tip: wgpu::TextureView,
     pub(super) projection_readback: Option<wgpu::ComputePipeline>,
@@ -59,6 +63,7 @@ impl BrushPipeline {
             depth: None,
             stencil_image: None,
             library_tip: None,
+            alpha_generator: None,
             image_tip: None,
             blank_tip,
             projection_readback: None,
@@ -83,31 +88,25 @@ impl BrushPipeline {
             .clone()
     }
 
-    fn library_tip(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, alpha: &Arc<AlphaImage>) -> wgpu::TextureView {
-        let key = Arc::downgrade(alpha);
+    /// Tests: the side of the library alpha the last brush generated
+    #[cfg(test)]
+    pub(crate) fn library_tip_side(&self) -> Option<u32> {
+        self.library_tip.as_ref().map(|((_, _, side), _)| *side)
+    }
+
+    /// The library alpha `alpha` with `params`, generated on the GPU at `side` texels with its
+    /// mip chain (kept until another alpha, setting or side is asked for)
+    fn library_tip(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, alpha: &LibraryAlpha, params: &LibraryAlphaParams, side: u32) -> wgpu::TextureView {
+        let key = (alpha.id.clone(), alpha.sanitized_parameters(params), side);
         if let Some((previous, view)) = &self.library_tip
-            && previous.ptr_eq(&key)
+            && *previous == key
         {
             return view.clone();
         }
 
-        let base = texturecraft_paint::alphas::BASE as u32;
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("tc_brush_library_tip"),
-            size: extent(base, base),
-            mip_level_count: alpha.levels() as u32,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R32Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        for (level, (side, pixels)) in alpha.mip_pixels().enumerate() {
-            let destination = wgpu::TexelCopyTextureInfo { mip_level: level as u32, ..texture.as_image_copy() };
-            let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(side * size_of::<f32>() as u32), rows_per_image: None };
-            queue.write_texture(destination, bytemuck::cast_slice(pixels), layout, extent(side, side));
-        }
-        let view = texture.create_view(&Default::default());
+        self.library_tip = None;
+        let generator = self.alpha_generator.get_or_insert_with(|| AlphaGenerator::new(device));
+        let view = generator.generate(device, queue, &alpha.gpu_spec(params), side).create_view(&Default::default());
         self.library_tip = Some((key, view.clone()));
         view
     }
@@ -126,9 +125,14 @@ impl BrushPipeline {
             return Ok((view, IMAGE_ALPHA_KIND));
         }
 
-        if let Some(alpha) = input.settings.library_alpha_image() {
-            return Ok((self.library_tip(device, queue, &alpha), LIBRARY_ALPHA_KIND));
+        // A library alpha holds one tip texel per set texel for a stamp spanning the set (never
+        // coarser than the CPU image), up to the device's texture side
+        if let Some(alpha) = input.settings.library_alpha() {
+            let set_side = input.uv.width.max(input.uv.height).max(texturecraft_paint::alphas::BASE as u32);
+            let side = set_side.checked_next_power_of_two().unwrap_or(u32::MAX).min(device.limits().max_texture_dimension_2d);
+            return Ok((self.library_tip(device, queue, alpha, &input.settings.alpha_library_params, side), LIBRARY_ALPHA_KIND));
         }
+        self.library_tip = None;
 
         let kind = match input.settings.alpha {
             BrushAlpha::Round => 0,
@@ -204,7 +208,6 @@ impl BrushPipeline {
         let radius = (hi - lo).length().mul_add(0.5, 0.0).max(1e-4);
         self.stencil_image.take_if(|(source, _)| source.strong_count() == 0);
         self.image_tip.take_if(|(source, _)| source.strong_count() == 0);
-        self.library_tip.take_if(|(source, _)| source.strong_count() == 0);
         let projection = if let Some(stencil) = &input.stencil {
             let key = Arc::downgrade(&stencil.image);
             if self.stencil_image.as_ref().is_none_or(|(previous, _)| !previous.ptr_eq(&key)) {

@@ -18,6 +18,8 @@ pub mod bake_visualization;
 pub mod cage_geometry;
 mod cage_gpu;
 pub mod displace;
+#[cfg(not(target_arch = "wasm32"))]
+mod gpu_alpha;
 pub mod gpu_aux_view;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpu_bake;
