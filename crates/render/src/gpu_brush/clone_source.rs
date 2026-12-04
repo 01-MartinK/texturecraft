@@ -42,7 +42,11 @@ impl GpuClone {
             .channels
             .iter()
             .map(|&(channel, color, layer)| {
-                let slot = if color { CarriedSlot { color, layer, component: 0 } } else { CarriedSlot { color, layer: layer / 4, component: layer % 4 } };
+                let slot = if color {
+                    CarriedSlot { color, layer, component: 0, alpha: None }
+                } else {
+                    CarriedSlot { color, layer: layer / 4, component: layer % 4, alpha: None }
+                };
                 (channel, slot)
             })
             .collect();

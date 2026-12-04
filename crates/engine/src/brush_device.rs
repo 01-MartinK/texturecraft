@@ -40,6 +40,10 @@ pub trait DeviceStroke: Send + Sync {
     fn read_carried(&self, _tiles: &BrushTiles) -> std::result::Result<(TileImage, BTreeMap<Channel, TileImage>), String> {
         Err("This brush device carries no values.".into())
     }
+    /// Each carried channel's own stroke alpha of `tiles`, for a source with per-channel coverage
+    fn read_channel_alphas(&self, _tiles: &BrushTiles) -> std::result::Result<BTreeMap<Channel, TileImage>, String> {
+        Err("This brush device carries no per-channel alphas.".into())
+    }
     /// A smudge's trails so far, for a CPU stroke that continues it
     fn read_smudge_lanes(&self, _tiles: &BrushTiles) -> std::result::Result<Vec<texturecraft_paint::SmudgeLane>, String> {
         Err("This brush device carries no values.".into())

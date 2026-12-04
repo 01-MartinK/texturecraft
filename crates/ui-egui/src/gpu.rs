@@ -4785,13 +4785,15 @@ pub(crate) mod tests {
         let size = 128;
         let screen: Vec<Vec2> = (0..9).map(|i| Vec2::new(132.0 + i as f32 * 4.0, 200.0)).collect();
         let probes: Vec<Vec2> = (0..15).flat_map(|i| [Vec2::new(128.0 + i as f32 * 4.0, 200.0), Vec2::new(272.0 - i as f32 * 4.0, 200.0)]).collect();
-        for (symmetry, switch, mask_view) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true)] {
-            let case = format!("symmetry {symmetry}, switch to the CPU {switch}, mask view {mask_view}");
+        // A Normal layer's smudge drags its own paint with its soft coverage, a Pass through
+        // layer's smears the stack (the GPU compositor writes that source)
+        for (symmetry, switch, mask_view, pass_through) in
+            [(false, false, false, false), (true, false, false, false), (true, true, false, false), (false, false, true, false), (false, false, false, true)]
+        {
+            let case = format!("symmetry {symmetry}, switch to the CPU {switch}, mask view {mask_view}, pass through {pass_through}");
             let smudge_session = || {
                 let (mut session, _) = clone_session(size, mask_view, true, false);
-                if !mask_view {
-                    // A Pass through layer's smudge smears the stack (a Normal layer's smudge
-                    // drags its own paint per channel, on the CPU)
+                if pass_through {
                     execute(&mut session, "layer.blend", &json!({"channel": "all", "mode": "passthrough"})).unwrap();
                 }
                 execute(&mut session, "tool.smudge", &json!({})).unwrap();

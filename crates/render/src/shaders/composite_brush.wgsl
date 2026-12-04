@@ -46,13 +46,17 @@ fn erased_paint(layer: Operation, stored: vec4<f32>, m: f32) -> vec4<f32> {
     return vec4(rgb, coverage);
 }
 
+// live_brush.rs CARRIED_ALPHA: the descriptor names the channel's own stroke alpha
+const CARRIED_ALPHA: u32 = 0x10000u;
+
 // A live clone's or smudge's carried values (gpu_composite/live_brush.rs LiveCarried)
 @group(0) @binding(20) var carried_scalars: texture_2d_array<u32>;
 @group(0) @binding(21) var carried_colors: texture_2d_array<u32>;
 
-// The straight value a clone or smudge carries to `pixel`, with 1 in alpha, or 0 where its
-// source lies beyond the set. `ext.w` is CarriedSlot::descriptor: bit 1 color, bits 2-3 the
-// component, the layer above; the clone offset is the brush's band uniform.
+// The straight value a clone or smudge carries to `pixel`, with 1 in alpha (or the channel's own
+// stroke alpha), or 0 where its source lies beyond the set. `ext.w` is CarriedSlot::descriptor:
+// bit 1 color, bits 2-3 the component, bits 4-15 the layer, bit 16 an own alpha in the scalar
+// layer from bit 17; the clone offset is the brush's band uniform.
 fn carried_value(layer: Operation, pixel: vec2<u32>) -> vec4<f32> {
     let at = vec2<i32>(pixel) + bitcast<vec2<i32>>(params.packages[6].xy);
     if any(at < vec2(0)) || any(at >= vec2<i32>(params.source.xy)) {
@@ -60,7 +64,7 @@ fn carried_value(layer: Operation, pixel: vec2<u32>) -> vec4<f32> {
     }
 
     let descriptor = layer.ext.w;
-    let index = i32(descriptor >> 4u);
+    let index = i32((descriptor >> 4u) & 0xfffu);
     var raw = vec3(0.0);
     if (descriptor & 2u) != 0u {
         raw = vec3<f32>(textureLoad(carried_colors, at, index, 0).rgb);
@@ -68,7 +72,13 @@ fn carried_value(layer: Operation, pixel: vec2<u32>) -> vec4<f32> {
         raw = vec3(f32(textureLoad(carried_scalars, at, index, 0)[(descriptor >> 2u) & 3u]));
     }
 
+    // A channel with its own stroke alpha (per-channel coverage)
+    var alpha = 1.0;
+    if (descriptor & CARRIED_ALPHA) != 0u {
+        alpha = f32(textureLoad(carried_scalars, at, i32(descriptor >> 17u), 0).x) / 65535.0;
+    }
+
     // Encoded as the paint layers store them (signed: v * 0.5 + 0.5)
     let p = raw / 65535.0;
-    return vec4(select(p, p * 2.0 - 1.0, layer.ids.x == 6u), 1.0);
+    return vec4(select(p, p * 2.0 - 1.0, layer.ids.x == 6u), alpha);
 }

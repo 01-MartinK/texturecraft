@@ -447,6 +447,11 @@ fn painted(layer: Operation, pixel: vec2<u32>, projected: ProjectedBrush) -> vec
                     m = 0.0;
                 } else {
                     value = carried.rgb;
+
+                    // A channel with its own stroke alpha deposits by it (bit 16, CARRIED_ALPHA)
+                    if (layer.ext.w & 0x10000u) != 0u {
+                        m = carried.a * layer.uv.w;
+                    }
                 }
             }
             let pigment = select(value, projected.rgba.rgb, layer.projection.w == 2.0);

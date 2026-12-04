@@ -21,6 +21,14 @@ struct Smudge {
     colors: u32,
     // u32 words per tile in deposit_out
     tile_words: u32,
+    // 1: every channel weighs its deposits by its source coverage (four per RGBA16 layer after
+    // the source's scalar values) and keeps its own alpha (R16 layers after the carried and the
+    // lanes' scalar values), scalar channels first, then colors (Pickup::stamp per channel)
+    channel_alphas: u32,
+    // 1: a clone painted stamp by stamp, reading the source at clone_offset and never what the
+    // stroke deposited
+    clone_mode: u32,
+    clone_offset: vec2<i32>,
 }
 @group(1) @binding(2) var<uniform> smudge: Smudge;
 @group(1) @binding(3) var lane_alpha: texture_2d<u32>;
@@ -32,8 +40,8 @@ struct Smudge {
 @group(1) @binding(8) var lane_scalars: texture_2d_array<u32>;
 @group(1) @binding(9) var lane_colors: texture_2d_array<u32>;
 // Per tile: stroke alpha, lane alpha (isolated), then per scalar channel the stroke's and the
-// lane's values, then per color channel the stroke's and the lane's (rows of 256 bytes for
-// R16, 512 for RGBA16)
+// lane's values, then per color channel the stroke's and the lane's, then with per-channel
+// alphas each channel's stroke and lane alpha (rows of 256 bytes for R16, 512 for RGBA16)
 @group(1) @binding(10) var<storage, read_write> deposit_out: array<u32>;
 
 const STATE_MIN_X: u32 = 0u;
@@ -208,6 +216,14 @@ fn smudge_resolve() {
 
     // A stamp with no texels changes nothing, not even the previous center
     if any(high < low) { return; }
+
+    // A clone reads at its fixed offset from the first stamp on
+    if smudge.clone_mode != 0u {
+        atomicStore(&stamp_state[STATE_SHIFT], bitcast<u32>(smudge.clone_offset.x));
+        atomicStore(&stamp_state[STATE_SHIFT + 1u], bitcast<u32>(smudge.clone_offset.y));
+        atomicStore(&stamp_state[STATE_ACTIVE], 1u);
+        return;
+    }
     var center = vec2(bitcast<f32>(atomicLoad(&stamp_state[STATE_UV_CENTER])), bitcast<f32>(atomicLoad(&stamp_state[STATE_UV_CENTER + 1u])));
     if params.flags.x == 0u {
         let width = textureDimensions(uv_surface).x;
@@ -254,17 +270,17 @@ fn blend_weights(previous: f32, stamp: f32) -> vec2<f32> {
     }
 }
 
-// What one texel deposits: the stroke's alpha and the lane's (isolated), and the weights
+// What one texel deposits: its source texel, the stamp's alpha and the stroke's (or the lane's)
+// shared coverage seen at the source
 struct Deposit {
     deposits: bool,
     source: vec2<i32>,
-    stroke: vec2<f32>,
-    lane: vec2<f32>,
+    stamp: f32,
     seen: f32,
 }
 
 fn deposit_at(pixel: vec2<u32>, opacity: f32, mask: u32) -> Deposit {
-    var result = Deposit(false, vec2(0), vec2(0.0), vec2(0.0), 0.0);
+    var result = Deposit(false, vec2(0), 0.0, 0.0);
     if atomicLoad(&stamp_state[STATE_ACTIVE]) == 0u { return result; }
     let shift = vec2(bitcast<i32>(atomicLoad(&stamp_state[STATE_SHIFT])), bitcast<i32>(atomicLoad(&stamp_state[STATE_SHIFT + 1u])));
     let source = vec2<i32>(pixel) + shift;
@@ -275,9 +291,11 @@ fn deposit_at(pixel: vec2<u32>, opacity: f32, mask: u32) -> Deposit {
     if stamp <= 0.0 { return result; }
     result.deposits = true;
     result.source = source;
-    result.stroke = blend_weights(unit16(textureLoad(alpha_in, vec2<i32>(pixel), 0).x), stamp);
+    result.stamp = stamp;
+
+    // A clone reads the source only
+    if smudge.clone_mode != 0u { return result; }
     if smudge.isolated != 0u {
-        result.lane = blend_weights(unit16(textureLoad(lane_alpha, vec2<i32>(pixel), 0).x), stamp);
         result.seen = unit16(textureLoad(lane_alpha, source, 0).x);
     } else {
         result.seen = unit16(textureLoad(alpha_in, source, 0).x);
@@ -285,17 +303,64 @@ fn deposit_at(pixel: vec2<u32>, opacity: f32, mask: u32) -> Deposit {
     return result;
 }
 
-// What a texel reads: the carried value over the source by the coverage seen there
-fn picked(base: vec4<u32>, carried: vec4<u32>, seen: f32) -> vec4<f32> {
+fn channel_count() -> u32 {
+    return smudge.scalars + smudge.colors;
+}
+
+// A channel's own alpha (per-channel alphas) at `at`: the stroke's or the lane's
+fn own_alpha(at: vec2<i32>, k: u32, lane: bool) -> f32 {
+    if lane { return unit16(textureLoad(lane_scalars, at, smudge.scalars + k, 0).x); }
+    return unit16(textureLoad(carried_scalars, at, smudge.scalars + k, 0).x);
+}
+
+// A channel's own alpha, 0 without per-channel alphas (the maps then hold no such layers)
+fn own_or_zero(at: vec2<i32>, k: u32, lane: bool) -> f32 {
+    if smudge.channel_alphas == 0u { return 0.0; }
+    return own_alpha(at, k, lane);
+}
+
+// What channel `k` sees deposited at the source: its own alpha there (the lane's when isolated),
+// or the shared coverage
+fn channel_seen(d: Deposit, k: u32) -> f32 {
+    if smudge.channel_alphas == 0u || smudge.clone_mode != 0u { return d.seen; }
+    return own_alpha(d.source, k, smudge.isolated != 0u);
+}
+
+// The source's coverage of channel `k` (1 without per-channel coverage)
+fn source_coverage(source: vec2<i32>, k: u32) -> f32 {
+    if smudge.channel_alphas == 0u { return 1.0; }
+    let layer = (smudge.scalars + 3u) / 4u + k / 4u;
+    return unit16(textureLoad(source_scalars, source, layer, 0)[k % 4u]);
+}
+
+// Channel `k`'s share of the stamp: the stamp times the coverage it reads, the deposits seen
+// over the source's coverage (Pickup::stamp's channel_alpha)
+fn channel_stamp(d: Deposit, k: u32) -> f32 {
+    let seen = channel_seen(d, k);
+    return d.stamp * (seen + source_coverage(d.source, k) * (1.0 - seen));
+}
+
+// What a texel reads: the carried value seen over the source by its coverage
+fn picked(base: vec4<u32>, carried: vec4<u32>, seen: f32, coverage: f32) -> vec4<f32> {
     let b = vec4<f32>(base) / 65535.0;
     if seen <= 0.0 { return b; }
-    return vec4<f32>(carried) / 65535.0 * seen + b * (1.0 - seen);
+    let source_weight = coverage * (1.0 - seen);
+    return (vec4<f32>(carried) / 65535.0 * seen + b * source_weight) / (seen + source_weight);
 }
 
 fn blended(value: vec4<f32>, destination: vec4<u32>, weights: vec2<f32>) -> vec4<u32> {
     let total = max(weights.x + weights.y, MIN_BLEND_WEIGHT);
     let mixed = (value * weights.y + vec4<f32>(destination) / 65535.0 * weights.x) / total;
     return vec4(quantize(mixed.x), quantize(mixed.y), quantize(mixed.z), quantize(mixed.w));
+}
+
+// A value deposited into `old`: by the shared weights, or by the channel's own alpha `alpha`
+// (unchanged where its share of the stamp is none)
+fn deposited(value: vec4<f32>, old: vec4<u32>, stroke_weights: vec2<f32>, alpha: f32, stamp: f32) -> vec4<u32> {
+    if smudge.channel_alphas == 0u { return blended(value, old, stroke_weights); }
+    let weights = blend_weights(alpha, stamp);
+    if weights.y <= 0.0 { return old; }
+    return blended(value, old, weights);
 }
 
 fn put_scalar(base: u32, pixel: vec2<u32>, value: u32) {
@@ -315,53 +380,89 @@ fn put_color(base: u32, pixel: vec2<u32>, value: vec4<u32>) {
 fn deposit_texel(pixel: vec2<u32>, opacity: f32, mask: u32, tile: u32) {
     let at = vec2<i32>(pixel);
     let d = deposit_at(pixel, opacity, mask);
+    let isolated = smudge.isolated != 0u;
+    let own = smudge.channel_alphas != 0u;
+
+    // The texel takes the strongest channel's share (every channel's without per-channel alphas)
+    var strongest = d.stamp;
+    if own && d.deposits {
+        strongest = 0.0;
+        for (var k = 0u; k < channel_count(); k++) {
+            strongest = max(strongest, channel_stamp(d, k));
+        }
+    }
+    let deposits = d.deposits && strongest > 0.0;
     var base = tile * smudge.tile_words;
     let old_alpha = textureLoad(alpha_in, at, 0).x;
-    put_scalar(base, pixel, select(old_alpha, quantize(d.stroke.x + d.stroke.y), d.deposits));
+    let stroke = blend_weights(unit16(old_alpha), strongest);
+    put_scalar(base, pixel, select(old_alpha, quantize(stroke.x + stroke.y), deposits));
     base += 4096u;
-    if smudge.isolated != 0u {
-        put_scalar(base, pixel, select(textureLoad(lane_alpha, at, 0).x, quantize(d.lane.x + d.lane.y), d.deposits));
+    var lane = vec2(0.0);
+    if isolated {
+        // With per-channel alphas a lane has no shared alpha (Pickup's lanes)
+        let old_lane = textureLoad(lane_alpha, at, 0).x;
+        lane = blend_weights(unit16(old_lane), strongest);
+        put_scalar(base, pixel, select(old_lane, quantize(lane.x + lane.y), deposits && !own));
         base += 4096u;
     }
     for (var c = 0u; c < smudge.scalars; c++) {
         let stroke_old = vec4(textureLoad(carried_scalars, at, c, 0).x, 0u, 0u, 0u);
         var stroke_new = stroke_old;
         var lane_old = vec4(0u);
-        if smudge.isolated != 0u { lane_old = vec4(textureLoad(lane_scalars, at, c, 0).x, 0u, 0u, 0u); }
+        if isolated { lane_old = vec4(textureLoad(lane_scalars, at, c, 0).x, 0u, 0u, 0u); }
         var lane_new = lane_old;
-        if d.deposits {
+        if deposits {
             let base_value = vec4(textureLoad(source_scalars, d.source, c / 4u, 0)[c % 4u], 0u, 0u, 0u);
             var seen_value = vec4(textureLoad(carried_scalars, d.source, c, 0).x, 0u, 0u, 0u);
-            if smudge.isolated != 0u { seen_value = vec4(textureLoad(lane_scalars, d.source, c, 0).x, 0u, 0u, 0u); }
-            let value = picked(base_value, seen_value, d.seen);
-            stroke_new = blended(value, stroke_old, d.stroke);
-            lane_new = blended(value, lane_old, d.lane);
+            if isolated { seen_value = vec4(textureLoad(lane_scalars, d.source, c, 0).x, 0u, 0u, 0u); }
+            let value = picked(base_value, seen_value, channel_seen(d, c), source_coverage(d.source, c));
+            let share = channel_stamp(d, c);
+            stroke_new = deposited(value, stroke_old, stroke, own_or_zero(at, c, false), share);
+            if isolated { lane_new = deposited(value, lane_old, lane, own_or_zero(at, c, true), share); }
         }
         put_scalar(base, pixel, stroke_new.x);
         base += 4096u;
-        if smudge.isolated != 0u {
+        if isolated {
             put_scalar(base, pixel, lane_new.x);
             base += 4096u;
         }
     }
     for (var c = 0u; c < smudge.colors; c++) {
+        let k = smudge.scalars + c;
         let stroke_old = textureLoad(carried_colors, at, c, 0);
         var stroke_new = stroke_old;
         var lane_old = vec4(0u);
-        if smudge.isolated != 0u { lane_old = textureLoad(lane_colors, at, c, 0); }
+        if isolated { lane_old = textureLoad(lane_colors, at, c, 0); }
         var lane_new = lane_old;
-        if d.deposits {
+        if deposits {
             var seen_value = textureLoad(carried_colors, d.source, c, 0);
-            if smudge.isolated != 0u { seen_value = textureLoad(lane_colors, d.source, c, 0); }
-            let value = picked(textureLoad(source_colors, d.source, c, 0), seen_value, d.seen);
-            stroke_new = blended(value, stroke_old, d.stroke);
-            lane_new = blended(value, lane_old, d.lane);
+            if isolated { seen_value = textureLoad(lane_colors, d.source, c, 0); }
+            let value = picked(textureLoad(source_colors, d.source, c, 0), seen_value, channel_seen(d, k), source_coverage(d.source, k));
+            let share = channel_stamp(d, k);
+            stroke_new = deposited(value, stroke_old, stroke, own_or_zero(at, k, false), share);
+            if isolated { lane_new = deposited(value, lane_old, lane, own_or_zero(at, k, true), share); }
         }
         put_color(base, pixel, stroke_new);
         base += 8192u;
-        if smudge.isolated != 0u {
+        if isolated {
             put_color(base, pixel, lane_new);
             base += 8192u;
+        }
+    }
+
+    // Each channel's own alpha grows by its share of the stamp
+    if !own { return; }
+    for (var k = 0u; k < channel_count(); k++) {
+        let share = select(0.0, channel_stamp(d, k), deposits);
+        let stroke_alpha = own_alpha(at, k, false);
+        let stroke_weights = blend_weights(stroke_alpha, share);
+        put_scalar(base, pixel, select(quantize(stroke_alpha), quantize(stroke_weights.x + stroke_weights.y), share > 0.0 && stroke_weights.y > 0.0));
+        base += 4096u;
+        if isolated {
+            let lane_alpha_k = own_alpha(at, k, true);
+            let lane_weights = blend_weights(lane_alpha_k, share);
+            put_scalar(base, pixel, select(quantize(lane_alpha_k), quantize(lane_weights.x + lane_weights.y), share > 0.0 && lane_weights.y > 0.0));
+            base += 4096u;
         }
     }
 }

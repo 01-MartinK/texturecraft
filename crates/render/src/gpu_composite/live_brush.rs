@@ -35,13 +35,21 @@ pub struct CarriedSlot {
     pub color: bool,
     pub layer: u32,
     pub component: u32,
+    /// The channel's own stroke alpha, an R16 layer of the scalar map (a source with per-channel
+    /// coverage); None: the stroke alpha
+    pub alpha: Option<u32>,
 }
+
+/// `CarriedSlot::descriptor`'s bit for a channel's own alpha (composite.wgsl `CARRIED_ALPHA`)
+pub(super) const CARRIED_ALPHA: u32 = 1 << 16;
 
 impl CarriedSlot {
     /// The operation word `ext[3]` of a live paint operation that reads this slot (composite_brush.wgsl
-    /// `carried_value`): bit 0 set, bit 1 color, bits 2-3 the component, the layer above
+    /// `carried_value`): bit 0 set, bit 1 color, bits 2-3 the component, bits 4-15 the layer; with
+    /// the channel's own alpha bit 16 and its layer from bit 17
     pub(super) fn descriptor(self) -> u32 {
-        1 | (u32::from(self.color) << 1) | ((self.component & 3) << 2) | (self.layer << 4)
+        let alpha = self.alpha.map_or(0, |layer| CARRIED_ALPHA | (layer << 17));
+        1 | (u32::from(self.color) << 1) | ((self.component & 3) << 2) | ((self.layer & 0xfff) << 4) | alpha
     }
 }
 
@@ -57,8 +65,13 @@ impl LiveBrush {
             LiveBrushTarget::Mask { value, .. } => value.is_finite(),
         };
         let fits = |view: &wgpu::TextureView| (view.texture().width(), view.texture().height()) == size;
+        // The descriptor holds 12 bits of a value layer and 15 of an alpha layer
         let carried_fits = self.carried.as_ref().is_none_or(|carried| {
-            fits(&carried.scalars) && fits(&carried.colors) && carried.channels.iter().all(|(channel, slot)| slot.color == (channel.components() == 3))
+            fits(&carried.scalars)
+                && fits(&carried.colors)
+                && carried.channels.iter().all(|(channel, slot)| {
+                    slot.color == (channel.components() == 3) && slot.layer < 1 << 12 && slot.alpha.is_none_or(|layer| layer < 1 << 15)
+                })
         });
         if !carried_fits {
             return Err("The live clone values do not match the texture set.");

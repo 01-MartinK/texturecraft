@@ -197,7 +197,14 @@ mod tests {
             [(None, channels.map(|channel| (channel, &cpu.channels[&channel])).to_vec()), (Some(PaintTarget::Mask(id)), vec![(mask_channel, &mask_values)])]
         {
             let source_channels = expected.iter().map(|(channel, _)| (*channel, TileImage::new(SIZE, SIZE, channel.components()))).collect();
-            let source = SmudgeSource { strength: 1.0, isolated: false, channels: source_channels, composited: Some(Arc::new(snapshot(target))) };
+            let source = SmudgeSource {
+                strength: 1.0,
+                isolated: false,
+                channels: source_channels,
+                composited: Some(Arc::new(snapshot(target))),
+                coverage: None,
+                clone_offset: None,
+            };
             let input = BrushInput {
                 mesh: mesh.clone(),
                 bvh: Arc::new(Bvh::new(&mesh)),

@@ -414,7 +414,7 @@ impl BrushPipeline {
 }
 
 /// A clone offset in texels as the shader adds it: one beyond the set reads nothing either way
-fn clone_offset(offset: [i64; 2], size: [u32; 2]) -> [i32; 2] {
+pub(super) fn clone_offset(offset: [i64; 2], size: [u32; 2]) -> [i32; 2] {
     std::array::from_fn(|axis| {
         let side = i64::from(size[axis]);
         i32::try_from(offset[axis].clamp(-side, side)).unwrap_or(0)

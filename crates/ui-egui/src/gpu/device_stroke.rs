@@ -77,6 +77,13 @@ impl brush_device::DeviceStroke for DeviceStroke {
         self.read(|stroke| stroke.read_carried(tiles))
     }
 
+    fn read_channel_alphas(
+        &self,
+        tiles: &brush_device::BrushTiles,
+    ) -> Result<std::collections::BTreeMap<texturecraft_engine::core::Channel, TileImage>, String> {
+        self.read(|stroke| stroke.read_channel_alphas(tiles))
+    }
+
     fn read_smudge_lanes(&self, tiles: &brush_device::BrushTiles) -> Result<Vec<texturecraft_engine::paint::SmudgeLane>, String> {
         self.read(|stroke| stroke.read_smudge_lanes(tiles))
     }

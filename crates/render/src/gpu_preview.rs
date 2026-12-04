@@ -74,14 +74,6 @@ pub enum PreviewResult {
 }
 
 impl PreparedPreview {
-    /// Apply the GPU memory setting to the preview renderer's cached inputs, as the viewport's
-    pub fn set_memory_budget(&mut self, budget: crate::gpu_memory::GpuMemoryBudget) {
-        self.budget = budget;
-        if let Some(renderer) = self.renderer.as_mut() {
-            renderer.set_memory_budget(budget);
-        }
-    }
-
     /// The display maps `kinds` of `inputs`
     pub fn maps(inputs: &PreviewInputs, kinds: &[DisplayKind]) -> Result<PreparedPreview, PreviewFailure> {
         let mut program = CompositeProgram::try_compile_region(inputs.project, inputs.pixels, inputs.ts, None).map_err(refused)?;
@@ -153,6 +145,14 @@ pub struct PreviewCompositor {
 }
 
 impl PreviewCompositor {
+    /// Apply the GPU memory setting to the preview renderer's cached inputs, as the viewport's
+    pub fn set_memory_budget(&mut self, budget: crate::gpu_memory::GpuMemoryBudget) {
+        self.budget = budget;
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_memory_budget(budget);
+        }
+    }
+
     /// A compositor whose new pipelines compile on worker threads ([`Self::run`] answers None
     /// meanwhile); synchronous on wasm
     pub fn asynchronous() -> PreviewCompositor {

@@ -392,16 +392,9 @@ impl Session {
         // pattern at none): the device paints the alpha and reads the source there. A smudge
         // drags its source on the device stamp by stamp. The pickup keeps what it read back.
         let clone = canvas.pickup.as_ref().filter(|_| allow_device && self.brush_device.is_some()).and_then(Pickup::clone_source);
-        let smudge = canvas.pickup.as_ref().filter(|_| allow_device && self.brush_device.is_some()).and_then(Pickup::smudge_source);
-        if allow_device && gpu_tool && self.brush_device.is_some() && canvas.pickup.is_some() && clone.is_none() && smudge.is_none() {
-            // One stroke alpha cannot carry per-channel deposits: these strokes paint on the CPU
-            let reason = if tool == Tool::Smudge {
-                "a smudge of a layer's own paint deposits per channel where the layer has it"
-            } else {
-                "the cloned layer's channels differ in coverage"
-            };
-            self.log.performance(format!("Brush: CPU ({reason})"));
-        }
+        let smudge = canvas.pickup.as_ref().filter(|_| allow_device && self.brush_device.is_some()).and_then(texturecraft_paint::Pickup::smudge_source);
+        // A source with per-channel coverage keeps an alpha per channel on the device
+        let mut channel_alphas = smudge.as_ref().is_some_and(|source| source.coverage.is_some());
 
         // On shared UVs the world shader paints every surface of a texel, but a stencil is
         // sampled at the owner only (the CPU keeps the strongest surface's sample)
@@ -442,6 +435,7 @@ impl Session {
                 self.read_whole_pickup_source(ts, pickup)?;
                 pickup.evaluate_whole();
                 let (smudge, clone) = (pickup.smudge_source(), pickup.clone_source());
+                channel_alphas = smudge.as_ref().is_some_and(|source| source.coverage.is_some());
                 started = if smudge.is_none() && clone.is_none() {
                     Err(crate::gpu_failure::GpuFailure::Refused("the evaluated source's channels differ in coverage".into()))
                 } else {
@@ -450,8 +444,9 @@ impl Session {
             }
             match started {
                 Ok(device) => {
-                    // The device paints one stroke alpha that every carried channel shares
-                    if let Some(pickup) = canvas.pickup.as_mut() {
+                    // The device paints one stroke alpha that every carried channel shares, or
+                    // with per-channel coverage each channel's own
+                    if let Some(pickup) = canvas.pickup.as_mut().filter(|_| !channel_alphas) {
                         pickup.use_stroke_alpha();
                     }
                     Some(device)
@@ -801,9 +796,14 @@ impl Session {
         // A clone's or smudge's carried values come back once, with the alpha, for the commit or
         // the CPU that continues the stroke
         let read = match stroke.canvas.pickup.as_mut() {
-            Some(pickup) => device.read_carried(&stroke.canvas.dirty).map(|(alpha, values)| {
+            Some(pickup) => device.read_carried(&stroke.canvas.dirty).and_then(|(alpha, values)| {
                 pickup.carry_device_values(values);
-                alpha
+
+                // A source with per-channel coverage: each channel's own alpha comes back too
+                if pickup.channel_alphas().is_some() {
+                    pickup.carry_device_alphas(device.read_channel_alphas(&stroke.canvas.dirty)?);
+                }
+                Ok(alpha)
             }),
             None => device.read_alpha(&stroke.canvas.dirty),
         };
@@ -1416,8 +1416,8 @@ mod tests {
     /// it): a smudge on a Pass through layer (it smears the stack) and on a mask, a clone of the
     /// composite and a brush material's pattern; when the device refuses to composite the
     /// material, the CPU evaluates the source and the GPU brush still paints the stroke. A smudge
-    /// of a layer's own paint deposits per channel where the layer has it: the device does not
-    /// start for it
+    /// of a layer's own paint deposits per channel where the layer has it: the device takes its
+    /// per-channel coverage
     #[test]
     fn a_gpu_pickup_leaves_its_source_to_the_gpu_compositor() {
         for kind in ["smudge", "mask smudge", "clone", "pattern", "own paint smudge"] {
@@ -1451,9 +1451,12 @@ mod tests {
                 s.brush_device = Some(crate::brush_device::BrushBackend { device: recorder.clone(), surface: std::sync::Arc::downgrade(&s.caches[0].gbuf) });
                 s.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
                 if kind == "own paint smudge" {
-                    assert!(recorder.composited.lock().unwrap().is_empty(), "the device does not start for a smudge of the layer's own paint");
-                    assert!(s.log.entries().iter().any(|entry| entry.message.starts_with("Brush: CPU (a smudge of a layer's own paint")));
-                    assert!(s.stroke.as_ref().is_some_and(|stroke| stroke.device.is_none()));
+                    // The device drags the layer's own paint with its per-channel coverage
+                    assert_eq!(*recorder.composited.lock().unwrap(), vec![false], "the device starts for a smudge of the layer's own paint");
+                    let source = s.stroke.as_ref().and_then(|stroke| stroke.canvas.pickup.as_ref()).and_then(texturecraft_paint::Pickup::smudge_source);
+                    assert!(source.is_some_and(|source| source.coverage.is_some()), "with its per-channel coverage");
+                    assert!(s.stroke.as_ref().is_some_and(|stroke| stroke.device.is_some()));
+                    assert!(!s.log.entries().iter().any(|entry| entry.message.starts_with("Brush: CPU")));
                     s.cancel_stroke();
                     continue;
                 }
