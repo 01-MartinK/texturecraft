@@ -92,6 +92,37 @@ impl Headless {
         Headless { session, fs, gpu: None }
     }
 
+    /// The `agent_folders` answer for this session: the roots its file tools use.
+    pub fn folders_answer(&self) -> Value {
+        match &self.fs {
+            Filesystem::Workspace(workspace) => crate::agents::folders_answer(workspace),
+            Filesystem::Denied => json!({
+                "read_folder": null,
+                "write_folder": null,
+                "confined": true,
+                "note": "This session has no file access: start it with --read-root and --write-root.",
+            }),
+            Filesystem::TrustedLocal => json!({
+                "read_folder": null,
+                "write_folder": null,
+                "confined": false,
+                "note": "File tools take this computer's paths as given.",
+            }),
+        }
+    }
+
+    /// The open window's `session` for one agent request, with file access only below the agent
+    /// folders in `workspace`. Unlike [`Self::new`] it leaves the session as the window has it (its
+    /// brush presets, the window's GPU baker); [`Self::into_session`] hands it back.
+    pub fn confined(session: Session, workspace: AuthorizedWorkspace) -> Headless {
+        Headless { session, fs: Filesystem::Workspace(workspace), gpu: None }
+    }
+
+    /// The session, for the window to keep after [`Self::confined`].
+    pub fn into_session(self) -> Session {
+        self.session
+    }
+
     /// The session a fresh server starts with: the material ball at 1024.
     pub fn default_session() -> Result<Session, AutomationError> {
         Ok(Session::new_project("Untitled", primitives::material_ball(), "builtin:material_ball", None, 1024)?)
@@ -124,7 +155,7 @@ impl Headless {
         match &self.fs {
             Filesystem::Denied => Err(bad("file access is not granted: start the server with --write-root <dir>")),
             Filesystem::TrustedLocal => {
-                // Atomic: a crash or full disk never leaves a half-written project.
+                // Replace the project only after the temporary file has been written
                 let tmp = format!("{path}.tmp");
                 let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
                 if res.is_err() {
@@ -277,14 +308,18 @@ impl Headless {
     /// Save as `.tcraft` to `path`, or to the project's own file.
     pub fn save(&mut self, path: Option<&str>) -> Result<Value, AutomationError> {
         self.require_project()?;
+
         let target = match path.or(self.session.path.as_deref()) {
             Some(p) if ext_of(p) == PROJECT_EXT => p.to_string(),
             Some(p) => format!("{p}.{PROJECT_EXT}"),
             None => return Err(bad("the project has no file yet: give `path`")),
         };
+
         self.write(&target, &self.session.to_project_bytes()?)?;
+
         self.session.path = Some(target.clone());
         self.session.modified = false;
+
         Ok(json!({ "path": target }))
     }
 

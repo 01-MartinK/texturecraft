@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use clap::CommandFactory;
 use serde_json::{Value, json};
+use texturecraft_automation::agents;
 use texturecraft_automation::security::{client_token, server_token};
 use texturecraft_automation::{AuthorizedWorkspace, BridgeClient, Filesystem, Headless, RenderOptions, TexturecraftMcp, rpc};
 use texturecraft_engine::formats::{MeshReport, import_mesh, import_mesh_bytes, mesh_report};
@@ -67,13 +68,43 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString>,
 {
+    run_with(args, out, err, &window_reachable)
+}
+
+/// [`run`] as on a computer where `mcp` never finds the open window (no AI-MCP flag): what the
+/// in-process tests check, whatever flags the machine running them has.
+#[doc(hidden)]
+pub fn run_without_window<I, T>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
+    run_with(args, out, err, &|| false)
+}
+
+/// Whether plain `mcp` can find the open window: the suite's AI-MCP flag is on, and the app has a
+/// settings folder to publish its connection in.
+fn window_reachable() -> bool {
+    agents::mcp_flag() && agents::settings_dir().is_some()
+}
+
+fn run_with<I, T>(args: I, out: &mut dyn Write, err: &mut dyn Write, window: &dyn Fn() -> bool) -> i32
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString>,
+{
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
     if let Some(flag) = launch_profile_argument(&args) {
         outln!(err, "error: `{flag}` is a TextureCraft desktop launch option, not a CLI argument");
         return 2;
     }
     // Help and the version (`help`, `-h`, `<subcommand> --help`, `-V`) come back as errors too.
-    let cli = match parse(&args) {
+    // Asked once, before the arguments are checked: `mcp` without roots is fine only with the window.
+    let window = {
+        let asked = std::cell::OnceCell::new();
+        move || *asked.get_or_init(window)
+    };
+    let cli = match parse(&args, &window) {
         Ok(cli) => cli,
         Err(e) => {
             let to: &mut dyn Write = if e.use_stderr() { err } else { out };
@@ -81,7 +112,7 @@ where
             return e.exit_code();
         }
     };
-    match dispatch(cli.command, out, err) {
+    match dispatch(cli.command, &window, out, err) {
         Ok(()) => 0,
         Err(e) => {
             outln!(err, "error: {e}");
@@ -90,7 +121,7 @@ where
     }
 }
 
-fn dispatch(command: Command, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
+fn dispatch(command: Command, window: &dyn Fn() -> bool, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
     match command {
         Command::Info(a) => info(&a, out),
         Command::Commands(a) => commands(&a, out),
@@ -100,7 +131,7 @@ fn dispatch(command: Command, out: &mut dyn Write, err: &mut dyn Write) -> Resul
         Command::Export(a) => export(&a, out, err),
         Command::Render(a) => render(&a, err),
         Command::New(a) => new(&a, err),
-        Command::Mcp(a) => mcp(&a),
+        Command::Mcp(a) => mcp(&a, window(), err),
         Command::Serve(a) => serve(&a, err),
     }
 }
@@ -121,8 +152,12 @@ fn open(input: &Path, resolution: Option<u32>) -> Result<Headless, CliError> {
 }
 
 fn save(h: &mut Headless, out: &Path, err: &mut dyn Write) -> Result<(), CliError> {
-    let r = h.save(Some(unicode(out)?))?;
-    outln!(err, "saved {}", r["path"].as_str().unwrap_or_default());
+    let reply = h.save(Some(unicode(out)?))?;
+
+    outln!(err, "saved {}", reply["path"].as_str().unwrap_or_default());
+    if let Some(warning) = reply["warning"].as_str() {
+        outln!(err, "warning: {warning}");
+    }
     Ok(())
 }
 
@@ -313,13 +348,44 @@ fn workspace(roots: &RootArgs) -> Result<Filesystem, CliError> {
     Ok(Filesystem::Workspace(AuthorizedWorkspace::new(roots.read_root.as_deref(), roots.write_root.as_deref())?))
 }
 
-fn mcp(a: &McpArgs) -> Result<(), CliError> {
+/// `mcp`: with the suite's AI-MCP flag, the open window while agents may use it, otherwise
+/// headless (`texturecraft_automation::live`); without the flag, and with `--headless`, headless as
+/// before it; `--bridge` (deprecated) an app started with `texturecraft --control`.
+fn mcp(a: &McpArgs, window: bool, err: &mut dyn Write) -> Result<(), CliError> {
     let server = match a.bridge {
-        Some(port) => TexturecraftMcp::bridge(BridgeClient::new(port, client_token(port, a.token.clone())?)),
+        Some(port) => {
+            outln!(
+                err,
+                "texturecraft-cli: `mcp --bridge` is deprecated and goes away in the next release: turn on ArtCraft Launcher › Settings › AI agents for TextureCraft and run plain `texturecraft-cli mcp`, which finds the open window by itself"
+            );
+            TexturecraftMcp::bridge(BridgeClient::new(port, client_token(port, a.token.clone())?))
+        }
+        None if a.live(window) => TexturecraftMcp::live(live_config(a)?),
         None => TexturecraftMcp::headless(Headless::new(Headless::default_session()?, workspace(&a.roots)?)),
     };
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(CliError::Serve)?;
     rt.block_on(server.serve_stdio()).map_err(|e| CliError::Automation(texturecraft_automation::AutomationError::Other(e.to_string())))
+}
+
+/// Plain `mcp`: the app's settings folder (its connection file, token and agent settings), the
+/// closed-app override, the app beside this CLI to start, and the command's roots for a session
+/// without the window.
+fn live_config(a: &McpArgs) -> Result<texturecraft_automation::live::LiveConfig, CliError> {
+    use texturecraft_automation::live::LiveConfig;
+    let dir = agents::settings_dir().ok_or_else(|| {
+        CliError::Automation(texturecraft_automation::AutomationError::Other(
+            "can't find TextureCraft's settings folder (no home folder; set TEXTURECRAFT_DATA_DIR)".into(),
+        ))
+    })?;
+    // As a headless `mcp` always did: roots that can't be opened stop the start, before the server
+    // answers anything, rather than at the first call that would fall back to them.
+    workspace(&a.roots)?;
+    let mut config = LiveConfig::new(dir);
+    config.when_closed = a.when_closed;
+    config.read_root.clone_from(&a.roots.read_root);
+    config.write_root.clone_from(&a.roots.write_root);
+    config.launch = std::env::current_exe().ok().and_then(|exe| agents::launcher(&exe));
+    Ok(config)
 }
 
 fn serve(a: &ServeArgs, err: &mut dyn Write) -> Result<(), CliError> {

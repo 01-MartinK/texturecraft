@@ -4,11 +4,30 @@ use glam::{Vec2, Vec3, Vec4};
 
 use crate::{GeomError, Result};
 
+mod welded_normal;
+
+use welded_normal::WeldedNormal;
+
 /// An edge by the bits of its two end positions, the lower one first
 type EdgePositions = ([u32; 3], [u32; 3]);
 
 /// Normals closer than about one degree are the same normal: the edge between them is smooth
 const SAME_NORMAL_MIN_COSINE: f32 = 0.9998;
+
+fn area_direction(area: Vec3) -> Option<Vec3> {
+    let squared_length = area.length_squared();
+    if squared_length.is_normal() {
+        return Some(area * squared_length.sqrt().recip());
+    }
+
+    // A finite area can be representable even when its squared length is not
+    let scale = area.abs().max_element();
+    if scale == 0.0 || !scale.is_finite() {
+        return None;
+    }
+
+    (area / scale).try_normalize()
+}
 
 /// A contiguous index range drawn with one material.
 #[derive(Clone, Debug, PartialEq)]
@@ -257,46 +276,60 @@ impl Mesh {
     /// Area-weighted smooth normals over welded positions, separating opposite-facing shells so
     /// UV and material seams smooth without cancelling double-sided geometry.
     pub fn smooth_normals(&self) -> Vec<Vec3> {
-        // Group welded triangles by side relative to the first face direction at each welded vertex
-        const OPPOSITE_SIDE_COS: f32 = -0.5;
-        let count = self.positions.len();
         let welded_vertices = crate::unwrap::weld_ids(&self.positions);
-        let mut vertex_normals = vec![Vec3::ZERO; count];
-        let mut anchor_dirs = vec![Vec3::ZERO; count];
-        let mut sides = vec![[Vec3::ZERO; 2]; count];
+        let welded_count = welded_vertices.iter().max().map_or(0, |&last| last as usize + 1);
+        let mut vertex_normals = vec![Vec3::ZERO; self.vertex_count()];
 
-        for triangle in self.indices.as_chunks::<3>().0 {
-            let p = |i: u32| self.positions.get(i as usize).copied().unwrap_or_default();
-            let face = (p(triangle[1]) - p(triangle[0])).cross(p(triangle[2]) - p(triangle[0]));
-            let Some(face_dir) = face.try_normalize() else { continue };
+        let faces = self.indices.as_chunks::<3>().0.iter().filter_map(|&triangle| {
+            let corners = triangle.map(|index| index as usize);
+            let [Some(a), Some(b), Some(c)] = corners.map(|index| self.positions.get(index)) else { return None };
 
-            for &v in triangle {
-                let index = v as usize;
-                if let Some(normal) = vertex_normals.get_mut(index) {
-                    *normal += face;
-                }
-                let Some(&welded) = welded_vertices.get(index) else { continue };
-                let Some(anchor) = anchor_dirs.get_mut(welded as usize) else { continue };
+            let face = (*b - *a).cross(*c - *a);
+            Some((corners, face))
+        });
 
-                if *anchor == Vec3::ZERO {
-                    *anchor = face_dir;
+        // Skip side tracking when every welded position has one source index
+        if welded_count == self.vertex_count() {
+            for (corners, face) in faces {
+                if !face.is_finite() {
+                    continue;
                 }
-                let side = usize::from(face_dir.dot(*anchor) <= OPPOSITE_SIDE_COS);
-                if let Some(bucket) = sides.get_mut(welded as usize) {
-                    bucket[side] += face;
+
+                for index in corners {
+                    vertex_normals[index] += face;
                 }
+            }
+
+            for normal in &mut vertex_normals {
+                *normal = area_direction(*normal).unwrap_or(Vec3::Y);
+            }
+
+            return vertex_normals;
+        }
+
+        let mut welded_normals = vec![WeldedNormal::default(); welded_count];
+        let mut incident_sides = vec![[false; 2]; self.vertex_count()];
+
+        for (corners, face) in faces {
+            let Some(direction) = area_direction(face) else { continue };
+            let welded = corners.map(|index| welded_vertices[index]);
+            for (index, weld, neighbours) in [
+                (corners[0], welded[0], [welded[1], welded[2]]),
+                (corners[1], welded[1], [welded[2], welded[0]]),
+                (corners[2], welded[2], [welded[0], welded[1]]),
+            ] {
+                let side = welded_normals[weld as usize].add_face(face, direction, neighbours);
+                incident_sides[index][side] = true;
+                vertex_normals[index] += face;
             }
         }
 
-        welded_vertices
-            .iter()
-            .zip(&vertex_normals)
-            .map(|(&welded, own_normal)| {
-                let w = welded as usize;
-                let side = own_normal.try_normalize().zip(anchor_dirs.get(w)).map_or(0, |(dir, anchor)| usize::from(dir.dot(*anchor) <= OPPOSITE_SIDE_COS));
-                sides.get(w).and_then(|bucket| bucket[side].try_normalize()).or_else(|| own_normal.try_normalize()).unwrap_or(Vec3::Y)
-            })
-            .collect()
+        for ((weld, normal), sides) in welded_vertices.into_iter().zip(&mut vertex_normals).zip(incident_sides) {
+            let welded_sum = welded_normals[weld as usize].sum_for(sides);
+            *normal = welded_sum.and_then(area_direction).or_else(|| area_direction(*normal)).unwrap_or(Vec3::Y);
+        }
+
+        vertex_normals
     }
 
     /// Replace normals with [`Mesh::smooth_normals`] on this mesh.
@@ -1025,21 +1058,110 @@ mod tests {
 
     #[test]
     fn smooth_normals_keeps_opposite_faces_on_double_sided_geometry() {
-        let front_positions = vec![Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y];
-        let mut positions = front_positions.clone();
-        positions.extend(front_positions);
-        let mut uvs = vec![Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y];
-        uvs.extend(vec![Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y]);
-        // Front faces +Z (CCW), back faces -Z (reversed winding at identical positions)
-        let indices = vec![0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6];
-        let mut card = Mesh::from_parts(positions, None, uvs, indices, "Card").unwrap();
-        card.compute_smooth_normals();
+        let corners = [Vec3::ZERO, Vec3::X, Vec3::new(1.0, 1.0, 0.0), Vec3::Y];
+        let corner_uvs = [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y];
+        let front = [0, 1, 2, 0, 2, 3];
 
-        for normal in &card.normals[..4] {
-            assert!((*normal - Vec3::Z).length() < 1e-5, "front side should face +Z: {normal:?}");
+        // The reverse side can use either diagonal across the card
+        for back in [[4, 6, 5, 4, 7, 6], [4, 7, 5, 5, 7, 6]] {
+            let indices = front.into_iter().chain(back).collect();
+            let mut card = Mesh::from_parts(corners.repeat(2), None, corner_uvs.repeat(2), indices, "Card").unwrap();
+
+            card.compute_smooth_normals();
+
+            for normal in &card.normals[..4] {
+                assert!((*normal - Vec3::Z).length() < 1e-5, "front side should face +Z: {normal:?}");
+            }
+            for normal in &card.normals[4..] {
+                assert!((*normal + Vec3::Z).length() < 1e-5, "back side should face -Z: {normal:?}");
+            }
         }
-        for normal in &card.normals[4..] {
-            assert!((*normal + Vec3::Z).length() < 1e-5, "back side should face -Z: {normal:?}");
+    }
+
+    #[test]
+    fn smooth_normals_separates_both_sides_of_a_bent_sheet_at_a_uv_seam() {
+        let rotation = glam::Quat::from_rotation_y(2.0);
+        let across = rotation * Vec3::X;
+        let hinge = Vec3::Y;
+        let up = rotation * Vec3::Z;
+        let corners = [Vec3::ZERO, across, hinge, Vec3::ZERO, hinge, up];
+        let mut sheet = Mesh { positions: corners.repeat(2), indices: vec![0, 1, 2, 3, 4, 5, 6, 8, 7, 9, 11, 10], ..Mesh::default() };
+
+        for _ in 0..2 {
+            let normals = sheet.smooth_normals();
+
+            for (front, back) in [(0, 6), (3, 9), (2, 8), (4, 10)] {
+                assert!(normals[front].dot(across) > 0.5 && normals[front].dot(up) > 0.5, "{normals:?}");
+                assert!((normals[front] + normals[back]).length() < 1e-5, "{normals:?}");
+            }
+
+            // Visit the perpendicular pair before the original anchor
+            sheet.indices.rotate_left(3);
+        }
+    }
+
+    #[test]
+    fn smooth_normals_do_not_change_when_incident_faces_split_an_index() {
+        let mut mesh = Mesh {
+            positions: vec![Vec3::ZERO, 3.0 * Vec3::X, Vec3::Y, Vec3::ZERO, Vec3::X + 2.0 * Vec3::Z, -Vec3::Y, -Vec3::X + 2.0 * Vec3::Z],
+            indices: vec![0, 1, 2, 3, 4, 5, 3, 5, 6],
+            ..Mesh::default()
+        };
+
+        let joined = mesh.smooth_normals();
+
+        mesh.indices[6] = mesh.vertex_count() as u32;
+        mesh.positions.push(Vec3::ZERO);
+        let split = mesh.smooth_normals();
+
+        assert!(joined[0].dot(joined[3]) > 0.999, "{joined:?}");
+        for normal in [split[0], split[3], split[7]] {
+            assert!(normal.dot(joined[3]) > 0.999, "{split:?}");
+        }
+    }
+
+    #[test]
+    fn smooth_normals_use_incident_faces_when_an_index_is_shared_by_both_sides() {
+        let mesh = Mesh {
+            positions: vec![Vec3::ZERO, Vec3::X, Vec3::Y, -Vec3::X, 2.0 * Vec3::Y, Vec3::ZERO, Vec3::X, Vec3::Y],
+            indices: vec![0, 1, 2, 0, 3, 4, 5, 6, 7],
+            ..Mesh::default()
+        };
+
+        let normals = mesh.smooth_normals();
+
+        assert!(normals[0].dot(-Vec3::Z) > 0.999, "shared index follows its larger incident face");
+        assert!(normals[5].dot(Vec3::Z) > 0.999, "the separate front index still follows its own side");
+    }
+
+    #[test]
+    fn smooth_normals_keep_a_single_sided_tip_smooth_across_seams() {
+        let rim = [Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y];
+
+        for height in [4.0, 4000.0] {
+            let apex = height * Vec3::Z;
+            let positions = (0..4).flat_map(|side| [apex, rim[side], rim[(side + 1) % 4]]).collect();
+            let mesh = Mesh { positions, indices: (0..12).collect(), ..Mesh::default() };
+
+            let normals = mesh.smooth_normals();
+
+            for normal in normals.iter().step_by(3) {
+                assert!(normal.dot(Vec3::Z) > 0.999, "split apex at height {height}: {normal:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn smooth_normals_preserve_face_contributions_at_different_scales() {
+        let corners = [Vec3::ZERO, Vec3::X, Vec3::Y, -Vec3::X, -Vec3::Y];
+
+        for scale in [4e-12, 1e10] {
+            let positions = corners.map(|vertex| vertex * scale).to_vec();
+            let mesh = Mesh { positions, indices: vec![0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1], ..Mesh::default() };
+
+            let normals = mesh.smooth_normals();
+
+            assert!(normals.iter().all(|normal| normal.abs_diff_eq(Vec3::Z, 1e-5)), "{normals:?}");
         }
     }
 }

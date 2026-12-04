@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use serde_json::{Value, json};
-use texturecraft_formats::export::{MAX_PRESET_NAME, sanitize_file_stem};
+use texturecraft_formats::export::{MAX_PRESET_NAME, sanitize_library_stem};
 use texturecraft_formats::{ExportPreset, NEW_BUILTIN_PRESET_NAMES, builtin_preset, builtin_preset_catalog, preset_from_json};
 
 use crate::commands::{CommandSpec, always, bad, strp};
@@ -65,7 +65,7 @@ pub fn unqualified_preset_name(name: &str) -> &str {
 
 /// Library file stem: two names with the same stem would share a file.
 fn file_key(name: &str) -> String {
-    sanitize_file_stem(name.trim()).to_ascii_lowercase()
+    sanitize_library_stem(name.trim()).to_ascii_lowercase()
 }
 
 impl UserPresets {
@@ -112,7 +112,7 @@ impl UserPresets {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn file(&self, name: &str) -> Option<std::path::PathBuf> {
-        self.dir.as_ref().map(|d| d.join(format!("{}.json", sanitize_file_stem(name.trim()))))
+        self.dir.as_ref().map(|d| d.join(format!("{}.json", sanitize_library_stem(name.trim()))))
     }
 
     /// Mirror a saved preset to the library folder; `replaced` is the name it had before.
@@ -463,7 +463,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let name = "Roblox SurfaceAppearance (separate maps)";
         let custom = preset(name);
-        std::fs::write(dir.path().join(format!("{}.json", sanitize_file_stem(name))), custom.to_string()).unwrap();
+        std::fs::write(dir.path().join(format!("{}.json", sanitize_library_stem(name))), custom.to_string()).unwrap();
         let mut s = session();
         assert_eq!(run(&mut s, "export.preset.get", json!({"name": name})).unwrap()["maps"].as_array().unwrap().len(), 4);
 

@@ -30,6 +30,7 @@ fn sample() -> Sample {
     let pf = ProjectFile {
         project: p,
         pixels,
+        stroke_replay: None,
         baked: [(0, baked)].into(),
         mesh: Some(("glb".into(), vec![1, 2, 3, 4, 5])),
         mesh_uvs: None,
@@ -82,6 +83,23 @@ fn round_trip_is_identical_and_deterministic() {
     builtin.thumbnail = None;
     builtin.project.mesh = "builtin:sphere".into();
     assert_same(&builtin, &load_project_bytes(&save_project_bytes(&builtin).unwrap()).unwrap());
+}
+
+#[test]
+fn large_stroke_replay_is_saved_with_the_raster() {
+    let mut project = sample().pf;
+    const REPLAY_BYTES: usize = (32 << 20) + 1;
+    project.stroke_replay = Some(StrokeReplayData::snapshot(|| Ok(vec![1; REPLAY_BYTES])));
+
+    let saved = save_project_bytes(&project).unwrap();
+    let reopened = load_project_bytes(&saved).unwrap();
+
+    assert_same(&project, &reopened);
+    assert!(reopened.warnings.is_empty());
+    let restored = reopened.stroke_replay.unwrap();
+    let bytes = restored.bytes().unwrap();
+    assert_eq!(bytes.len(), REPLAY_BYTES);
+    assert!(bytes.iter().all(|&byte| byte == 1));
 }
 
 #[test]
@@ -228,6 +246,24 @@ fn tile_bin(res: u32, comps: usize, tiles: &[(u32, u32)]) -> Vec<u8> {
         b.extend(vec![7u8; TILE_AREA * comps * 2]);
     }
     b
+}
+
+#[test]
+fn an_unreadable_stroke_replay_member_preserves_raster_paint() {
+    let paint = sample().paint;
+    let raster_name = format!("pixels/layer_{}_baseColor.bin", paint.0);
+    let mut bytes = zip_with(&[(STROKE_REPLAY_ENTRY, b"optional replay data".to_vec()), (&raster_name, tile_bin(128, 4, &[(1, 1)]))]);
+    let replay_offset = {
+        let mut zip = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+        usize::try_from(zip.by_name(STROKE_REPLAY_ENTRY).unwrap().data_start().unwrap()).unwrap()
+    };
+    bytes[replay_offset] ^= 0xff;
+
+    let loaded = load_project_bytes(&bytes).unwrap();
+
+    assert!(loaded.stroke_replay.is_none());
+    assert!(loaded.warnings.iter().any(|warning| warning.contains("raster paint")));
+    assert_eq!(loaded.pixels.layer(paint, Channel::BaseColor).unwrap().get(64, 64), [0x0707; 4]);
 }
 
 #[test]
