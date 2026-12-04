@@ -79,16 +79,17 @@ fn texel_distance(dab: Dab, pixel: vec2<u32>, hit: vec2<u32>) -> f32 {
 }
 
 // The stamp's opacity at `pixel` as the CPU raster gathers it (before the quick mask), and its
-// nearest in-volume distance for the center
-fn smudge_texel(pixel: vec2<u32>, first: u32) -> f32 {
+// nearest in-volume distance (NO_DISTANCE outside) for the center
+fn smudge_texel(pixel: vec2<u32>, first: u32) -> vec2<f32> {
     let hit = textureLoad(uv_surface, vec2<i32>(pixel), 0).xy;
-    if hit.x == NONE { return 0.0; }
+    if hit.x == NONE { return vec2(0.0, NO_DISTANCE); }
     let dab = dabs[tiles[first]];
     var opacity = 0.0;
+    var distance = NO_DISTANCE;
     if params.flags.x != 0u {
         opacity = uv_opacity(dab, pixel);
     } else {
-        let distance = texel_distance(dab, pixel, hit);
+        distance = texel_distance(dab, pixel, hit);
         if distance < NO_DISTANCE {
             atomicMin(&stamp_state[STATE_DISTANCE], bitcast<u32>(distance));
         }
@@ -109,31 +110,36 @@ fn smudge_texel(pixel: vec2<u32>, first: u32) -> f32 {
         atomicMax(&stamp_state[STATE_MAX_X], pixel.x);
         atomicMax(&stamp_state[STATE_MAX_X + 1u], pixel.y);
     }
-    return max(opacity, 0.0);
+    return vec2(max(opacity, 0.0), distance);
 }
 
+// The scratch: per tile the opacity per texel, and from the tile header's last word the
+// distance per texel, which the center compares exactly as measured
 @compute @workgroup_size(8, 8)
 fn smudge_measure(@builtin(global_invocation_id) id: vec3<u32>) {
     let header = id.z * 6u;
     let origin = vec2(tiles[header], tiles[header + 1u]) + vec2(id.x * 2u, id.y);
     let first = tiles[header + 2u];
-    let local = id.z * 4096u + id.y * 64u + id.x * 2u;
-    alpha_out[local] = bitcast<u32>(smudge_texel(origin, first));
-    alpha_out[local + 1u] = bitcast<u32>(smudge_texel(origin + vec2(1u, 0u), first));
+    let local = id.y * 64u + id.x * 2u;
+    let distances = tiles[header + 5u] + local;
+    let a = smudge_texel(origin, first);
+    let b = smudge_texel(origin + vec2(1u, 0u), first);
+    alpha_out[id.z * 4096u + local] = bitcast<u32>(a.x);
+    alpha_out[id.z * 4096u + local + 1u] = bitcast<u32>(b.x);
+    alpha_out[distances] = bitcast<u32>(a.y);
+    alpha_out[distances + 1u] = bitcast<u32>(b.y);
 }
 
 // The first texel (row-major) at the nearest distance, the CPU raster's stamp center
 @compute @workgroup_size(8, 8)
 fn smudge_center(@builtin(global_invocation_id) id: vec3<u32>) {
     let header = id.z * 6u;
-    let first = tiles[header + 2u];
     let nearest = atomicLoad(&stamp_state[STATE_DISTANCE]);
     let width = textureDimensions(uv_surface).x;
+    let distances = tiles[header + 5u] + id.y * 64u + id.x * 2u;
     for (var k = 0u; k < 2u; k++) {
         let pixel = vec2(tiles[header], tiles[header + 1u]) + vec2(id.x * 2u + k, id.y);
-        let hit = textureLoad(uv_surface, vec2<i32>(pixel), 0).xy;
-        if hit.x == NONE { continue; }
-        if bitcast<u32>(texel_distance(dabs[tiles[first]], pixel, hit)) == nearest {
+        if nearest != bitcast<u32>(NO_DISTANCE) && alpha_out[distances + k] == nearest {
             atomicMin(&stamp_state[STATE_CENTER], pixel.y * width + pixel.x);
         }
     }
@@ -156,6 +162,9 @@ fn smudge_resolve() {
     if params.flags.x == 0u {
         let width = textureDimensions(uv_surface).x;
         let index = atomicLoad(&stamp_state[STATE_CENTER]);
+
+        // Texels but no center cannot happen (opacity needs the volume); drag nothing, keep the trail
+        if index == 0xffffffffu { return; }
         center = vec2(f32(index % width), f32(index / width)) + 0.5;
     }
     let lane = atomicLoad(&stamp_state[STATE_LANE]) * 4u;
