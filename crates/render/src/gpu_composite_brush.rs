@@ -223,7 +223,8 @@ mod tests {
 
     /// A live clone and a live smudge read their carried values on the device as the CPU paints
     /// the same values: scalars packed four per source layer (clone) or one per layer (smudge),
-    /// the signed Height, Base Color, and a clone offset whose stroke reaches up to the set's edge
+    /// the signed Height, Base Color, and a clone offset whose stroke reaches up to the set's edge;
+    /// a smudge of the layer's own paint deposits each channel by its own alpha
     #[test]
     fn a_live_pickup_reads_its_carried_values_on_the_device() {
         use texturecraft_paint::{BrushAlpha, BrushSettings, Pickup, PickupMode, UvStamp};
@@ -277,8 +278,10 @@ mod tests {
         };
         let values =
             BTreeMap::from([(Channel::BaseColor, [0.9, 0.1, 0.1]), (Channel::Height, [0.0; 3]), (Channel::Roughness, [0.0; 3]), (Channel::Metallic, [1.0; 3])]);
-        for mode in [PickupMode::Clone { offset: OFFSET }, PickupMode::Smudge { strength: 0.8 }] {
-            let pickup = Pickup::new(mode, source.clone(), gbuf.clone(), channels);
+        let paint: BTreeMap<Channel, TileImage> = channels.iter().filter_map(|&channel| Some((channel, pixels.layer(layer_id, channel)?.clone()))).collect();
+        for (mode, own) in [(PickupMode::Clone { offset: OFFSET }, false), (PickupMode::Smudge { strength: 0.8 }, false), (PickupMode::Smudge { strength: 0.8 }, true)] {
+            let pickup =
+                if own { Pickup::from_paint(mode, paint.clone(), gbuf.clone(), channels) } else { Pickup::new(mode, source.clone(), gbuf.clone(), channels) };
             let input = crate::gpu_brush::BrushInput {
                 mesh: mesh.clone(),
                 bvh: Arc::new(texturecraft_geom::Bvh::new(&mesh)),
@@ -295,8 +298,10 @@ mod tests {
             let mut stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).unwrap();
             let tiles = stroke.append_uv(&stamps).unwrap();
             let (alpha, carried) = stroke.read_carried(&tiles).unwrap();
+            let carried_alpha = stroke.read_channel_alphas(&tiles).unwrap();
+            assert_eq!(carried_alpha.is_empty(), !own, "{mode:?}: only the own paint keeps an alpha per channel");
             let covered: Vec<(u32, u32)> = (0..SIZE).flat_map(|y| (0..SIZE).map(move |x| (x, y))).filter(|&(x, y)| alpha.get(x, y)[0] != 0).collect();
-            let edge = covered.iter().any(|&(_, y)| i64::from(y) + OFFSET[1] >= i64::from(SIZE) - 3);
+            let edge = own || covered.iter().any(|&(_, y)| i64::from(y) + OFFSET[1] >= i64::from(SIZE) - 3);
             assert!(covered.len() > 200 && edge, "{mode:?}: the stroke covers {} texels, up to the clone's edge: {edge}", covered.len());
 
             let preview = StrokePreview {
@@ -308,7 +313,7 @@ mod tests {
                 mask_gray: MaskGray::Value(1.0),
                 stencil: None,
                 carried,
-                carried_alpha: BTreeMap::new(),
+                carried_alpha,
                 carried_mask: None,
             };
             let inputs = Inputs {
