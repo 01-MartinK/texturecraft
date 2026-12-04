@@ -38,7 +38,7 @@ impl PreviewRequest {
                 match orb.material(id, self.size_px) {
                     Ok(pixels) => Some(material_preview_image(self.size_px, &pixels?)),
                     Err(error) => {
-                        log::error!("The preview of {id} failed on the GPU: {error}");
+                        crate::preview_device::report_error(id, &error.to_string());
                         None
                     }
                 }

@@ -3102,6 +3102,21 @@ pub(crate) mod tests {
         assert_eq!(link.sync(&mut session, None, None, 0, 0.0).prewarm_pickup, None, "a CPU set has no GPU variant");
     }
 
+    /// The previews' composite device and the resize's stroke-replay brush follow the GPU
+    /// compositing settings: CPU selected or an adapter that refuses gives neither
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn preview_and_resize_devices_follow_the_gpu_compositing_settings() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let mut link = link();
+        link.composite_device = Some(Arc::new(HeadlessPreviews::new(&gpu)));
+        link.brush_device = Some(Arc::new(HeadlessBrush(Mutex::new(gpu))));
+        for (enabled, preferred, on) in [(true, true, true), (false, true, false), (true, false, false)] {
+            (link.gpu_composite_enabled, link.prefer_gpu_layers) = (enabled, preferred);
+            assert_eq!((link.composite_device().is_some(), link.resize_brush_device().is_some()), (on, on), "enabled {enabled}, preferred {preferred}");
+        }
+    }
+
     /// Dropping an overview job (a reset, a shift change, the preview turned off, the set's
     /// composite accepted) stops its worker before it composites
     #[cfg(not(target_arch = "wasm32"))]

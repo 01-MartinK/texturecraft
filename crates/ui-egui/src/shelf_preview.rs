@@ -132,7 +132,7 @@ impl ShelfPreview {
             ShelfPreview::Filter(id) => match preview::filter(id, size, crate::preview_device::current().as_deref()) {
                 Ok(samples) => Some(sphere_image(size, &samples?)),
                 Err(error) => {
-                    log::error!("The preview of {id} failed on the GPU: {error}");
+                    crate::preview_device::report_error(id, &error.to_string());
                     None
                 }
             },
