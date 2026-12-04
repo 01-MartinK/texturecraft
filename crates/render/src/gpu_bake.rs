@@ -121,9 +121,7 @@ pub fn raytracing_available() -> bool {
 }
 
 fn bake_adapter() -> Result<(wgpu::Adapter, String, wgpu::Limits), String> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
-    let options = wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() };
-    let adapter = pollster::block_on(instance.request_adapter(&options)).map_err(|e| format!("no GPU adapter: {e}"))?;
+    let adapter = crate::headless::adapter()?;
     let info = adapter.get_info();
     let limits = adapter.limits();
     let flags = adapter.get_downlevel_capabilities().flags;
@@ -134,7 +132,7 @@ fn bake_adapter() -> Result<(wgpu::Adapter, String, wgpu::Limits), String> {
     Ok((adapter, info.name, limits))
 }
 
-fn unsupported_adapter(device_type: wgpu::DeviceType, flags: wgpu::DownlevelFlags, limits: &wgpu::Limits) -> Option<&'static str> {
+pub(crate) fn unsupported_adapter(device_type: wgpu::DeviceType, flags: wgpu::DownlevelFlags, limits: &wgpu::Limits) -> Option<&'static str> {
     if device_type == wgpu::DeviceType::Cpu {
         return Some("is a software renderer");
     }
@@ -468,6 +466,7 @@ mod tests {
 
     #[test]
     fn gpu_respects_secondary_ray_filters_and_ground_plane() {
+        let _turn = crate::headless::TestGpuTurn::take();
         let Some(gpu) = gpu() else { return };
 
         let mut mesh = primitives::material_ball();
@@ -496,6 +495,7 @@ mod tests {
 
     #[test]
     fn gpu_bake_matches_the_cpu() {
+        let _turn = crate::headless::TestGpuTurn::take();
         let Some(gpu) = gpu() else { return };
 
         // Low poly: the material ball (self-occluding); every ray map with its own settings
@@ -564,6 +564,7 @@ mod tests {
     #[test]
     #[ignore]
     fn gpu_bake_speed() {
+        let _turn = crate::headless::TestGpuTurn::take();
         let Some(g) = gpu() else { return };
         let ball = primitives::material_ball();
         let rays = RaySettings { rays: 64, ..RaySettings::default() };

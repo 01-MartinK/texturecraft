@@ -88,14 +88,15 @@ async fn inspect(c: &Conn) -> Value {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn textures_export_accepts_per_map_settings() {
-    let dir = tmp("map-options");
-    let (client, server) = connect(workspace(&dir)).await;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let (client, server) = connect(workspace(dir)).await;
 
     let result = tool(
         &client,
         "textures_export",
         json!({"dir": "textures", "preset": "glTF PBR Metal Roughness", "maps": [
-            {"map": 0, "format": "pgm", "bitDepth": 16},
+            {"map": 0, "format": "pgm", "bitDepth": 16, "size": 256},
             {"map": 1, "enabled": false}
         ]}),
     )
@@ -104,9 +105,42 @@ async fn textures_export_accepts_per_map_settings() {
     let files = result["files"].as_array().unwrap();
     assert_eq!(files.len(), 2, "{result}");
     let graymap = files.iter().filter_map(Value::as_str).find(|path| path.ends_with(".pgm")).unwrap();
-    assert!(std::fs::read(dir.join(graymap)).unwrap().starts_with(b"P5\n128 128\n65535\n"));
+    assert!(std::fs::read(dir.join(graymap)).unwrap().starts_with(b"P5\n256 256\n65535\n"));
+    let inherited = files.iter().filter_map(Value::as_str).find(|path| path.ends_with(".png")).unwrap();
+    assert_eq!(image::image_dimensions(dir.join(inherited)).unwrap(), (128, 128));
+
     shutdown(client, server).await;
-    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn textures_export_reports_the_shader_sidecar_and_write_failures() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let (client, server) = connect(workspace(dir)).await;
+    let params = json!({"dir": "textures", "shaderParameters": [0]});
+
+    let result = tool(&client, "textures_export", params.clone()).await;
+
+    let files = result["files"].as_array().unwrap();
+    let sidecar = files.iter().filter_map(Value::as_str).find(|name| name.ends_with("_shaders.json")).expect("shader settings file");
+    let path = dir.join(sidecar);
+    let settings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(settings["shaders"][0]["textureSets"].as_array().unwrap().len(), 1);
+    assert!(settings["shaders"][0]["model"].is_string());
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let result = tool(&client, "textures_export", params).await;
+
+    assert!(result["warnings"].as_array().unwrap().iter().any(|warning| warning.as_str().is_some_and(|text| text.contains("shader settings file"))));
+    assert!(result["files"].as_array().unwrap().iter().any(|file| file.as_str().is_some_and(|name| name.ends_with(".png"))));
+
+    let error = tool_err(&client, "textures_export", json!({"dir": "invalid", "shaderParameters": [99]})).await;
+
+    assert!(error.contains("shaderParameters"));
+    assert!(!dir.join("invalid").exists());
+
+    shutdown(client, server).await;
 }
 
 fn top(s: &Value) -> &Value {
@@ -258,7 +292,7 @@ async fn agent_completes_texturing_tasks() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-const TOOLS: [&str; 22] = [
+const TOOLS: [&str; 23] = [
     "mesh_reimport",
     "mesh_export",
     "bake_mesh_add",
@@ -281,6 +315,7 @@ const TOOLS: [&str; 22] = [
     "ui_screenshot",
     "ui_inspect",
     "ui_menu_invoke",
+    "agent_folders",
 ];
 
 #[tokio::test(flavor = "multi_thread")]
@@ -291,6 +326,10 @@ async fn paths_outside_the_workspace_are_rejected() {
     std::fs::create_dir_all(&outside).unwrap();
     let (c, server) = connect(workspace(&root)).await;
     tool(&c, "project_save", json!({"path": "ok.tcraft"})).await;
+    // The session names the roots its file tools use.
+    let folders = tool(&c, "agent_folders", json!({})).await;
+    assert_eq!(folders["write_folder"], json!(root.to_string_lossy()), "{folders}");
+    assert_eq!(folders["read_folder"], json!(root.to_string_lossy()), "{folders}");
     std::fs::copy(root.join("ok.tcraft"), outside.join("secret.tcraft")).unwrap();
     let abs = outside.join("secret.tcraft").display().to_string();
     for path in ["../outside/secret.tcraft", abs.as_str(), "C:/secret.tcraft", "/etc/passwd", "a/../../outside/secret.tcraft", "a\\..\\x.tcraft"] {
@@ -352,7 +391,8 @@ async fn every_tool_rejects_junk_without_panicking() {
             if n == 0 && ["project_new", "bake", "viewport_render"].contains(&t.as_str()) {
                 continue;
             }
-            let may_succeed = t == "session_inspect" || (t == "command_list" && n != 1);
+            // The reads that take no arguments ignore them.
+            let may_succeed = ["session_inspect", "agent_folders"].contains(&t.as_str()) || (t == "command_list" && n != 1);
             let r = call(&c, t, junk.clone()).await;
             let failed = r.as_ref().map_or(true, |r| r.is_error == Some(true));
             assert!(failed || may_succeed, "{t} accepted junk #{n}: {:?}", r.map(|r| text(&r)));

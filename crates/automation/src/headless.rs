@@ -92,6 +92,37 @@ impl Headless {
         Headless { session, fs, gpu: None }
     }
 
+    /// The `agent_folders` answer for this session: the roots its file tools use.
+    pub fn folders_answer(&self) -> Value {
+        match &self.fs {
+            Filesystem::Workspace(workspace) => crate::agents::folders_answer(workspace),
+            Filesystem::Denied => json!({
+                "read_folder": null,
+                "write_folder": null,
+                "confined": true,
+                "note": "This session has no file access: start it with --read-root and --write-root.",
+            }),
+            Filesystem::TrustedLocal => json!({
+                "read_folder": null,
+                "write_folder": null,
+                "confined": false,
+                "note": "File tools take this computer's paths as given.",
+            }),
+        }
+    }
+
+    /// The open window's `session` for one agent request, with file access only below the agent
+    /// folders in `workspace`. Unlike [`Self::new`] it leaves the session as the window has it (its
+    /// brush presets, the window's GPU baker); [`Self::into_session`] hands it back.
+    pub fn confined(session: Session, workspace: AuthorizedWorkspace) -> Headless {
+        Headless { session, fs: Filesystem::Workspace(workspace), gpu: None }
+    }
+
+    /// The session, for the window to keep after [`Self::confined`].
+    pub fn into_session(self) -> Session {
+        self.session
+    }
+
     /// The session a fresh server starts with: the material ball at 1024.
     pub fn default_session() -> Result<Session, AutomationError> {
         Ok(Session::new_project("Untitled", primitives::material_ball(), "builtin:material_ball", None, 1024)?)
@@ -124,7 +155,7 @@ impl Headless {
         match &self.fs {
             Filesystem::Denied => Err(bad("file access is not granted: start the server with --write-root <dir>")),
             Filesystem::TrustedLocal => {
-                // Atomic: a crash or full disk never leaves a half-written project.
+                // Replace the project only after the temporary file has been written
                 let tmp = format!("{path}.tmp");
                 let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
                 if res.is_err() {
@@ -277,37 +308,66 @@ impl Headless {
     /// Save as `.tcraft` to `path`, or to the project's own file.
     pub fn save(&mut self, path: Option<&str>) -> Result<Value, AutomationError> {
         self.require_project()?;
+
         let target = match path.or(self.session.path.as_deref()) {
             Some(p) if ext_of(p) == PROJECT_EXT => p.to_string(),
             Some(p) => format!("{p}.{PROJECT_EXT}"),
             None => return Err(bad("the project has no file yet: give `path`")),
         };
+
         self.write(&target, &self.session.to_project_bytes()?)?;
+
         self.session.path = Some(target.clone());
         self.session.modified = false;
+
         Ok(json!({ "path": target }))
     }
 
     /// Export textures to `dir` (`file.exportTextures` params: preset, ts, format, padding, size…).
-    pub fn export(&mut self, p: &Value) -> Result<Value, AutomationError> {
+    pub fn export(&mut self, params: &Value) -> Result<Value, AutomationError> {
+        use texturecraft_engine::shader_parameters::{shader_parameters_param, shader_parameters_sidecar};
+
         self.require_project()?;
-        let dir = p.get("dir").and_then(Value::as_str).filter(|d| !d.is_empty()).ok_or_else(|| bad("`dir` is required"))?;
-        let opts = file_cmds::export_options(&self.session, p, "textures.export")?;
-        let n = self.session.set_count();
-        let sets: Vec<usize> = match p.get("ts") {
-            None | Some(Value::Null) => (0..n).collect(),
-            Some(Value::String(a)) if a == "all" => (0..n).collect(),
-            Some(v) => vec![v.as_u64().and_then(|t| usize::try_from(t).ok()).filter(|t| *t < n).ok_or_else(|| bad(format!("invalid `ts` {v}")))?],
+        let dir = params.get("dir").and_then(Value::as_str).filter(|dir| !dir.is_empty()).ok_or_else(|| bad("`dir` is required"))?;
+        let options = file_cmds::export_options(&self.session, params, "textures.export")?;
+        let set_count = self.session.set_count();
+        let sets: Vec<usize> = match params.get("ts") {
+            None | Some(Value::Null) => (0..set_count).collect(),
+            Some(Value::String(selection)) if selection == "all" => (0..set_count).collect(),
+            Some(value) => vec![
+                value
+                    .as_u64()
+                    .and_then(|index| usize::try_from(index).ok())
+                    .filter(|index| *index < set_count)
+                    .ok_or_else(|| bad(format!("invalid `ts` {value}")))?,
+            ],
         };
-        let files = self.session.export_files(&sets, &opts)?;
+        let shader_sets = shader_parameters_param(&self.session.doc.project, params, &sets, "textures.export")?;
+
+        let files = self.session.export_files(&sets, &options)?;
+        let sidecar = shader_sets.map(|sets| shader_parameters_sidecar(&self.session.doc.project, &sets, &files));
         self.create_dir_all(dir)?;
         let mut written = Vec::new();
-        for f in &files {
-            let path = join(dir, &f.name);
-            self.write(&path, &f.bytes)?;
+        let mut warnings = Vec::new();
+        for file in files {
+            let path = join(dir, &file.name);
+            self.write(&path, &file.bytes)?;
             written.push(path);
+            warnings.extend(file.warnings);
         }
-        let warnings: Vec<&String> = files.iter().flat_map(|f| &f.warnings).collect();
+
+        if let Some(sidecar) = sidecar {
+            let result = sidecar.and_then(|file| {
+                let path = join(dir, &file.name);
+                self.write(&path, &file.bytes).map_err(|error| error.to_string())?;
+                Ok(path)
+            });
+            match result {
+                Ok(path) => written.push(path),
+                Err(error) => warnings.push(format!("The shader settings file was not written: {error}")),
+            }
+        }
+
         Ok(json!({ "files": written, "warnings": warnings }))
     }
 
@@ -376,7 +436,7 @@ impl Headless {
 
         let gpu = match self.gpu.get_or_insert_with(Gpu::new) {
             Ok(g) => g,
-            Err(e) => return Err(AutomationError::Other(format!("cannot render: {e}"))),
+            Err(e) => return Err(AutomationError::Other(format!("cannot render: {e}; path tracing (`samples`) needs no GPU"))),
         };
 
         // Last-resort guard: wgpu panics on device errors; drop the device and report instead

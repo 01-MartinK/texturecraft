@@ -6,6 +6,7 @@ use std::sync::{Arc, Weak};
 
 use rayon::prelude::*;
 use texturecraft_engine::compose::{DisplayKind, ImageRes, all_tiles, tile_bytes};
+use texturecraft_engine::core::AoMixing;
 use texturecraft_engine::{Session, ViewMode};
 use texturecraft_render::displace::trace_geometry;
 use texturecraft_render::gpu_trace::GpuTracer;
@@ -67,6 +68,7 @@ impl Gpu {
             let empty = Default::default();
             let baked = session.doc.baked.get(&set_index).unwrap_or(&empty);
             let composite = &cache.composite;
+            let ao_mixing = session.doc.project.texture_sets.get(set_index).map_or(AoMixing::Multiply, |set| set.ao_mixing);
 
             // Limit live converted pixels while retaining parallel conversion within each batch
             const UPLOAD_TILES_PER_BATCH: usize = 64;
@@ -74,7 +76,7 @@ impl Gpu {
                 let bytes: Vec<_> = batch
                     .par_iter()
                     .flat_map_iter(|&(tile_x, tile_y)| DisplayKind::ALL.into_iter().map(move |kind| (kind, tile_x, tile_y)))
-                    .map(|(kind, tile_x, tile_y)| (kind, tile_x, tile_y, tile_bytes(composite, baked, kind, tile_x, tile_y)))
+                    .map(|(kind, tile_x, tile_y)| (kind, tile_x, tile_y, tile_bytes(composite, baked, ao_mixing, kind, tile_x, tile_y)))
                     .collect();
                 for (kind, tile_x, tile_y, pixels) in bytes {
                     headless.renderer.upload_tile(&headless.device, &headless.queue, set_index, kind, tile_x, tile_y, &pixels);
@@ -84,14 +86,18 @@ impl Gpu {
             // The aux texture behind the mesh-map and mask views (rebuilt every render)
             let resolution = texturecraft_render::aux_size(cache.size);
             let aux = match session.view {
-                ViewMode::MeshMap(map) => {
-                    Some(texturecraft_render::mesh_maps::mesh_map_rgba(session.doc.baked.get(&set_index), map, resolution, cache.size, &composite.block_scales))
+                ViewMode::MeshMap(map) => Some((
+                    (resolution, resolution),
+                    texturecraft_render::mesh_maps::mesh_map_rgba(session.doc.baked.get(&set_index), map, resolution, cache.size, &composite.block_scales),
+                )),
+                ViewMode::Mask(id) if session.doc.project.locate(id).is_some_and(|(set, _, _)| set == set_index) => {
+                    let extent = texturecraft_render::mask_view_extent(cache.size);
+                    session.mask_view_rgba(id, extent).map(|rgba| (extent, rgba))
                 }
-                ViewMode::Mask(id) if session.doc.project.locate(id).is_some_and(|(set, _, _)| set == set_index) => session.mask_view_rgba(id, resolution),
                 _ => None,
             };
-            if let Some(rgba) = aux {
-                headless.renderer.upload_aux(&headless.device, &headless.queue, set_index, resolution, &rgba);
+            if let Some((extent, rgba)) = aux {
+                headless.renderer.upload_aux_sized(&headless.device, &headless.queue, set_index, extent, &rgba);
             }
         }
     }
@@ -162,7 +168,14 @@ fn trace_inputs(s: &mut Session) -> (TraceScene, TraceDisplay) {
         .texture_sets
         .iter()
         .zip(&s.caches)
-        .map(|(ts, c)| TraceSet { material: ts.material, composite: c.composite.clone(), height_strength: ts.atlas_height_strength() })
+        .map(|(ts, c)| TraceSet {
+            material: ts.material,
+            composite: c.composite.clone(),
+            height_strength: ts.atlas_height_strength(),
+            height_y_factor: ts.atlas_height_y_factor(),
+            height_in_normal: ts.height_in_normal(),
+            height_to_normal: ts.height_to_normal,
+        })
         .collect();
     let d = &s.doc.project.display;
     let env_image = d.environment_resource().and_then(|n| s.images.get(n));
@@ -197,10 +210,15 @@ pub fn shade(s: &Session) -> Shade {
         ViewMode::UvChecker => (3, 0),
         ViewMode::NormalHeightMesh => (4, 0),
     };
+    let active_set = s.doc.project.texture_sets.get(s.ts());
     Shade {
-        height_strength: s.doc.project.texture_sets.get(s.ts()).map(|t| t.atlas_height_strength()).unwrap_or(1.0),
+        height_strength: active_set.map_or(1.0, |t| t.atlas_height_strength()),
+        height_y_factor: active_set.map_or(1.0, |t| t.atlas_height_y_factor()),
+        height_in_normal: active_set.is_none_or(|t| t.height_in_normal()),
+        height_to_normal: active_set.map_or_else(Default::default, |t| t.height_to_normal),
         view_mode,
         channel,
+
         // Only the 2D view uses this default
         wireframe: true,
         ..Shade::from_project(&s.doc.project)
@@ -212,6 +230,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use texturecraft_engine::execute;
+    use texturecraft_render::headless::TestGpuTurn;
 
     /// A 64×32 Radiance `.hdr` (flat RGBE scanlines): a hot orange sky over a dim blue ground.
     fn sky_hdr() -> Vec<u8> {
@@ -234,10 +253,12 @@ mod tests {
         let mut s = Session::new_project("t", mesh, "builtin:material_ball", None, 256).unwrap();
         let name = s.import_resource_bytes("sky.hdr", sky_hdr()).unwrap();
         assert!(s.images[&name].rgba[0][0] > 10.0, "the decoder keeps HDR values");
+        let _turn = TestGpuTurn::take();
         let Ok(mut gpu) = Gpu::new() else {
             eprintln!("skipping: no GPU adapter");
             return;
         };
+
         let cam = s.camera;
         let (_, _, base) = gpu.render(&mut s, ViewKind::Scene, [160, 120], cam).unwrap();
         execute(&mut s, "display.set", &json!({"environment": format!("resource:{name}"), "specGloss": true, "parallax": true})).unwrap();
@@ -252,6 +273,7 @@ mod tests {
         let mut session = Session::new_project("Test", texturecraft_engine::geom::primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
         session.doc.project.display.taa = false;
         let name = session.import_resource_bytes("sky.hdr", sky_hdr()).unwrap();
+        let _turn = TestGpuTurn::take();
         let Ok(mut gpu) = Gpu::new() else {
             eprintln!("skipping: no GPU adapter");
             return;
@@ -283,6 +305,7 @@ mod tests {
         execute(&mut session, "viewport.view", &json!({"mode": "image", "image": "red"})).unwrap();
         let camera = session.camera;
         let uv = |ts| ViewKind::Uv { ts, zoom: 1.0, pan: [0.0, 0.0], rotation: 0.0 };
+        let _turn = TestGpuTurn::take();
         let Ok(mut gpu) = Gpu::new() else {
             eprintln!("skipping: no GPU adapter");
             return;
@@ -306,10 +329,12 @@ mod tests {
         let mesh = texturecraft_engine::geom::primitives::material_ball();
         let mut s = Session::new_project("t", mesh, "builtin:material_ball", None, 256).unwrap();
         execute(&mut s, "layer.add.fill", &json!({"color": [0.75, 0.42, 0.23], "roughness": 0.3, "metallic": 0.4})).unwrap();
+        let _turn = TestGpuTurn::take();
         let Ok(mut gpu) = Gpu::new() else {
             eprintln!("skipping: no GPU adapter");
             return;
         };
+
         let (cam, settings, size) = (s.camera, TraceSettings { bounces: 4 }, [64, 48]);
         let g = match gpu.path_trace(&mut s, size, cam, 384, &settings) {
             Ok((_, _, px)) => px,
@@ -319,7 +344,8 @@ mod tests {
             }
         };
         let (_, _, c) = path_trace(&mut s, size, cam, 384, &settings);
-        // Mean luminance per 8×8 block (8-bit levels) agrees.
+
+        // Block averages absorb the expected variation between individual traced samples
         let lum = |img: &[u8], x: usize, y: usize| {
             let p = &img[(y * 64 + x) * 4..(y * 64 + x) * 4 + 3];
             0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32
@@ -339,6 +365,7 @@ mod tests {
 
         // Atlas UV 0.75 is the middle of tile 1002
         execute(&mut s, "tool.strokeUv", &json!({"points": [[0.75, 0.5]]})).unwrap();
+        let _turn = TestGpuTurn::take();
         let Ok(mut gpu) = Gpu::new() else {
             eprintln!("skipping: no GPU adapter");
             return;

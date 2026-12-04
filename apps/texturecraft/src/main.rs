@@ -1,7 +1,7 @@
 //! TextureCraft desktop app.
 //!
 //! Usage: `texturecraft [project.tcraft | mesh.glb] [--control <port>] [--empty] [--version]`
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -251,6 +251,32 @@ impl eframe::App for Shell {
     }
 }
 
+/// Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI agents) names
+/// TextureCraft, the agent link serves the control channel for `texturecraft-cli mcp` and publishes
+/// `agent-connection.json` in the settings folder `dir` (`texturecraft_ui_egui::agents`), with the
+/// agent settings Edit › Settings › AI Agents saves there. `--control` manages its own server for the
+/// whole run instead.
+fn agents(ctx: &egui::Context, dir: Option<std::path::PathBuf>, control: Option<u16>) -> texturecraft_ui_egui::agents::Agents {
+    use texturecraft_automation::agents::{LAUNCHER_APP_ID, read_settings, write_settings};
+    // A file a crashed (or, on macOS, quit) launch left behind names a port nothing serves.
+    if let Some(dir) = &dir {
+        craft_control::agents::remove_stale_connection(dir);
+    }
+    let wake = ctx.clone();
+    let switch = craft_control::agents::AgentSwitch::watch(LAUNCHER_APP_ID, move || wake.request_repaint());
+    let settings = dir.as_deref().map(read_settings).unwrap_or_default();
+    let save_dir = dir.clone();
+    let save: texturecraft_ui_egui::agents::SaveFn = Box::new(move |settings| match &save_dir {
+        Some(dir) => write_settings(dir, settings),
+        None => Err("TextureCraft has no settings folder, so the agent settings can't be saved".into()),
+    });
+    let agents = texturecraft_ui_egui::agents::Agents::new(dir, version(), switch, settings, save);
+    match control {
+        Some(port) => agents.launched_with_control(port),
+        None => agents,
+    }
+}
+
 /// A script driving the app gets no network check and no update prompt over its window.
 fn checks_for_updates_at_start(control: Option<u16>) -> bool {
     control.is_none()
@@ -291,33 +317,31 @@ fn report_launch_profile_error(error: &str) {
     }
 }
 
-/// Select the immutable launch profile before any startup service or side effect, and answer the
-/// Launcher's version queries before root validation, logging, IPC or a window. `None` means the
-/// launch is already answered and the process returns.
+/// Select the immutable launch profile before any startup service or side effect, and answer
+/// version queries before root validation, logging, IPC or a window. `None` means the launch is
+/// already answered and the process returns.
 fn prepare_launch() -> Option<Vec<OsString>> {
     let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
-    // Plain `--version`, or the Launcher's `--launch-profile nightly-v1 --profile-root <dir>
-    // --version`: both are answered here, with nothing but standard output written.
-    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && (build_flavor::version_query(&argv) || launch_profile::version_query(&argv)) {
+    // Plain `--version` / `-V` is answered immediately with nothing but standard output written,
+    // even in a minimal environment without home/data variables.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && build_flavor::version_query(&argv) {
         use std::io::Write as _;
         let _ = writeln!(std::io::stdout(), "{}", build_flavor::version(build_flavor::COMPILED));
         return None;
     }
-    let early = launch_profile::parse(argv)
-        .and_then(|launch| {
-            build_flavor::require_profile(build_flavor::COMPILED, &launch.profile)?;
-            initialize_nightly_process_identity().map_err(|error| error.to_string())?;
-            Ok(launch)
-        })
-        .and_then(|launch| {
-            launch_profile::prepare(launch, |root| launch_profile::validate_root(root, |key| std::env::var_os(key), std::env::current_exe().ok().as_deref()))
-        })
-        .unwrap_or_else(|error| {
-            report_launch_profile_error(&error);
-            std::process::exit(2)
-        });
+    let early = launch_profile::prepare(build_flavor::COMPILED, argv).unwrap_or_else(|error| {
+        report_launch_profile_error(&error.to_string());
+        std::process::exit(2)
+    });
+    // Launcher's `--launch-profile nightly-v1 --profile-root <dir> --version`: `craft-nightly`
+    // skips root validation and profile installation for version queries.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && early.is_version_query() {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "{}", build_flavor::version(build_flavor::COMPILED));
+        return None;
+    }
     let identity = if early.profile.is_nightly() { LaunchIdentity::NightlyV1 } else { LaunchIdentity::Stable };
-    if let Err(error) = launch_profile::install(early.profile).and_then(|()| os_window::select_identity(identity)) {
+    if let Err(error) = initialize_nightly_process_identity().map_err(|error| error.to_string()).and_then(|()| os_window::select_identity(identity)) {
         report_launch_profile_error(&error);
         std::process::exit(2);
     }
@@ -326,7 +350,7 @@ fn prepare_launch() -> Option<Vec<OsString>> {
         texturecraft_ui_egui::set_data_root(root.clone());
         texturecraft_ui_egui::os_window::set_display_version(build_flavor::BUILT_VERSION.to_owned());
     }
-    Some(early.args)
+    Some(early.passthrough_args)
 }
 
 /// The launch arguments as text. A Nightly protocol argument is a path the app opens, so a value
@@ -386,6 +410,10 @@ fn main() {
     let persistence_path = no_prefs_path.clone().or_else(|| storage_dir().map(|dir| dir.join("app.ron")));
     let ui_file = no_prefs_path.as_ref().map(|path| path.with_extension("json")).or_else(|| storage_dir().map(|folder| folder.join("ui.json")));
     if let Some(file) = &ui_file {
+        let log = if persistence_path.is_some() { file.with_extension("performance.log") } else { file.with_file_name("performance.log") };
+        texturecraft_engine::log::set_performance_log_path(log);
+    }
+    if let Some(file) = &ui_file {
         let _ = ui_state_store::FILE.set(file.clone());
     }
     let prefs = saved_prefs(ui_file.as_deref(), persistence_path.as_deref());
@@ -435,6 +463,9 @@ fn main() {
     }
 
     let control = args.control;
+    // A Nightly profile is not the app the launcher's switch names, and a scripted run keeps no
+    // settings: neither takes agents.
+    let agents_dir = (!nightly && no_prefs_path.is_none()).then(storage_dir);
 
     // Nightly records one owner per profile so the next launch can report an unclean exit
     // The record carries no document name, path or diagnostics
@@ -486,6 +517,9 @@ fn main() {
             if let Some(port) = control {
                 app.control = Some(control_server::start(port, cc.egui_ctx.clone()));
             }
+            if let Some(dir) = agents_dir {
+                app.agents = Some(agents(&cc.egui_ctx, dir, control));
+            }
             if previous_nightly_unclean || session_health_warning {
                 use texturecraft_ui_egui::i18n::tr;
                 app.banner = Some(if previous_nightly_unclean {
@@ -521,7 +555,7 @@ fn append_line(file: &std::path::Path, msg: &str) -> bool {
 }
 
 /// An error that ends the app: printed, logged, and (with `dialog`) shown in a message box, since
-/// a Windows release build has no console and would otherwise close without a word.
+/// the Windows desktop app has no console and would otherwise close without a word.
 fn fatal(msg: &str, dialog: bool) {
     eprintln!("texturecraft: {msg}");
     let log = error_log().filter(|f| append_line(f, msg));
@@ -540,6 +574,13 @@ fn fatal(msg: &str, dialog: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `texturecraft-cli mcp` finds the window's connection file in the folder the app keeps its
+    /// settings in; it looks it up without eframe, so the two must name the same folder.
+    #[test]
+    fn the_cli_looks_for_agents_in_the_apps_settings_folder() {
+        assert_eq!(texturecraft_automation::agents::stable_settings_dir(), eframe::storage_dir(APP_NAME));
+    }
 
     #[test]
     fn parses_gpu_and_power_preference_args() {

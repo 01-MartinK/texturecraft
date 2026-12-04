@@ -9,7 +9,7 @@ include!(concat!(env!("OUT_DIR"), "/craft_i18n.rs"));
 
 static I18N: LazyLock<craft_i18n::I18n> = LazyLock::new(|| {
     let offered: Vec<_> = LANGUAGES.iter().map(|l| l.code).collect();
-    let (i18n, problems) = craft_i18n::I18n::new(CRAFT_I18N, &offered);
+    let (i18n, problems) = craft_i18n::I18n::new(craft_i18n_catalogs(), &offered);
     for problem in problems {
         log::warn!("translation catalog: {problem}");
     }
@@ -94,6 +94,19 @@ pub(crate) fn baked_map_label(map: texturecraft_engine::core::BakedMap) -> &'sta
         BakedMap::Height => n_("Height"),
         BakedMap::BentNormal => n_("Bent Normals"),
         BakedMap::Opacity => n_("Opacity"),
+    }
+}
+
+/// Why a baked map is out of date: one sentence for what changed after its bake
+pub(crate) fn bake_change_reason(change: texturecraft_engine::core::BakeChange) -> &'static str {
+    use texturecraft_engine::core::BakeChange;
+
+    match change {
+        BakeChange::LowPoly => n_("The mesh changed after this bake."),
+        BakeChange::HighPoly => n_("The high poly files changed after this bake."),
+        BakeChange::Cage => n_("The cage changed after this bake."),
+        BakeChange::Settings => n_("The common bake settings changed after this bake."),
+        BakeChange::MapSettings => n_("This map's bake settings changed after this bake."),
     }
 }
 
@@ -364,7 +377,7 @@ mod tests",
         let keys = keys();
         assert!(keys.len() > 300, "found only {} keys", keys.len());
         let used: BTreeSet<_> = keys.iter().map(String::as_str).collect();
-        for &(locale, common, app) in CRAFT_I18N {
+        for &(locale, common, app) in craft_i18n_catalogs() {
             let Some(lang) = I18N.from_code(locale) else { continue };
             let missing: Vec<_> = keys.iter().filter(|key| I18N.get(lang, "", key).is_none()).collect();
 

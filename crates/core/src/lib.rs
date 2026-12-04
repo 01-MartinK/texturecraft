@@ -18,6 +18,7 @@ pub mod bevel_smooth;
 pub mod blend;
 mod block_scales;
 pub mod channel;
+pub mod channel_group;
 pub mod color_match;
 pub mod color_selection;
 pub mod compare_source;
@@ -34,6 +35,7 @@ pub mod gradient_input;
 pub mod grayscale_conversion;
 pub mod grayscale_mode;
 pub mod height_to_normal;
+mod height_to_normal_method;
 pub mod highpass_space;
 pub mod image_input;
 pub mod layer;
@@ -70,6 +72,7 @@ pub mod target_color_mode;
 pub mod threshold_mode;
 pub mod tile_transform;
 pub mod unit_value;
+mod uv_padding_mode;
 pub mod validation_mode;
 pub mod warp_blending;
 pub mod warp_mode;
@@ -82,11 +85,12 @@ pub const FULL_TURN_DEGREES: f32 = 360.0;
 pub use anisotropic_kuwahara::AnisotropicKuwahara;
 pub use backface::Backface;
 pub use bake::{
-    AmbientOcclusionAttenuation, AmbientOcclusionSettings, BackfaceMode, BakeAntialiasing, BakePaintTarget, BakeResolution, BakeSettings, BakeSync,
-    BakeSyncGroup, BakedMap, BentNormalSettings, CageSettings, CageType, CommonBakeSettings, CurvatureMethod, CurvatureSettings, GroundPlaneSettings,
-    HeightNormalization, HeightSettings, HighPolySettings, IdColorGenerator, IdColorSource, IdSettings, MapSettings, MeshCurvatureSettings, MeshMapSettings,
-    MeshMatchMode, NormalMapCurvatureSettings, PositionAxis, PositionMode, PositionNormalizationScale, PositionSettings, RayDistribution, RaySettings,
-    SelfOcclusion, SkewCorrectionMethod, SkewSettings, ThicknessNormalization, ThicknessSettings,
+    AmbientOcclusionAttenuation, AmbientOcclusionSettings, BackfaceMode, BakeAntialiasing, BakeChange, BakePaintTarget, BakeResolution, BakeSettings,
+    BakeSource, BakeSync, BakeSyncGroup, BakedMap, BentNormalSettings, CageSettings, CageType, CommonBakeSettings, CurvatureMethod, CurvatureSettings,
+    GroundPlaneSettings, HeightNormalization, HeightSettings, HighPolySettings, IdColorGenerator, IdColorSource, IdSettings, MapSettings,
+    MeshCurvatureSettings, MeshMapSettings, MeshMatchMode, NormalMapCurvatureSettings, PositionAxis, PositionMode, PositionNormalizationScale,
+    PositionSettings, RayDistribution, RaySettings, SelfOcclusion, SkewCorrectionMethod, SkewSettings, ThicknessNormalization, ThicknessSettings, fingerprint,
+    fingerprint_words,
 };
 pub use bevel::Bevel;
 pub use bevel_blur::BevelBlur;
@@ -95,6 +99,7 @@ pub use bevel_direction::BevelDirection;
 pub use bevel_smooth::BevelSmooth;
 pub use blend::{BlendMode, blend1, blend3, lum, mix3};
 pub use channel::{Channel, ChannelFormat, ChannelKind};
+pub use channel_group::ChannelGroup;
 pub use color_match::ColorMatch;
 pub use color_selection::ColorSelection;
 pub use compare_source::CompareSource;
@@ -110,6 +115,7 @@ pub use gradient_input::GradientInput;
 pub use grayscale_conversion::GrayscaleConversion;
 pub use grayscale_mode::GrayscaleMode;
 pub use height_to_normal::HeightToNormal;
+pub use height_to_normal_method::HeightToNormalMethod;
 pub use highpass_space::HighpassSpace;
 pub use image_input::ImageInput;
 pub use layer::{
@@ -153,6 +159,7 @@ pub use target_color_mode::TargetColorMode;
 pub use threshold_mode::ThresholdMode;
 pub use tile_transform::{FlipMode, RepeatMode, TileTransform};
 pub use unit_value::{at_or_above_threshold, finite_unit};
+pub use uv_padding_mode::UvPaddingMode;
 pub use validation_mode::ValidationMode;
 pub use warp_blending::WarpBlending;
 pub use warp_mode::WarpMode;
