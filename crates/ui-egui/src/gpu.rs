@@ -4283,7 +4283,7 @@ pub(crate) mod tests {
 
     /// Smudge strokes drag the composite on the GPU brush, stamp by stamp, and show live and
     /// committed what the CPU smudge does: across the edge of a soft blob, and with symmetry,
-    /// where every copy drags its own trail.
+    /// where every copy drags its own trail. The GPU compositor writes the source.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn gpu_smudge_strokes_match_the_cpu() {

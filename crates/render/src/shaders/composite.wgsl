@@ -51,7 +51,8 @@ struct Params {
     whole_compact: vec4<u32>,
     // Mask-view slots are one-based so zero can mark an inactive view
     mask_view: vec4<u32>,
-    // A layer thumbnail's channel slot and display encoding (0 sRGB, 1 signed, 2 as stored)
+    // A layer thumbnail's channel slot and display encoding (0 sRGB, 1 signed, 2 as stored); a
+    // pickup source's slots, encodings and channel count (`pickup_texel`)
     thumb: vec4<u32>,
 }
 
@@ -877,6 +878,26 @@ fn thumb_texel(value: vec3<f32>, alpha: f32) -> u32 {
     return (pack4x8unorm(vec4(clamp(shown, vec3(0.0), vec3(1.0)), 0.0)) & 0x00ffffffu) | a;
 }
 
+// A brush's pickup source (`set_pickup_output`): thumb.z channels whose slots thumb.x holds in
+// bytes and whose encodings thumb.y holds in two bits each (0 three components, 1 signed, 2
+// unsigned), encoded as the CPU stores them
+fn pickup_component(values: MaterialValues, k: u32) -> u32 {
+    if k >= params.thumb.z {
+        return 0u;
+    }
+    let value = thumb_slot_value(values, (params.thumb.x >> (8u * k)) & 0xffu).x;
+    return select(to_u16(value), to_u16(value * 0.5 + 0.5), ((params.thumb.y >> (2u * k)) & 3u) == 1u);
+}
+
+// One RGBA16 texel: a channel of three components alone, or up to four scalar channels
+fn pickup_texel(values: MaterialValues) -> vec2<u32> {
+    if (params.thumb.y & 3u) == 0u {
+        let color = thumb_slot_value(values, params.thumb.x & 0xffu);
+        return vec2(to_u16(color.r) | (to_u16(color.g) << 16u), to_u16(color.b));
+    }
+    return vec2(pickup_component(values, 0u) | (pickup_component(values, 1u) << 16u), pickup_component(values, 2u) | (pickup_component(values, 3u) << 16u));
+}
+
 @compute @workgroup_size(8, 8)
 fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= params.band.x || id.y >= params.band.y {
@@ -913,6 +934,11 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let index = id.y * params.program.y + id.x;
     let texel = LayerTexel(pixel, uv, surface, mask_bakes, projected);
+    if params.thumb.z != 0u && !covered {
+        output[2u * index] = 0u;
+        output[2u * index + 1u] = 0u;
+        return;
+    }
     if composite_mask_preview && !covered {
         output[index] = 0xff000000u;
         return;
@@ -989,6 +1015,11 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
                 }
             }
             if composite_mask_preview {
+                if params.thumb.z != 0u {
+                    output[2u * index] = to_u16(mask);
+                    output[2u * index + 1u] = 0u;
+                    return;
+                }
                 output[index] = (u32(mask * 255.0 + 0.5) * 0x00010101u) | 0xff000000u;
                 return;
             }
@@ -1074,6 +1105,12 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     if composite_thumb == 1u {
         // Nothing drawn: transparent black, as the CPU leaves it
         output[index] = select(0u, thumb_texel(thumb_value / max(thumb_cover, 1e-6), thumb_cover), thumb_cover > 0.0);
+        return;
+    }
+    if composite_thumb == 2u && params.thumb.z != 0u {
+        let words = pickup_texel(MaterialValues(base, normal, scalars, lobe_colors, lobe_values));
+        output[2u * index] = words.x;
+        output[2u * index + 1u] = words.y;
         return;
     }
     if composite_thumb == 2u {

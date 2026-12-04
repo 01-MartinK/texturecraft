@@ -227,7 +227,7 @@ pub(super) fn write_band_uniform(program: &CompositeProgram, values: &mut [u32; 
     for (target, slot) in values[PACKAGE_SLOTS..].as_chunks_mut::<4>().0.iter_mut().zip(slots) {
         *target = slot;
     }
-    values[THUMB..THUMB + 2].copy_from_slice(&program.thumb[1..3]);
+    values[THUMB..THUMB + 3].copy_from_slice(&program.thumb[1..4]);
 }
 
 #[path = "composite_package/shader_flags.rs"]

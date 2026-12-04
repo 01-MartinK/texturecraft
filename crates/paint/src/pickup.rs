@@ -48,6 +48,9 @@ pub struct SmudgeSource {
     pub strength: f32,
     pub isolated: bool,
     pub channels: Vec<(Channel, TileImage)>,
+    /// A source the GPU composites itself from these inputs (the document's composite or a
+    /// mask's values): `channels` then only name the channels, their images hold no tiles
+    pub composited: Option<Arc<PickupSnapshot>>,
 }
 
 /// One symmetry copy's trail of a smudge a GPU brush painted so far (the stroke's only trail
@@ -171,10 +174,10 @@ impl Pickup {
 
     /// Evaluate only the source tiles read by this stroke, sharing each tile across its stamps.
     pub fn from_snapshot(mode: PickupMode, snapshot: PickupSnapshot, gbuf: Arc<UvGBuffer>, channels: impl IntoIterator<Item = Channel>) -> Self {
-        let mask = matches!(snapshot.target, PaintTarget::Mask(_));
+        let mask = matches!(snapshot.target, Some(PaintTarget::Mask(_)));
         let channels = if mask { vec![MASK_CHANNEL] } else { channels.into_iter().collect() };
         let source = Composite::with_size(&channels, gbuf.width, gbuf.height);
-        let coverage = (!mask).then(|| TileImage::new(gbuf.width, gbuf.height, 1));
+        let coverage = matches!(snapshot.target, Some(PaintTarget::Layer(_))).then(|| TileImage::new(gbuf.width, gbuf.height, 1));
         let mut pickup = Self::new(mode, source, gbuf, channels);
         pickup.coverage = coverage;
         pickup.mask = mask;
@@ -210,16 +213,17 @@ impl Pickup {
 
         let Some(inputs) = snapshot.inputs(&self.gbuf) else { return };
         match snapshot.target {
-            PaintTarget::Layer(id) => {
+            Some(PaintTarget::Layer(id)) => {
                 if let Some(flat) = texturecraft_compose::flatten_layer(&inputs, id, &missing) {
                     self.add_layer_tiles(&flat);
                 }
             }
-            PaintTarget::Mask(owner) => {
+            Some(PaintTarget::Mask(owner)) => {
                 if let Some(output) = self.source.channels.get_mut(&MASK_CHANNEL) {
                     texturecraft_compose::eval::mask_values_into(&inputs, owner, &missing, output);
                 }
             }
+            None => texturecraft_compose::composite_tiles(&inputs, &mut self.source, &missing),
         }
     }
 
@@ -368,14 +372,43 @@ impl Pickup {
         }
     }
 
-    /// A smudge stroke's source for a GPU brush; None for a clone, and for a source evaluated
-    /// lazily per tile (a mask), which the GPU cannot read ahead of the stamp that shifts into it.
+    /// A smudge stroke's source for a GPU brush; None for a clone. The document's composite
+    /// evaluated lazily is composited by the GPU from its snapshot. A mask's values stay a CPU
+    /// stroke: the GPU smudge's trail on a mask does not yet match the CPU's.
     pub fn smudge_source(&self) -> Option<SmudgeSource> {
         let PickupMode::Smudge { strength } = self.mode else { return None };
-        if self.snapshot.is_some() {
+        let Some(snapshot) = &self.snapshot else { return self.loaded_smudge_source(strength) };
+        if snapshot.target.is_some() {
             return None;
         }
 
+        let channels = self.values.iter().map(|(channel, image)| (*channel, TileImage::new(image.width(), image.height(), channel.components()))).collect();
+        Some(SmudgeSource { strength: strength.clamp(0.0, 1.0), isolated: self.isolated, channels, composited: Some(snapshot.clone()) })
+    }
+
+    /// A smudge stroke's source with its values evaluated on the CPU, for a GPU brush whose
+    /// compositor refuses the material: a lazy source evaluates every covered tile first.
+    pub fn smudge_source_on_cpu(&mut self) -> Option<SmudgeSource> {
+        let PickupMode::Smudge { strength } = self.mode else { return None };
+        if self.snapshot.as_ref().is_some_and(|snapshot| matches!(snapshot.target, Some(PaintTarget::Layer(_)))) {
+            return None;
+        }
+
+        // One covered texel per tile loads the tile
+        let mut first = BTreeMap::new();
+        for (texel, triangle) in self.gbuf.tri.iter().enumerate() {
+            if *triangle != NO_TRI {
+                let (x, y) = (texel as u32 % self.gbuf.width, texel as u32 / self.gbuf.width);
+                first.entry((x / TILE, y / TILE)).or_insert((x, y, 1.0));
+            }
+        }
+        let texels: Vec<(u32, u32, f32)> = first.into_values().collect();
+        self.load_tiles(&texels, [0; 2]);
+        self.loaded_smudge_source(strength)
+    }
+
+    /// The smudge source from the values loaded so far, every tile with covered texels present
+    fn loaded_smudge_source(&self, strength: f32) -> Option<SmudgeSource> {
         // Tiles with texels on the UV islands, the only ones a smudge reads
         let (tiles_x, tiles_y) = (self.gbuf.width.div_ceil(TILE), self.gbuf.height.div_ceil(TILE));
         let mut covered_tiles = vec![false; (tiles_x * tiles_y) as usize];
@@ -408,7 +441,7 @@ impl Pickup {
                 (*channel, image)
             })
             .collect();
-        Some(SmudgeSource { strength: strength.clamp(0.0, 1.0), isolated: self.isolated, channels })
+        Some(SmudgeSource { strength: strength.clamp(0.0, 1.0), isolated: self.isolated, channels, composited: None })
     }
 
     /// A GPU smudge's carried values of some tiles (straight, encoded) with the stroke `alpha`
@@ -566,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn layer_and_mask_pickups_only_evaluate_the_shifted_tiles_the_stroke_reads() {
+    fn lazy_pickups_only_evaluate_the_shifted_tiles_the_stroke_reads() {
         use texturecraft_core::{Fill, Layer, LayerKind, Mask, MaskBackground, Project, Source, TextureSet};
 
         let size = 4 * TILE;
@@ -586,7 +619,7 @@ mod tests {
         layer.mask = Some(Mask::new(MaskBackground::White));
         project.insert_layer(0, layer, None, false).unwrap();
 
-        for (target, expected) in [(PaintTarget::Layer(id), 0.25), (PaintTarget::Mask(id), 1.0)] {
+        for (target, expected) in [(Some(PaintTarget::Layer(id)), 0.25), (Some(PaintTarget::Mask(id)), 1.0), (None, 0.25)] {
             let snapshot = PickupSnapshot {
                 project: project.clone(),
                 ts: 0,
@@ -606,7 +639,7 @@ mod tests {
                 assert!(pickup.stamp(&mut alpha, &[(x, 8, 1.0)], [x as f32, 8.0], None, StampBlending::Normal));
                 let image = &pickup.values[&Channel::Roughness];
                 assert!((from_u16(image.get(x, 8)[0]) - expected).abs() < 1e-4);
-                assert_eq!(pickup.mask_values().is_some(), matches!(target, PaintTarget::Mask(_)));
+                assert_eq!(pickup.mask_values().is_some(), matches!(target, Some(PaintTarget::Mask(_))));
             }
 
             assert_eq!(pickup.loaded, [(1, 0), (2, 0)].into());

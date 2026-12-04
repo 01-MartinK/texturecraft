@@ -122,58 +122,98 @@ fn rows(buffer: &wgpu::Buffer, offset: u64, bytes_per_row: u32) -> wgpu::TexelCo
     wgpu::TexelCopyBufferInfo { buffer, layout: wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(bytes_per_row), rows_per_image: None } }
 }
 
+/// A smudge's source values: scalar channels four per RGBA16 layer, channels of three
+/// components one per RGBA16 layer
+pub(crate) type SourceMaps = (wgpu::Texture, wgpu::Texture);
+
+/// The carried channels of `source` with whether they have three components and their layer
+/// (the index among the scalar or the color channels)
+pub(crate) fn source_layout(device: &wgpu::Device, size: [u32; 2], source: &SmudgeSource) -> Result<Vec<(Channel, bool, u32)>, String> {
+    let mut channels = Vec::new();
+    let (mut scalars, mut colors) = (0, 0);
+    for (channel, image) in &source.channels {
+        let color = match image.comps() {
+            1 => false,
+            3 => true,
+            _ => return Err("The GPU smudge carries one or three components per channel.".into()),
+        };
+        if [image.width(), image.height()] != size {
+            return Err("The smudge source does not match the GPU brush texture size.".into());
+        }
+
+        let layer = if color { &mut colors } else { &mut scalars };
+        channels.push((*channel, color, *layer));
+        *layer += 1;
+    }
+    if scalars.max(colors) > device.limits().max_texture_array_layers {
+        return Err("The smudged channels exceed the adapter's texture array layers.".into());
+    }
+    Ok(channels)
+}
+
+/// Source arrays for `layout` (zero)
+pub(crate) fn source_maps(device: &wgpu::Device, size: [u32; 2], layout: &[(Channel, bool, u32)]) -> SourceMaps {
+    let colors = layout.iter().filter(|(_, color, _)| *color).count() as u32;
+    let scalars = layout.len() as u32 - colors;
+    (array_texture(device, size, scalars.div_ceil(4), wgpu::TextureFormat::Rgba16Uint), array_texture(device, size, colors, wgpu::TextureFormat::Rgba16Uint))
+}
+
+/// The source of a smudge whose values the CPU composited
+fn upload_source(device: &wgpu::Device, queue: &wgpu::Queue, size: [u32; 2], source: &SmudgeSource, layout: &[(Channel, bool, u32)]) -> SourceMaps {
+    let maps = source_maps(device, size, layout);
+    let images: Vec<(bool, u32, &TileImage)> = layout.iter().zip(&source.channels).map(|((_, color, layer), (_, image))| (*color, *layer, image)).collect();
+    for &(_, layer, image) in images.iter().filter(|(color, ..)| *color) {
+        for tile in image.allocated() {
+            let Some(data) = image.tile(tile.0, tile.1) else { continue };
+            let bytes: Vec<u8> = data.as_chunks::<3>().0.iter().flat_map(|&[red, green, blue]| [red, green, blue, 0]).flat_map(u16::to_le_bytes).collect();
+            queue.write_texture(layer_copy(&maps.1, tile, layer), &bytes, row_layout(COLOR_ROW_BYTES), extent(TILE, TILE));
+        }
+    }
+
+    // Four scalar channels share a layer: one texel holds a component of each
+    let scalars: Vec<(u32, &TileImage)> = images.iter().filter(|(color, ..)| !*color).map(|&(_, layer, image)| (layer, image)).collect();
+    for group in scalars.chunks(4) {
+        let tiles: std::collections::BTreeSet<(u32, u32)> = group.iter().flat_map(|(_, image)| image.allocated()).collect();
+        for tile in tiles {
+            let mut texels = vec![0u16; TILE_AREA * 4];
+            for (component, (_, image)) in group.iter().enumerate() {
+                let Some(data) = image.tile(tile.0, tile.1) else { continue };
+                for (texel, &value) in data.iter().enumerate().take(TILE_AREA) {
+                    texels[texel * 4 + component] = value;
+                }
+            }
+            queue.write_texture(layer_copy(&maps.0, tile, group[0].0 / 4), bytemuck::cast_slice(&texels), row_layout(COLOR_ROW_BYTES), extent(TILE, TILE));
+        }
+    }
+    maps
+}
+
+fn row_layout(bytes_per_row: u32) -> wgpu::TexelCopyBufferLayout {
+    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: None }
+}
+
 impl GpuSmudge {
-    /// Upload the source and allocate the stroke's carried values (zero) for `source`.
+    /// Allocate the stroke's carried values (zero) for `source`, taking its values from `maps`
+    /// (composited on the GPU, [`source_layout`]) or uploading them from `source`.
     pub(super) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pipelines: SmudgePipelines,
         size: [u32; 2],
         source: &SmudgeSource,
+        maps: Option<SourceMaps>,
     ) -> Result<GpuSmudge, String> {
         if device.limits().max_storage_buffers_per_shader_stage < 8 {
             return Err("adapter limits do not support the GPU smudge".into());
         }
 
-        let mut channels = Vec::new();
-        let (mut scalars, mut colors) = (0, 0);
-        for (channel, image) in &source.channels {
-            let color = match image.comps() {
-                1 => false,
-                3 => true,
-                _ => return Err("The GPU smudge carries one or three components per channel.".into()),
-            };
-            if [image.width(), image.height()] != size {
-                return Err("The smudge source does not match the GPU brush texture size.".into());
-            }
-
-            let layer = if color { &mut colors } else { &mut scalars };
-            channels.push((*channel, color, *layer));
-            *layer += 1;
-        }
-        if scalars.max(colors) > device.limits().max_texture_array_layers {
-            return Err("The smudged channels exceed the adapter's texture array layers.".into());
-        }
-
-        let source_maps =
-            (array_texture(device, size, scalars, wgpu::TextureFormat::R16Uint), array_texture(device, size, colors, wgpu::TextureFormat::Rgba16Uint));
-        for ((_, color, layer), (_, image)) in channels.iter().zip(&source.channels) {
-            let texture = if *color { &source_maps.1 } else { &source_maps.0 };
-            for tile in image.allocated() {
-                let Some(data) = image.tile(tile.0, tile.1) else { continue };
-                let (bytes, row): (Vec<u8>, u32) = if *color {
-                    (data.as_chunks::<3>().0.iter().flat_map(|&[red, green, blue]| [red, green, blue, 0]).flat_map(u16::to_le_bytes).collect(), COLOR_ROW_BYTES)
-                } else {
-                    (bytemuck::cast_slice(data).to_vec(), TILE * 2)
-                };
-                queue.write_texture(
-                    layer_copy(texture, tile, *layer),
-                    &bytes,
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
-                    extent(TILE, TILE),
-                );
-            }
-        }
+        let channels = source_layout(device, size, source)?;
+        let scalars = channels.iter().filter(|(_, color, _)| !*color).count() as u32;
+        let colors = channels.len() as u32 - scalars;
+        let source_maps = match maps {
+            Some(maps) => maps,
+            None => upload_source(device, queue, size, source, &channels),
+        };
         let lanes_per_tile = 1 + u32::from(source.isolated);
         let tile_words = lanes_per_tile * (SCALAR_TILE_WORDS * (1 + scalars) + COLOR_TILE_WORDS * colors);
         let uniform = SmudgeUniform { strength: source.strength, isolated: u32::from(source.isolated), scalars, colors, tile_words, padding: [0; 3] };

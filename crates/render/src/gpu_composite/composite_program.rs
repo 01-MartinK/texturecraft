@@ -114,6 +114,32 @@ impl CompositeProgram {
         Ok(())
     }
 
+    /// Write a brush's pickup source instead of the display maps or the thumbnail: `channels`
+    /// (one channel of three components, or up to four scalar channels) as the CPU stores them
+    /// (16 bits, signed values around mid gray), one RGBA16 texel per texel in the Normal map's
+    /// place; texels outside the set are 0. Call on a composited-channel thumbnail (the
+    /// document's values) or a mask preview (the mask's value, `channels` its one channel).
+    pub fn set_pickup_output(&mut self, channels: &[Channel]) -> Result<(), &'static str> {
+        let colors = channels.iter().any(|channel| channel.components() == 3);
+        if channels.is_empty() || channels.len() > 4 || (colors && channels.len() > 1) || !(self.mask_preview || self.thumb[0] == 2) {
+            return Err("A pickup source is one channel of three components or up to four scalar channels.");
+        }
+
+        let (mut slots, mut encodings) = (0, 0);
+        for (k, &channel) in channels.iter().enumerate() {
+            let encoding = match channel.kind() {
+                _ if channel.components() == 3 => 0,
+                super::ChannelKind::Signed => 1,
+                _ => 2,
+            };
+            slots |= super::channel_slot(channel) << (8 * k);
+            encodings |= encoding << (2 * k);
+        }
+        self.thumb[1..4].copy_from_slice(&[slots, encodings, channels.len() as u32]);
+        self.display_outputs = display_bit(DisplayKind::Normal);
+        Ok(())
+    }
+
     /// Whether the program writes a layer thumbnail ([`Self::set_thumbnail`])
     pub fn is_thumbnail(&self) -> bool {
         self.thumb[0] != 0

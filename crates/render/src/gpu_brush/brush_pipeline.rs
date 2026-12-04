@@ -285,12 +285,14 @@ impl BrushPipeline {
         Ok(Visibility { nodes: nodes.clone(), triangles: triangles.clone(), depth })
     }
 
+    /// `smudge_maps`: a smudge source the compositor already wrote (`smudge_source`)
     pub fn begin(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         input: BrushInput,
         surface: (wgpu::TextureView, wgpu::Buffer),
+        smudge_maps: Option<super::smudge::SourceMaps>,
     ) -> Result<GpuBrushStroke, String> {
         let size = [input.uv.width, input.uv.height];
         if size.into_iter().any(|edge| !edge.is_multiple_of(TILE) || edge > device.limits().max_texture_dimension_2d) {
@@ -345,7 +347,7 @@ impl BrushPipeline {
                     .entry((kind, input.uv.shared_surfaces))
                     .or_insert_with(|| SmudgePipelines::new(device, &self.shader, &self.inputs, kind, input.uv.shared_surfaces))
                     .clone();
-                Some(GpuSmudge::new(device, queue, pipelines, size, source)?)
+                Some(GpuSmudge::new(device, queue, pipelines, size, source, smudge_maps)?)
             }
             None => None,
         };

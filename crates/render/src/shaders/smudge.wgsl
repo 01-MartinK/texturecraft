@@ -24,6 +24,7 @@ struct Smudge {
 }
 @group(1) @binding(2) var<uniform> smudge: Smudge;
 @group(1) @binding(3) var lane_alpha: texture_2d<u32>;
+// Four scalar channels per layer (RGBA16), as the compositor writes pickup sources
 @group(1) @binding(4) var source_scalars: texture_2d_array<u32>;
 @group(1) @binding(5) var source_colors: texture_2d_array<u32>;
 @group(1) @binding(6) var carried_scalars: texture_2d_array<u32>;
@@ -280,7 +281,7 @@ fn deposit_texel(pixel: vec2<u32>, opacity: f32, mask: u32, tile: u32) {
         if smudge.isolated != 0u { lane_old = vec4(textureLoad(lane_scalars, at, c, 0).x, 0u, 0u, 0u); }
         var lane_new = lane_old;
         if d.deposits {
-            let base_value = vec4(textureLoad(source_scalars, d.source, c, 0).x, 0u, 0u, 0u);
+            let base_value = vec4(textureLoad(source_scalars, d.source, c / 4u, 0)[c % 4u], 0u, 0u, 0u);
             var seen_value = vec4(textureLoad(carried_scalars, d.source, c, 0).x, 0u, 0u, 0u);
             if smudge.isolated != 0u { seen_value = vec4(textureLoad(lane_scalars, d.source, c, 0).x, 0u, 0u, 0u); }
             let value = picked(base_value, seen_value, d.seen);
