@@ -350,7 +350,6 @@ impl Session {
 
         let settings = &stroke.settings;
         let image_alpha = settings.alpha_image.as_ref().and_then(|name| self.images.get(name)).cloned();
-        let library_alpha = if image_alpha.is_none() { settings.library_alpha_image() } else { None };
 
         // Resolved once: staging, both previews and the commit paint this gray
         let mask_gray = self.mask_gray();
@@ -415,6 +414,8 @@ impl Session {
         } else {
             None
         };
+        // The device generates library tips itself: only a CPU stroke renders the CPU image
+        let library_alpha = if device.is_none() && image_alpha.is_none() { settings.library_alpha_image() } else { None };
         if device.is_some() {
             let detail = if stencil.is_some() { "stroke coverage, stencil sampling and live paint" } else { "stroke coverage and live paint" };
             self.log.performance(format!("Brush: GPU ({detail})"));
@@ -1221,6 +1222,58 @@ mod tests {
     use texturecraft_geom::glam::Vec2;
 
     use crate::{Session, StackTarget, execute};
+
+    /// Starts every stroke and paints nothing
+    struct IdleBrush;
+
+    struct IdleStroke;
+
+    impl crate::brush_device::BrushDevice for IdleBrush {
+        fn start(&self, _: crate::brush_device::BrushSurface) -> Result<Box<dyn crate::brush_device::DeviceStroke>, crate::gpu_failure::GpuFailure> {
+            Ok(Box::new(IdleStroke))
+        }
+    }
+
+    impl crate::brush_device::DeviceStroke for IdleStroke {
+        fn append_world(&mut self, _: &[texturecraft_paint::Stamp]) -> Result<crate::brush_device::BrushTiles, String> {
+            Ok(Default::default())
+        }
+
+        fn append_uv(&mut self, _: &[texturecraft_paint::UvStamp]) -> Result<crate::brush_device::BrushTiles, String> {
+            Ok(Default::default())
+        }
+
+        fn read_alpha(&self, _: &crate::brush_device::BrushTiles) -> Result<texturecraft_texel::TileImage, String> {
+            Err("nothing painted".into())
+        }
+
+        fn read_projection(&self, _: &crate::brush_device::BrushTiles) -> Result<crate::brush_device::ProjectedTiles, String> {
+            Err("nothing projected".into())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A GPU stroke with a library alpha leaves the tip to the device; a CPU stroke renders it
+    #[test]
+    fn only_a_cpu_stroke_renders_the_library_alpha_image() {
+        let mut s = Session::new_project("t", texturecraft_geom::primitives::plane(1.0, 1), "builtin:plane", None, 256).unwrap();
+        execute(&mut s, "layer.add.paint", &Value::Null).unwrap();
+        s.tool.brush.alpha_library = texturecraft_paint::alphas::library().first().map(|alpha| alpha.id.clone());
+        s.update();
+
+        for device in [true, false] {
+            s.brush_device = device
+                .then(|| crate::brush_device::BrushBackend { device: std::sync::Arc::new(IdleBrush), surface: std::sync::Arc::downgrade(&s.caches[0].gbuf) });
+            s.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
+            let stroke = s.stroke.as_ref().unwrap();
+            assert_eq!(stroke.device.is_some(), device);
+            assert_eq!(stroke.library_alpha.is_some(), !device, "device stroke: {device}");
+            s.cancel_stroke();
+        }
+    }
 
     /// A mask stroke the stencil rejects rolls its new paint effect back; the paint margin cached
     /// for that effect must go too, since the ID is handed out again on another layer
