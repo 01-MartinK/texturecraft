@@ -55,18 +55,16 @@ impl TextureCraftApp {
     }
 }
 
-/// Follow the compiles of this frame: the line on what compiling is shows through the first round
-/// the viewport draws, ever
-pub(crate) fn update(app: &mut TextureCraftApp) {
+/// Read live compile progress and keep the hint for the first round that draws it.
+pub(crate) fn current(app: &TextureCraftApp) -> Option<ShaderCompileNotice> {
     if !app.session.project_open {
-        app.shader_compile = None;
-        return;
+        return None;
     }
 
-    app.shader_compile = app.gpu.as_ref().and_then(|gpu| gpu.compiles.progress()).map(|progress| {
+    app.gpu.as_ref().and_then(|gpu| gpu.compiles.progress()).map(|progress| {
         let hint = !app.ui.shader_compile_hint_shown || app.shader_compile.is_some_and(|shown| shown.round_id == progress.round_id && shown.hint);
         ShaderCompileNotice { done: progress.done, total: progress.total, round_id: progress.round_id, hint }
-    });
+    })
 }
 
 fn text(notice: ShaderCompileNotice) -> String {
@@ -129,6 +127,8 @@ mod tests {
             compiles.start();
         }
         compiles.finish();
+
+        assert_eq!(inspect(&mut harness), serde_json::json!({"done": 1, "total": 3, "hint": true}), "inspection leaves the first hint available");
         harness.run_steps(2);
 
         let notice = harness.get_by_label_contains("Compiling GPU shaders… 1 of 3");
@@ -137,7 +137,12 @@ mod tests {
         assert_eq!(inspect(&mut harness), serde_json::json!({"done": 1, "total": 3, "hint": true}));
 
         compiles.finish();
-        compiles.finish();
+
+        assert_eq!(inspect(&mut harness), serde_json::json!({"done": 2, "total": 3, "hint": true}), "inspection sees progress before another draw");
+
+        assert!(compiles.finish());
+        assert_eq!(inspect(&mut harness), serde_json::Value::Null, "inspection sees completion before another draw");
+
         compiles.start();
         harness.run_steps(2);
 

@@ -1,9 +1,12 @@
+use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use super::{create, file_name};
+
+const SNAPSHOT_MAGIC: &[u8] = b"TCPC\x01";
 
 pub(crate) struct DiskPipelineCache {
     pub(crate) cache: wgpu::PipelineCache,
@@ -23,9 +26,10 @@ impl DiskPipelineCache {
         }
 
         let path = folder.join(file_name(&device.adapter_info(), app_version)?);
-        let data = std::fs::read(&path).ok();
+        let file = std::fs::read(&path).ok();
+        let snapshot = file.as_deref().and_then(Self::snapshot_payload);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let cache = create(device, data.as_deref());
+        let cache = create(device, snapshot);
         let cache = match pollster::block_on(scope.pop()) {
             None => cache,
             Some(error) => {
@@ -55,7 +59,7 @@ impl DiskPipelineCache {
             return Ok(());
         };
 
-        let written = self.write_snapshot(&data);
+        let written = Self::write_snapshot(&self.path, &data);
         if written.is_err() {
             self.mark_changed();
         }
@@ -63,13 +67,33 @@ impl DiskPipelineCache {
         written
     }
 
-    fn write_snapshot(&self, data: &[u8]) -> io::Result<()> {
-        let folder = self.path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pipeline cache path has no directory"))?;
+    fn snapshot_checksum(payload: &[u8]) -> [u8; size_of::<u64>()] {
+        let mut checksum = DefaultHasher::new();
+        checksum.write(payload);
+        checksum.finish().to_le_bytes()
+    }
+
+    fn snapshot_payload(file: &[u8]) -> Option<&[u8]> {
+        // Legacy files lack the integrity prefix and are rebuilt on the next compile
+        let (checksum, payload) = file.strip_prefix(SNAPSHOT_MAGIC)?.split_first_chunk::<{ size_of::<u64>() }>()?;
+
+        (*checksum == Self::snapshot_checksum(payload)).then_some(payload)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot_matches(path: &Path, expected: &[u8]) -> bool {
+        std::fs::read(path).is_ok_and(|file| Self::snapshot_payload(&file) == Some(expected))
+    }
+
+    fn write_snapshot(path: &Path, snapshot: &[u8]) -> io::Result<()> {
+        let folder = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pipeline cache path has no directory"))?;
         std::fs::create_dir_all(folder)?;
 
         let mut temporary = tempfile::NamedTempFile::new_in(folder)?;
-        temporary.write_all(data)?;
-        temporary.persist(&self.path)?;
+        temporary.write_all(SNAPSHOT_MAGIC)?;
+        temporary.write_all(&Self::snapshot_checksum(snapshot))?;
+        temporary.write_all(snapshot)?;
+        temporary.persist(path)?;
         Ok(())
     }
 }
@@ -77,6 +101,38 @@ impl DiskPipelineCache {
 #[cfg(test)]
 mod tests {
     use super::{DiskPipelineCache, file_name};
+
+    #[test]
+    fn a_snapshot_with_a_changed_payload_is_rejected_before_creation() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("snapshot");
+        let payload = b"test header and payload";
+        DiskPipelineCache::write_snapshot(&path, payload).unwrap();
+
+        let mut snapshot = std::fs::read(&path).unwrap();
+        assert_eq!(DiskPipelineCache::snapshot_payload(&snapshot), Some(payload.as_slice()));
+
+        // Change only the final payload byte so the headers and file length still match
+        *snapshot.last_mut().unwrap() ^= 1;
+
+        assert_eq!(DiskPipelineCache::snapshot_payload(&snapshot), None, "damaged payload must not reach wgpu");
+        assert_eq!(DiskPipelineCache::snapshot_payload(payload), None, "legacy snapshots lack an integrity prefix");
+        assert_eq!(DiskPipelineCache::snapshot_payload(super::SNAPSHOT_MAGIC), None, "truncated integrity prefix");
+    }
+
+    #[test]
+    fn an_earlier_snapshot_of_the_same_size_is_not_ready() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("snapshot");
+        let expected = b"prepare";
+        DiskPipelineCache::write_snapshot(&path, b"compose").unwrap();
+
+        assert!(!DiskPipelineCache::snapshot_matches(&path, expected), "an earlier round must not satisfy the wait");
+
+        DiskPipelineCache::write_snapshot(&path, expected).unwrap();
+
+        assert!(DiskPipelineCache::snapshot_matches(&path, expected));
+    }
 
     fn info(vendor: u32, device: u32, driver: &str, version: &str) -> wgpu::AdapterInfo {
         wgpu::AdapterInfo {
@@ -152,7 +208,7 @@ mod tests {
         let compiled_data = empty.cache.get_data().unwrap();
         empty.save().unwrap();
 
-        assert_eq!(std::fs::read(&empty.path).unwrap(), compiled_data, "the cache file contains the driver snapshot");
+        assert!(DiskPipelineCache::snapshot_matches(&empty.path, &compiled_data), "the cache file contains the driver snapshot");
         let reopened = DiskPipelineCache::open(&gpu.device, folder.path(), "test").unwrap();
         let reopened_data = reopened.cache.get_data().unwrap();
         if compiled_data.len() > empty_data.len() {

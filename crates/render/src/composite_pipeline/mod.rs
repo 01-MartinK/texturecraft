@@ -117,11 +117,16 @@ mod tests {
     #[allow(clippy::unwrap_used)] // A test: a program that does not build fails it
     fn new_pipelines_compile_on_worker_threads() {
         use std::collections::BTreeMap;
+        use std::time::{Duration, Instant};
 
         use texturecraft_compose::PixelStore;
         use texturecraft_core::{Channel, Effect, EffectKind, Fill, Filter, Layer, LayerKind, Project, Source, TextureSet};
 
         use crate::gpu_composite::{CompositeProgram, GPU_PIPELINES_PENDING};
+        use crate::pipeline_cache::DiskPipelineCache;
+
+        const WAIT_TIMEOUT: Duration = Duration::from_secs(300);
+        const POLL_INTERVAL: Duration = Duration::from_millis(1);
 
         // A device of its own: the tests share their pipelines per device
         let Ok(mut gpu) = crate::headless::Headless::for_tests_with_limits(crate::device_limits) else { return };
@@ -158,12 +163,12 @@ mod tests {
             assert!(progress.total > progress.done, "the viewport's notice counts the queued compiles");
         });
 
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         loop {
             match gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &first) {
                 Err(error) if error == GPU_PIPELINES_PENDING => {
-                    assert!(started.elapsed() < std::time::Duration::from_secs(300), "the pipelines never finished");
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    assert!(started.elapsed() < WAIT_TIMEOUT, "the pipelines never finished");
+                    std::thread::sleep(POLL_INTERVAL);
                 }
                 result => {
                     assert_eq!(result, Ok(()));
@@ -172,16 +177,16 @@ mod tests {
                 }
             }
         }
+
         if cached {
             let path = folder.path().join(crate::pipeline_cache::file_name(&gpu.device.adapter_info(), "test").unwrap());
-            while !path.is_file() {
-                assert!(started.elapsed() < std::time::Duration::from_secs(300), "the cache was never written");
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+            let snapshot = compiles.cache().unwrap().get_data().unwrap();
 
-            let size = std::fs::metadata(path).unwrap().len() as usize;
-            let live_size = compiles.cache().unwrap().get_data().unwrap().len();
-            assert_eq!(size, live_size, "the round's last worker wrote the driver snapshot");
+            // A snapshot of the right size can still hold stale bytes
+            while !DiskPipelineCache::snapshot_matches(&path, &snapshot) {
+                assert!(started.elapsed() < WAIT_TIMEOUT, "the final cache snapshot was never written");
+                std::thread::sleep(POLL_INTERVAL);
+            }
         }
 
         // The same features again: ready at once
