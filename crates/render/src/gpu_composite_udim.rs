@@ -954,6 +954,7 @@ mod tests {
             mask_gray: MaskGray::Value(0.8),
             stencil: None,
             carried: BTreeMap::new(),
+            carried_alpha: BTreeMap::new(),
             carried_mask: None,
         };
         let set = &project.texture_sets[0];

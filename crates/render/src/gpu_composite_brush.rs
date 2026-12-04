@@ -163,6 +163,7 @@ mod tests {
                 mask_gray: MaskGray::Value(1.0),
                 stencil: None,
                 carried: BTreeMap::new(),
+                carried_alpha: BTreeMap::new(),
                 carried_mask: None,
             };
             let inputs = Inputs {
@@ -307,6 +308,7 @@ mod tests {
                 mask_gray: MaskGray::Value(1.0),
                 stencil: None,
                 carried,
+                carried_alpha: BTreeMap::new(),
                 carried_mask: None,
             };
             let inputs = Inputs {
@@ -417,6 +419,7 @@ mod tests {
             mask_gray: MaskGray::Image { name: name.clone(), image },
             stencil: None,
             carried: BTreeMap::new(),
+            carried_alpha: BTreeMap::new(),
             carried_mask: None,
         };
         let inputs = Inputs {

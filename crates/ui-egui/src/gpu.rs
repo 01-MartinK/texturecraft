@@ -4599,6 +4599,11 @@ pub(crate) mod tests {
             let case = format!("symmetry {symmetry}, switch to the CPU {switch}, mask view {mask_view}");
             let smudge_session = || {
                 let (mut session, _) = clone_session(size, mask_view, true, false);
+                if !mask_view {
+                    // A Pass through layer's smudge smears the stack (a Normal layer's smudge
+                    // drags its own paint per channel, on the CPU)
+                    execute(&mut session, "layer.blend", &json!({"channel": "all", "mode": "passthrough"})).unwrap();
+                }
                 execute(&mut session, "tool.smudge", &json!({})).unwrap();
                 execute(&mut session, "tool.brush", &json!({"size": 8, "hardness": 60, "spacing": 10, "smudgeStrength": 80, "symmetryX": symmetry})).unwrap();
                 session
