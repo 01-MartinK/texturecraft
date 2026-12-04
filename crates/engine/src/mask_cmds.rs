@@ -10,6 +10,7 @@ use texturecraft_core::{
 use crate::anchored_micro_edit::AnchoredMicroEdit;
 use crate::commands::{CommandSpec, always, bad, blend_param, boolp, channel_param, color_param, f32p, has_layer, layer_param, strp, u64p};
 use crate::distance_params::distance_from;
+use crate::effect_step::EffectStep;
 use crate::generator_input::GeneratorInput;
 use crate::layer_cmds::{projection_from, projection_from_fields};
 use crate::mask_owner::MaskOwner;
@@ -33,7 +34,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_layer,
             add_color_mask
         ),
-        cmd!("mask.toggle", "Toggle mask", ["Layers", "Mask"], None, "{layer?, enabled?}", has_layer, toggle),
+        cmd!("mask.toggle", "Toggle mask", ["Layers", "Mask"], None, "{layer?, enabled?} — defaults to the selected layer", always, toggle),
         cmd!("mask.invertBackground", "Invert mask background", ["Layers", "Mask"], None, "{layer?}", has_layer, invert_background),
         cmd!("mask.invert", "Invert mask", ["Layers", "Mask"], None, "{layer?}", has_layer, invert),
         cmd!("mask.clear", "Clear mask", ["Layers", "Mask"], None, "{layer?}", has_layer, clear),
@@ -119,6 +120,24 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("effect.move", "Move effect", [], None, "{effect, index: position in its stack, 0 = bottom (applied first)}", has_layer, move_effect),
         cmd!(
+            "effect.moveUp",
+            "Move effect up",
+            ["Layers"],
+            Some("Alt+Up"),
+            "{effect?: the selected effect} — one place up its stack (applied later)",
+            has_layer,
+            |s, p| step_effect(s, p, EffectStep::Up)
+        ),
+        cmd!(
+            "effect.moveDown",
+            "Move effect down",
+            ["Layers"],
+            Some("Alt+Down"),
+            "{effect?: the selected effect} — one place down its stack (applied earlier)",
+            has_layer,
+            |s, p| step_effect(s, p, EffectStep::Down)
+        ),
+        cmd!(
             "effect.histogram",
             "Effect input histogram",
             [],
@@ -132,6 +151,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 fn with_mask<T>(s: &mut Session, p: &Value, cmd: &str, label: &str, f: impl FnOnce(&mut Session, LayerId) -> Result<T>) -> Result<T> {
     let id = layer_param(s, cmd, p)?;
+
     s.edit(label, |s| f(s, id))
 }
 
@@ -174,13 +194,14 @@ fn mask_of(s: &mut Session, id: LayerId) -> Result<&mut Mask> {
     l.mask.as_mut().ok_or_else(|| EngineError::Other(format!("\"{name}\" has no mask")))
 }
 
-fn toggle(s: &mut Session, p: &Value) -> Result<Value> {
-    let on = with_mask(s, p, "mask.toggle", "Toggle mask", |s, id| {
-        let m = mask_of(s, id)?;
-        m.enabled = boolp(p, "enabled").unwrap_or(!m.enabled);
-        Ok(m.enabled)
+fn toggle(session: &mut Session, params: &Value) -> Result<Value> {
+    let enabled = with_mask(session, params, "mask.toggle", "Toggle mask", |session, layer| {
+        let mask = mask_of(session, layer)?;
+        mask.enabled = boolp(params, "enabled").unwrap_or(!mask.enabled);
+        Ok(mask.enabled)
     })?;
-    Ok(json!({ "enabled": on }))
+
+    Ok(json!({ "enabled": enabled }))
 }
 
 fn invert_background(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1017,6 +1038,9 @@ fn histogram(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// The name every generator effect got before they were named after their kind
+const FORMER_GENERATOR_NAME: &str = "Generator";
+
 /// Edit visibility, blending, name, effect parameters, or a filter's type
 pub(crate) fn set(session: &mut Session, params: &Value) -> Result<Value> {
     const CMD: &str = "effect.set";
@@ -1098,6 +1122,13 @@ pub(crate) fn set(session: &mut Session, params: &Value) -> Result<Value> {
     session.edit("Edit effect", |session| {
         let edited = session.doc.project.effect_mut(effect).ok_or_else(|| bad(CMD, format!("no effect {}", effect.0)))?;
         if let Some(generator) = swapped_generator {
+            // Preserve custom names when swapping generator kinds
+            if let EffectKind::Generator(old) = &edited.kind
+                && (edited.name == old.kind.label() || edited.name == FORMER_GENERATOR_NAME)
+            {
+                edited.name = generator.kind.label().to_string();
+            }
+
             edited.kind = EffectKind::Generator(generator);
         }
         if let Some((kind, label)) = swapped {
@@ -1385,6 +1416,28 @@ fn move_effect(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     Ok(Value::Null)
+}
+
+/// Move an effect one place in its stack (one undo step; nothing at its end)
+fn step_effect(s: &mut Session, p: &Value, step: EffectStep) -> Result<Value> {
+    let cmd = match step {
+        EffectStep::Up => "effect.moveUp",
+        EffectStep::Down => "effect.moveDown",
+    };
+    if p.get("effect").is_some_and(|effect| !effect.is_null()) && u64p(p, "effect").is_none() {
+        return Err(bad(cmd, "`effect` must be an effect id"));
+    }
+
+    let effect = effect_id(s, p, cmd)?;
+    let (list, index) = stack_of(&mut s.doc.project, effect).ok_or_else(|| bad(cmd, format!("no effect {}", effect.0)))?;
+    let to = match step {
+        EffectStep::Up if index + 1 < list.len() => index + 1,
+        EffectStep::Down if index > 0 => index - 1,
+        _ => return Ok(json!({ "moved": false })),
+    };
+
+    move_effect(s, &json!({ "effect": effect.0, "index": to }))?;
+    Ok(json!({ "moved": true }))
 }
 
 fn remove_effect(s: &mut Session, p: &Value) -> Result<Value> {

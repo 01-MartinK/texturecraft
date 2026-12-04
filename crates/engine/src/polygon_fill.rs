@@ -7,7 +7,7 @@ use texturecraft_compose::MaskGray;
 use texturecraft_geom::glam::Vec2;
 use texturecraft_geom::triangle_partition::CORNER_GRID_STEPS;
 use texturecraft_geom::{Mesh, NO_TRI, TrianglePartition};
-use texturecraft_paint::{EyeDepth, fill_triangles, screen_point};
+use texturecraft_paint::{EyeDepth, fill_triangle_surfaces, screen_point};
 
 use crate::fill_mode::FillMode;
 use crate::polygon_fill_drag::PolygonFillDrag;
@@ -182,14 +182,16 @@ impl Session {
 
     /// Fill the fill-mode group holding `triangle` and its symmetry copies (one undo step)
     fn fill_group_of(&mut self, triangle: u32) -> Result<usize> {
-        let ts = self.ts();
-        let groups = self.fill_partition(self.fill_material()?);
+        let texture_set = self.ts();
+        let material = self.fill_material()?;
+        let groups = self.fill_partition(material);
         let triangles: BTreeSet<u32> = groups.group(triangle).unwrap_or_default().iter().copied().collect();
         let triangles = self.with_symmetry_copies(&groups, triangles);
 
-        let (gbuf, mut canvas) = self.fill_canvas(ts)?;
-        fill_triangles(&mut canvas, &gbuf, &triangles);
-        self.commit_fill("Polygon fill", ts, &canvas, &MaskGray::Value(self.tool.mask_value))?;
+        let (uv_buffer, mut canvas) = self.fill_canvas(texture_set)?;
+        fill_triangle_surfaces(&mut canvas, &self.mesh, material, &uv_buffer, &triangles);
+        self.commit_fill("Polygon fill", texture_set, &canvas, &MaskGray::Value(self.tool.mask_value))?;
+
         Ok(triangles.len())
     }
 
@@ -244,11 +246,12 @@ impl Session {
     /// Show the box drag's fill of `selected`: the document before the drag, refilled when the selection changed
     fn show_box_fill(&mut self, selected: BTreeSet<u32>) -> Result<usize> {
         let Some(drag) = self.polygon_fill_drag.as_mut() else { return Ok(0) };
+
         if drag.filled == selected {
             return Ok(selected.len());
         }
 
-        let ts = drag.ts;
+        let texture_set = drag.ts;
         let previous = std::mem::replace(&mut self.doc, drag.before.clone());
         if let Some(masks) = &drag.quick_mask_before {
             self.quick_mask.masks = masks.clone();
@@ -258,9 +261,10 @@ impl Session {
         let painted = if selected.is_empty() {
             Ok(())
         } else {
-            self.fill_canvas(ts).and_then(|(gbuf, mut canvas)| {
-                fill_triangles(&mut canvas, &gbuf, &selected);
-                self.paint_fill(ts, &canvas, &MaskGray::Value(self.tool.mask_value))
+            self.fill_canvas(texture_set).and_then(|(uv_buffer, mut canvas)| {
+                let material = self.doc.project.texture_set(texture_set)?.material;
+                fill_triangle_surfaces(&mut canvas, &self.mesh, material, &uv_buffer, &selected);
+                self.paint_fill(texture_set, &canvas, &MaskGray::Value(self.tool.mask_value))
             })
         };
         self.invalidate_changed(&previous);
@@ -271,6 +275,7 @@ impl Session {
             drag.failed = painted.is_err();
             drag.filled = if drag.failed { BTreeSet::new() } else { selected };
         }
+
         painted.map(|_| selected_count)
     }
 }
