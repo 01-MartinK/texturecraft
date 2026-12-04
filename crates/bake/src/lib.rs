@@ -73,12 +73,14 @@ fn validate(request: &BakeRequest) -> Result<(), BakeError> {
         return invalid(format!("{columns} × {rows} UV tiles at {resolution} make a map wider than its size can record"));
     }
 
-    // The supersampled grid is indexed with the same type, so it must be addressable too
-    let samples = u64::from(settings.common.antialiasing.samples_per_axis());
-    if u32::try_from(width * samples).is_err() || u32::try_from(height * samples).is_err() {
-        return invalid(format!("{columns} × {rows} UV tiles at {resolution} with {samples}× supersampling make a map too wide to sample"));
+    let samples_per_axis = settings.common.antialiasing.samples_per_axis();
+    let sample_limit = u64::from(u32::MAX);
+    if width * u64::from(samples_per_axis) > sample_limit || height * u64::from(samples_per_axis) > sample_limit {
+        return invalid(format!("{columns} × {rows} UV tiles at {resolution} with {samples_per_axis}× supersampling make a map too large to sample"));
     }
-    texel_count(width, height, 1)?;
+
+    // Strips constrain sample height but sample indices still span the whole atlas
+    texel_count(width, height, (samples_per_axis * samples_per_axis) as usize)?;
 
     for (map, ray_settings) in [
         (BakedMap::AmbientOcclusion, &settings.maps.ao.parameters.rays),
@@ -100,6 +102,7 @@ fn validate(request: &BakeRequest) -> Result<(), BakeError> {
         if !(ray_settings.min_distance.is_finite() && ray_settings.min_distance >= 0.0 && ray_settings.min_distance <= ray_settings.max_distance) {
             return invalid(format!("{} minimum distance must be finite and between zero and its maximum distance", map.id()));
         }
+
         if !ray_settings.spread.is_finite() || !(0.0..=180.0).contains(&ray_settings.spread) {
             return invalid(format!("{} spread angle is not finite", map.id()));
         }
@@ -108,11 +111,13 @@ fn validate(request: &BakeRequest) -> Result<(), BakeError> {
     if !(settings.cage.max_frontal.is_finite() && settings.cage.max_frontal >= 0.0 && settings.cage.max_rear.is_finite() && settings.cage.max_rear >= 0.0) {
         return invalid(format!("frontal/rear distances {}/{} must be finite and ≥ 0", settings.cage.max_frontal, settings.cage.max_rear));
     }
+
     let curvature = settings.maps.curvature.parameters;
     if settings.maps.curvature.is_enabled {
         if curvature.mesh.rays == 0 || curvature.mesh.rays > MAX_RAYS || !curvature.mesh.sampling_radius.is_finite() || curvature.mesh.sampling_radius <= 0.0 {
             return invalid("curvature requires a positive finite radius and a supported ray count".into());
         }
+
         if !curvature.mesh.value_min.is_finite()
             || !curvature.mesh.value_max.is_finite()
             || (!curvature.mesh.auto_tonemapping && curvature.mesh.value_min >= curvature.mesh.value_max)
@@ -135,9 +140,11 @@ fn validate(request: &BakeRequest) -> Result<(), BakeError> {
     {
         return invalid("height scaling divisor must be finite and positive".into());
     }
+
     if !settings.maps.ao.parameters.ground_plane.offset.is_finite() || settings.maps.ao.parameters.ground_plane.offset < 0.0 {
         return invalid("ground plane offset must be finite and nonnegative".into());
     }
+
     request.mesh.validate().map_err(|e| BakeError::Invalid(e.to_string()))?;
     if request.material >= request.mesh.materials.len().max(1) {
         return invalid(format!("material {} out of range ({} materials)", request.material, request.mesh.materials.len()));
@@ -175,6 +182,7 @@ pub fn texel_buffer<T: Clone>(width: u32, height: u32, components: usize, value:
     let mut values = Vec::new();
     values.try_reserve_exact(count).map_err(|_| BakeError::OutOfMemory(format!("Not enough memory for a {width} x {height} map")))?;
     values.resize(count, value);
+
     Ok(values)
 }
 
@@ -397,6 +405,7 @@ fn bake_prepared(
     }
 
     progress.done.store(Progress::DONE, Relaxed);
+
     Ok(BakeOutput { resolution: width as u32, height: height as u32, maps: output, tracer: tracer.name() })
 }
 

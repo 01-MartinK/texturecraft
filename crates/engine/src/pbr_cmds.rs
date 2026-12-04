@@ -239,6 +239,7 @@ impl Session {
                         if let Some(source) = locate(&file) {
                             file_sources.insert(file.clone(), source);
                         }
+
                         // A read gets only the memory earlier files left; its bytes stay until the import ends
                         load(&file, memory_budget.saturating_sub(retained_bytes)).and_then(|bytes| {
                             let with_file = retained_bytes.saturating_add(bytes.len() as u64);
@@ -512,6 +513,7 @@ mod tests {
 
         // The first file keeps its encoded bytes and 4 texels of RGBA floats for itself and its one output
         let first_retained = bytes.len() as u64 + 4 * RGBA_FLOAT_BYTES_PER_TEXEL * 2;
+
         assert_eq!(*limits.borrow(), [1 << 20, (1 << 20) - first_retained]);
     }
 }

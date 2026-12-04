@@ -1170,6 +1170,7 @@ pub(crate) fn set(session: &mut Session, params: &Value) -> Result<Value> {
                         if !generator.inputs_in_use().contains(&map) {
                             return Err(bad(CMD, format!("this generator does not read a `{}` input", map.id())));
                         }
+
                         match source {
                             Some(source) => generator.inputs.insert(map, source),
                             None => generator.inputs.remove(&map),

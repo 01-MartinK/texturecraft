@@ -27,7 +27,8 @@ where
         args.insert(0, OsString::from("--no-prefs"));
     }
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    // As on a computer without the AI-MCP flag, whatever flags this one has: `mcp` never looks for the open window.
+
+    // As on a computer without the AI-MCP flag, whatever flags this one has: `mcp` never looks for the open window
     let code = texturecraft_cli::run_without_window(args, &mut out, &mut err);
     Outcome { code, out: String::from_utf8_lossy(&out).into_owned(), err: String::from_utf8_lossy(&err).into_owned() }
 }

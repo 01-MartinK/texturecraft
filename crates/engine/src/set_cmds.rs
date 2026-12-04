@@ -250,7 +250,8 @@ impl ResizeTask {
             return Err(crate::EngineError::Other("Texture set resize was cancelled".into()));
         }
 
-        progress.done.store(3_000, std::sync::atomic::Ordering::Relaxed);
+        const RESAMPLED_BASIS_POINTS: u32 = 3_000;
+        progress.done.store(RESAMPLED_BASIS_POINTS, std::sync::atomic::Ordering::Relaxed);
         let resampled = Instant::now();
         let set = doc.project.texture_set(ts)?;
         let cache = (crate::session::uv_layout(&old) == crate::session::uv_layout(set)).then(|| SetCache::new(&mesh, set)).transpose()?;
@@ -268,7 +269,7 @@ impl ResizeTask {
             return Err(crate::EngineError::Other("Texture set resize was cancelled".into()));
         }
 
-        progress.done.store(10_000, std::sync::atomic::Ordering::Relaxed);
+        progress.done.store(texturecraft_bake::Progress::DONE, std::sync::atomic::Ordering::Relaxed);
         if let Some(reason) = fallback {
             log.performance(format!("GPU paint resize used CPU fallback: {reason}"));
         }
@@ -284,6 +285,7 @@ impl ResizeTask {
             gpu_ms,
             if cache.is_some() { format!("{} ms", cache_built.duration_since(resampled).as_millis()) } else { "rebuilt on apply".into() }
         ));
+
         Ok(ResizeOutput { ts, resolution, height, doc, cache, log, project_id, from })
     }
 }
@@ -352,6 +354,7 @@ impl Session {
         }
         self.log.append(log);
         self.try_push_history("Texture set size", before)?;
+
         Ok(json!({ "ts": ts, "resolution": resolution, "height": height }))
     }
 }

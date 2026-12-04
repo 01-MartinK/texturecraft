@@ -4,11 +4,15 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use texturecraft_core::BakedMap;
 use texturecraft_geom::NO_TRI;
 
-use crate::cache_budget::{CacheLedger, CacheTicket, Evict, Ticketed};
+use crate::cache_budget::{CacheLedger, Evict};
 use crate::eval::Inputs;
 use crate::field_cache_key::FieldCacheKey;
 use crate::sampled_map::SampledMap;
 use crate::working_field::working_block;
+
+mod field_entry;
+
+use field_entry::FieldEntry;
 
 /// FNV-1a prime for the dense texel scan
 const TEXEL_HASH_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -61,19 +65,6 @@ pub(crate) fn field_identity(inputs: &Inputs) -> u64 {
     hash.finish()
 }
 
-/// A built field, the key it was built from and its ledger ticket
-struct FieldEntry {
-    key: FieldCacheKey,
-    field: Arc<Vec<f32>>,
-    ticket: CacheTicket,
-}
-
-impl Ticketed for FieldEntry {
-    fn ticket(&self) -> &CacheTicket {
-        &self.ticket
-    }
-}
-
 /// Built fields by what they were built from, most recently used last; the cache ledger evicts them
 pub(crate) struct FieldCache {
     entries: LazyLock<Arc<Mutex<Vec<FieldEntry>>>>,
@@ -111,9 +102,7 @@ impl FieldCache {
         // A hit becomes the most recently used entry of all caches
         let (cached, stale) = {
             let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-            let (stale, kept): (Vec<FieldEntry>, Vec<FieldEntry>) =
-                std::mem::take(&mut *entries).into_iter().partition(|entry| entry.key.maps.iter().any(|map| map.data.strong_count() == 0));
-            *entries = kept;
+            let stale: Vec<_> = entries.extract_if(.., |entry| entry.key.maps.iter().any(|map| map.data.strong_count() == 0)).collect();
             let hit = entries.iter().find(|entry| entry.key == key).map(|entry| {
                 entry.ticket.touch();
                 entry.field.clone()
@@ -121,6 +110,7 @@ impl FieldCache {
             (hit, stale)
         };
         drop(stale);
+
         if let Some(field) = cached {
             return field;
         }

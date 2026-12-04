@@ -13,7 +13,9 @@ use texturecraft_automation::agents::WhenAppClosed;
 #[path = "args/cache_cap.rs"]
 mod cache_cap;
 
-use cache_cap::CacheCap;
+mod prefs_args;
+
+use prefs_args::PrefsArgs;
 
 /// The end of `--help` of every command.
 const EXIT_STATUS: &str = "Exit status:\n  0  success\n  1  a command failed\n  2  usage error\n\nA process ended by a signal exits 128 + the signal number (130 for Ctrl-C), as in the shell.";
@@ -28,93 +30,6 @@ pub(crate) struct Cli {
     pub(crate) command: Command,
     #[command(flatten)]
     pub(crate) prefs: PrefsArgs,
-}
-
-/// The desktop app's settings every command works with: read from its saved settings, unless
-/// --no-prefs, then each flag given wins
-#[derive(Args, Debug, Default)]
-pub(crate) struct PrefsArgs {
-    /// Ignore the desktop app's saved settings and start from the defaults
-    #[arg(long, global = true)]
-    pub(crate) no_prefs: bool,
-    /// Folder of brushes, project templates and export templates (Settings > Files > Data folder)
-    #[arg(long, global = true, value_name = "DIR", value_parser = data_folder)]
-    pub(crate) data_folder: Option<String>,
-    /// Worker threads (0: one per logical CPU)
-    #[arg(long, global = true, value_name = "N")]
-    pub(crate) threads: Option<u32>,
-    /// Cores saving, export, import and bakes leave free
-    #[arg(long, global = true, value_name = "N")]
-    pub(crate) reserved_cores: Option<u32>,
-    /// Share of free RAM saving, export and import may use, in percent
-    #[arg(long, global = true, value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(0..=100))]
-    pub(crate) ram_percent: Option<u8>,
-    /// Largest decompressed project accepted on open, in GiB
-    #[arg(long, global = true, value_name = "GIB", value_parser = clap::value_parser!(u32).range(1..))]
-    pub(crate) open_limit_gib: Option<u32>,
-    /// A cap on the rebuildable caches in MiB, or `auto` to keep them while memory is free
-    #[arg(long, global = true, value_name = "MIB|auto", value_parser = cache_cap)]
-    pub(crate) cache_budget_mib: Option<CacheCap>,
-    /// Undo steps kept (0: every step)
-    #[arg(long, global = true, value_name = "N")]
-    pub(crate) undo_steps: Option<u32>,
-    /// Cast bake rays on the GPU when one is available
-    #[arg(long, global = true, value_name = "BOOL")]
-    pub(crate) gpu_raytracing: Option<bool>,
-}
-
-/// `--cache-budget-mib`: `auto` or a cap in MiB
-fn cache_cap(text: &str) -> Result<CacheCap, String> {
-    if text.trim().eq_ignore_ascii_case("auto") {
-        return Ok(CacheCap(None));
-    }
-
-    text.trim().parse::<u32>().map(|mib| CacheCap(Some(mib))).map_err(|_| format!("expected a number of MiB or auto, not {text}"))
-}
-
-/// `--data-folder`: the folder as an absolute path, a relative one taken from the working directory
-fn data_folder(text: &str) -> Result<String, String> {
-    // Empty keeps the default folder, as an empty saved setting does
-    if text.trim().is_empty() {
-        return Ok(text.to_owned());
-    }
-    if std::path::Path::new(text).is_absolute() {
-        return absolute_folder_in(std::path::Path::new(""), text);
-    }
-
-    let cwd = std::env::current_dir().map_err(|e| format!("cannot read the working directory for {text}: {e}"))?;
-    absolute_folder_in(&cwd, text)
-}
-
-/// `folder` made absolute against `cwd`; an absolute form that is not Unicode is refused rather than
-/// kept relative, which the saved settings would not accept and replace with the default folder
-fn absolute_folder_in(cwd: &std::path::Path, folder: &str) -> Result<String, String> {
-    let path = std::path::absolute(cwd.join(folder)).map_err(|e| format!("cannot make {folder} absolute: {e}"))?;
-    path.into_os_string().into_string().map_err(|path| format!("the folder {} is not valid Unicode from the working directory", path.to_string_lossy()))
-}
-
-impl PrefsArgs {
-    /// The saved settings (or the defaults with --no-prefs) with the flags applied
-    pub(crate) fn prefs(&self) -> texturecraft_automation::DesktopPrefs {
-        let saved = if self.no_prefs { texturecraft_automation::DesktopPrefs::default() } else { texturecraft_automation::DesktopPrefs::load() };
-        self.apply_to(saved)
-    }
-
-    /// `prefs` with each given flag applied
-    fn apply_to(&self, mut prefs: texturecraft_automation::DesktopPrefs) -> texturecraft_automation::DesktopPrefs {
-        // Already absolute: `data_folder` resolved it from the working directory
-        if let Some(folder) = &self.data_folder {
-            prefs.data_folder = folder.clone();
-        }
-        prefs.work_threads = self.threads.unwrap_or(prefs.work_threads);
-        prefs.reserved_cores = self.reserved_cores.unwrap_or(prefs.reserved_cores);
-        prefs.save_ram_percent = self.ram_percent.unwrap_or(prefs.save_ram_percent);
-        prefs.project_open_limit_gib = self.open_limit_gib.unwrap_or(prefs.project_open_limit_gib);
-        prefs.cache_budget_mib = self.cache_budget_mib.map_or(prefs.cache_budget_mib, |cap| cap.0);
-        prefs.undo_history_steps = self.undo_steps.unwrap_or(prefs.undo_history_steps);
-        prefs.gpu_raytracing = self.gpu_raytracing.unwrap_or(prefs.gpu_raytracing);
-        prefs
-    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -587,15 +502,5 @@ mod tests {
         let args = [OsString::from("--data-folder"), OsString::from_vec(b"/data-\xff".to_vec()), "commands".into()];
 
         assert!(parse(&args, &|| false).is_err(), "a lossy copy would name another folder");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_relative_data_folder_under_a_working_directory_that_is_not_unicode_is_refused() {
-        use std::os::unix::ffi::OsStringExt as _;
-        let cwd = std::path::PathBuf::from(OsString::from_vec(b"/work-\xff".to_vec()));
-
-        assert!(absolute_folder_in(&cwd, "studio").is_err(), "keeping it relative would fall back to the default folder");
-        assert_eq!(absolute_folder_in(std::path::Path::new("/work"), "studio").unwrap(), "/work/studio");
     }
 }

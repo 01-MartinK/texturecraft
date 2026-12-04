@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use texturecraft_core::{FillSymmetry, Filter, LayerId, PreparedGradient, Project, Projection, Sampling};
+use texturecraft_core::{FillSymmetry, Filter, LayerId, PreparedGradient, Project, Projection, Sampling, TileGrid, udim_at};
+use texturecraft_geom::glam::Vec2;
 
 use super::Inputs;
 use crate::ProjectorDepthCache;
@@ -15,6 +16,7 @@ use crate::projector_view::ProjectorView;
 
 pub(super) struct EvaluationInputs<'a> {
     inputs: &'a Inputs<'a>,
+    pub(super) tile_grid: Option<TileGrid>,
     pub(super) projectors: &'a ProjectorDepthCache,
     environment: OnceLock<EnvironmentSh>,
     instance_draws: OnceLock<HashMap<(usize, LayerId), usize>>,
@@ -34,6 +36,7 @@ impl<'a> EvaluationInputs<'a> {
     pub(super) fn new(inputs: &'a Inputs<'a>, projectors: &'a ProjectorDepthCache) -> Self {
         Self {
             inputs,
+            tile_grid: inputs.tile_grid(),
             projectors,
             environment: OnceLock::new(),
             instance_draws: OnceLock::new(),
@@ -46,6 +49,29 @@ impl<'a> EvaluationInputs<'a> {
             field_geometry: OnceLock::new(),
             session_stack: false,
         }
+    }
+
+    /// The current UV tile can occupy only part of its atlas block
+    pub(super) fn tile_res_at(&self, x: u32, y: u32) -> u32 {
+        let block_width = self.gbuf.width / self.tile_grid.map_or(1, |grid| grid.cols.max(1));
+        ((block_width as f32 * self.block_scales.at(x, y)).round() as u32).max(1)
+    }
+
+    /// Mesh UV units per atlas texel along each axis, within the tile containing `(x, y)`.
+    pub(super) fn mesh_uv_step(&self, x: u32, y: u32) -> Vec2 {
+        let atlas_step = Vec2::new(self.gbuf.width.max(1) as f32, self.gbuf.height.max(1) as f32).recip();
+        let Ok(set) = self.project.texture_set(self.ts) else { return atlas_step };
+        let Some(grid) = self.tile_grid else { return atlas_step };
+
+        let grid_step = atlas_step * Vec2::new(grid.cols as f32, grid.rows as f32);
+        if set.tile_resolutions.is_empty() {
+            return grid_step;
+        }
+
+        // Locate the atlas cell before undoing the tile scale
+        let atlas_uv = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) * atlas_step;
+        let tile_scale = udim_at(grid.from_atlas(atlas_uv.to_array())).map_or(1.0, |tile| set.tile_scale(tile));
+        grid_step / tile_scale
     }
 
     /// These inputs evaluating the session's own stack: they keep the anchor heights the stack reads and drop the rest

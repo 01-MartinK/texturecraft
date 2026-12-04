@@ -86,23 +86,38 @@ impl DesktopPrefs {
     /// The settings in a desktop `ui.json` and the keys whose values are not valid: those keep their
     /// defaults while every valid one is kept. None when it is not one
     fn from_ui_json_reporting(bytes: &[u8]) -> Option<(DesktopPrefs, Vec<String>)> {
-        let state: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-        let saved = state.get("prefs")?.as_object()?;
-        if let Ok(prefs) = serde_json::from_value(serde_json::Value::Object(saved.clone())) {
-            return Some((prefs, Vec::new()));
+        let mut state: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let saved = state.get_mut("prefs")?.as_object_mut()?;
+        let saved = std::mem::take(saved);
+        let recovered = serde_json::from_value(serde_json::Value::Object(saved.clone()));
+        let mut invalid = Vec::new();
+        let mut prefs: DesktopPrefs = if let Ok(prefs) = recovered {
+            prefs
+        } else {
+            // Isolate malformed values so valid neighbors still load
+            let mut valid = serde_json::Map::new();
+            for (key, value) in saved {
+                let alone = serde_json::Value::Object(std::iter::once((key.clone(), value.clone())).collect());
+                if serde_json::from_value::<DesktopPrefs>(alone).is_ok() {
+                    valid.insert(key, value);
+                } else {
+                    invalid.push(key);
+                }
+            }
+
+            serde_json::from_value(serde_json::Value::Object(valid)).ok()?
+        };
+
+        let defaults = DesktopPrefs::default();
+        if !(1..=100).contains(&prefs.save_ram_percent) {
+            prefs.save_ram_percent = defaults.save_ram_percent;
+            invalid.push("save_ram_percent".to_owned());
+        }
+        if prefs.project_open_limit_gib == 0 {
+            prefs.project_open_limit_gib = defaults.project_open_limit_gib;
+            invalid.push("project_open_limit_gib".to_owned());
         }
 
-        // Each key alone, so one invalid value does not discard the others
-        let (mut valid, mut invalid) = (serde_json::Map::new(), Vec::new());
-        for (key, value) in saved {
-            let alone = serde_json::Value::Object(std::iter::once((key.clone(), value.clone())).collect());
-            if serde_json::from_value::<DesktopPrefs>(alone).is_ok() {
-                valid.insert(key.clone(), value.clone());
-            } else {
-                invalid.push(key.clone());
-            }
-        }
-        let prefs = serde_json::from_value(serde_json::Value::Object(valid)).ok()?;
         Some((prefs, invalid))
     }
 
@@ -232,6 +247,23 @@ mod tests {
         assert_eq!((prefs.data_folder.as_str(), prefs.undo_history_steps), ("/studio", 0));
         assert_eq!(prefs.work_threads, DesktopPrefs::default().work_threads);
         assert_eq!(invalid, ["work_threads"]);
+    }
+
+    #[test]
+    fn out_of_range_saved_limits_keep_defaults_and_report_the_keys() {
+        let defaults = DesktopPrefs::default();
+        let complete = br#"{"prefs":{"save_ram_percent":200,"project_open_limit_gib":0,"undo_history_steps":0}}"#;
+        let partial = br#"{"prefs":{"save_ram_percent":0,"project_open_limit_gib":0,"undo_history_steps":0,"work_threads":"many"}}"#;
+
+        for saved in [complete.as_slice(), partial.as_slice()] {
+            let (prefs, invalid) = DesktopPrefs::from_ui_json_reporting(saved).unwrap();
+
+            assert_eq!(prefs.save_ram_percent, defaults.save_ram_percent);
+            assert_eq!(prefs.project_open_limit_gib, defaults.project_open_limit_gib);
+            assert!(invalid.iter().any(|key| key == "save_ram_percent"));
+            assert!(invalid.iter().any(|key| key == "project_open_limit_gib"));
+            assert_eq!(prefs.undo_history_steps, 0);
+        }
     }
 
     #[test]

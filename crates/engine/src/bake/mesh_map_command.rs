@@ -340,7 +340,7 @@ impl Session {
     pub fn add_high_poly_bytes(&mut self, file_name: &str, bytes: Vec<u8>) -> Result<String> {
         let file = texturecraft_formats::MeshFile { name: file_name.to_string(), bytes, warnings: Vec::new() };
         let load = HighPolyLoad::prepare(&self.doc.bake_meshes, file)?;
-        Ok(self.apply_high_poly_load(load))
+        self.apply_high_poly_load(load)
     }
 
     /// Remove high-definition mesh `index` as one undo step
@@ -392,7 +392,7 @@ impl Session {
             name
         } else {
             let load = HighPolyLoad::prepare(&self.doc.bake_meshes, file)?;
-            self.apply_high_poly_load(load)
+            self.apply_high_poly_load(load)?
         };
         Ok(json!({ "name": name, "meshes": meshes_json(self) }))
     }
@@ -895,6 +895,7 @@ fn bake_sets(session: &mut Session, params: &Value) -> Result<Value> {
                 Ok(tracer) => tracers.push(tracer),
                 Err(error) => {
                     session.bake_log.set_failed(index, &error.to_string());
+
                     // The edit rolls back the sets baked before this one too
                     session.bake_log.discard();
                     return Err(error);
@@ -907,6 +908,7 @@ fn bake_sets(session: &mut Session, params: &Value) -> Result<Value> {
         session.log.info("Baker", format!("Baked texture set {index} ({tracer})"));
     }
     session.update();
+
     Ok(json!({ "baked": sets, "tracer": tracers }))
 }
 

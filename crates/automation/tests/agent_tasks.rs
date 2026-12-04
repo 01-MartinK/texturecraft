@@ -113,6 +113,35 @@ async fn textures_export_accepts_per_map_settings() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn textures_export_keeps_existing_files_when_a_later_output_cannot_be_written() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let (client, server) = connect(workspace(root)).await;
+    let planned = tool(&client, "textures_export", json!({"dir": "reference"})).await;
+    let files = planned["files"].as_array().unwrap();
+    assert!(files.len() > 1);
+
+    let output = root.join("textures");
+    std::fs::create_dir(&output).unwrap();
+    let path = |index: usize| output.join(files[index].as_str().unwrap().strip_prefix("reference/").unwrap());
+    std::fs::write(path(0), b"previous export").unwrap();
+    std::fs::create_dir(path(1)).unwrap();
+
+    let error = tool_err(&client, "textures_export", json!({"dir": "textures"})).await;
+
+    assert!(error.contains(path(1).file_name().unwrap().to_str().unwrap()), "{error}");
+    assert_eq!(std::fs::read(path(0)).unwrap(), b"previous export");
+    assert_eq!(std::fs::read_dir(&output).unwrap().count(), 2);
+
+    std::fs::remove_dir(path(1)).unwrap();
+    let retried = tool(&client, "textures_export", json!({"dir": "textures"})).await;
+    assert_eq!(retried["files"].as_array().unwrap().len(), files.len());
+    assert_eq!(std::fs::read(path(0)).unwrap(), std::fs::read(root.join(files[0].as_str().unwrap())).unwrap());
+
+    shutdown(client, server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn textures_export_reports_the_shader_sidecar_and_write_failures() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

@@ -724,6 +724,7 @@ fn fill_set(session: &mut Session, params: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
+
     Ok(Value::Null)
 }
 

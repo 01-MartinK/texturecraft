@@ -451,7 +451,9 @@ it takes effect before the next control request, without waiting for a frame, an
 the UI preferences. Individual entry limits still apply. This controls opening only, independently
 of `prefs.reserved_cores` and `prefs.save_ram_percent` ("Cores kept for the UI" and "Max RAM for
 file work"). Saving, export, PBR and mesh map imports, bakes and previews leave the kept cores free;
-saving and the imports keep to the RAM share.
+saving and the imports keep to the RAM share. Native texture export, including headless export,
+uses it to size encoding batches and stages each batch to disk before encoding the next. A file
+whose estimate exceeds the share runs on its own.
 Settings bounds the reserved-core input to the available logical CPU count and shows the estimated
 save budget in GiB beside the RAM percentage. The readout refreshes once a second from currently
 available RAM; a save calculates its budget when it starts.
@@ -461,7 +463,9 @@ language), `work_threads` (worker threads for painting, baking and export; 0 use
 CPU; read at startup), `undo_history_steps` (undo steps kept, default 200, 0 keeps every step),
 `cache_budget_mib` (null, the default, is Auto: the rebuildable caches keep their maps while the
 system has memory to spare and drop the least recently used across all caches when it gets tight
-or they pass `save_ram_percent` of the system's memory; a number caps them in MiB as well), `rotation_speed` (default 2), `zoom_speed` and `wheel_speed` (default 1,
+or they pass `save_ram_percent` of the system's memory. Auto uses a shared 256 MiB allowance
+when native memory readings are unavailable. A number sets an explicit cap in MiB),
+`rotation_speed` (default 2), `zoom_speed` and `wheel_speed` (default 1,
 each from 0.1 to 10) with `zoom_inverse` and `wheel_inverse`, `gpu_raytracing` (false keeps bake
 rays on the CPU), `show_world_axes` (the 3D view's X, Y and Z corner, default true) and `libraries`
 (the folders the shelf scans for saved smart materials and masks). `live_preview_baking` enables

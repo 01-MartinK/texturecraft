@@ -157,6 +157,11 @@ pub fn fbm(p: [f32; 3], octaves: u32, seed: u32, base: impl Fn([f32; 3], u32) ->
         normalization += amplitude;
         position = position.map(|value| value * 2.0 + OCTAVE_POSITION_OFFSET);
         amplitude *= 0.5;
+
+        // Stop before an unrepresentable octave contaminates the accumulated noise
+        if amplitude == 0.0 || !position.iter().all(|value| value.is_finite()) {
+            break;
+        }
     }
 
     sum / normalization
@@ -189,6 +194,15 @@ mod tests {
         assert_eq!(fbm(p, 0, 1, value), fbm(p, 1, 1, value), "no octaves still draws one");
         assert!((0.0..=1.0).contains(&fbm(p, 20, 1, value)), "more octaves than any earlier cap");
         assert_ne!(fbm(p, 20, 1, value), fbm(p, 12, 1, value), "octaves past twelve add detail");
+
+        let calls = std::cell::Cell::new(0);
+        let result = fbm(p, 256, 1, |position, seed| {
+            calls.set(calls.get() + 1);
+            value(position, seed)
+        });
+
+        assert!((0.0..=1.0).contains(&result));
+        assert!(calls.get() < 256, "stop once the next octave cannot contribute a representable sample");
     }
 
     /// FNV-1a of the bits of every noise over points spread across signs, lattice boundaries,

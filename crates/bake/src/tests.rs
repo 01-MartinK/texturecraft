@@ -484,6 +484,39 @@ fn hostile_tile_dimensions_are_rejected() {
 }
 
 #[test]
+fn supersampling_cannot_exceed_the_scanline_width() {
+    let mesh = quad();
+    let bvh = Bvh::new(&mesh);
+    let tile_side = 16;
+    let mut settings = settings(tile_side, &[BakedMap::Position]);
+    settings.common.antialiasing = texturecraft_core::BakeAntialiasing::Subsampling2x2;
+    let samples = settings.common.antialiasing.samples_per_axis();
+    let too_many_columns = u32::MAX / tile_side / samples + 1;
+    let fits = BakeRequest {
+        low_base_color: &[],
+        mesh: &mesh,
+        bvh: &bvh,
+        material: 0,
+        settings: &settings,
+        high: None,
+        cage: None,
+        skew: None,
+        cage_paint: None,
+        tiles: (too_many_columns - 1, 1),
+    };
+    for tiles in [(too_many_columns, 1), (1, too_many_columns)] {
+        let oversized = BakeRequest { tiles, ..fits };
+
+        assert!(matches!(validate(&oversized), Err(BakeError::Invalid(message)) if message.contains("supersampling")));
+        assert!(matches!(bake(&oversized, &Progress::new()), Err(BakeError::Invalid(message)) if message.contains("supersampling")));
+    }
+
+    if cfg!(target_pointer_width = "64") {
+        assert!(validate(&fits).is_ok());
+    }
+}
+
+#[test]
 fn tile_grids_are_not_capped_by_a_total_texel_count() {
     let mesh = quad();
     let bvh = Bvh::new(&mesh);
@@ -949,32 +982,6 @@ fn uv_tiles_bake_side_by_side_in_one_atlas() {
         tiles: (0, 1),
     };
     assert!(bake(&too_many, &Progress::new()).is_err());
-}
-
-/// A map whose supersampled grid is wider than its index type is refused before anything is allocated
-#[test]
-fn a_supersampled_grid_wider_than_its_index_type_is_refused() {
-    let m = quad();
-    let bvh = Bvh::new(&m);
-    let mut s = settings(64, &[BakedMap::Position]);
-    s.common = CommonBakeSettings { antialiasing: BakeAntialiasing::Subsampling8x8, ..s.common };
-    // 64 × 2^23 texels wide fits u32, its 8 samples a texel do not
-    let request = BakeRequest {
-        low_base_color: &[],
-        mesh: &m,
-        bvh: &bvh,
-        material: 0,
-        settings: &s,
-        high: None,
-        cage: None,
-        skew: None,
-        cage_paint: None,
-        tiles: (1 << 23, 1),
-    };
-
-    let error = validate(&request).unwrap_err();
-
-    assert!(matches!(&error, BakeError::Invalid(message) if message.contains("supersampling")), "{error}");
 }
 
 #[test]

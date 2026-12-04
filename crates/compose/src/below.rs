@@ -447,6 +447,7 @@ impl BelowCache {
         self.clock += 1;
         *stamp = self.clock;
         self.order.push_back((t, self.clock));
+
         // Drop superseded uses once they outnumber the tiles
         if self.order.len() > 2 * self.tiles.len() + 64 {
             let tiles = &self.tiles;
@@ -460,11 +461,13 @@ impl BelowCache {
             b.shrink_to_fit();
         }
         let size: usize = bands.iter().map(band_bytes).sum();
+
         // The limit counts the tiles held now: dropping some makes room within it
         let limit = self.limit();
         if size > limit {
             return;
         }
+
         while self.bytes + size > limit {
             let Some((old, stamp)) = self.order.pop_front() else { break };
             if self.tiles.get(&old).is_some_and(|(s, _)| *s == stamp)
@@ -582,22 +585,28 @@ mod tests {
         for i in 0..5 {
             c.insert((i, 0), band(4));
         }
+
         assert_eq!(c.len(), 3);
         assert_eq!(c.bytes(), 48);
         assert_eq!(c.tile_bytes(), Some(16));
         assert!(c.tile((0, 0)).is_none() && c.tile((4, 0)).is_some());
-        // A used tile outlives newer ones; superseded uses stay bounded.
+
+        // A used tile outlives newer ones; superseded uses stay bounded
         for _ in 0..100 {
             c.touch((2, 0));
         }
+
         assert!(c.order.len() <= 2 * c.len() + 65);
         c.insert((5, 0), band(4));
         c.insert((6, 0), band(4));
+
         assert!(c.tile((2, 0)).is_some() && c.tile((3, 0)).is_none() && c.tile((4, 0)).is_none());
         assert_eq!(c.bytes(), 48);
         c.insert((9, 9), band(100));
+
         assert!(c.tile((9, 9)).is_none(), "bigger than the whole budget");
         c.set_hot(Some(LayerId(3)));
+
         assert!(c.is_empty() && c.bytes() == 0);
     }
 

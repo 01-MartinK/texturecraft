@@ -28,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
-    // Retained file bytes, decoded RGBA floats and resampled maps share the "Max RAM for file work" budget, checked before allocating pixels
+    // Charge retained files, decoded pixels and resampled maps to the same budget
     #[cfg(not(target_arch = "wasm32"))]
     let budget_bytes = texturecraft_formats::configured_ram_budget();
     #[cfg(target_arch = "wasm32")]
@@ -78,7 +78,6 @@ fn import_with_budget(s: &mut Session, p: &Value, max_bytes: u64) -> Result<Valu
         for ((ts, map), tiles) in &slots {
             let (width, height) = image_map_size(s, CMD, *ts)?;
             let map_bytes = u64::from(width) * u64::from(height) * map.components() as u64 * size_of::<f32>() as u64;
-            reserve_bytes(&mut remaining_bytes, map_bytes)?;
 
             let mut images = BTreeMap::new();
             for (tile, path) in tiles {
@@ -87,8 +86,13 @@ fn import_with_budget(s: &mut Session, p: &Value, max_bytes: u64) -> Result<Valu
                 let bytes = read_image_file(CMD, path, remaining_bytes)?;
                 reserve_bytes(&mut remaining_bytes, bytes.len() as u64)?;
 
-                let bytes_per_texel = size_of::<[f32; 4]>() as u64;
-                let name = s.add_image_resource(path, bytes, remaining_bytes / bytes_per_texel)?;
+                let (retained, peak) = texturecraft_formats::image_pixel_bytes(&bytes, 0).map_err(|error| bad(CMD, format!("{path}: {error}")))?;
+                if peak > remaining_bytes {
+                    return Err(bad(CMD, "the decoded image exceeds the import memory budget"));
+                }
+
+                reserve_bytes(&mut remaining_bytes, retained)?;
+                let name = s.add_image_resource(path, bytes)?;
 
                 // The slot follows only its latest file
                 for earlier in s.doc.project.resource_sources.values_mut().filter(|earlier| earlier.mesh_map == Some(slot)) {
@@ -97,10 +101,11 @@ fn import_with_budget(s: &mut Session, p: &Value, max_bytes: u64) -> Result<Valu
                 s.doc.project.resource_sources.insert(name.clone(), source);
 
                 let image = s.images.get(&name).ok_or_else(|| bad(CMD, format!("no decoded image `{name}`")))?;
-                reserve_bytes(&mut remaining_bytes, u64::from(image.width) * u64::from(image.height) * bytes_per_texel)?;
                 images.insert(*tile, image.clone());
                 assigned.push(json!({"path": path, "ts": ts, "map": map.id()}));
             }
+
+            reserve_bytes(&mut remaining_bytes, map_bytes)?;
             use_images(s, CMD, *ts, *map, &images)?;
         }
         Ok(assigned)

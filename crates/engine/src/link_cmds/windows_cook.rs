@@ -16,6 +16,7 @@ pub(super) fn run_bounded(
 ) -> Result<(bool, String)> {
     let _running = RunningCook::start()?;
     let started = std::time::Instant::now();
+
     // A synchronous engine command may already be running inside a Tokio context
     std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -33,6 +34,7 @@ pub(super) fn run_bounded(
                             if let Some(reason) = stop_reason(canceled, started, deadline) {
                                 break reason;
                             }
+
                             tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
                         }
                     };

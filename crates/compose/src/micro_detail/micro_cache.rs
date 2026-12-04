@@ -2,20 +2,11 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use super::cache_key::CacheKey;
 use super::cached_bytes::CachedBytes;
-use crate::cache_budget::{CacheTicket, Evict, Ticketed};
+use crate::cache_budget::Evict;
 
-/// A built map, the key it was built from and its ledger ticket
-struct MicroEntry<T> {
-    key: CacheKey,
-    built: Arc<T>,
-    ticket: CacheTicket,
-}
+mod micro_entry;
 
-impl<T> Ticketed for MicroEntry<T> {
-    fn ticket(&self) -> &CacheTicket {
-        &self.ticket
-    }
-}
+use micro_entry::MicroEntry;
 
 /// Built maps by what they were built from, most recently used last; the cache ledger evicts them
 pub(super) struct MicroCache<T> {
@@ -31,9 +22,7 @@ impl<T: CachedBytes + Send + Sync + 'static> MicroCache<T> {
     pub(super) fn get_or_build(&self, key: CacheKey, build: impl FnOnce() -> T) -> Arc<T> {
         let (found, stale) = {
             let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-            let (stale, kept): (Vec<MicroEntry<T>>, Vec<MicroEntry<T>>) =
-                std::mem::take(&mut *entries).into_iter().partition(|entry| entry.key.map.strong_count() == 0);
-            *entries = kept;
+            let stale: Vec<_> = entries.extract_if(.., |entry| entry.key.map.strong_count() == 0).collect();
             let found = entries.iter().find(|entry| entry.key == key).map(|entry| {
                 entry.ticket.touch();
                 entry.built.clone()
@@ -41,6 +30,7 @@ impl<T: CachedBytes + Send + Sync + 'static> MicroCache<T> {
             (found, stale)
         };
         drop(stale);
+
         if let Some(built) = found {
             return built;
         }

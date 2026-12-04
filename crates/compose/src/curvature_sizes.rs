@@ -7,9 +7,13 @@ use rayon::prelude::*;
 use texturecraft_core::{BakedMap, BlockScales};
 use texturecraft_texel::dilate::{DilationMap, NONE};
 
-use crate::cache_budget::{CacheLedger, CacheTicket, Evict, Ticketed};
+use crate::cache_budget::{CacheLedger, Evict};
 use crate::curvature_size_level::{CurvatureSizeLevel, DEVIATION_SCALE};
 use crate::eval::{BLUR_BOX_PASSES, Inputs, blur};
+
+mod curvature_cache_entry;
+
+use curvature_cache_entry::CurvatureCacheEntry;
 
 /// The blur radius of each level in texels at 2K: the detail sizes of [`texturecraft_core::CurvatureDetail::SIZES`] after the first, then wider ones the wear generators' edges smoothness reaches
 pub const LEVEL_RADII: [f32; 8] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0];
@@ -23,23 +27,8 @@ pub struct CurvatureSizes {
 /// The bake map size, its UV tile block and the working texture size a cache entry was built for.
 type CacheKey = ((u32, u32), (u32, u32), (u32, u32));
 
-/// Built sizes by the curvature data they come from, their layout and the tiles' scales, with their ledger ticket.
-struct CacheEntry {
-    source: Weak<Vec<f32>>,
-    key: CacheKey,
-    scales: BlockScales,
-    sizes: Arc<CurvatureSizes>,
-    ticket: CacheTicket,
-}
-
-impl Ticketed for CacheEntry {
-    fn ticket(&self) -> &CacheTicket {
-        &self.ticket
-    }
-}
-
 /// The cached sizes, most recently used last; the cache ledger evicts them
-static CACHE: LazyLock<Arc<Mutex<Vec<CacheEntry>>>> = LazyLock::new(Arc::default);
+static CACHE: LazyLock<Arc<Mutex<Vec<CurvatureCacheEntry>>>> = LazyLock::new(Arc::default);
 
 impl CurvatureSizes {
     /// The sizes of the texture set `inp` composites, holding at least those `needed` marks (one flag per blurred size); None without a baked curvature map or a needed size.
@@ -62,9 +51,10 @@ impl CurvatureSizes {
             return Some(sizes.clone());
         }
 
-        // Built without the cache locked: the build runs parallel work, and a thread waiting on it may composite a tile that asks the cache again
+        // Release the cache lock before parallel work can reenter it
         let covered = covered_texels(inp, (width, height));
         let sizes = CurvatureSizes::build(curvature, (width, height), &covered, block, needed, built.as_deref());
+
         Some(store(curvature, key, &inp.block_scales, sizes, crate::cache_budget::ledger()))
     }
 
@@ -126,8 +116,7 @@ impl CurvatureSizes {
 fn cached(curvature: &Arc<Vec<f32>>, key: CacheKey, scales: &BlockScales) -> Option<Arc<CurvatureSizes>> {
     let (found, stale) = {
         let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        let (stale, kept): (Vec<CacheEntry>, Vec<CacheEntry>) = std::mem::take(&mut *cache).into_iter().partition(|entry| entry.source.strong_count() == 0);
-        *cache = kept;
+        let stale: Vec<_> = cache.extract_if(.., |entry| entry.source.strong_count() == 0).collect();
         let found = cache.iter().find(|entry| is_entry_for(entry, curvature, key, scales)).map(|entry| {
             entry.ticket.touch();
             entry.sizes.clone()
@@ -146,9 +135,7 @@ fn store(curvature: &Arc<Vec<f32>>, key: CacheKey, scales: &BlockScales, sizes: 
     // Merged and published under one lock: a worker storing other levels meanwhile keeps them
     let (sizes, replaced) = {
         let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        let (replaced, kept): (Vec<CacheEntry>, Vec<CacheEntry>) =
-            std::mem::take(&mut *cache).into_iter().partition(|entry| entry.source.strong_count() == 0 || is_entry_for(entry, curvature, key, scales));
-        *cache = kept;
+        let replaced: Vec<_> = cache.extract_if(.., |entry| entry.source.strong_count() == 0 || is_entry_for(entry, curvature, key, scales)).collect();
         let merged = match replaced.iter().find(|entry| is_entry_for(entry, curvature, key, scales)) {
             Some(entry) => CurvatureSizes { levels: entry.sizes.levels.iter().zip(sizes.levels).map(|(cached, built)| cached.clone().or(built)).collect() },
             None => sizes,
@@ -157,7 +144,7 @@ fn store(curvature: &Arc<Vec<f32>>, key: CacheKey, scales: &BlockScales, sizes: 
 
         // Keep layout variants so thumbnails and the viewport reuse their own levels
         let ticket = ledger.register(owner, sizes_bytes(&sizes));
-        cache.push(CacheEntry { source: Arc::downgrade(curvature), key, scales: scales.clone(), sizes: sizes.clone(), ticket });
+        cache.push(CurvatureCacheEntry { source: Arc::downgrade(curvature), key, scales: scales.clone(), sizes: sizes.clone(), ticket });
         (sizes, replaced)
     };
     drop(replaced);
@@ -171,7 +158,7 @@ fn sizes_bytes(sizes: &CurvatureSizes) -> usize {
 }
 
 /// Whether cache `entry` holds the sizes of `curvature` for layout `key` and tile `scales`.
-fn is_entry_for(entry: &CacheEntry, curvature: &Arc<Vec<f32>>, key: CacheKey, scales: &BlockScales) -> bool {
+fn is_entry_for(entry: &CurvatureCacheEntry, curvature: &Arc<Vec<f32>>, key: CacheKey, scales: &BlockScales) -> bool {
     entry.source.upgrade().is_some_and(|data| Arc::ptr_eq(&data, curvature)) && entry.key == key && entry.scales == *scales
 }
 
@@ -461,12 +448,15 @@ mod tests {
         set.uv_tiles = vec![1001, 1002];
         set.tile_resolutions.insert(1002, 2);
         let scaled = set.block_scales();
+
         assert_ne!(scaled, scales);
         assert!(cached(&curvature, viewport_key, &scaled).is_none(), "different tile scales cannot read the unscaled result");
         let scaled_sizes = store(&curvature, viewport_key, &scaled, CurvatureSizes { levels: Vec::new() }, &ledger(None));
+
         assert!(Arc::ptr_eq(&cached(&curvature, viewport_key, &scaled).unwrap(), &scaled_sizes));
         assert!(Arc::ptr_eq(&cached(&curvature, viewport_key, &scales).unwrap(), &viewport), "scale variants also coexist");
         let replacement = store(&curvature, viewport_key, &scales, CurvatureSizes { levels: Vec::new() }, &ledger(None));
+
         assert!(Arc::ptr_eq(&cached(&curvature, viewport_key, &scales).unwrap(), &replacement));
         assert!(Arc::ptr_eq(&cached(&curvature, thumbnail_key, &scales).unwrap(), &thumbnail), "updating one layout keeps the other");
     }
@@ -482,6 +472,7 @@ mod tests {
         for size in 1..=LAYOUTS_IN_BUDGET + 1 {
             store(&curvature, key(size), &scales, level_sizes().1, &ledger);
         }
+
         assert!(cached(&curvature, key(1), &scales).is_none(), "layout variants cannot grow without bound");
         assert!(cached(&curvature, key(LAYOUTS_IN_BUDGET + 1), &scales).is_some(), "the newest layout stays cached");
     }

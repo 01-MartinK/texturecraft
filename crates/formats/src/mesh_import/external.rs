@@ -18,29 +18,8 @@ pub struct MeshFile {
     pub warnings: Vec<String>,
 }
 
-/// What reading one file a mesh references gave.
-#[derive(Clone, Debug, PartialEq)]
-pub enum MeshReference {
-    Read(Vec<u8>),
-    /// Missing, or not a file it can read.
-    Missing,
-    /// It exists but reading it failed (it changed while it was read, not enough memory, an I/O
-    /// error): the cause, for the warning.
-    Failed(String),
-    /// It leads outside the mesh's folder (through a link), so it was not read.
-    Outside,
-    /// It is larger than the bytes the caller could still take (its size), so it was not read.
-    TooLarge(u64),
-}
-
-impl MeshReference {
-    pub fn into_bytes(self) -> Option<Vec<u8>> {
-        match self {
-            MeshReference::Read(bytes) => Some(bytes),
-            MeshReference::Missing | MeshReference::Failed(_) | MeshReference::Outside | MeshReference::TooLarge(_) => None,
-        }
-    }
-}
+mod mesh_reference;
+pub use mesh_reference::MeshReference;
 
 /// `bytes` of mesh `name` with the files it references folded in: a `.gltf`'s external buffers
 /// and images become data URIs, a `.usd`/`.usda`/`.usdc` layer whose materials use texture files
@@ -49,32 +28,26 @@ impl MeshReference {
 /// the mesh's folder (`/`-separated); files outside that folder (absolute paths, URLs, `..` above
 /// it) are not read. Other formats, and meshes that reference nothing, come back unchanged.
 pub fn self_contained_mesh(name: &str, bytes: Vec<u8>, read: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Result<MeshFile> {
-    self_contained_mesh_confined(name, bytes, &mut |path, _| read(path).map_or(MeshReference::Missing, MeshReference::Read))
+    self_contained_mesh_confined(name, bytes, &mut |path| read(path).map_or(MeshReference::Missing, MeshReference::Read))
 }
 
 /// [`self_contained_mesh`] with a reader that also says when a reference leads outside the
 /// mesh's folder (a link out of it): such a file, like an absolute path or one above the folder,
-/// is not read, and its warning says it is outside the folder. The reader also gets the most bytes
-/// the import can still take for that file, and a larger file is TooLarge without being read.
-pub fn self_contained_mesh_confined(name: &str, bytes: Vec<u8>, read: &mut dyn FnMut(&str, u64) -> MeshReference) -> Result<MeshFile> {
+/// is not read, and its warning says it is outside the folder.
+pub fn self_contained_mesh_confined(name: &str, bytes: Vec<u8>, read: &mut dyn FnMut(&str) -> MeshReference) -> Result<MeshFile> {
+    self_contained_mesh_bounded(name, bytes, &mut |path, _| Ok(read(path)))
+}
+
+/// Package a mesh with a reader that checks the remaining raw byte allowance before allocation.
+pub fn self_contained_mesh_bounded(name: &str, bytes: Vec<u8>, read: &mut dyn FnMut(&str, u64) -> Result<MeshReference>) -> Result<MeshFile> {
     let outside = std::cell::RefCell::new(Vec::<String>::new());
+
     // The paths that could not be read and why
     let failed = std::cell::RefCell::new(Vec::<(String, String)>::new());
-    // A reference larger than what the import could still take: the import fails
-    let too_large = std::cell::RefCell::new(None::<(String, u64)>);
-    let mut read = |path: &str, max_bytes: u64| {
-        // Once one reference is too large the import fails, so the rest are not read
-        if too_large.borrow().is_some() {
-            return None;
-        }
-
-        match read(path, max_bytes) {
+    let mut read = |path: &str, limit: u64| -> Result<Option<Vec<u8>>> {
+        Ok(match read(path, limit)? {
             MeshReference::Read(bytes) => Some(bytes),
             MeshReference::Missing => None,
-            MeshReference::TooLarge(size) => {
-                too_large.borrow_mut().get_or_insert((path.to_string(), size));
-                None
-            }
             MeshReference::Failed(cause) => {
                 failed.borrow_mut().push((path.to_string(), cause));
                 None
@@ -83,14 +56,14 @@ pub fn self_contained_mesh_confined(name: &str, bytes: Vec<u8>, read: &mut dyn F
                 outside.borrow_mut().push(path.to_string());
                 None
             }
-        }
+        })
     };
-
     let message = |asset: &str| {
         let Some(path) = below(asset) else { return format!("{name}: {asset} is outside the mesh's folder and was not read") };
         if let Some((_, cause)) = failed.borrow().iter().find(|(failed_path, _)| *failed_path == path) {
             return format!("{name}: {asset} could not be read: {cause}");
         }
+
         if outside.borrow().contains(&path) {
             format!("{name}: {asset} is outside the mesh's folder and was not read")
         } else {
@@ -98,31 +71,60 @@ pub fn self_contained_mesh_confined(name: &str, bytes: Vec<u8>, read: &mut dyn F
         }
     };
     let mut warnings = Vec::new();
-    let mut found = |asset: &str, max_bytes: u64| {
-        let data = below(asset).and_then(|p| read(&p, max_bytes));
-        let msg = message(asset);
-        if data.is_none() && !warnings.contains(&msg) {
-            warnings.push(msg);
+    let mut found = |asset: &str, limit: u64| -> Result<Option<Vec<u8>>> {
+        let data = match below(asset) {
+            Some(path) => read(&path, limit)?,
+            None => None,
+        };
+        if data.is_none() {
+            let warning = message(asset);
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
         }
-        data
+
+        Ok(data)
     };
+
     let (name, bytes) = match super::extension(name).as_str() {
-        "gltf" => (name.to_string(), inline_gltf(bytes, &mut found)?),
+        "gltf" => (name.to_string(), inline_gltf_within(bytes, &mut found, inline_budget_bytes())?),
         "fbx" => {
-            let (package, missing) = super::fbx::package(name, &bytes, &mut |asset| below(asset).and_then(|p| read(&p, u64::MAX)))?;
+            let mut failure = None;
+            let (package, missing) = super::fbx::package(name, &bytes, &mut |asset| {
+                below(asset).and_then(|path| {
+                    read(&path, u64::MAX).unwrap_or_else(|error| {
+                        failure = Some(error);
+                        None
+                    })
+                })
+            })?;
+            if let Some(error) = failure {
+                return Err(error);
+            }
+
             warnings.extend(missing.iter().map(|asset| message(asset)));
             (name.to_string(), package.unwrap_or(bytes))
         }
-        "usd" | "usda" | "usdc" => match super::usd::package(name, &bytes, &mut |asset| found(asset, u64::MAX))? {
-            Some(usdz) => (std::path::Path::new(name).with_extension("usdz").to_string_lossy().into_owned(), usdz),
-            None => (name.to_string(), bytes),
-        },
+        "usd" | "usda" | "usdc" => {
+            let mut failure = None;
+            let package = super::usd::package(name, &bytes, &mut |asset| {
+                found(asset, u64::MAX).unwrap_or_else(|error| {
+                    failure = Some(error);
+                    None
+                })
+            })?;
+            if let Some(error) = failure {
+                return Err(error);
+            }
+
+            match package {
+                Some(usdz) => (std::path::Path::new(name).with_extension("usdz").to_string_lossy().into_owned(), usdz),
+                None => (name.to_string(), bytes),
+            }
+        }
         _ => (name.to_string(), bytes),
     };
 
-    if let Some((path, size)) = too_large.borrow_mut().take() {
-        return Err(FormatError::TooLarge(format!("{path} is {size} bytes, more than the import can still embed (Max RAM for file work in the settings)")));
-    }
     Ok(MeshFile { name, bytes, warnings })
 }
 
@@ -136,73 +138,33 @@ pub fn read_mesh_file(path: &std::path::Path) -> Result<MeshFile> {
     let bytes = crate::read_capped(path, u64::MAX)?;
     let dir = path.parent().unwrap_or_else(|| std::path::Path::new(""));
     let folder = MeshFolder::open(dir);
-    self_contained_mesh_confined(&path.to_string_lossy(), bytes, &mut |rel, max_bytes| {
-        folder.as_ref().map_or(MeshReference::Missing, |folder| folder.read(rel, max_bytes))
+    self_contained_mesh_bounded(&path.to_string_lossy(), bytes, &mut |rel, limit| {
+        folder.as_ref().map_or(Ok(MeshReference::Missing), |folder| folder.read(rel, limit))
     })
 }
 
 /// `rel` (a path below the mesh folder `dir`, as [`self_contained_mesh`] asks for it) read only
-/// when it stays inside that folder (see [`read_mesh_file`]) and holds at most `max_bytes`.
+/// when it stays inside that folder (see [`read_mesh_file`]).
 #[cfg(not(target_arch = "wasm32"))]
-pub fn read_mesh_reference(dir: &std::path::Path, rel: &str, max_bytes: u64) -> MeshReference {
-    MeshFolder::open(dir).map_or(MeshReference::Missing, |folder| folder.read(rel, max_bytes))
+pub fn read_mesh_reference(dir: &std::path::Path, rel: &str) -> MeshReference {
+    read_mesh_reference_within(dir, rel, u64::MAX).unwrap_or_else(|error| MeshReference::Failed(error.to_string()))
 }
 
-/// A mesh's folder, held open: references are opened beneath this handle, so a link swapped in
-/// while the import runs cannot lead the read outside it.
+/// Read a mesh reference only if its opened file fits the remaining raw byte allowance.
 #[cfg(not(target_arch = "wasm32"))]
-struct MeshFolder {
-    handle: cap_std::fs::Dir,
-    /// The folder with links resolved, to tell whether a reference stays inside it
-    canonical: std::path::PathBuf,
+pub fn read_mesh_reference_within(dir: &std::path::Path, rel: &str, limit: u64) -> Result<MeshReference> {
+    MeshFolder::open(dir).map_or(Ok(MeshReference::Missing), |folder| folder.read(rel, limit))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-impl MeshFolder {
-    fn open(dir: &std::path::Path) -> Option<MeshFolder> {
-        let dir = if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir };
-        let handle = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority()).ok()?;
-        Some(MeshFolder { handle, canonical: std::fs::canonicalize(dir).ok()? })
-    }
-
-    /// `rel` (already checked by [`below`]), or Outside when, once symbolic links and junctions
-    /// are followed, it is not inside the folder: `below` only looks at the text of the path, so a
-    /// link in the folder could otherwise lead to any file.
-    ///
-    /// Limit: a HARD link is an ordinary directory entry, so a hard link in the folder to a file
-    /// outside it looks like a file inside it and is read. Telling them apart needs the link count,
-    /// which std offers only on Unix (and a count above one is also what legitimate files can have);
-    /// we don't use `unsafe`, so it is not checked. Making a hard link needs write access to the
-    /// folder and read access to the target.
-    fn read(&self, rel: &str, max_bytes: u64) -> MeshReference {
-        let Ok(file) = std::fs::canonicalize(self.canonical.join(rel)) else { return MeshReference::Missing };
-        let Ok(inside) = file.strip_prefix(&self.canonical) else { return MeshReference::Outside };
-        if !std::fs::metadata(&file).is_ok_and(|meta| meta.is_file()) {
-            return MeshReference::Missing;
-        }
-
-        // Opened beneath the held folder: a link swapped in since the check cannot lead out of it
-        let opened = match self.handle.open(inside) {
-            Ok(opened) => opened.into_std(),
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => return MeshReference::Outside,
-            Err(_) => return MeshReference::Missing,
-        };
-        let Ok(meta) = opened.metadata() else { return MeshReference::Missing };
-        if !meta.is_file() {
-            return MeshReference::Missing;
-        }
-        if meta.len() > max_bytes {
-            return MeshReference::TooLarge(meta.len());
-        }
-
-        crate::read_whole(opened, meta.len(), &file).map_or_else(|error| MeshReference::Failed(error.to_string()), MeshReference::Read)
-    }
-}
+mod mesh_folder;
+#[cfg(not(target_arch = "wasm32"))]
+use mesh_folder::MeshFolder;
 
 /// [`MeshFolder::read`] on `dir`, for tests
 #[cfg(all(test, not(target_arch = "wasm32")))]
 fn read_inside(dir: &std::path::Path, rel: &str) -> MeshReference {
-    read_mesh_reference(dir, rel, u64::MAX)
+    read_mesh_reference(dir, rel)
 }
 
 /// `asset` as a path below the mesh's folder (`/`-separated, `.` and `..` resolved), or None when
@@ -238,18 +200,13 @@ fn inline_budget_bytes() -> u64 {
     }
 }
 
-/// A `.gltf` with its external buffers and images as base64 data URIs (unchanged when it has none).
-fn inline_gltf(bytes: Vec<u8>, found: &mut dyn FnMut(&str, u64) -> Option<Vec<u8>>) -> Result<Vec<u8>> {
-    inline_gltf_within(bytes, found, inline_budget_bytes())
-}
-
-/// [`inline_gltf`] with the data URIs together limited to `budget_bytes`: a file listed again is
-/// embedded again, so the entries, not the files, set the size. `found` gets the most file bytes
-/// whose base64 still fits, so a larger file is refused before it is read
-fn inline_gltf_within(bytes: Vec<u8>, found: &mut dyn FnMut(&str, u64) -> Option<Vec<u8>>, budget_bytes: u64) -> Result<Vec<u8>> {
+/// Inline external glTF buffers and images within their payload allowance. JSON structure,
+/// escaping and parser bookkeeping are separate from the source and base64 payload estimate.
+fn inline_gltf_within(mut bytes: Vec<u8>, found: &mut impl FnMut(&str, u64) -> Result<Option<Vec<u8>>>, budget_bytes: u64) -> Result<Vec<u8>> {
     let mut doc: Value = serde_json::from_slice(&bytes).map_err(|e| malformed("glTF", e))?;
     let mut changed = false;
     let mut inlined_bytes: u64 = 0;
+    let mut uri_growth = 0usize;
     for key in ["buffers", "images"] {
         let Some(items) = doc.get_mut(key).and_then(Value::as_array_mut) else { continue };
         for item in items {
@@ -257,33 +214,55 @@ fn inline_gltf_within(bytes: Vec<u8>, found: &mut dyn FnMut(&str, u64) -> Option
             if uri.starts_with("data:") {
                 continue;
             }
-            let path = super::gltf::percent_decode(uri).ok_or_else(|| malformed("glTF", format!("URI \"{uri}\" is not valid UTF-8")))?;
-            // Base64 makes 4 bytes of every 3
-            let room_bytes = budget_bytes.saturating_sub(inlined_bytes) / 4 * 3;
-            let Some(data) = found(&path, room_bytes) else { continue };
 
-            // Count the base64 text before it is built
+            let path = super::gltf::percent_decode(uri).ok_or_else(|| malformed("glTF", format!("URI \"{uri}\" is not valid UTF-8")))?;
+
+            let mime = match item.get("mimeType").and_then(Value::as_str) {
+                Some(mime) => mime,
+                None if key == "buffers" => "application/octet-stream",
+                None => image_mime(&path),
+            };
+
+            const URI_MARKERS: [&str; 2] = ["data:", ";base64,"];
+            let prefix_bytes = (URI_MARKERS[0].len() + URI_MARKERS[1].len() + mime.len()) as u64;
+
+            // The base64 is at least as large as its source and coexists with its serialized copy
+            let encoded_room = (budget_bytes / 2).saturating_sub(inlined_bytes).saturating_sub(prefix_bytes);
+            let raw_limit = encoded_room / 4 * 3;
+            let Some(data) = found(&path, raw_limit)? else { continue };
+
             let encoded_bytes = (data.len() as u64).div_ceil(3).saturating_mul(4);
-            inlined_bytes = inlined_bytes.saturating_add(encoded_bytes);
-            if inlined_bytes > budget_bytes {
+            let uri_bytes = prefix_bytes.saturating_add(encoded_bytes);
+            inlined_bytes = inlined_bytes.saturating_add(uri_bytes);
+            if data.len() as u64 > raw_limit || inlined_bytes > budget_bytes / 2 {
                 return Err(FormatError::TooLarge(format!(
                     "the files this glTF references need more than {budget_bytes} bytes once embedded (Max RAM for file work in the settings)"
                 )));
             }
 
-            let mime = match item.get("mimeType").and_then(Value::as_str) {
-                Some(m) => m.to_string(),
-                None if key == "buffers" => "application/octet-stream".into(),
-                None => image_mime(&path).into(),
-            };
-            item["uri"] = Value::String(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&data)));
+            let mut data_uri = String::new();
+            let uri_len = usize::try_from(uri_bytes).map_err(|error| FormatError::TooLarge(error.to_string()))?;
+            data_uri.try_reserve_exact(uri_len).map_err(|error| FormatError::TooLarge(error.to_string()))?;
+            data_uri.push_str(URI_MARKERS[0]);
+            data_uri.push_str(mime);
+            data_uri.push_str(URI_MARKERS[1]);
+            base64::engine::general_purpose::STANDARD.encode_string(&data, &mut data_uri);
+
+            uri_growth = uri_growth.saturating_add(data_uri.len().saturating_sub(uri.len()));
+            item["uri"] = Value::String(data_uri);
             changed = true;
         }
     }
     if !changed {
         return Ok(bytes);
     }
-    serde_json::to_vec(&doc).map_err(|e| FormatError::Invalid(e.to_string()))
+
+    // Reuse the input allocation for the document with its expanded URIs
+    bytes.try_reserve_exact(uri_growth).map_err(|error| FormatError::TooLarge(error.to_string()))?;
+    bytes.clear();
+    serde_json::to_writer(&mut bytes, &doc).map_err(|error| FormatError::Invalid(error.to_string()))?;
+
+    Ok(bytes)
 }
 
 fn image_mime(path: &str) -> &'static str {
@@ -326,6 +305,8 @@ mod tests {
             std::fs::write(dir.join("tex/a.png"), b"inside").unwrap();
             assert_eq!(read_inside(&dir, "tex/a.png").into_bytes().as_deref(), Some(&b"inside"[..]), "ordinary files below the folder are read");
             assert_eq!(read_inside(&dir, "tex/missing.png"), MeshReference::Missing);
+            assert!(matches!(read_mesh_reference_within(&dir, "tex/a.png", 5), Err(FormatError::TooLarge(_))));
+            assert_eq!(read_mesh_reference_within(&dir, "tex/a.png", 6).unwrap().into_bytes().unwrap(), b"inside");
             assert!(link_dir(&dir.join("out"), &outside), "this system would not make a link");
             assert_eq!(read_inside(&dir, "out/key.txt"), MeshReference::Outside, "through a link to another folder");
 
@@ -376,7 +357,7 @@ mod tests {
     #[test]
     fn a_failed_read_names_its_cause_and_a_missing_file_does_not() {
         let gltf = br#"{"asset": {"version": "2.0"}, "buffers": [{"uri": "a.bin", "byteLength": 3}, {"uri": "b.bin", "byteLength": 3}]}"#.to_vec();
-        let mut read = |path: &str, _| match path {
+        let mut read = |path: &str| match path {
             "a.bin" => MeshReference::Failed("a.bin changed while it was read".into()),
             _ => MeshReference::Missing,
         };
@@ -394,48 +375,20 @@ mod tests {
         let gltf = format!(r#"{{"asset": {{"version": "2.0"}}, "buffers": [{entry}, {entry}, {entry}]}}"#).into_bytes();
         let file = vec![7u8; 300];
         let embedded_bytes = 300u64.div_ceil(3) * 4;
-        let mut found = |_: &str, _| Some(file.clone());
-
-        let fits = inline_gltf_within(gltf.clone(), &mut found, 3 * embedded_bytes).unwrap();
-        let over = inline_gltf_within(gltf, &mut found, 3 * embedded_bytes - 1);
-
-        assert_eq!(String::from_utf8(fits).unwrap().matches("base64,").count(), 3);
-        assert!(matches!(over, Err(FormatError::TooLarge(message)) if message.contains("Max RAM for file work")));
-    }
-
-    /// A reference larger than the budget leaves is refused before it is read, and the import fails
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn a_reference_over_the_budget_is_refused_before_it_is_read() {
-        let dir = std::env::temp_dir().join(format!("tc-mesh-budget-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("big.bin"), [7u8; 300]).unwrap();
-        let gltf = br#"{"asset": {"version": "2.0"}, "buffers": [{"uri": "big.bin", "byteLength": 300}]}"#.to_vec();
-
-        let refused = read_mesh_reference(&dir, "big.bin", 299);
-        let read = read_mesh_reference(&dir, "big.bin", 300);
-        let mut too_large = |_: &str, _| MeshReference::TooLarge(300);
-        let import = self_contained_mesh_confined("m.gltf", gltf, &mut too_large);
-
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(refused, MeshReference::TooLarge(300));
-        assert!(matches!(read, MeshReference::Read(bytes) if bytes.len() == 300));
-        assert!(matches!(import, Err(FormatError::TooLarge(message)) if message.contains("Max RAM for file work")));
-    }
-
-    #[test]
-    fn inlining_offers_each_reference_only_the_file_bytes_whose_base64_still_fits() {
-        let gltf = br#"{"asset": {"version": "2.0"}, "buffers": [{"uri": "a.bin", "byteLength": 3}, {"uri": "b.bin", "byteLength": 3}]}"#.to_vec();
-        let mut offered = Vec::new();
-        let mut found = |_: &str, max_bytes: u64| {
-            offered.push(max_bytes);
-            Some(vec![1u8; 3])
+        let mut allowances = Vec::new();
+        let mut found = |_: &str, allowance: u64| {
+            allowances.push(allowance);
+            Ok(Some(file.clone()))
         };
 
-        // 12 bytes of base64: the first file's 4 leave 8, room for 6 more file bytes
-        inline_gltf_within(gltf, &mut found, 12).unwrap();
+        let uri_bytes = "data:application/octet-stream;base64,".len() as u64 + embedded_bytes;
+        let budget = 2 * 3 * uri_bytes;
+        let fits = inline_gltf_within(gltf.clone(), &mut found, budget).unwrap();
+        let over = inline_gltf_within(gltf, &mut found, budget - 1);
 
-        assert_eq!(offered, [9, 6]);
+        assert!(allowances[2] >= file.len() as u64 && allowances[5] < file.len() as u64);
+        assert_eq!(String::from_utf8(fits).unwrap().matches("base64,").count(), 3);
+        assert!(matches!(over, Err(FormatError::TooLarge(message)) if message.contains("Max RAM for file work")));
     }
 
     #[test]

@@ -15,7 +15,9 @@ const DEFAULT_MATERIAL: &str = "Default";
 const MAX_DEPTH: usize = 256;
 
 fn limits() -> craft_mesh::Limits {
-    craft_mesh::Limits { max_nodes: 1_000_000, max_depth: MAX_DEPTH, ..super::mesh_reader_limits() }
+    const MAX_NODES: usize = 1_000_000;
+
+    craft_mesh::Limits { max_nodes: MAX_NODES, max_depth: MAX_DEPTH, ..super::mesh_reader_limits() }
 }
 
 fn convert(e: craft_mesh::Error) -> FormatError {

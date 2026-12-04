@@ -52,8 +52,8 @@ pub use export::{
     SourceRef, VirtualMap, list_outputs, render_maps, skip_repeated_names,
 };
 pub use image_res::{
-    DecodedImage, coverage_png, decode_cooked_image, decode_image, decode_image_within, decode_working_bytes_per_texel, gray16_png, gray16_resource,
-    image_dimensions, rgba16_resource,
+    DecodedImage, coverage_png, decode_cooked_image, decode_image, decode_image_within, gray16_png, gray16_resource, image_dimensions, image_pixel_bytes,
+    rgba16_resource,
 };
 pub use mesh_export::{
     GlbTextures, NamedFiles, UsdExport, UsdFormat, UsdTextureBinding, glb_bytes, glb_export_options, obj_bytes, obj_with_mtl, usd_bytes, usd_export_options,
@@ -61,7 +61,7 @@ pub use mesh_export::{
 };
 pub use mesh_import::{
     HighPolyMesh, ImportedMesh, MeshFile, MeshReference, MeshReport, import_high_poly_bytes, import_mesh_bytes, mesh_report, self_contained_mesh,
-    self_contained_mesh_confined,
+    self_contained_mesh_bounded, self_contained_mesh_confined,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use presets::load_preset;
@@ -74,7 +74,7 @@ pub use project_file::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use export::write_files;
 #[cfg(not(target_arch = "wasm32"))]
-pub use mesh_import::{import_mesh, read_mesh_file, read_mesh_reference};
+pub use mesh_import::{import_mesh, read_mesh_file, read_mesh_reference, read_mesh_reference_within};
 #[cfg(not(target_arch = "wasm32"))]
 pub use project_file::{
     DEFAULT_RAM_PERCENT, DEFAULT_RESERVED_CORES, available_save_resources, configured_ram_budget, load_project, save_project, save_ram_budget,
@@ -126,14 +126,17 @@ pub(crate) fn read_capped(path: &std::path::Path, cap: u64) -> Result<Vec<u8>> {
     if !std::fs::metadata(path)?.is_file() {
         return Err(FormatError::Invalid(format!("{} is not a regular file", path.display())));
     }
+
     let file = std::fs::File::open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(FormatError::Invalid(format!("{} is not a regular file", path.display())));
     }
+
     if meta.len() > cap {
         return Err(FormatError::TooLarge(format!("{} is {} bytes (limit {cap})", path.display(), meta.len())));
     }
+
     read_whole(file, meta.len(), path)
 }
 
@@ -253,6 +256,7 @@ impl BatchRoot<'_> {
                 if !meta.file_type().is_file() {
                     return false;
                 }
+
                 let Ok(file) = std::fs::File::open(target_path) else { return false };
                 let Ok(handle_meta) = file.metadata() else { return false };
                 handle_meta.file_type().is_file() && expected.matches(file)
@@ -262,6 +266,7 @@ impl BatchRoot<'_> {
                 if !meta.file_type().is_file() {
                     return false;
                 }
+
                 let Ok(file) = dir.open(target_path) else { return false };
                 let Ok(handle_meta) = file.metadata() else { return false };
                 handle_meta.file_type().is_file() && expected.matches(file)
@@ -466,6 +471,7 @@ fn write_batch_atomic_with_root<'a>(
     if entries.is_empty() {
         return Ok(());
     }
+
     let mut reserved: std::collections::HashSet<std::path::PathBuf> = entries.iter().map(|(path, _)| path.to_path_buf()).collect();
     let mut staged: Vec<StagedFile<'_>> = Vec::with_capacity(entries.len());
 
@@ -474,6 +480,7 @@ fn write_batch_atomic_with_root<'a>(
             remove_staged(root, &staged);
             return Err(FormatError::Io(std::io::Error::other(format!("{} is a directory", path.display()))));
         }
+
         let (temporary_path, mut file) = match create_temp_with_mode(root, path, &reserved, None) {
             Ok(pair) => pair,
             Err(error) => {
@@ -489,6 +496,7 @@ fn write_batch_atomic_with_root<'a>(
             remove_staged(root, &staged);
             return Err(error.into());
         }
+
         staged.push((temporary_path, path, ContentPrint::of(bytes)));
     }
 
@@ -508,13 +516,14 @@ fn publish_staged(
         return Ok(());
     }
 
-    // Single-file writes have no earlier publications to roll back, so rename directly.
+    // Single-file writes have no earlier publications to roll back, so rename directly
     if staged.len() == 1 {
         let (ref temporary_path, target_path, _) = staged[0];
         if let Err(error) = before_rename(0, target_path).and_then(|()| root.rename(temporary_path, target_path)) {
             let _ = root.remove_file(temporary_path);
             return Err(error.into());
         }
+
         return Ok(());
     }
 
@@ -525,7 +534,7 @@ fn publish_staged(
      -> FormatError {
         let mut incomplete = Vec::new();
         for (target_path, expected, backup) in published.drain(..).rev() {
-            // Do not overwrite if an external writer modified the target after we published it.
+            // Do not overwrite if an external writer modified the target after we published it
             if !root.target_matches(target_path, expected) {
                 if let Some(RollbackBackup::File(backup_path)) = backup {
                     incomplete.push(format!("{} (modified by another writer; backup at {})", target_path.display(), backup_path.display()));
@@ -534,6 +543,7 @@ fn publish_staged(
                 }
                 continue;
             }
+
             match backup {
                 Some(RollbackBackup::File(backup_path)) => {
                     if let Err(err) = root.rename(&backup_path, target_path) {
@@ -567,6 +577,7 @@ fn publish_staged(
         if let Err(error) = before_rename(index, target_path) {
             return Err(rollback(&mut published, &staged[index..], error));
         }
+
         let backup = match root.prepare_backup(target_path, &mut reserved) {
             Ok(backup) => backup,
             Err(error) => return Err(rollback(&mut published, &staged[index..], error)),
@@ -578,6 +589,7 @@ fn publish_staged(
             }
             return Err(rollback(&mut published, &staged[index..], error));
         }
+
         published.push((target_path, expected, backup));
     }
 
@@ -774,6 +786,7 @@ mod read_whole_tests {
     #[test]
     fn a_file_that_changes_length_while_it_is_read_is_an_error() {
         let path = std::path::Path::new("map.png");
+
         assert_eq!(read_whole(&b"pixels"[..], 6, path).unwrap(), b"pixels");
         for (contents, len) in [(&b"pixels and more"[..], 6), (&b"pix"[..], 6)] {
             let error = read_whole(contents, len, path).unwrap_err().to_string();

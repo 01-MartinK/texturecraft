@@ -113,8 +113,7 @@ impl PreviewWorker {
         let (result_tx, results) = channel();
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new().name("texturecraft-shelf-previews".into()).spawn(move || {
-            // A separate pool keeps previews from queuing ahead of the UI's work, within the worker threads and the cores kept
-            // for the UI; it follows a change of that setting at the next preview
+            // Keep previews off the UI pool and apply thread settings at the next job
             let pool = texturecraft_engine::formats::file_work::FileWorkPool::new("texturecraft-preview");
             let mut shape = OrbShape::default();
             let mut queue = VecDeque::new();
@@ -137,6 +136,7 @@ impl PreviewWorker {
                 if result_tx.send((request.key, image)).is_err() {
                     break;
                 }
+
                 ctx.request_repaint();
             }
         });

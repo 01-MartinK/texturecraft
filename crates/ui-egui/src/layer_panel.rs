@@ -101,10 +101,12 @@ impl LayerPanel {
             *used = frame;
             return Some(tex.id());
         }
+
         let pixels = egui::ColorImage::from_rgba_unmultiplied([image.width as usize, image.height as usize], &image.rgba);
         let tex = ctx.load_texture("layer-thumb", pixels, TextureOptions::LINEAR);
         let id = tex.id();
         self.textures.insert(target, (view.version, tex, frame));
+
         Some(id)
     }
 
@@ -119,6 +121,7 @@ impl LayerPanel {
         if self.service.poll(session) {
             ctx.request_repaint_after(Duration::from_millis(POLL_INTERVAL_MS));
         }
+
         // Textures of rows no longer drawn go once they outnumber the service's pictures
         if self.textures.len() > 2 * self.service.cached().max(1) {
             let frame = self.frame;
@@ -206,6 +209,7 @@ mod tests {
             let texture = context.load_texture("layer-thumb", image, TextureOptions::LINEAR);
             panel.textures.insert(target, (1, texture, panel.frame));
         }
+
         assert_eq!(context.tex_manager().read().num_allocated(), initial_textures + many);
         panel.end(&context, &session);
 
@@ -238,6 +242,7 @@ mod tests {
 
         // 2 MiB of textures against a 1 MB cap: the next frame keeps only what it draws
         panel.end(&context, &session);
+
         assert_eq!(ledger.held_bytes(), 2 << 20, "the textures count in the ledger");
         panel.begin(&session, 1.0);
         panel.textures.values_mut().find(|(_, texture, _)| Some(texture.id()) == shown).unwrap().2 = panel.frame;

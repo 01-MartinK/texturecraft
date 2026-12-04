@@ -103,6 +103,7 @@ impl EnvImage {
             let data = (0..w * h).map(|i| img.sample(dir_of(((i % w) as f32 + 0.5) / w as f32, ((i / w) as f32 + 0.5) / h as f32)).to_array()).collect();
             img = EnvImage { width: w, height: h, data };
         }
+
         Some(img)
     }
 }
@@ -129,26 +130,38 @@ fn hammersley(i: u32, n: u32) -> Vec2 {
 
 /// GGX-prefiltered mip chain: level `l` of `levels` is filtered for roughness `l / (levels-1)`.
 pub fn prefilter(env: &EnvImage, levels: u32) -> Vec<EnvImage> {
+    // Keep the GGX density and its inverse finite at grazing angles
+    const MIN_ROUGHNESS_SQUARED: f32 = 1e-3;
+    const MIN_DENSITY_DENOMINATOR: f32 = 1e-8;
+    const SAMPLE_DENSITY_BIAS: f32 = 1e-6;
+    const MIN_WEIGHT_SUM: f32 = 1e-6;
+
+    // Change axes near the pole to keep the tangent basis well conditioned
+    const POLE_ALIGNMENT: f32 = 0.999;
+    const MIN_MIP_SIZE: (u32, u32) = (4, 2);
+
     let levels = levels.clamp(1, MAX_PREFILTER_LEVELS);
-    // Clamp fireflies, then build a box pyramid to sample from (filtered importance sampling).
-    let clamped = EnvImage { data: env.data.iter().map(|c| c.map(|v| v.min(FIREFLY_RADIANCE))).collect(), ..env.clone() };
+
+    // Clamp fireflies, then build a box pyramid to sample from (filtered importance sampling)
+    let clamped = EnvImage { width: env.width, height: env.height, data: env.data.iter().map(|c| c.map(|v| v.min(FIREFLY_RADIANCE))).collect() };
     let mut pyramid = vec![clamped];
     while pyramid.len() < MAX_PYRAMID_LEVELS && pyramid.last().is_some_and(|p| p.width > MIN_PYRAMID_WIDTH) {
         if let Some(next) = pyramid.last().map(EnvImage::half) {
             pyramid.push(next);
         }
     }
+
     let mut out = vec![env.clone()];
     let mut size = (env.width, env.height);
     for l in 1..levels {
-        size = ((size.0 / 2).max(4), (size.1 / 2).max(2));
+        size = ((size.0 / 2).max(MIN_MIP_SIZE.0), (size.1 / 2).max(MIN_MIP_SIZE.1));
         let rough = l as f32 / (levels - 1) as f32;
-        let a = (rough * rough).max(1e-3);
+        let a = (rough * rough).max(MIN_ROUGHNESS_SQUARED);
         let samples = PREFILTER_SAMPLES;
         let (w, h) = size;
         let sa_texel = 4.0 * PI / (env.width as f32 * env.height as f32);
-        // With n = v, every sample's half vector, n·l and source level depend only on its index:
-        // tabulate them once per level as (tangent-space half vector, n·l, pyramid level).
+
+        // Matching view and normal let every texel reuse these sample weights and source levels
         let table: Vec<(Vec3, f32, &EnvImage)> = (0..samples)
             .filter_map(|i| {
                 let xi = hammersley(i, samples);
@@ -159,19 +172,21 @@ pub fn prefilter(env: &EnvImage, levels: u32) -> Vec<EnvImage> {
                 if ndl <= 0.0 {
                     return None;
                 }
-                let dd = a * a / (PI * ((cos_t * cos_t) * (a * a - 1.0) + 1.0).powi(2)).max(1e-8);
-                let sa_sample = 1.0 / (samples as f32 * dd / 4.0 + 1e-6);
+
+                let dd = a * a / (PI * ((cos_t * cos_t) * (a * a - 1.0) + 1.0).powi(2)).max(MIN_DENSITY_DENOMINATOR);
+                let sa_sample = 1.0 / (samples as f32 * dd / 4.0 + SAMPLE_DENSITY_BIAS);
                 let lod = (0.5 * (sa_sample / sa_texel).log2() + 1.0).clamp(0.0, (pyramid.len() - 1) as f32);
                 let src = pyramid.get(lod.round() as usize).unwrap_or(&pyramid[0]);
                 Some((Vec3::new(sin_t * phi.cos(), sin_t * phi.sin(), cos_t), ndl, src))
             })
             .collect();
+
         let wsum: f32 = table.iter().map(|t| t.1).sum();
         let mut data = vec![[0.0f32; 3]; (w * h) as usize];
         data.par_chunks_mut(w as usize).enumerate().for_each(|(y, row)| {
             for (x, px) in row.iter_mut().enumerate() {
                 let n = dir_of((x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32);
-                let up = if n.y.abs() < 0.999 { Vec3::Y } else { Vec3::X };
+                let up = if n.y.abs() < POLE_ALIGNMENT { Vec3::Y } else { Vec3::X };
                 let tx = up.cross(n).normalize();
                 let ty = n.cross(tx);
                 let mut acc = Vec3::ZERO;
@@ -179,11 +194,13 @@ pub fn prefilter(env: &EnvImage, levels: u32) -> Vec<EnvImage> {
                     let hw = tx * hv.x + ty * hv.y + n * hv.z;
                     acc += src.sample(hw * (2.0 * hv.z) - n) * *ndl;
                 }
-                *px = (acc / wsum.max(1e-6)).to_array();
+                *px = (acc / wsum.max(MIN_WEIGHT_SUM)).to_array();
             }
         });
+
         out.push(EnvImage { width: w, height: h, data });
     }
+
     out
 }
 

@@ -277,9 +277,11 @@ impl Headless {
         if ext_of(path) != PROJECT_EXT {
             return self.import_mesh(path, None, None);
         }
+
         let mut next = Session::from_project_bytes(&self.read(path)?)?;
         next.path = Some(path.to_string());
         next.modified = false;
+
         Ok(self.replace(next))
     }
 
@@ -297,13 +299,14 @@ impl Headless {
     fn read_mesh(&self, path: &str) -> Result<texturecraft_formats::MeshFile, AutomationError> {
         let bytes = self.read(path)?;
         let dir = Path::new(path).parent().and_then(|d| d.to_str()).filter(|d| !d.is_empty()).unwrap_or(".");
+
         // The references stay in the mesh's folder: a link out of it is not followed, under either access
-        let mut read = |rel: &str, max_bytes: u64| match &self.fs {
-            Filesystem::Workspace(w) => w.read_reference(dir, rel, max_bytes),
-            Filesystem::TrustedLocal => texturecraft_formats::read_mesh_reference(Path::new(dir), rel, max_bytes),
-            Filesystem::Denied => texturecraft_formats::MeshReference::Missing,
+        let mut read = |rel: &str, limit: u64| match &self.fs {
+            Filesystem::Workspace(w) => w.read_reference_within(dir, rel, limit),
+            Filesystem::TrustedLocal => texturecraft_formats::read_mesh_reference_within(Path::new(dir), rel, limit),
+            Filesystem::Denied => Ok(texturecraft_formats::MeshReference::Missing),
         };
-        texturecraft_formats::self_contained_mesh_confined(path, bytes, &mut read).map_err(|e| bad(format!("{path}: {e}")))
+        texturecraft_formats::self_contained_mesh_bounded(path, bytes, &mut read).map_err(|e| bad(format!("{path}: {e}")))
     }
 
     /// Add a high-definition mesh for baking from `path` (or, with `cage`, set the bake cage).
@@ -342,8 +345,10 @@ impl Headless {
     pub fn import_resource(&mut self, path: &str) -> Result<Value, AutomationError> {
         self.require_project()?;
         let bytes = self.read(path)?;
+
         // The same share of RAM as the app's resource.import
         let budget = texturecraft_engine::formats::configured_ram_budget();
+
         Ok(json!({ "name": self.session.import_resource_bytes_within(path, bytes, budget)? }))
     }
 
@@ -394,7 +399,8 @@ impl Headless {
 
     /// Export textures to `dir` (`file.exportTextures` params: preset, ts, format, padding, size…).
     pub fn export(&mut self, params: &Value) -> Result<Value, AutomationError> {
-        use texturecraft_engine::shader_parameters::{shader_parameters_param, shader_parameters_sidecar};
+        use texturecraft_engine::shader_parameters::{check_shader_parameters_name, shader_parameters, shader_parameters_file, shader_parameters_param};
+        use texturecraft_formats::export::StagedExport;
 
         self.require_project()?;
         let dir = params.get("dir").and_then(Value::as_str).filter(|dir| !dir.is_empty()).ok_or_else(|| bad("`dir` is required"))?;
@@ -413,24 +419,40 @@ impl Headless {
         };
         let shader_sets = shader_parameters_param(&self.session.doc.project, params, &sets, "textures.export")?;
 
-        let files = self.session.export_files(&sets, &options)?;
-        let sidecar = shader_sets.map(|sets| shader_parameters_sidecar(&self.session.doc.project, &sets, &files));
-        self.create_dir_all(dir)?;
-        let mut written = Vec::new();
+        let (mut export, workspace) = match &self.fs {
+            Filesystem::Denied => return Err(bad("file access is not granted: start the server with --write-root <dir>")),
+            Filesystem::TrustedLocal => (StagedExport::new(Path::new(dir)).map_err(|error| AutomationError::Io(error.to_string()))?, None),
+            Filesystem::Workspace(workspace) => (StagedExport::in_dir(workspace.open_export_dir(dir)?, Path::new(dir)), Some(workspace)),
+        };
+        let mut names = Vec::new();
         let mut warnings = Vec::new();
-        for file in files {
-            let path = join(dir, &file.name);
-            self.write(&path, &file.bytes)?;
-            written.push(path);
-            warnings.extend(file.warnings);
-        }
+        self.session.stream_export_files(&sets, &options, |files| {
+            for file in files {
+                if let Some(workspace) = workspace {
+                    workspace.check_export_target(&join(dir, &file.name)).map_err(|error| texturecraft_formats::FormatError::Invalid(error.to_string()))?;
+                }
 
-        if let Some(sidecar) = sidecar {
-            let result = sidecar.and_then(|file| {
-                let path = join(dir, &file.name);
-                self.write(&path, &file.bytes).map_err(|error| error.to_string())?;
+                export.stage(&file)?;
+                names.push(file.name);
+                warnings.extend(file.warnings);
+            }
+
+            Ok(())
+        })?;
+        export.publish().map_err(|error| AutomationError::Io(error.to_string()))?;
+        let mut written: Vec<_> = names.iter().map(|name| join(dir, name)).collect();
+
+        if let Some(sets) = shader_sets {
+            let result = (|| -> Result<String, String> {
+                let project = &self.session.doc.project;
+                let name = shader_parameters_file(&project.name);
+                check_shader_parameters_name(&name, names.iter().map(String::as_str))?;
+
+                let bytes = serde_json::to_vec_pretty(&shader_parameters(project, &sets)).map_err(|error| error.to_string())?;
+                let path = join(dir, &name);
+                self.write(&path, &bytes).map_err(|error| error.to_string())?;
                 Ok(path)
-            });
+            })();
             match result {
                 Ok(path) => written.push(path),
                 Err(error) => warnings.push(format!("The shader settings file was not written: {error}")),
@@ -451,6 +473,7 @@ impl Headless {
             "2d" | "uv" => ViewKind::Uv { ts: session.ts(), zoom: 1.0, pan: [0.0, 0.0], rotation: 0.0 },
             other => return Err(bad(format!("unknown view `{other}` (3d, 2d or uv)"))),
         };
+
         // The GPU's own texture limit bounds GPU renders; the CPU path tracer takes any size memory allows
         let checked_side = |v: Option<u32>, d: f32| {
             let v = v.unwrap_or(d.round() as u32);
@@ -538,6 +561,7 @@ impl Headless {
         if !self.trusted() {
             check_png(png.len())?;
         }
+
         Ok(Rendered { width: w, height: h, png, by: self.adapter().unwrap_or("GPU").to_string() })
     }
 
@@ -578,6 +602,7 @@ mod tests {
         let mesh = client.read_mesh("mesh/m.gltf").unwrap();
 
         let _ = std::fs::remove_dir_all(&root);
+
         assert!(!String::from_utf8_lossy(&mesh.bytes).contains("cHJpdmF0ZQ"), "the linked file outside the mesh folder was inlined");
         assert!(mesh.warnings.iter().any(|w| w.contains("linked.bin is outside the mesh's folder")), "{:?}", mesh.warnings);
     }
@@ -611,6 +636,7 @@ mod tests {
         let mut restarted_client = Headless::new_with_brush_dir(Headless::default_session().unwrap(), Filesystem::TrustedLocal, brush_dir.clone());
 
         let listed = restarted_client.command_run("brush.preset.list", Value::Null).unwrap();
+
         assert!(listed.as_array().unwrap().iter().any(|item| item["label"] == "Ink"));
         restarted_client.command_run("brush.preset.apply", json!({"preset": "Ink"})).unwrap();
         let _ = std::fs::remove_dir_all(&brush_dir);
@@ -652,6 +678,7 @@ mod tests {
 
         let loaded_layers = local_client.session.doc.project.layers.len();
         local_client.command_run("material.load", json!({"name": "Plate"})).unwrap();
+
         assert!(local_client.session.doc.project.layers.len() > loaded_layers, "the saved material was added");
         assert!(no_prefs_client.command_run("material.load", json!({"name": "Plate"})).is_err(), "without the saved settings the location is unknown");
         assert!(agent_client.command_run("material.load", json!({"name": "Plate"})).is_err(), "an agent session does not read the user's libraries");

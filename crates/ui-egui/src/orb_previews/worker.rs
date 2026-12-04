@@ -14,8 +14,7 @@ impl Worker {
         let (jobs, job_rx) = std::sync::mpsc::channel::<(OrbJob, Context)>();
         let (result_tx, results) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("texturecraft-material-orbs".into()).spawn(move || {
-            // Its own pool keeps orbs from queuing ahead of painting and compositing, within the worker threads and the cores
-            // kept for the UI; it follows a change of that setting at the next orb
+            // Keep orb generation off the painting pool and apply thread settings at the next job
             let pool = texturecraft_engine::formats::file_work::FileWorkPool::new("texturecraft-orb");
             let mut waiting: Vec<OrbJob> = Vec::new();
             let mut repaint: Option<Context> = None;

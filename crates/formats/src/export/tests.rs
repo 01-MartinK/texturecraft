@@ -2716,10 +2716,14 @@ fn the_working_memory_estimate_counts_diffusion_scratch_and_widened_float_gray()
         MapRenderer::new(&fx.input(), options, &planned).unwrap().working_bytes(0, None, format, 32).unwrap()
     };
 
-    // One gray float TIFF component widens to three floats, then to their bytes beside them
+    // The uncompressed TIFF writer reserves directory space alongside its three sample buffers
+    let directory_reserve = 1 << 20;
     let mut tiff = one_map(FileFormat::Tiff, 32, roughness());
     tiff.padding = Padding::Dilation(4);
-    assert!(estimate(&tiff, FileFormat::Tiff) >= 24 * texels, "widened floats and their byte copy");
+    assert!(estimate(&tiff, FileFormat::Tiff) >= directory_reserve + 3 * size_of::<[f32; 3]>() as u64 * texels, "gray widens to RGB");
+
+    tiff.preset.maps[0].channels.push((Dest::A, SourceRef::Constant(1.0)));
+    assert!(estimate(&tiff, FileFormat::Tiff) >= directory_reserve + 3 * size_of::<[f32; 4]>() as u64 * texels, "gray with alpha widens to RGBA");
 
     // Diffusion holds the full-size render, its weights and the coarser levels at once, however small the file
     let mut diffused = one_map(FileFormat::Exr, 32, roughness());

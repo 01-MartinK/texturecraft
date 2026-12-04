@@ -30,9 +30,9 @@ use texturecraft_geom::{BaseColor, Mesh, SubMesh, UvGBuffer};
 
 use crate::{FormatError, Result};
 
-pub use external::{MeshFile, MeshReference, self_contained_mesh, self_contained_mesh_confined};
+pub use external::{MeshFile, MeshReference, self_contained_mesh, self_contained_mesh_bounded, self_contained_mesh_confined};
 #[cfg(not(target_arch = "wasm32"))]
-pub use external::{read_mesh_file, read_mesh_reference};
+pub use external::{read_mesh_file, read_mesh_reference, read_mesh_reference_within};
 pub use mesh_uv_source::MeshUvSource;
 
 /// Vertices one mesh can number: its indices are u32
@@ -79,6 +79,7 @@ pub(crate) fn zip_entry(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name:
     let mut f = zip.by_name(name).ok()?;
     let mut data = Vec::new();
     f.read_to_end(&mut data).ok()?;
+
     Some(data)
 }
 
@@ -226,6 +227,7 @@ impl PolygonSink {
         if corners.len() < 3 {
             return Ok(());
         }
+
         self.polygon.clear();
         for c in corners {
             self.missing_normals |= c.n.is_none();
@@ -233,7 +235,8 @@ impl PolygonSink {
             self.some_uvs |= c.uv.is_some();
             self.missing_colors |= c.color.is_none();
             let (n, uv) = (c.n.unwrap_or_default(), c.uv.unwrap_or_default());
-            // A corner without a color must not merge with one that has it.
+
+            // A corner without a color must not merge with one that has it
             let color_key = c.color.map_or([u32::MAX; 4], |v| v.to_array().map(f32::to_bits));
             let key = [c.p.x, c.p.y, c.p.z, n.x, n.y, n.z, uv.x, uv.y].map(f32::to_bits);
             let key = [key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7], color_key[0], color_key[1], color_key[2], color_key[3]];
@@ -242,7 +245,8 @@ impl PolygonSink {
                 Entry::Vacant(e) => {
                     let id = self.raw.positions.len();
                     check_vertices(id + 1)?;
-                    // White stands in for the corners before the first coloured one.
+
+                    // White stands in for the corners before the first coloured one
                     if c.color.is_some() && self.colors.is_none() {
                         self.colors = Some(vec![Vec4::ONE; id]);
                     }
@@ -258,6 +262,7 @@ impl PolygonSink {
             self.polygon.push(id);
         }
         self.raw.polygon(material, &self.part, &self.polygon);
+
         Ok(())
     }
 
@@ -529,6 +534,7 @@ fn finish_with_layout(mut raw: RawMesh, uv_source: MeshUvSource<'_>) -> Result<I
 
     let report = report(&mesh, uvs_generated, warnings);
     let cameras = orbit_cameras(&raw_cameras, &mesh);
+
     Ok(ImportedMesh { mesh, report, cameras })
 }
 

@@ -1350,6 +1350,7 @@ fn check_psd_batch_within(set: &TextureSet, options: &ExportOptions, planned: &[
     }
 
     *total_bytes = estimate;
+
     Ok(())
 }
 
@@ -1472,6 +1473,7 @@ fn render_planned_file(renderer: &MapRenderer, planned_file: PlannedFile, psd_si
     let mut warnings = planned_file.warnings;
     let encoding = Encoding { format: planned_file.format, depth: planned_file.bit_depth, dither: planned_file.dither };
     let bytes = encode(encoding, map.size, map.component_count, map.data, &map.srgb, map.embed, &mut warnings)?;
+
     Ok(ExportedFile { name: planned_file.name, bytes, width: map.size.0, height: map.size.1, warnings })
 }
 

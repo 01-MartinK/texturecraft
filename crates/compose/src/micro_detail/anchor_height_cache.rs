@@ -46,10 +46,9 @@ impl AnchorHeightCache {
         // Height construction plans and evaluates the stack in parallel
         let heights = Arc::new(build());
         let owner: Weak<dyn Evict> = Arc::downgrade(&self.entries) as Weak<dyn Evict>;
-        let replaced: Vec<AnchorEntry> = {
+        let replaced = {
             let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-            let (replaced, kept) = std::mem::take(&mut *entries).into_iter().partition(|entry| same_anchor(entry));
-            *entries = kept;
+            let replaced = entries.iter().position(same_anchor).map(|index| entries.remove(index));
             entries.push(AnchorEntry {
                 baked,
                 texture_set: inputs.ts,

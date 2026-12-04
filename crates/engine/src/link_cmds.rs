@@ -470,6 +470,7 @@ fn cook_source(
         canceled,
     };
     let material = job.run_reserved(reservation)?;
+
     Ok((job, material))
 }
 
@@ -573,6 +574,7 @@ impl Session {
             Ok((lid, names))
         })?;
         self.cache_decoded(names, &m.maps);
+
         Ok(id)
     }
 

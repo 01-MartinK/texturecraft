@@ -1,21 +1,7 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
-use super::{CacheLedger, CacheTicket, Evict, LEDGER};
-
-/// Sets itself when the ledger evicts the cache that owns it
-#[derive(Debug, Default)]
-pub struct EvictFlag(AtomicBool);
-
-impl Evict for EvictFlag {
-    fn evict(&self, _entry: u64) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-
-    fn deferred(&self) -> bool {
-        true
-    }
-}
+use super::{CacheLedger, CacheTicket, Evict, EvictFlag, LEDGER};
 
 /// A copy holds no entry: only the original counts its bytes
 impl Clone for LedgerShare {

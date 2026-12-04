@@ -420,7 +420,8 @@ impl PropertySheet<'_> {
         let (mut applied, mut edit) = (None, None);
         for (index, &color) in swatches.iter().enumerate() {
             let chip = chip_at(index);
-            // Keyed by its colour too: a chip whose swatch moved (the list changed under an open menu) closes that menu
+
+            // Include the colour so moving a swatch closes its old menu
             let chip_id = self.next_id().with(color.map(f32::to_bits));
             let response = self.ui.interact(chip, chip_id, Sense::click());
             response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("#{}", hex(state.space.shown(color)))));

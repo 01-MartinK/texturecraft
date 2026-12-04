@@ -61,12 +61,8 @@ pub fn unqualified_preset_name(name: &str) -> &str {
     name
 }
 
-/// The names (trimmed, lowercase) and file keys of the presets a library read so far
-#[derive(Default)]
-struct TakenNames {
-    names: HashSet<String>,
-    keys: HashSet<String>,
-}
+mod taken_names;
+use taken_names::TakenNames;
 
 /// Library file stem: two names with the same stem would share a file.
 fn file_key(name: &str) -> String {
@@ -102,6 +98,7 @@ impl UserPresets {
         taken.names.insert(name);
         taken.keys.insert(key);
         self.list.push(preset);
+
         Ok(())
     }
 

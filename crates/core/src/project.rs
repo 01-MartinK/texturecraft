@@ -753,6 +753,7 @@ impl Project {
         if self.layers.contains_key(&id) {
             return Err(CoreError::Invalid(format!("layer id {} already exists", id.0)));
         }
+
         self.check_nesting(ts, layer.children(), above, inside)?;
         self.layers.insert(id, layer);
         let placed = match above {
@@ -767,6 +768,7 @@ impl Project {
             self.layers.remove(&id);
             return Err(e);
         }
+
         Ok(id)
     }
 
@@ -852,6 +854,7 @@ impl Project {
         if Some(id) == target {
             return Ok(());
         }
+
         let (ts, parent, i) = self.locate(id).ok_or(CoreError::NoLayer(id))?;
         if let Some(t) = target {
             let (target_set, _, _) = self.locate(t).ok_or(CoreError::NoLayer(t))?;

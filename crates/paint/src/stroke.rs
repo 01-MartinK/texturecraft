@@ -207,9 +207,14 @@ impl Stroke {
     }
 
     /// Add symmetry copies and retain the resulting stamps for the stroke.
-    fn finish(&mut self, out: Vec<Stamp>) -> Vec<Stamp> {
-        let mut stamps = Vec::with_capacity(out.len() * 2);
-        for stamp in out {
+    fn finish(&mut self, originals: Vec<Stamp>) -> Vec<Stamp> {
+        if !self.settings.symmetry.any() {
+            self.stamps.extend_from_slice(&originals);
+            return originals;
+        }
+
+        let mut stamps = Vec::with_capacity(originals.len() * 2);
+        for stamp in originals {
             stamps.push(stamp);
             stamps.extend(self.mirrors(&stamp));
         }
@@ -504,6 +509,7 @@ mod tests {
         let next = stroke.add_surface(&context, hit(0.25), 1.0);
 
         let spacing = long.windows(2).map(|pair| pair[0].center.distance(pair[1].center)).fold(0.0, f32::max);
+
         assert!(long.last().is_some_and(|stamp| join.pos.x - stamp.center.x <= spacing * 1.01), "the first segment is stamped all the way to its end");
         assert!(!next.is_empty(), "the next segment still paints");
         assert!(next.iter().all(|stamp| stamp.center.x >= join.pos.x - 1e-6), "the next segment never backtracks");

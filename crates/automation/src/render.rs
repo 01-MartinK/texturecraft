@@ -207,12 +207,15 @@ pub fn path_trace(
     settings: &TraceSettings,
     background: [[f32; 3]; 2],
 ) -> Result<(u32, u32, Vec<u8>), String> {
-    let (scene, display) = trace_inputs(s, background);
     let mut tracer = Tracer::try_new(size[0], size[1])?;
+    let (scene, display) = trace_inputs(s, background);
     for _ in 0..samples {
         tracer.pass(&scene, &camera, settings);
     }
-    let rgba = tracer.try_rgba8(&display)?;
+
+    drop(scene);
+    let rgba = tracer.try_rgba8(&display).map_err(|error| format!("Not enough memory to resolve the CPU render: {error}"))?;
+
     Ok((tracer.width, tracer.height, rgba))
 }
 
@@ -267,6 +270,7 @@ mod tests {
         let mesh = texturecraft_engine::geom::primitives::material_ball();
         let mut s = Session::new_project("t", mesh, "builtin:material_ball", None, 256).unwrap();
         let name = s.import_resource_bytes("sky.hdr", sky_hdr()).unwrap();
+
         assert!(s.images[&name].rgba[0][0] > 10.0, "the decoder keeps HDR values");
         let _turn = TestGpuTurn::take();
         let Ok(mut gpu) = Gpu::new() else {
@@ -278,8 +282,10 @@ mod tests {
         let (_, _, base) = gpu.render(&mut s, ViewKind::Scene, [160, 120], cam, texturecraft_render::DEFAULT_BACKGROUND).unwrap();
         execute(&mut s, "display.set", &json!({"environment": format!("resource:{name}"), "specGloss": true, "parallax": true})).unwrap();
         let (_, _, lit) = gpu.render(&mut s, ViewKind::Scene, [160, 120], cam, texturecraft_render::DEFAULT_BACKGROUND).unwrap();
+
         assert_ne!(base, lit, "the HDR environment changes the render");
         let warm = |px: &[u8]| px.chunks(4).map(|p| p[0] as f32 - p[2] as f32).sum::<f32>();
+
         assert!(warm(&lit) > warm(&base), "the orange sky warms the image");
     }
 
@@ -300,11 +306,14 @@ mod tests {
         let builtin = draw(&mut gpu, &mut session);
         execute(&mut session, "display.set", &json!({"environment": format!("resource:{name}")})).unwrap();
         let lit = draw(&mut gpu, &mut session);
+
         assert!(lit != builtin);
 
         execute(&mut session, "resource.remove", &json!({"name": name})).unwrap();
+
         assert!(draw(&mut gpu, &mut session) == builtin, "a missing resource uses the default studio");
         let restored = session.import_resource_bytes("sky.hdr", sky_hdr()).unwrap();
+
         assert_eq!(restored, name);
         assert!(draw(&mut gpu, &mut session) == lit, "the same name can acquire an image again");
     }
@@ -368,6 +377,7 @@ mod tests {
         };
         let block = |img: &[u8], bx: usize, by: usize| (0..64).map(|i| lum(img, bx * 8 + i % 8, by * 8 + i / 8)).sum::<f32>() / 64.0;
         let worst = (0..6).flat_map(|by| (0..8).map(move |bx| (bx, by))).map(|(bx, by)| (block(&g, bx, by) - block(&c, bx, by)).abs()).fold(0.0, f32::max);
+
         assert!(worst < 4.0, "worst block differs by {worst} levels");
         assert!(g.chunks(4).any(|p| p[0] > p[2] + 40), "the orange fill shows");
     }
@@ -396,9 +406,11 @@ mod tests {
         let at = |x: u32, y: u32| px.get(((y * w + x) * 4) as usize..((y * w + x) * 4 + 3) as usize).unwrap().to_vec();
         let red = |p: &[u8]| i32::from(p[0]) - i32::from(p[1]) > 60;
         let (left, right) = (at(77, 50), at(123, 50));
+
         assert!(red(&right), "tile 1002 shows the stroke: {right:?}");
         assert!(!red(&left), "tile 1001 does not: {left:?}");
         let (_, _, scene) = gpu.render(&mut s, ViewKind::Scene, [160, 120], cam, texturecraft_render::DEFAULT_BACKGROUND).unwrap();
+
         assert!(scene.chunks(4).any(red), "the 3D view samples the atlas");
     }
 }

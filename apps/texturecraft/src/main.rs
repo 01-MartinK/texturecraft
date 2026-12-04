@@ -1,6 +1,6 @@
 //! TextureCraft desktop app.
 //!
-//! Usage: `texturecraft [project.tcraft | mesh.glb] [--control <port>] [--empty] [--version]`
+//! Usage: `texturecraft [project.tcraft | mesh.glb] [--control <port> [--read-root <dir>] [--write-root <dir>]] [--empty] [--version]`
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -21,6 +21,7 @@ mod xwayland_pen;
 use std::ffi::OsString;
 
 use launch_profile::Profile;
+use texturecraft_automation::AuthorizedWorkspace;
 use texturecraft_engine::Session;
 use texturecraft_ui_egui::os_window::{self, LaunchIdentity};
 use texturecraft_ui_egui::titlebar::TitleBar;
@@ -62,6 +63,8 @@ fn version() -> String {
 struct Args {
     file: Option<String>,
     control: Option<u16>,
+    /// `--read-root` / `--write-root` (or the `--automation-` spellings): confine the control channel.
+    roots: bool,
     /// With `--control`: start with an empty material ball instead of the sample project
     empty: bool,
     gpu: Option<String>,
@@ -69,36 +72,47 @@ struct Args {
 }
 
 fn parse_args_from<I: IntoIterator<Item = String>>(it: I) -> Result<Option<Args>, String> {
-    let mut args = Args { file: None, control: None, empty: false, gpu: None, power_pref: None };
+    let mut args = Args { file: None, control: None, roots: false, empty: false, gpu: None, power_pref: None };
     let mut it = it.into_iter();
-    // Everything after `--` is a file, even when it looks like an option: the Launcher's nightly
-    // protocol passes the selected file that way (and a file may be called `--version`).
+
+    // The launcher passes file names after the option terminator
     let mut after_delimiter = false;
     while let Some(a) = it.next() {
         if after_delimiter {
-            // A Launcher hand-off may carry more than one file. Opening the first one beats a
-            // silent exit on a Windows build, which has no console to show the refusal on.
+            // Open the first file from a multi-file launcher handoff
             if args.file.is_none() {
                 args.file = Some(a);
             }
             continue;
         }
+
         match a.as_str() {
             "--" => after_delimiter = true,
             "--version" | "-V" => {
                 println!("{}", version());
                 return Ok(None);
             }
+
             "--help" | "-h" => {
                 println!(
-                    "{}\n\nUsage: texturecraft [project.tcraft | mesh file] [--control <port>] [--gpu <name>] [--power-pref <high|low|none>] [--empty]",
+                    "{}\n\nUsage: texturecraft [project.tcraft | mesh file] [--control <port> [--read-root <dir>] [--write-root <dir>]] [--gpu <name>] [--power-pref <high|low|none>] [--empty]",
                     version()
                 );
                 return Ok(None);
             }
+
             "--control" => {
                 let p = it.next().ok_or("--control needs a port")?;
                 args.control = Some(p.parse().map_err(|_| format!("invalid port `{p}`"))?);
+            }
+            "--read-root" | "--write-root" | "--automation-read-root" | "--automation-write-root" => {
+                let dir = it.next().ok_or_else(|| format!("{a} needs a directory"))?;
+
+                // Same fail-closed check as `texturecraft-cli serve`: the root must open
+                let root = Some(std::path::Path::new(&dir));
+                let opened = if a.ends_with("read-root") { AuthorizedWorkspace::new(root, None) } else { AuthorizedWorkspace::new(None, root) };
+                opened.map_err(|e| e.to_string())?;
+                args.roots = true;
             }
             "--gpu" => {
                 let g = it.next().ok_or("--gpu needs a GPU name or pattern")?;
@@ -113,6 +127,7 @@ fn parse_args_from<I: IntoIterator<Item = String>>(it: I) -> Result<Option<Args>
             other => return Err(format!("unknown option `{other}`")),
         }
     }
+
     Ok(Some(args))
 }
 
@@ -406,9 +421,10 @@ fn main() {
     }));
 
     // Scripted runs use temporary files to protect saved settings
-    // An explicit eframe path keeps app.ron with ui.json and errors.log despite the app ID
     let no_prefs_path =
         std::env::var_os("TEXTURECRAFT_NO_PREFS").map(|_| std::env::temp_dir().join(format!("texturecraft-noprefs-{}.ron", std::process::id())));
+
+    // An explicit eframe path keeps app.ron beside ui.json despite the app ID
     let persistence_path = no_prefs_path.clone().or_else(|| storage_dir().map(|dir| dir.join("app.ron")));
     let ui_file = no_prefs_path.as_ref().map(|path| path.with_extension("json")).or_else(|| storage_dir().map(|folder| folder.join("ui.json")));
     if let Some(file) = &ui_file {
@@ -465,12 +481,12 @@ fn main() {
     }
 
     let control = args.control;
-    // A Nightly profile is not the app the launcher's switch names, and a scripted run keeps no
-    // settings: neither takes agents.
+    let confined = args.roots;
+
+    // Agent discovery applies only to the persistent non-nightly profile
     let agents_dir = (!nightly && no_prefs_path.is_none()).then(storage_dir);
 
-    // Nightly records one owner per profile so the next launch can report an unclean exit
-    // The record carries no document name, path or diagnostics
+    // A per-profile owner record detects unclean exits without recording document details
     let (nightly_session, session_health_warning) = match nightly_session::Session::begin_with_health(
         launch_profile::current().root(),
         build_flavor::BUILT_VERSION,
@@ -517,7 +533,7 @@ fn main() {
             app.title_bar = title_bar;
             app.set_startup_update_check(checks_for_updates_at_start(control));
             if let Some(port) = control {
-                app.control = Some(control_server::start(port, cc.egui_ctx.clone()));
+                app.control = Some(control_server::start(port, cc.egui_ctx.clone(), confined));
             }
             if let Some(dir) = agents_dir {
                 app.agents = Some(agents(&cc.egui_ctx, dir, control));
@@ -587,15 +603,32 @@ mod tests {
     #[test]
     fn parses_gpu_and_power_preference_args() {
         let args = parse_args_from(["--gpu".to_string(), "nvidia".to_string()]).unwrap().unwrap();
+
         assert_eq!(args.gpu.as_deref(), Some("nvidia"));
         assert_eq!(args.power_pref, None);
 
         let args = parse_args_from(["--power-pref".to_string(), "high".to_string()]).unwrap().unwrap();
+
         assert_eq!(args.power_pref, Some(eframe::wgpu::PowerPreference::HighPerformance));
 
         let args = parse_args_from(["--power-pref".to_string(), "low".to_string(), "--gpu".to_string(), "3080".to_string()]).unwrap().unwrap();
+
         assert_eq!(args.power_pref, Some(eframe::wgpu::PowerPreference::LowPower));
         assert_eq!(args.gpu.as_deref(), Some("3080"));
+    }
+
+    #[test]
+    fn parses_and_validates_control_roots() {
+        let dir = std::env::current_dir().unwrap().to_string_lossy().into_owned();
+        let file = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+
+        assert!(!parse_args_from(["--empty".to_owned()]).unwrap().unwrap().roots);
+        for flag in ["--read-root", "--write-root", "--automation-read-root", "--automation-write-root"] {
+            let args = parse_args_from([flag.to_owned(), dir.clone()]).unwrap().unwrap();
+            assert!(args.roots, "{flag}");
+            assert!(parse_args_from([flag.to_owned()]).is_err(), "{flag} needs a directory");
+            assert!(parse_args_from([flag.to_owned(), file.clone()]).is_err(), "{flag} rejects files");
+        }
     }
 
     #[test]

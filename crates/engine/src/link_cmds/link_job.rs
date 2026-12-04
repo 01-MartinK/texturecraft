@@ -98,39 +98,10 @@ pub fn stop_running_cooks() {
     }
 }
 
-/// Counts one cook process as running until it is dropped
 #[cfg(not(target_arch = "wasm32"))]
-struct RunningCook;
-
+mod running_cook;
 #[cfg(not(target_arch = "wasm32"))]
-impl RunningCook {
-    /// Count a cook as running, or refuse it once the app is closing
-    fn start() -> Result<RunningCook> {
-        Self::start_unless(&APP_CLOSING)
-    }
-
-    /// [`Self::start`] with the closing flag given: checked under the count's lock, so a cook that
-    /// starts while [`stop_running_cooks`] waits is counted, and one that starts after is refused
-    fn start_unless(closing: &AtomicBool) -> Result<RunningCook> {
-        let mut running = RUNNING_COOKS.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if closing.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(io(COOK_CANCELED));
-        }
-
-        *running += 1;
-        Ok(RunningCook)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for RunningCook {
-    fn drop(&mut self) {
-        let (count, done) = &RUNNING_COOKS;
-        let mut running = count.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *running = running.saturating_sub(1);
-        done.notify_all();
-    }
-}
+use running_cook::RunningCook;
 
 /// The error of a cook stopped by its caller or by the app closing
 #[cfg(not(target_arch = "wasm32"))]
@@ -272,8 +243,10 @@ impl LinkJob {
         budget.check(CookedMap::decoded_bytes(pixels))?;
 
         let cli = materialcraft_tool("materialcraft-cli", "MATERIALCRAFT_CLI");
+
         // Declared before the work folder, so it drops after it: closing waits until the folder is removed
         let _running = RunningCook::start()?;
+
         // Cooked maps can take gigabytes: they go to the cache folder, not the system's temporary folder
         let temp = tempfile::Builder::new().prefix("texturecraft-material-").tempdir_in(crate::work_folder::work_folder()).map_err(io)?;
         let dir = temp.path();
@@ -443,6 +416,7 @@ mod tests {
 
         assert_reaped(&pid);
         let error = worker.join().unwrap().unwrap_err().to_string();
+
         assert!(error.contains("canceled"), "{error}");
     }
 }

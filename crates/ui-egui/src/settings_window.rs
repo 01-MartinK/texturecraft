@@ -553,6 +553,7 @@ fn general(
 
     row(ui, tr("Local cache budget (in MB)"), |ui, label| {
         ui.spacing_mut().item_spacing.x = 2.0;
+
         // − halves the cap and goes back to Auto below 1 MB; + doubles it, starting from what the caches hold now
         let smaller = ui.add(egui::Button::new("−").frame(false)).on_hover_text(tr("Smaller cache budget"));
         let name = format!("−, {}", tr("Smaller cache budget"));

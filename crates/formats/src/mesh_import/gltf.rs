@@ -45,9 +45,11 @@ fn read_inner(bytes: &[u8]) -> Result<RawMesh> {
         if visits > MAX_NODE_VISITS {
             return Err(FormatError::TooLarge(format!("the glTF scene has more than {MAX_NODE_VISITS} node instances")));
         }
+
         let Some(node) = scene.nodes.get(index) else {
             return Err(malformed(KIND, format!("node {index} does not exist")));
         };
+
         let m = parent * Mat4::from_cols_array(&node.transform.map(|v| v as f32));
         if let Some(cam_idx) = node.camera
             && let Some(cam) = scene.cameras.get(cam_idx)
@@ -76,6 +78,7 @@ fn read_inner(bytes: &[u8]) -> Result<RawMesh> {
         if depth >= MAX_DEPTH {
             return Err(malformed(KIND, "the node hierarchy is nested too deeply (or cyclic)"));
         }
+
         stack.extend(node.children.iter().rev().map(|&c| (c, m, depth + 1)));
     }
     match attrs.uv_seen {
@@ -84,6 +87,7 @@ fn read_inner(bytes: &[u8]) -> Result<RawMesh> {
         (false, true) => {}
     }
     raw.colors = attrs.color_seen.then_some(attrs.colors);
+
     Ok(raw)
 }
 
@@ -112,6 +116,7 @@ fn add_part(
     if tris.is_empty() {
         return Ok(());
     }
+
     let linear_transform = Mat3::from_mat4(transform);
     let normal_transform = linear_transform.inverse().transpose();
     let flip = linear_transform.determinant() < 0.0;

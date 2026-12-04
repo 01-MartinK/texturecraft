@@ -30,9 +30,11 @@ impl BakePaintMap {
         if self.width == 0 || self.height == 0 || self.values.len() as u64 != texels {
             return invalid("the bake paint map's size doesn't match its values");
         }
+
         if self.values.iter().any(|v| !v.is_finite()) {
             return invalid("the bake paint map has a value that is not a finite number");
         }
+
         Ok(())
     }
 
@@ -48,6 +50,7 @@ impl BakePaintMap {
                 *value = self.sample(Vec2::new((x as f32 + 0.5) / width as f32, v));
             }
         }
+
         Ok(BakePaintMap { width, height, values })
     }
 
@@ -56,6 +59,7 @@ impl BakePaintMap {
         if !ok || points.iter().any(|p| !p.is_finite()) {
             return Err(BakeError::Invalid("the bake brush needs finite numbers and a radius above 0".into()));
         }
+
         self.validate()?;
         let (value, hardness, strength) = (value.clamp(0.0, 1.0), hardness.clamp(0.0, MAX_HARDNESS), strength.clamp(0.0, 1.0));
         let step = (radius * DAB_SPACING_PER_RADIUS).max(MIN_DAB_SPACING);
@@ -75,28 +79,27 @@ impl BakePaintMap {
                         continue;
                     }
 
-                    // A segment so long (or so far out that its length overflows f32) that dab indices
-                    // lose precision: dab the part within reach afresh at the same spacing. Its ends come
-                    // from the axis the segment runs along most, which keeps an axis-aligned stroke exact
-                    // where fractions of its length would round away; every centre stays on the reach square
+                    // Resample only the reachable segment when distant dab indices lose precision
                     let (low, high) = (-f64::from(radius), 1.0 + f64::from(radius));
                     let to = p.as_dvec2();
+
+                    // The dominant axis keeps each centre on the reach square
                     let along_x = delta.x.abs() >= delta.y.abs();
                     let (from_along, from_across, to_along, to_across) = if along_x { (from.x, from.y, to.x, to.y) } else { (from.y, from.x, to.y, to.x) };
                     let slope = (to_across - from_across) / (to_along - from_along);
-                    // Where the line crosses along = 0, from products of f32 coordinates (exact in f64), so
-                    // ends far out on both sides do not cancel away the part near the map
+
+                    // Exact f32 products in f64 preserve the intercept between distant endpoints
                     let intercept = (from_across * to_along - from_along * to_across) / (to_along - from_along);
                     let (mut first, mut last) = (from_along.min(to_along).max(low), from_along.max(to_along).min(high));
 
-                    // Clip the line against the reach square on the cross axis too, so the part dabbed is
-                    // the original line and not one bent by clamping its ends
+                    // Clip against the cross axis before rounding or the segment can bend
                     if slope != 0.0 {
-                        let (a, b) = ((low - intercept) / slope, (high - intercept) / slope);
-                        (first, last) = (first.max(a.min(b)), last.min(a.max(b)));
+                        let (entry, exit) = ((low - intercept) / slope, (high - intercept) / slope);
+                        (first, last) = (first.max(entry.min(exit)), last.min(entry.max(exit)));
                     } else if !(low..=high).contains(&intercept) {
                         continue;
                     }
+
                     if first > last {
                         continue;
                     }
@@ -115,6 +118,7 @@ impl BakePaintMap {
                 None => self.dab(*p, radius, value, hardness, strength),
             }
         }
+
         Ok(())
     }
 
@@ -132,6 +136,7 @@ impl BakePaintMap {
                 if t >= 1.0 {
                     continue;
                 }
+
                 let fall = if t <= hardness {
                     1.0
                 } else {
@@ -172,6 +177,7 @@ fn segment_within_reach(from: DVec2, delta: DVec2, radius: f64) -> Option<(f64, 
             if !(low..=high).contains(&start) {
                 return None;
             }
+
             continue;
         }
 

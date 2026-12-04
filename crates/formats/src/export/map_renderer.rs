@@ -60,6 +60,7 @@ impl<'a> MapRenderer<'a> {
 
         // An atlas scales by the requested size per tile
         let scale = |value| scale_export_side(value, self.block.0, self.options.map_size(map_index));
+
         Ok((scale(w), scale(h)))
     }
 
@@ -72,24 +73,27 @@ impl<'a> MapRenderer<'a> {
         let (_, _, width, height) = self.region(tile)?;
         let (size_width, size_height) = self.size(map_index, tile)?;
         let float_texel_bytes = component_count.saturating_mul(size_of::<f32>() as u64);
-        let resized_texels = u64::from(size_width).saturating_mul(u64::from(size_height));
+        let size = (u64::from(size_width), u64::from(size_height));
+        let resized_texels = size.0.saturating_mul(size.1);
         let rendered_bytes = u64::from(width).saturating_mul(u64::from(height)).saturating_mul(float_texel_bytes);
         let resized_bytes = resized_texels.saturating_mul(float_texel_bytes);
 
-        // Diffusion fills one block at a time: its coverage weights (one float per texel), a copy
-        // of the block unless it is the whole region, and the coarser levels (a third of both)
+        // Diffusion needs block weights and a copy for subregions
         let diffusion_bytes = if matches!(self.options.padding, Padding::DilationDiffusion(_)) && self.padding.is_some() {
             let block = if tile.is_none() && self.grid.is_some() { self.block } else { (width, height) };
             let block_texels = u64::from(block.0.min(width)).saturating_mul(u64::from(block.1.min(height)));
             let weights = block_texels.saturating_mul(size_of::<f32>() as u64);
             let block_bytes = block_texels.saturating_mul(float_texel_bytes);
             let copy = if block == (width, height) { 0 } else { block_bytes };
+
+            // The coarser levels add a third of the block and weight storage
             weights.saturating_add(copy).saturating_add(block_bytes.saturating_add(weights) / 3)
         } else {
             0
         };
 
-        let encoding_bytes = encoding_bytes(format, bit_depth, component_count, resized_texels, resized_bytes);
+        let encoding_bytes = encoding_bytes(format, bit_depth, component_count, size, resized_bytes);
+
         Ok(rendered_bytes.saturating_add(diffusion_bytes.max(resized_bytes)).max(encoding_bytes))
     }
 
@@ -187,38 +191,56 @@ impl<'a> MapRenderer<'a> {
 /// The most bytes encoding `texels` samples of `component_count` components as `format` at
 /// `bit_depth` holds, with the `resized_bytes` float samples it starts from: the encoder's samples
 /// beside the file, and the wider copies formats that rearrange channels make first
-fn encoding_bytes(format: FileFormat, bit_depth: u8, component_count: u64, texels: u64, resized_bytes: u64) -> u64 {
+fn encoding_bytes(format: FileFormat, bit_depth: u8, component_count: u64, (width, height): (u64, u64), resized_bytes: u64) -> u64 {
+    let texels = width.saturating_mul(height);
     let sample_bytes = u64::from(bit_depth.div_ceil(8)).max(1);
     let samples = |components: u64| texels.saturating_mul(components).saturating_mul(sample_bytes);
 
-    // EXR keeps the codec image's bytes, the typed samples copied out of it and the planar
-    // channels copied from those at once, so it holds a copy more than the other formats
+    // EXR holds codec bytes, typed samples and planar channels at the same time
     const EXR_SAMPLE_COPIES: u64 = 3;
     const OTHER_SAMPLE_COPIES: u64 = 2;
     let sample_copies = if format == FileFormat::Exr { EXR_SAMPLE_COPIES } else { OTHER_SAMPLE_COPIES };
     let mut peak = resized_bytes.saturating_add(samples(component_count).saturating_mul(sample_copies));
 
-    // The TIFF codec holds the image's bytes, the typed samples it copies out of them and the
-    // uncompressed output it reserves at once
-    const TIFF_CODEC_BUFFERS: u64 = 3;
-    // The HDR codec holds the image's bytes and the typed samples it copies out of them while it
-    // writes the file: one byte per channel and a shared exponent a texel
-    const HDR_OUTPUT_BYTES_PER_TEXEL: u64 = 4;
+    if format == FileFormat::Tiff {
+        // The uncompressed TIFF writer preallocates its directory and strip tables
+        const TIFF_DIRECTORY_BYTES: u64 = 1 << 20;
+        const TIFF_TABLE_BYTES_PER_STRIP: u64 = 16;
+        let components = match component_count {
+            1 if bit_depth == 32 => 3,
+            2 => 4,
+            count => count,
+        };
+        let image_bytes = samples(components);
+        let tables = (image_bytes / TIFF_DIRECTORY_BYTES + 1).saturating_mul(TIFF_TABLE_BYTES_PER_STRIP);
+        let copies = if bit_depth == 8 { 2 } else { 3 };
+        let codec_bytes = image_bytes.saturating_mul(copies).saturating_add(TIFF_DIRECTORY_BYTES).saturating_add(tables);
+        peak = peak.max(codec_bytes);
+    }
 
-    // Float gray widens to RGB (or RGBA): the widened floats, then their bytes beside them
-    let widened = match (format, component_count) {
-        (FileFormat::Hdr, 1 | 2) | (FileFormat::Tiff, 1) if format.holds_float(bit_depth) => Some(3),
-        (FileFormat::Tiff, 2) if format.holds_float(bit_depth) => Some(4),
-        _ => None,
-    };
-    if let Some(components) = widened {
-        let widened_bytes = texels.saturating_mul(components).saturating_mul(size_of::<f32>() as u64);
-        peak = peak.max(resized_bytes.saturating_add(widened_bytes)).max(widened_bytes.saturating_mul(2));
-        if format == FileFormat::Tiff {
-            peak = peak.max(widened_bytes.saturating_mul(TIFF_CODEC_BUFFERS));
+    if format == FileFormat::Hdr {
+        // Count the growing RGBE output and the codec's scanline scratch beside its pixel buffers
+        const RGBE_CHANNELS: u64 = 4;
+        const RGBE_HEADER_BYTES: u64 = 128;
+        const RLE_PACKET_TEXELS: u64 = 128;
+        const RLE_WIDTHS: std::ops::RangeInclusive<u64> = 8..=32_768;
+        // A doubling reallocation can briefly hold the old and new buffers
+        const OUTPUT_GROWTH_COPIES: u64 = 3;
+
+        let rgb_bytes = texels.saturating_mul(size_of::<[f32; 3]>() as u64);
+        let mut row_bytes = width.saturating_mul(RGBE_CHANNELS);
+        let mut scratch_bytes = 0;
+        if RLE_WIDTHS.contains(&width) {
+            let packet_headers = width.div_ceil(RLE_PACKET_TEXELS).saturating_mul(RGBE_CHANNELS);
+            row_bytes = row_bytes.saturating_add(RGBE_CHANNELS).saturating_add(packet_headers);
+            scratch_bytes = width.saturating_mul(RGBE_CHANNELS + 2);
         }
-        if format == FileFormat::Hdr {
-            peak = peak.max(widened_bytes.saturating_mul(2).saturating_add(texels.saturating_mul(HDR_OUTPUT_BYTES_PER_TEXEL)));
+
+        let output_capacity = row_bytes.saturating_mul(height).saturating_add(RGBE_HEADER_BYTES).saturating_mul(OUTPUT_GROWTH_COPIES);
+        let codec_bytes = rgb_bytes.saturating_mul(2).saturating_add(output_capacity).saturating_add(scratch_bytes);
+        peak = peak.max(codec_bytes);
+        if component_count != 3 {
+            peak = peak.max(resized_bytes.saturating_add(rgb_bytes.saturating_mul(2)));
         }
     }
 
@@ -242,37 +264,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hdr_estimate_holds_the_widened_samples_beside_the_encoded_output() {
+        let size = (1024, 1024);
+        let texels = size.0 * size.1;
+        let gray_bytes = texels * size_of::<f32>() as u64;
+        let two_rgb_buffers = 2 * texels * size_of::<[f32; 3]>() as u64;
+
+        let estimate = encoding_bytes(FileFormat::Hdr, 32, 1, size, gray_bytes);
+
+        assert!(estimate >= two_rgb_buffers + texels * 4);
+    }
+
+    #[test]
     fn exr_estimate_holds_the_floats_beside_the_codec_image_typed_and_planar_copies() {
-        let texels = 1024 * 1024;
+        let size = (1024, 1024);
+        let texels = size.0 * size.1;
         let float_bytes = size_of::<f32>() as u64;
         let half_bytes = size_of::<u16>() as u64;
         let resized_bytes = texels * float_bytes;
 
         // 32-bit: the floats and three more buffers of four bytes per texel
-        assert!(encoding_bytes(FileFormat::Exr, 32, 1, texels, resized_bytes) >= resized_bytes + 3 * texels * float_bytes);
+        assert!(encoding_bytes(FileFormat::Exr, 32, 1, size, resized_bytes) >= resized_bytes + 3 * texels * float_bytes);
 
         // 16-bit: the floats and three more buffers of two bytes per texel
-        assert!(encoding_bytes(FileFormat::Exr, 16, 1, texels, resized_bytes) >= resized_bytes + 3 * texels * half_bytes);
+        assert!(encoding_bytes(FileFormat::Exr, 16, 1, size, resized_bytes) >= resized_bytes + 3 * texels * half_bytes);
 
         // An integer format keeps its smaller estimate
-        assert!(encoding_bytes(FileFormat::Png, 8, 1, texels, resized_bytes) < resized_bytes + 3 * texels);
-    }
-
-    #[test]
-    fn widened_float_estimates_hold_the_codec_buffers_together() {
-        let texels = 1024 * 1024;
-        let float_bytes = size_of::<f32>() as u64;
-
-        // Gray widens to RGB and gray-alpha to RGBA: three buffers of the widened samples
-        for (component_count, widened_components) in [(1, 3), (2, 4)] {
-            let resized_bytes = texels * component_count * float_bytes;
-            let widened_bytes = texels * widened_components * float_bytes;
-
-            assert!(encoding_bytes(FileFormat::Tiff, 32, component_count, texels, resized_bytes) >= 3 * widened_bytes, "{component_count} components");
-        }
-
-        // Float gray HDR: the image bytes and their typed copy, beside the file it writes
-        let widened_bytes = texels * 3 * float_bytes;
-        assert!(encoding_bytes(FileFormat::Hdr, 32, 1, texels, texels * float_bytes) > 2 * widened_bytes, "the HDR file counts too");
+        assert!(encoding_bytes(FileFormat::Png, 8, 1, size, resized_bytes) < resized_bytes + 3 * texels);
     }
 }

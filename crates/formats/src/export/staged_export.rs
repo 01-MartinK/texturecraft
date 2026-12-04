@@ -27,7 +27,12 @@ impl StagedExport {
         std::fs::create_dir_all(dir)?;
         let root = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())?;
 
-        Ok(Self { root, dir: dir.to_path_buf(), files: BTreeSet::new(), folders: BTreeSet::new(), reserved: HashSet::new(), staged: Vec::new() })
+        Ok(Self::in_dir(root, dir))
+    }
+
+    /// Stage beneath an already authorized directory handle. `dir` labels the returned paths.
+    pub fn in_dir(root: cap_std::fs::Dir, dir: &Path) -> Self {
+        Self { root, dir: dir.to_path_buf(), files: BTreeSet::new(), folders: BTreeSet::new(), reserved: HashSet::new(), staged: Vec::new() }
     }
 
     /// Write `file` under a temporary name; its name must be a file name or a relative path that
@@ -53,6 +58,7 @@ impl StagedExport {
         }
 
         self.staged.push((temporary_path, target, ContentPrint::of(&file.bytes)));
+
         Ok(())
     }
 

@@ -874,6 +874,7 @@ fn actual_decompression_is_bounded_even_when_the_declared_size_is_small() {
     writer.write_all(&vec![0; 1 << 20]).unwrap();
     let mut bytes = writer.finish().unwrap().into_inner();
     let directory = ZipArchive::new(Cursor::new(&bytes)).unwrap().central_directory_start() as usize;
+
     // The central header stores the uncompressed size at byte 24
     bytes.get_mut(directory + 24..directory + 28).unwrap().copy_from_slice(&1u32.to_le_bytes());
     let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();

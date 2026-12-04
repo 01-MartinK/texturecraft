@@ -71,29 +71,29 @@ impl DilationMap {
         mut src: Vec<u32>,
         push: impl Fn(&mut Vec<u32>, u32) -> Result<(), E>,
     ) -> Result<DilationMap, E> {
-        let n = src.len();
-        let bsz = (if block.0 == 0 { u32::MAX } else { block.0 }, if block.1 == 0 { u32::MAX } else { block.1 });
+        let texel_count = src.len();
+        let block_size = (if block.0 == 0 { u32::MAX } else { block.0 }, if block.1 == 0 { u32::MAX } else { block.1 });
         let is_covered = |i: usize| covered.get(i).copied().unwrap_or(false);
-        // Breadth first, one distance at a time; only island borders seed it (interior texels
-        // have nothing to spread to, so the result is the same at a fraction of the work).
+
+        // Seed only island borders because interior texels cannot spread
         let mut frontier = Vec::new();
-        for i in 0..n {
+        for i in 0..texel_count {
             if is_covered(i) {
                 if let Some(s) = src.get_mut(i) {
                     *s = i as u32;
                 }
-                if neighbours(i, width, height, bsz).any(|j| !is_covered(j)) {
+                if neighbours(i, width, height, block_size).any(|j| !is_covered(j)) {
                     push(&mut frontier, i as u32)?;
                 }
             }
         }
         let limit = max_dist.unwrap_or(u32::MAX);
-        let mut d = 0;
-        while d < limit && !frontier.is_empty() {
+        let mut distance = 0;
+        while distance < limit && !frontier.is_empty() {
             let mut next = Vec::new();
             for &i in &frontier {
                 let from = src.get(i as usize).copied().unwrap_or(NONE);
-                for j in neighbours(i as usize, width, height, bsz) {
+                for j in neighbours(i as usize, width, height, block_size) {
                     if let Some(s) = src.get_mut(j).filter(|s| **s == NONE) {
                         *s = from;
                         push(&mut next, j as u32)?;
@@ -101,8 +101,9 @@ impl DilationMap {
                 }
             }
             frontier = next;
-            d += 1;
+            distance += 1;
         }
+
         Ok(DilationMap { width, height, src })
     }
 
@@ -144,6 +145,7 @@ fn push_texel(queue: &mut Vec<u32>, texel: u32) -> Result<(), Infallible> {
 fn try_push_texel(queue: &mut Vec<u32>, texel: u32) -> Result<(), DilationError> {
     queue.try_reserve(1).map_err(DilationError::OutOfMemory)?;
     queue.push(texel);
+
     Ok(())
 }
 

@@ -236,8 +236,8 @@ fn a_material_over_the_file_work_memory_fails_and_adds_nothing() {
     let mut s = session();
     let resources = s.doc.resources.len();
 
-    // The file, then its 16 texels while the decoder's own pixels and the RGBA floats are held together
-    let fits = file.len() as u64 + 16 * texturecraft_formats::decode_working_bytes_per_texel(&file).unwrap();
+    let fits = file.len() as u64 + 4 * 4 * (3 + size_of::<[f32; 4]>() as u64);
+
     let error = s.import_material_within(material.clone(), None, &load, fits - 1).unwrap_err();
 
     assert!(error.to_string().contains("Max RAM for file work"), "{error}");

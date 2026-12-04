@@ -398,6 +398,9 @@ fn read_all(reader: &mut impl Read, cap: u64, budget: &mut LoadBudget, what: &st
     budget.take(out.len() as u64).map_err(FormatError::TooLarge)?;
     read_result.map_err(|e| malformed(KIND, format!("{what}: {e}")))?;
 
+    // Spare capacity otherwise accumulates across the entries kept in the project
+    out.shrink_to_fit();
+
     Ok(out)
 }
 
@@ -421,6 +424,7 @@ fn read_tiles(reader: &mut impl Read, size: (u32, u32), components: usize, budge
         Ok(())
     });
     codec_result(result, &shared, budget, what)?;
+
     Ok(image.unwrap_or_else(|| TileImage::new(size.0, size.1, components)))
 }
 
@@ -428,6 +432,7 @@ fn read_baked(reader: &mut impl Read, declared_bytes: u64, components: usize, bu
     let mut shared = craft_zip::Budget::new("project", budget.remaining());
     let result = craft_tcraft::read_baked(reader, declared_bytes, components, u64::MAX, &mut shared);
     let (layout, values) = codec_result(result, &shared, budget, what)?;
+
     Ok((layout.width, layout.height, values))
 }
 
@@ -475,6 +480,8 @@ fn load_archive<R: Read + Seek>(mut zip: ZipArchive<R>, mut budget: LoadBudget) 
     }
 
     let (project, mut recovered) = recovery::read_project(&json).map_err(|e| malformed(KIND, format!("project.json: {e}")))?;
+    drop(json);
+
     project.validate()?;
     if let Some(ts) = project.texture_sets.iter().find(|t| t.resolution == 0 || t.resolution > MAX_IMAGE_SIZE) {
         return Err(malformed(KIND, format!("texture set \"{}\" has resolution {} over {} UV tiles", ts.name, ts.resolution, ts.uv_tiles.len().max(1))));

@@ -37,12 +37,16 @@ pub struct TextImage {
 /// Draw `text` (one or more lines) with face `index` of `font` at `px` texels per em, cropped to
 /// the ink with a margin of a tenth of an em.
 pub fn render_text(font: &[u8], index: u32, text: &str, px: f32) -> Result<TextImage, String> {
+    const INK_MARGIN_EM: f32 = 0.1;
+
     let text = text.trim_end();
     if text.trim().is_empty() {
         return Err("the text is empty".into());
     }
+
     let font = FontRef::from_index(font, index).map_err(|e| format!("not a usable font: {e}"))?;
-    // Layout in font units; `scale` turns them into texels.
+
+    // Layout in font units; `scale` turns them into texels
     let m = font.metrics(Size::unscaled(), LocationRef::default());
     let upem = f32::from(m.units_per_em.max(1));
     let line = (m.ascent - m.descent + m.leading).max(upem * 0.5);
@@ -64,37 +68,40 @@ pub fn render_text(font: &[u8], index: u32, text: &str, px: f32) -> Result<TextI
     }
     let widest = lines.iter().map(|(w, _)| *w).fold(0.0, f32::max);
     let px = px.clamp(MIN_TEXELS_PER_EM, MAX_TEXELS_PER_EM);
-    // Outlines in texels (y down) at the shaped positions, lines centered on the widest.
+
+    // Outlines in texels (y down) at the shaped positions, lines centered on the widest
     let outlines = font.outline_glyphs();
     let mut pen = Edges { scale: px / upem, ..Edges::default() };
-    for (row, (line_width, glyphs)) in lines.iter().enumerate() {
+    for (row, (line_width, glyphs)) in lines.into_iter().enumerate() {
         let left = (widest - line_width) * 0.5;
-        for &(id, x, y) in glyphs {
+        for (id, x, y) in glyphs {
             let Some(glyph) = outlines.get(skrifa::GlyphId::new(id)) else { continue };
             pen.origin = ((left + x) * pen.scale, (line * row as f32 - y) * pen.scale);
-            // A glyph that can't be drawn is left out rather than failing the text.
+
+            // A glyph that can't be drawn is left out rather than failing the text
             let _ = glyph.draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut pen);
             pen.close();
         }
     }
-    // The image is the ink's bounds plus the margin (accents and descenders never clip), scaled
-    // down when it is larger than a resource image may be
+
+    // Fit the ink bounds and margins within the resource image limit
     let points = || pen.edges.iter().flat_map(|e| [(e[0], e[1]), (e[2], e[3])]);
     let lo = points().fold((f32::MAX, f32::MAX), |a, p| (a.0.min(p.0), a.1.min(p.1)));
     let hi = points().fold((f32::MIN, f32::MIN), |a, p| (a.0.max(p.0), a.1.max(p.1)));
     if pen.edges.is_empty() || !(lo.0.is_finite() && hi.0.is_finite() && lo.1.is_finite() && hi.1.is_finite()) {
         return Err("the font draws nothing for this text".into());
     }
-    let margin = px * 0.1;
+
+    let margin = px * INK_MARGIN_EM;
     let (w, h) = (hi.0 - lo.0 + 2.0 * margin, hi.1 - lo.1 + 2.0 * margin);
     let fit = (MAX_TEXT_SIDE as f32 / w.max(h)).min(1.0);
-    let edges: Vec<[f32; 4]> = pen
-        .edges
-        .iter()
-        .map(|e| [(e[0] - lo.0 + margin) * fit, (e[1] - lo.1 + margin) * fit, (e[2] - lo.0 + margin) * fit, (e[3] - lo.1 + margin) * fit])
-        .collect();
+    for edge in &mut pen.edges {
+        *edge = [(edge[0] - lo.0 + margin) * fit, (edge[1] - lo.1 + margin) * fit, (edge[2] - lo.0 + margin) * fit, (edge[3] - lo.1 + margin) * fit];
+    }
+
     let (width, height) = ((w * fit).ceil().max(1.0) as u32, (h * fit).ceil().max(1.0) as u32);
-    Ok(TextImage { width, height, coverage: fill(&edges, width as usize, height as usize)? })
+
+    Ok(TextImage { width, height, coverage: fill(pen.edges, width as usize, height as usize)? })
 }
 
 /// Line segments (texel space, y down) collected from glyph outlines: font units times `scale`
@@ -169,17 +176,21 @@ impl OutlinePen for Edges {
 
 /// Non-zero winding coverage of closed `edges` over a `w × h` grid: [`SUBROWS`] scanlines per
 /// row, each span's ends spread over the texels they cross.
-fn fill(edges: &[[f32; 4]], w: usize, h: usize) -> Result<Vec<u8>, String> {
-    let mut acc = allocate(w, h, 0f32)?;
-    // Edges by their top, and the ones the current scanline may cross.
-    let mut sorted: Vec<[f32; 4]> = edges.iter().copied().filter(|e| e[1] != e[3]).collect();
-    sorted.sort_by(|a, b| a[1].min(a[3]).total_cmp(&b[1].min(b[3])));
+fn fill(mut edges: Vec<[f32; 4]>, width: usize, height: usize) -> Result<Vec<u8>, String> {
+    let mut scanline = allocate(width, 1, 0f32)?;
+    let mut coverage = allocate(width, height, 0u8)?;
+
+    // Edges by their top, and the ones the current scanline may cross
+    edges.retain(|edge| edge[1] != edge[3]);
+    edges.sort_by(|a, b| a[1].min(a[3]).total_cmp(&b[1].min(b[3])));
     let (mut next, mut active) = (0, Vec::new());
     let mut crossings: Vec<(f32, i32)> = Vec::new();
-    for row in 0..h {
+
+    for (row, output) in coverage.chunks_exact_mut(width).enumerate() {
+        scanline.fill(0.0);
         for sub in 0..SUBROWS {
             let y = row as f32 + (sub as f32 + 0.5) / SUBROWS as f32;
-            while let Some(e) = sorted.get(next).filter(|e| e[1].min(e[3]) <= y) {
+            while let Some(e) = edges.get(next).filter(|e| e[1].min(e[3]) <= y) {
                 active.push(*e);
                 next += 1;
             }
@@ -195,15 +206,16 @@ fn fill(edges: &[[f32; 4]], w: usize, h: usize) -> Result<Vec<u8>, String> {
             for pair in crossings.windows(2) {
                 winding += pair[0].1;
                 if winding != 0 {
-                    span(&mut acc[row * w..(row + 1) * w], pair[0].0, pair[1].0);
+                    span(&mut scanline, pair[0].0, pair[1].0);
                 }
             }
         }
+
+        for (texel, sample) in output.iter_mut().zip(&scanline) {
+            *texel = (sample / SUBROWS as f32 * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
     }
-    let mut coverage = allocate(w, h, 0u8)?;
-    for (out, c) in coverage.iter_mut().zip(&acc) {
-        *out = (c / SUBROWS as f32 * 255.0).round().clamp(0.0, 255.0) as u8;
-    }
+
     Ok(coverage)
 }
 
@@ -214,6 +226,7 @@ fn allocate<T: Clone>(w: usize, h: usize, value: T) -> Result<Vec<T>, String> {
     let mut buffer = Vec::new();
     buffer.try_reserve_exact(count).map_err(|_| too_large())?;
     buffer.resize(count, value);
+
     Ok(buffer)
 }
 
@@ -236,15 +249,18 @@ mod tests {
     fn spans_spread_partial_texels() {
         let mut row = [0.0; 4];
         span(&mut row, 0.5, 2.25);
+
         assert_eq!(row, [0.5, 1.0, 0.25, 0.0]);
-        // A square drawn either way round fills the same texels.
+
+        // A square drawn either way round fills the same texels
         let square = |cw: bool| {
             let p = [(1.0, 1.0), (3.0, 1.0), (3.0, 3.0), (1.0, 3.0)];
             let p: Vec<_> = if cw { p.to_vec() } else { p.iter().rev().copied().collect() };
             (0..4).map(|i| [p[i].0, p[i].1, p[(i + 1) % 4].0, p[(i + 1) % 4].1]).collect::<Vec<_>>()
         };
-        let a = fill(&square(true), 4, 4).unwrap();
-        assert_eq!(a, fill(&square(false), 4, 4).unwrap());
+        let a = fill(square(true), 4, 4).unwrap();
+
+        assert_eq!(a, fill(square(false), 4, 4).unwrap());
         assert_eq!((a[5], a[0], a[3 * 4 + 3]), (255, 0, 0), "inside full, outside empty");
     }
 
@@ -254,11 +270,14 @@ mod tests {
         let one = render_text(font, 0, "H", 64.0).unwrap();
         let two = render_text(font, 0, "HH", 64.0).unwrap();
         let lines = render_text(font, 0, "H\nH", 64.0).unwrap();
+
         assert!(two.width > one.width && two.height == one.height);
         assert!(lines.height > one.height && lines.width == one.width, "lines stack");
         let ink = |t: &TextImage| t.coverage.iter().map(|c| u32::from(*c)).sum::<u32>();
+
         assert!(ink(&two) > ink(&one) * 19 / 10 && ink(&two) < ink(&one) * 21 / 10, "two H, twice the ink");
         assert!(one.coverage.contains(&255) && one.coverage.contains(&0));
+
         // The margin stays clear
         assert!(one.coverage[..one.width as usize].iter().all(|c| *c == 0));
     }
@@ -268,18 +287,20 @@ mod tests {
         let font = epaint_default_fonts::UBUNTU_LIGHT;
         let half = render_text(font, 0, &"W".repeat(8), MAX_TEXELS_PER_EM / 2.0).unwrap();
         let full = render_text(font, 0, &"W".repeat(8), MAX_TEXELS_PER_EM).unwrap();
+
         // Twice the size gives twice the image; it is not scaled down to a side limit
         assert!(full.width * 10 >= half.width * 19 && full.height * 10 >= half.height * 19);
 
         let few = render_text(font, 0, &"x".repeat(1000), MIN_TEXELS_PER_EM).unwrap();
         let many = render_text(font, 0, &"x".repeat(2000), MIN_TEXELS_PER_EM).unwrap();
+
         assert!(many.width * 10 >= few.width * 19, "a long text is not cut short");
     }
 
     #[test]
     fn a_buffer_the_memory_cannot_hold_is_an_error() {
         assert!(allocate(usize::MAX, 2, 0u8).unwrap_err().contains("Not enough memory"));
-        assert!(fill(&[], isize::MAX as usize / 2, 1).is_err());
+        assert!(fill(Vec::new(), isize::MAX as usize / 2, 1).is_err());
     }
 
     #[test]

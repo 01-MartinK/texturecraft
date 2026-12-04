@@ -953,6 +953,7 @@ impl TextureCraftApp {
                     self.session.bake_preview_map(set_index, map);
                     return;
                 }
+
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
             }
@@ -975,6 +976,7 @@ impl TextureCraftApp {
                     self.end_failed_bake(set_index, &error.to_string());
                     return;
                 }
+
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.end_failed_bake(set_index, i18n::tr("The bake worker stopped"));

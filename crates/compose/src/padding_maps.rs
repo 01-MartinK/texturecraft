@@ -123,6 +123,7 @@ mod tests {
     fn a_flat_seam_keeps_the_last_row_within_its_reach() {
         let (width, height) = (128, 128);
         let at = |x: f32, y: f32| Vec2::new(x / width as f32, y / height as f32);
+
         // The length rounds the normalized edge slightly below one
         let near = UvSeamSide { triangle: 0, start: at(1.0, 32.5), end: at(16.25, 32.5), interior: at(1.0, 40.0) };
         let far = UvSeamSide { triangle: 1, start: at(65.0, 32.5), end: at(80.25, 32.5), interior: at(65.0, 100.0) };
@@ -155,7 +156,8 @@ mod tests {
     fn padding_far_from_a_seam_still_continues_from_its_other_side_in_a_large_set() {
         let (width, height) = (4096, 8);
         let at = |x: f32, y: f32| Vec2::new(x / width as f32, y / height as f32);
-        // Two islands far apart: the left one's right edge at x = 108 is the seam of the right one's left edge at x = 3000
+
+        // The islands share a seam between x = 108 and x = 3000
         let left = UvSeamSide { triangle: 0, start: at(108.0, 0.0), end: at(108.0, 8.0), interior: at(100.0, 0.0) };
         let right = UvSeamSide { triangle: 1, start: at(3000.0, 0.0), end: at(3000.0, 8.0), interior: at(3100.0, 0.0) };
         let triangles: Vec<_> = (0..width * height)
@@ -172,9 +174,11 @@ mod tests {
 
         // More than the base reach from the seam, within the reach of this size
         let beyond_base_reach = 108 + SEAM_REACH + SEAM_REACH / 2;
+
         assert!(padding.source(true, beyond_base_reach, 3).is_some_and(|(x, _)| x >= 3000), "continues from the far island");
         assert!(padding.source(false, beyond_base_reach, 3).is_some_and(|(x, _)| x < 3000), "flat padding uses the near island");
         let beyond_reach = 108 + seam_reach((width, height), (width, height)) + SEAM_REACH;
+
         assert!(padding.source(true, beyond_reach, 3).is_some_and(|(x, _)| x < 3000), "past the reach it falls back to the near island");
     }
 

@@ -76,7 +76,7 @@ impl RecordedPaint {
                 if visibility.as_ref().is_none_or(|cached| cached.view != world.view) {
                     // Release the old depth buffer before rendering the new view
                     let previous = visibility.take().map(|cached| (cached.view, cached.bvh));
-                    let (bvh, depth) = world.view.visibility(scene.mesh, scene.bvh, previous.as_ref().map(|(view, bvh)| (view.as_ref(), bvh)));
+                    let (bvh, depth) = world.view.visibility(scene.mesh, scene.bvh, previous.as_ref().map(|(view, bvh)| (view.as_ref(), bvh)))?;
                     *visibility = Some(ReplayVisibility { view: world.view.clone(), bvh, depth });
                 }
 
@@ -114,6 +114,7 @@ impl RecordedPaint {
                 erase: self.erase,
                 per_texel: None,
                 carried: None,
+                carried_alpha: None,
                 carried_mask: None,
             };
             match target {
@@ -121,6 +122,7 @@ impl RecordedPaint {
                 PaintTarget::Mask(id) => commit_mask(pixels, id, size, &MaskGray::Value(self.mask_value), source, &mut staging),
             }
         }
+
         Ok(())
     }
 }

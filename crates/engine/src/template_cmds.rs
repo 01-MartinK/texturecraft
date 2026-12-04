@@ -244,8 +244,7 @@ impl Session {
             .unwrap_or_default();
         files.sort();
 
-        // The keys (names and display labels) of the built-in and accepted templates, so each
-        // check is one lookup however large the library
+        // Index built-in and accepted template names and labels once per load
         let mut reserved: std::collections::HashSet<String> =
             builtin_templates().iter().flat_map(|builtin| reserved_template_keys(&builtin.name, true)).collect();
         let mut library = UserTemplates { list: Vec::new(), dir: Some(dir) };
@@ -484,6 +483,7 @@ mod tests {
         let warnings = fresh.load_templates(dir.clone());
 
         let _ = std::fs::remove_dir_all(&dir);
+
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(fresh.template("Large").is_some());
     }

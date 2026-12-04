@@ -2,29 +2,21 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use texturecraft_geom::Mesh;
 
-use crate::cache_budget::{CacheLedger, CacheTicket, Evict, Ticketed};
+use crate::cache_budget::{CacheLedger, Evict};
 use crate::fill_depth::{FillDepth, FillDepthKey};
 use crate::micro_detail::AnchorHeightCache;
 
 pub(crate) type ViewDepth = (FillDepthKey, Option<Arc<FillDepth>>);
 
-/// A depth view and its ledger ticket
-struct DepthEntry {
-    view: ViewDepth,
-    ticket: CacheTicket,
-}
+mod projector_depth_entry;
 
-impl Ticketed for DepthEntry {
-    fn ticket(&self) -> &CacheTicket {
-        &self.ticket
-    }
-}
+use projector_depth_entry::ProjectorDepthEntry;
 
 /// Reuse projector depth maps for one mesh across tile batches; the cache ledger evicts them.
 #[derive(Default)]
 pub struct ProjectorDepthCache {
     mesh: Weak<Mesh>,
-    maps: Arc<Mutex<Vec<DepthEntry>>>,
+    maps: Arc<Mutex<Vec<ProjectorDepthEntry>>>,
     /// Held while a view builds, so tile workers wait for a single build
     building: Mutex<()>,
     pub(crate) micro_heights: AnchorHeightCache,
@@ -48,7 +40,7 @@ impl ProjectorDepthCache {
     }
 
     pub(crate) fn get(&self, mesh: &Mesh, key: FillDepthKey) -> Option<Arc<FillDepth>> {
-        let cached = |maps: &Mutex<Vec<DepthEntry>>| {
+        let cached = |maps: &Mutex<Vec<ProjectorDepthEntry>>| {
             let maps = maps.lock().unwrap_or_else(PoisonError::into_inner);
             maps.iter().find(|entry| entry.view.0 == key).map(|entry| {
                 entry.ticket.touch();
@@ -71,7 +63,7 @@ impl ProjectorDepthCache {
         let ledger = self.ledger.as_ref().unwrap_or_else(|| crate::cache_budget::ledger());
         {
             let mut maps = self.maps.lock().unwrap_or_else(PoisonError::into_inner);
-            maps.push(DepthEntry { view: (key, depth.clone()), ticket: ledger.register(owner, bytes) });
+            maps.push(ProjectorDepthEntry { view: (key, depth.clone()), ticket: ledger.register(owner, bytes) });
         }
         ledger.trim();
 
@@ -122,12 +114,15 @@ mod tests {
 
         assert_eq!(maps.iter().filter(|map| map.upgrade().is_some()).count(), VIEWS_IN_BUDGET + 1);
         drop(first_reader);
+
         assert_eq!(maps.iter().filter(|map| map.upgrade().is_some()).count(), VIEWS_IN_BUDGET);
 
         // Mutating a uniquely held Arc disassociates its weak references
         Arc::make_mut(&mut mesh).positions[0].y += 1.0;
+
         assert!(mesh_reference.upgrade().is_none());
         cache.bind(&mesh);
+
         assert!(maps.iter().all(|map| map.upgrade().is_none()));
 
         let projection =
@@ -136,6 +131,7 @@ mod tests {
         let last_map = Arc::downgrade(&cache.get(&mesh, (view, None)).unwrap());
 
         drop(cache);
+
         assert!(last_map.upgrade().is_none());
     }
 }

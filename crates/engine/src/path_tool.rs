@@ -395,6 +395,7 @@ fn path(s: &mut Session, p: &Value) -> Result<Value> {
 
     let path = &s.tool.path;
     let editing = path.editing.map(|(e, i)| json!({ "effect": e.0, "index": i }));
+
     Ok(json!({ "points": path.points.len(), "uv": path.uv, "closed": path.closed, "fill": path.fill, "editing": editing, "committed": committed }))
 }
 
@@ -811,8 +812,9 @@ impl Session {
 
     /// Remember the curve before a point change from a view, so undo steps back through those changes while the path is edited
     pub fn path_checkpoint(&mut self) {
-        if !self.path_steps.0.last().is_some_and(|s| s.same_curve(&self.tool.path)) {
-            self.path_steps.0.push(self.tool.path.clone());
+        if !self.path_steps.0.back().is_some_and(|s| s.same_curve(&self.tool.path)) {
+            self.path_steps.0.push_back(self.tool.path.clone());
+
             // Point history follows the undo history length like document history
             let excess = crate::history_limit::excess_steps(self.path_steps.0.len());
             self.path_steps.0.drain(..excess);
@@ -1006,8 +1008,9 @@ impl Session {
         } else {
             let (from, to) = if back { (&mut self.path_steps.0, &mut self.path_steps.1) } else { (&mut self.path_steps.1, &mut self.path_steps.0) };
             from.truncate(index);
-            to.push(previous);
+            to.push_back(previous);
         }
+
         Ok(true)
     }
 
@@ -1149,20 +1152,20 @@ impl Session {
             let p = c.shapes.iter().zip(&new).take_while(|(a, b)| same_path(a, b)).count();
             (p, c.shapes[p..].iter().rev().zip(new[p..].iter().rev()).take_while(|(a, b)| same_path(a, b)).count())
         });
-        // Start from the last snapshot kept at or below the first changed path (the first one,
-        // empty, is always kept).
+
+        // Resume from the last snapshot before the changed path, or the initial empty snapshot
         let start = old.as_ref().map_or(0, |c| (0..=prefix).rev().find(|&k| c.snaps[k].is_some()).unwrap_or(0));
         let mut snaps = old.as_ref().map_or_else(|| vec![Some(Snap::new())], |c| c.snaps[..=start].to_vec());
         let mut tiles = old.as_ref().map_or_else(Vec::new, |c| c.tiles[..start].to_vec());
         let mut state = snaps[start].clone().unwrap_or_default();
         let mut pacer = EvictPacer::start(&mut snaps, prefix, old.as_ref().map_or(0, |c| c.ledger.bytes()));
-        // Each path goes through the regular stroke and fill code with its own settings; their
-        // own history entries are dropped (the caller records one step).
+
+        // Replay each path with its own settings and keep one history entry for the caller
         let mut out = vec![Value::Null; start];
         let result = self.while_painting_paths(eid, |s| {
             let mut result = Ok(());
             for (j, (sh, _)) in new.iter().enumerate().skip(start) {
-                // Painting is per tile: over the same tiles, an unchanged path paints the same.
+                // Painting is per tile: over the same tiles, an unchanged path paints the same
                 let o = if j < prefix { Some(j) } else { (j >= new.len() - suffix).then(|| j + old.as_ref().map_or(0, |c| c.shapes.len()) - new.len()) };
                 if let (Some(c), Some(o)) = (&old, o)
                     && let (Some(below), Some(after)) = (&c.snaps[o], &c.snaps[o + 1])
@@ -1175,6 +1178,7 @@ impl Session {
                     out.push(Value::Null);
                     continue;
                 }
+
                 s.put_snap(eid, &state);
                 s.path_tiles.clear();
                 match s.paint_shape(sh) {
@@ -1192,6 +1196,7 @@ impl Session {
             s.put_snap(eid, &state);
             result
         });
+
         // The previous snapshots leave the ledger before the new ones count
         drop(old);
         if result.is_ok() {
@@ -1648,14 +1653,18 @@ mod tests {
         const BUDGET_TILES: usize = 64;
         let budget = BUDGET_TILES * tile_bytes;
         let mut pacer = super::EvictPacer::within(&mut snaps, 0, budget);
+
         assert_eq!(pacer.held, 0, "the first and last snapshots are free");
-        // A few small paths add up to an estimate without a scan (a scan would reset it to the exact 0).
+
+        // A few small paths add up to an estimate without a scan (a scan would reset it to the exact 0)
         for n in 1..=3 {
             pacer.appended(&mut snaps, 0, &empty, 1);
             assert_eq!(pacer.held, n * (tile_bytes + table), "after {n} paths");
         }
-        // Past the budget the estimate gives way to an exact scan.
+
+        // Past the budget the estimate gives way to an exact scan
         pacer.appended(&mut snaps, 0, &empty, budget / tile_bytes + 1);
+
         assert!(pacer.held < budget, "scanned: {}", pacer.held);
     }
 
@@ -1812,17 +1821,20 @@ mod tests {
         path.closed = true;
         path.selected = Some(usize::MAX);
         path.remove_selected();
+
         assert_eq!(path.points, vec![Vec3::ZERO, Vec3::X]);
         assert!(!path.closed);
         path.remove_selected();
         path.remove_selected();
         path.remove_selected();
+
         assert!(path.points.is_empty());
         assert_eq!(path.selected, None);
 
         // A long path takes more points, 4096 was the old cap
         const LONG_PATH_POINTS: usize = 5000;
         path.points = vec![Vec3::ZERO; LONG_PATH_POINTS];
+
         assert_eq!(path.insert(LONG_PATH_POINTS, Vec3::X), Some(LONG_PATH_POINTS));
         assert_eq!(path.points.len(), LONG_PATH_POINTS + 1);
     }
@@ -1879,6 +1891,7 @@ mod tests {
         let kept = crate::history_limit::DEFAULT_HISTORY_STEPS as usize;
         session.tool.path.points = vec![Vec3::ZERO; POINTS];
         session.path_checkpoint();
+
         assert!(!session.path_step_pending(true));
         assert!(!session.step_path(true).unwrap());
 
@@ -1890,6 +1903,7 @@ mod tests {
         assert_eq!(session.path_steps.0.len(), kept);
         assert_eq!(session.path_steps.0.iter().map(|state| state.points.len()).sum::<usize>(), kept * POINTS);
         session.path_checkpoint();
+
         assert!(session.step_path(true).unwrap(), "a no-change checkpoint does not consume an undo");
         assert_eq!(session.tool.path.points[0].x, (kept + 9) as f32);
     }
