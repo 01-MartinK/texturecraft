@@ -4157,9 +4157,10 @@ pub(crate) mod tests {
     }
 
     /// A plane with soft paint (or, in the mask view, a soft mask blob) at screen x 144 to clone
-    /// from, and the layer the clone paints on.
+    /// from, and the layer the clone paints on. `pattern`: the Paint tool with a brush material
+    /// paints instead, its pattern carried like a clone.
     #[cfg(not(target_arch = "wasm32"))]
-    fn clone_session(size: u32, mask_view: bool, from_layer: bool) -> (Session, LayerId) {
+    fn clone_session(size: u32, mask_view: bool, from_layer: bool, pattern: bool) -> (Session, LayerId) {
         let mut session = Session::new_project("GPU clone", primitives::plane(1.0, 1), "builtin:plane", None, size).unwrap();
         session.camera.set_angles(0.0, 1.45);
         session.camera.ortho = true;
@@ -4183,6 +4184,11 @@ pub(crate) mod tests {
         if mask_view {
             session.view = ViewMode::Mask(layer);
         }
+        if pattern {
+            execute(&mut session, "tool.material", &json!({"material": "cobblestone"})).unwrap();
+            execute(&mut session, "tool.brush", &json!({"size": 8, "hardness": 60, "opacity": 85, "spacing": 20})).unwrap();
+            return (session, layer);
+        }
         execute(&mut session, "tool.clone", &json!({})).unwrap();
         let from = if from_layer { "layer" } else { "composite" };
         execute(&mut session, "tool.brush", &json!({"size": 8, "hardness": 60, "opacity": 85, "spacing": 20, "cloneSource": from})).unwrap();
@@ -4192,7 +4198,7 @@ pub(crate) mod tests {
 
     /// Clone strokes paint their alpha on the GPU brush and show the source's values live and
     /// committed as the CPU clone does: from the composite, from one layer (its soft coverage
-    /// weighs every dab) and on a mask.
+    /// weighs every dab), on a mask, and the brush material's pattern.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn gpu_clone_strokes_match_the_cpu() {
@@ -4203,15 +4209,15 @@ pub(crate) mod tests {
         let size = 128;
         let screen = [250.0, 256.0, 262.0].map(|x| Vec2::new(x, 200.0));
         let probes: Vec<Vec2> = (0..15).map(|i| Vec2::new(240.0 + i as f32 * 3.0, 200.0)).collect();
-        for (mask_view, from_layer) in [(false, false), (false, true), (true, false)] {
-            let case = format!("mask view {mask_view}, from layer {from_layer}");
+        for (mask_view, from_layer, pattern) in [(false, false, false), (false, true, false), (true, false, false), (false, false, true)] {
+            let case = format!("mask view {mask_view}, from layer {from_layer}, pattern {pattern}");
             let stroke = |session: &mut Session| {
                 assert!(session.begin_stroke(screen[0], session.viewport, 1.0).unwrap());
                 for point in &screen[1..] {
                     session.continue_stroke(*point, 1.0);
                 }
             };
-            let (mut session, layer) = clone_session(size, mask_view, from_layer);
+            let (mut session, layer) = clone_session(size, mask_view, from_layer, pattern);
             let texels: Vec<(u32, u32)> = probes
                 .iter()
                 .map(|point| {
@@ -4243,7 +4249,7 @@ pub(crate) mod tests {
             let committed = display(&mut link, &mut session);
             assert_ne!(live, baseline, "{case}: the clone shows live");
 
-            let (mut cpu, layer) = clone_session(size, mask_view, from_layer);
+            let (mut cpu, layer) = clone_session(size, mask_view, from_layer, pattern);
             stroke(&mut cpu);
             assert!(cpu.device_stroke().is_none());
             cpu.end_stroke().unwrap();

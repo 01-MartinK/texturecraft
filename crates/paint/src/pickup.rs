@@ -283,10 +283,13 @@ impl Pickup {
         self.put_back(lane, painted)
     }
 
-    /// A clone stroke's source for a GPU brush (None for smudge).
+    /// A clone stroke's source for a GPU brush (None for smudge). A pickup evaluating its source
+    /// lazily (a mask, or the brush material's fill, which covers every texel it reaches) reads
+    /// every covered texel fully; a cloned layer weighs by its coverage.
     pub fn clone_source(&self) -> Option<CloneSource> {
         let PickupMode::Clone { offset } = self.mode else { return None };
-        Some(CloneSource { offset, coverage: self.coverage.clone() })
+        let coverage = if self.snapshot.is_some() { None } else { self.coverage.clone() };
+        Some(CloneSource { offset, coverage })
     }
 
     /// Clone on a GPU brush: the device paints the stroke alpha (weighed by [`Pickup::clone_source`]),

@@ -376,8 +376,9 @@ impl Session {
         // Paths rasterize their outlines through the brush backend
         let gpu_tool = matches!(tool, Tool::Paint | Tool::Eraser | Tool::Projection | Tool::Path | Tool::Clone);
 
-        // A clone's carried values are the source's at a fixed offset: the device paints its alpha
-        let clone = canvas.pickup.as_ref().filter(|_| tool == Tool::Clone).and_then(Pickup::clone_source);
+        // A clone's carried values are the source's at a fixed offset (the brush material's
+        // pattern at none): the device paints the alpha, the pickup carries the values
+        let clone = canvas.pickup.as_ref().and_then(Pickup::clone_source);
 
         // On shared UVs the world shader paints every surface of a texel, but a stencil is
         // sampled at the owner only (the CPU keeps the strongest surface's sample)
