@@ -94,6 +94,9 @@ pub(crate) fn copy_tree(src: &Document, id: LayerId, s: &mut Document, ts: usize
     let mut copy = layer.clone();
     copy.id = new;
 
+    // A copy of a flatten's fill replaces nothing
+    copy.flattened_from = None;
+
     // Channels absent from the target set stay disabled
     copy.channels.retain(|channel, _| channels.contains(channel));
     for effect in copy.mask.iter_mut().flat_map(|mask| &mut mask.effects).chain(&mut copy.content_effects) {
@@ -277,29 +280,14 @@ fn flatten_instances(s: &mut Session, p: &Value) -> Result<Value> {
 /// The instances drawing `source`, in every texture set, through another instance too, in stack
 /// order, that a flatten has not replaced yet
 pub fn instances_of(project: &Project, source: LayerId) -> Vec<LayerId> {
+    let replaced: BTreeSet<LayerId> = project.layers.values().filter_map(|layer| layer.flattened_from).collect();
     (0..project.texture_sets.len())
         .flat_map(|ts| project.walk(ts))
         .map(|(id, _)| id)
         .filter(|id| *id != source && project.layers.get(id).is_some_and(|layer| layer.instance_source().is_some()))
         .filter(|id| project.content_layer(*id).is_some_and(|content| content.id == source))
-        .filter(|&id| !flattened_folder(project, id))
+        .filter(|id| !replaced.contains(id))
         .collect()
-}
-
-/// Whether `id` is a folder (instance) a flatten replaced: hidden, right under the fill
-/// [`apply_folder`] made of it
-fn flattened_folder(project: &Project, id: LayerId) -> bool {
-    let Some(layer) = project.layers.get(&id).filter(|layer| !layer.visible) else { return false };
-    let Some((ts, parent, at)) = project.locate(id) else { return false };
-    let siblings = match parent {
-        Some(parent) => project.layers.get(&parent).map_or(&[][..], Layer::children),
-        None => project.texture_sets.get(ts).map_or(&[][..], |set| &set.stack[..]),
-    };
-    let above = siblings.get(at + 1).and_then(|above| project.layers.get(above));
-    above.is_some_and(|above| {
-        above.name == flattened_name(&layer.name)
-            && matches!(&above.kind, LayerKind::Fill(fill) if !fill.sources.is_empty() && fill.sources.values().all(|source| matches!(source, Source::Image { .. })))
-    })
 }
 
 /// The name of the fill a flatten makes of folder `folder`
@@ -423,6 +411,7 @@ fn apply_folder(
     let channels: Vec<Channel> = fill.sources.keys().copied().collect();
     let mut layer = Layer::new(s.doc.project.alloc_id(), flattened_name(&folder.name), LayerKind::Fill(fill), &channels);
     layer.visible = folder.visible;
+    layer.flattened_from = Some(folder.id);
     for (channel, blend) in &mut layer.channels {
         blend.opacity = drawn.blend(*channel).map_or(1.0, |folder_blend| folder_blend.opacity);
     }

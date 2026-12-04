@@ -212,6 +212,57 @@ fn flatten_all_instances_of_a_folder_does_not_flatten_them_twice() {
     assert_eq!(s.doc.project, flattened, "nothing flattens twice");
 }
 
+/// The first run's fill and instance keep their link when renamed and across save and reopen: no name decides it
+#[test]
+fn flatten_all_instances_remembers_a_flattened_folder_after_renames_and_reopen() {
+    let mut s = session();
+    let folder = id(execute(&mut s, "layer.add.group", &Value::Null).unwrap(), "layer");
+    execute(&mut s, "layer.add.fill", &json!({"roughness": 0.3})).unwrap();
+    let instance = id(execute(&mut s, "layer.instance", &json!({"layer": folder.0, "ts": 1})).unwrap(), "layer");
+    let flattened = execute(&mut s, "layer.flattenInstances", &json!({"layer": folder.0})).unwrap();
+    let fill = LayerId(flattened["layers"][0].as_u64().unwrap());
+    execute(&mut s, "layer.rename", &json!({"layer": fill.0, "name": "Baked"})).unwrap();
+    execute(&mut s, "layer.rename", &json!({"layer": instance.0, "name": "Original"})).unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("flattened.tcraft");
+    execute(&mut s, "file.saveAs", &json!({"path": path})).unwrap();
+    execute(&mut s, "project.new", &json!({})).unwrap();
+    execute(&mut s, "file.open", &json!({"path": path})).unwrap();
+
+    let again = execute(&mut s, "layer.flattenInstances", &json!({"layer": folder.0})).unwrap_err();
+    assert!(again.to_string().contains("no instances"), "the renamed, reopened instance is not flattened again: {again}");
+
+    // A copy of the fill replaces nothing
+    let copy = id(execute(&mut s, "layer.duplicate", &json!({"layer": fill.0})).unwrap(), "layer");
+    assert_eq!(s.doc.project.layer(copy).unwrap().flattened_from, None);
+}
+
+/// An unrelated image fill named like a flatten's fill does not make a hidden instance count as flattened
+#[test]
+fn flatten_all_instances_flattens_a_hidden_instance_beside_a_look_alike_fill() {
+    use texturecraft_engine::core::Layer;
+
+    let mut s = session();
+    let folder = id(execute(&mut s, "layer.add.group", &Value::Null).unwrap(), "layer");
+    execute(&mut s, "layer.add.fill", &json!({"roughness": 0.3})).unwrap();
+    let instance = id(execute(&mut s, "layer.instance", &json!({"layer": folder.0, "ts": 1})).unwrap(), "layer");
+    s.edit("Look-alike", |s| {
+        let mut fill = Fill::default();
+        fill.sources.insert(Channel::BaseColor, Source::image("stone.png"));
+        let name = format!("{} (flattened)", s.doc.project.layer(instance).unwrap().name);
+        let layer = Layer::new(s.doc.project.alloc_id(), name, LayerKind::Fill(fill), &[Channel::BaseColor]);
+        s.doc.project.insert_layer(1, layer, Some(instance), false)?;
+        s.doc.project.layer_mut(instance)?.visible = false;
+        Ok(())
+    })
+    .unwrap();
+
+    let flattened = execute(&mut s, "layer.flattenInstances", &json!({"layer": folder.0})).unwrap();
+
+    assert_eq!(flattened["layers"].as_array().unwrap().len(), 1, "the untouched hidden instance is flattened");
+}
+
 #[test]
 fn mask_with_height_through_layer_set() {
     let mut s = session();
