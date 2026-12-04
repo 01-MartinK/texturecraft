@@ -278,24 +278,22 @@ impl Mesh {
         let welded_vertices = crate::unwrap::weld_ids(&self.positions);
         let welded_count = welded_vertices.iter().max().map_or(0, |&last| last as usize + 1);
 
-        let corners_at = |triangle: [u32; 3]| {
+        let face_at = |triangle: [u32; 3]| {
             let corners = triangle.map(|index| index as usize);
             let [Some(a), Some(b), Some(c)] = corners.map(|index| self.positions.get(index)) else { return None };
 
-            Some((corners, [*a, *b, *c]))
+            Some((corners, welded_face::triangle_area([*a, *b, *c])))
         };
 
         let triangles = self.indices.as_chunks::<3>().0;
 
         if welded_count != self.vertex_count() {
-            let face_at = |triangle| corners_at(triangle).map(|(corners, positions)| (corners, welded_face::triangle_area(positions)));
             return welded_normal::smooth_welded_normals(&self.positions, &welded_vertices, welded_count, triangles, face_at);
         }
 
         // With one source index per weld, the normal only needs its own incident faces
         let mut vertex_normals = vec![Vec3::ZERO; self.vertex_count()];
-        for (corners, [a, b, c]) in triangles.iter().copied().filter_map(corners_at) {
-            let face = (b - a).cross(c - a);
+        for (corners, face) in triangles.iter().copied().filter_map(face_at) {
             if !face.is_finite() {
                 continue;
             }
@@ -1059,6 +1057,22 @@ mod tests {
     }
 
     #[test]
+    fn smooth_normals_preserve_thin_face_direction_with_or_without_welds() {
+        // The cross product survives only when the products retain their low bits
+        let mut mesh =
+            Mesh { positions: vec![Vec3::ZERO, Vec3::new(4096.0, 4097.0, 0.0), Vec3::new(8191.0, 8193.0, 0.0)], indices: vec![0, 1, 2], ..Mesh::default() };
+
+        let unique_normals = mesh.smooth_normals();
+        mesh.positions.push(Vec3::ZERO);
+        let welded_normals = mesh.smooth_normals();
+
+        for (&unique, &welded) in unique_normals.iter().zip(&welded_normals) {
+            assert!(welded.dot(Vec3::Z) > 0.999, "welded normal: {welded:?}");
+            assert!(unique.dot(welded) > 0.999, "unique normal {unique:?} should match {welded:?}");
+        }
+    }
+
+    #[test]
     fn smooth_normals_keep_a_thin_card_split_across_different_diagonals() {
         let u = Vec3::new(4096.0, 4097.0, 0.0);
         let v = Vec3::new(4095.0, 4096.0, 1.0);
@@ -1095,14 +1109,22 @@ mod tests {
 
     #[test]
     fn smooth_normals_keep_a_resolvable_nearly_closed_fold_smooth() {
-        let offset = Vec3::splat(1000.0);
         let corners = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::ZERO, Vec3::X, Vec3::Y + Vec3::Z / 128.0];
-        let fold = Mesh { positions: corners.map(|corner| offset + corner).to_vec(), indices: vec![0, 1, 2, 4, 3, 5], ..Mesh::default() };
 
-        let normals = fold.smooth_normals();
+        // The gap remains representable even at the larger translation
+        for translation in [1000.0, 32768.0] {
+            let positions = corners.map(|corner| Vec3::splat(translation) + corner).to_vec();
+            let mut fold = Mesh { positions, indices: vec![0, 1, 2, 4, 3, 5], ..Mesh::default() };
 
-        for corner in [0, 1, 3, 4] {
-            assert!(normals[corner].dot(Vec3::Y) > 0.999, "hinge corner {corner}: {:?}", normals[corner]);
+            for _ in 0..2 {
+                let normals = fold.smooth_normals();
+
+                for corner in [0, 1, 3, 4] {
+                    assert!(normals[corner].dot(Vec3::Y) > 0.999, "translation {translation}, hinge corner {corner}: {:?}", normals[corner]);
+                }
+
+                fold.indices.rotate_left(3);
+            }
         }
     }
 
