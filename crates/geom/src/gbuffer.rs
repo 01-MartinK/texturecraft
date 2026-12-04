@@ -22,6 +22,8 @@ pub struct UvGBuffer {
     pub bary: Vec<[f32; 2]>,
     /// Covers past the first on texels where any cover has the texel center strictly inside (overlapping UVs; an edge two neighbours share is no overlap)
     pub overlaps: u32,
+    /// Whether a painted texel can refer to distinct surfaces, including disconnected edges.
+    pub shared_surfaces: bool,
 }
 
 /// Interpolated surface attributes at a texel.
@@ -52,15 +54,12 @@ impl UvGBuffer {
     pub fn new(mesh: &Mesh, material: usize, width: u32, height: u32) -> UvGBuffer {
         let (width, height) = (width.max(1), height.max(1));
         let size = Vec2::new(width as f32, height as f32);
-        let corner_uvs = |triangle: usize| {
-            let [first, second, third] = mesh.tri(triangle)?;
-            Some([*mesh.uvs.get(first)?, *mesh.uvs.get(second)?, *mesh.uvs.get(third)?])
-        };
+        let corner_uvs = |[first, second, third]: [usize; 3]| Some([*mesh.uvs.get(first)?, *mesh.uvs.get(second)?, *mesh.uvs.get(third)?]);
 
         // Sort triangles into bands of rows so each band rasterizes on its own thread
         let mut bands: Vec<Vec<u32>> = vec![Vec::new(); height.div_ceil(BAND) as usize];
         for triangle in mesh.triangles_of(material) {
-            let Some(uvs) = corner_uvs(triangle) else { continue };
+            let Some(uvs) = mesh.tri(triangle).and_then(corner_uvs) else { continue };
             let top = (uvs.iter().map(|uv| uv.y).fold(f32::INFINITY, f32::min) * size.y).floor().max(0.0) as i64;
             let bottom = (uvs.iter().map(|uv| uv.y).fold(f32::NEG_INFINITY, f32::max) * size.y).ceil().min(size.y) as i64;
             if bottom <= top || !uvs.iter().all(|uv| uv.is_finite()) {
@@ -77,18 +76,20 @@ impl UvGBuffer {
         let mut tri = vec![NO_TRI; texel_count];
         let mut bary = vec![[0.0f32; 2]; texel_count];
         let band_texels = (BAND * width) as usize;
-        let overlaps: u32 = tri
+        let (overlaps, shared_surfaces) = tri
             .par_chunks_mut(band_texels)
             .zip(bary.par_chunks_mut(band_texels))
             .enumerate()
             .map(|(band_index, (band_tri, band_bary))| {
                 // Keep cover counts and strict interiors independent of triangle order
                 let mut covers = vec![0u32; band_tri.len()];
+                let mut shared_surfaces = false;
                 let mut strict_cover = vec![false; band_tri.len()];
                 let first_row = band_index as u32 * BAND;
                 let band_rows = (band_tri.len() as u32) / width;
                 for &triangle in bands.get(band_index).map(Vec::as_slice).unwrap_or(&[]) {
-                    let Some(uvs) = corner_uvs(triangle as usize) else { continue };
+                    let Some(vertices) = mesh.tri(triangle as usize) else { continue };
+                    let Some(uvs) = corner_uvs(vertices) else { continue };
                     let [a, b, c] = uvs.map(|uv| uv * size);
                     let double_area = edge(a, b, c);
                     if double_area.abs() < MIN_DOUBLE_AREA {
@@ -118,6 +119,14 @@ impl UvGBuffer {
 
                             *cover_count += 1;
                             *strict |= weights.iter().all(|weight| *weight > tolerance);
+                            if !shared_surfaces && *cover_count > 1 {
+                                // At an indexed edge or vertex, every contributing corner also belongs to the owner
+                                shared_surfaces = *strict
+                                    || mesh.tri(*slot as usize).is_some_and(|previous| {
+                                        vertices.iter().zip(weights).any(|(vertex, weight)| weight > tolerance && !previous.contains(vertex))
+                                    });
+                            }
+
                             *slot = triangle;
                             *slot_bary = [weights[1] * inverse_area, weights[2] * inverse_area];
                         }
@@ -125,11 +134,12 @@ impl UvGBuffer {
                 }
 
                 // Every cover past the first overlaps, unless all of them only touch the texel center with an edge (neighbours sharing it)
-                covers.iter().zip(&strict_cover).filter(|(_, strict)| **strict).map(|(count, _)| count.saturating_sub(1)).sum::<u32>()
+                let overlaps = covers.iter().zip(&strict_cover).filter(|(_, strict)| **strict).map(|(count, _)| count.saturating_sub(1)).sum::<u32>();
+                (overlaps, shared_surfaces)
             })
-            .sum();
+            .reduce(|| (0, false), |(count, shared), (other_count, other_shared)| (count + other_count, shared || other_shared));
 
-        UvGBuffer { width, height, tri, bary, overlaps }
+        UvGBuffer { width, height, tri, bary, overlaps, shared_surfaces }
     }
 
     pub fn covered(&self, i: usize) -> bool {
@@ -199,6 +209,7 @@ mod tests {
         let gbuffer = UvGBuffer::new(&grid, 0, 512, 512);
         assert_eq!(gbuffer.covered_count(), 512 * 512);
         assert_eq!(gbuffer.overlaps, 0);
+        assert!(!gbuffer.shared_surfaces);
     }
 
     #[test]

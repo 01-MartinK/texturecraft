@@ -15,7 +15,7 @@ use texturecraft_compose::{ImageRes, PaintTarget, PixelStore};
 use texturecraft_core::{Channel, Effect, EffectKind, LayerId, LayerKind, Mask, MaskBackground, PathShape};
 use texturecraft_geom::glam::{Mat3, Vec2, Vec3};
 use texturecraft_geom::{OrbitCamera, surface_at};
-use texturecraft_paint::{BrushSettings, Lasso, PickCtx, fill_coverage, pick, pick_filtered, spline_segments_with_corners, spline_with_corners};
+use texturecraft_paint::{BrushSettings, Lasso, PickCtx, fill_coverage, fill_coverage_surfaces, pick_filtered, spline_segments_stream, spline_with_corners};
 use texturecraft_texel::TileImage;
 
 use crate::commands::{CommandSpec, always, bad, boolp, has_layer, u64p};
@@ -24,6 +24,12 @@ use crate::session::{StackTarget, Tool};
 use crate::stroke_view::{StrokeView, visible_bvh};
 use crate::tool_cmds::{points_param, set_tool, viewport_of};
 use crate::{Document, EngineError, Result, Session, cmd};
+
+mod surface_path;
+mod surface_sample;
+
+use surface_path::SurfacePath;
+pub(crate) use surface_sample::SurfaceSample;
 
 /// Control points kept at most.
 pub const MAX_PATH_POINTS: usize = 4096;
@@ -563,6 +569,35 @@ fn paint_view(shape: &PathShape, paint: &PathPaint) -> (OrbitCamera, Vec2) {
 /// NDC (y up) to viewport pixels (origin top-left).
 fn to_pixels(ndc: Vec2, viewport: Vec2) -> Vec2 {
     Vec2::new((ndc.x * 0.5 + 0.5) * viewport.x, (0.5 - ndc.y * 0.5) * viewport.y)
+}
+
+fn path_surface_positions(context: PickCtx, points: &[Vec3], corners: &[bool], closed: bool, hidden_materials: &BTreeSet<usize>) -> Vec<Vec<Option<Vec3>>> {
+    let path = SurfacePath::new(context, points, corners, closed, hidden_materials);
+    path.segments(SURFACE_STEP_PX)
+        .enumerate()
+        .map(|(index, (world, samples))| std::iter::once(path.control_sample(index, world)).chain(samples).map(|sample| path.position(sample)).collect())
+        .collect()
+}
+
+fn lasso_surface_positions(context: PickCtx, path: &PathState, hidden_materials: &BTreeSet<usize>) -> Vec<Vec<Option<Vec3>>> {
+    let viewport = context.viewport;
+    let aspect = viewport.x.max(1.0) / viewport.y.max(1.0);
+    let Some(screen) =
+        path.points.iter().map(|point| context.camera.project(*point, aspect).map(|point| to_pixels(point.truncate(), viewport))).collect::<Option<Vec<_>>>()
+    else {
+        return Vec::new();
+    };
+
+    let hit = |point| {
+        pick_filtered(&context, point, &|triangle| {
+            hidden_materials.is_empty() || !hidden_materials.contains(&context.mesh.material_of(triangle as usize).unwrap_or(0))
+        })
+        .map(|hit| hit.pos)
+    };
+    spline_segments_stream(&screen, &path.corners, path.closed, SURFACE_STEP_PX)
+        .zip(&screen)
+        .map(|(samples, &first)| std::iter::once(first).chain(samples).map(hit).collect())
+        .collect()
 }
 
 impl Session {
@@ -1243,37 +1278,20 @@ impl Session {
 
     /// [`Session::path_surface`] for a curve with corner points (`corners` as [`PathState::corners`])
     pub fn path_surface_with_corners(&self, points: &[Vec3], corners: &[bool], closed: bool, camera: OrbitCamera, viewport: Vec2) -> Vec<Vec<Option<Vec3>>> {
-        self.path_surface_with_visibility(points, corners, closed, camera, viewport, &StrokeView::hidden_materials(&self.doc.project.texture_sets))
+        let hidden_materials = StrokeView::hidden_materials(&self.doc.project.texture_sets);
+        let context = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &camera, viewport };
+        path_surface_positions(context, points, corners, closed, &hidden_materials)
     }
 
-    fn path_surface_with_visibility(
-        &self,
-        points: &[Vec3],
-        corners: &[bool],
-        closed: bool,
-        camera: OrbitCamera,
-        viewport: Vec2,
-        hidden_materials: &BTreeSet<usize>,
-    ) -> Vec<Vec<Option<Vec3>>> {
-        let aspect = viewport.x.max(1.0) / viewport.y.max(1.0);
-        let Some(screen) = points.iter().map(|p| camera.project(*p, aspect).map(|n| to_pixels(n.truncate(), viewport))).collect::<Option<Vec<_>>>() else {
-            return Vec::new();
-        };
+    /// Draw the active 3D path using the same choice of stroke or lasso as painting.
+    pub fn live_path_surface(&self, path: &PathState, camera: OrbitCamera, viewport: Vec2) -> Vec<Vec<Option<Vec3>>> {
+        if path.closed && path.fill {
+            let hidden_materials = StrokeView::hidden_materials(&self.doc.project.texture_sets);
+            let context = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &camera, viewport };
+            return lasso_surface_positions(context, path, &hidden_materials);
+        }
 
-        let ctx = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &camera, viewport };
-        let hit = |point| {
-            if hidden_materials.is_empty() {
-                pick(&ctx, point)
-            } else {
-                pick_filtered(&ctx, point, &|triangle| !hidden_materials.contains(&self.mesh.material_of(triangle as usize).unwrap_or(0)))
-            }
-            .map(|hit| hit.pos)
-        };
-        spline_segments_with_corners(&screen, corners, closed, SURFACE_STEP_PX)
-            .into_iter()
-            .zip(&screen)
-            .map(|(samples, first)| std::iter::once(*first).chain(samples).map(hit).collect())
-            .collect()
+        self.path_surface_with_corners(&path.points, &path.corners, path.closed, camera, viewport)
     }
 
     /// [`Session::path_surface`] of a stored 3D path through the camera and viewport it paints with
@@ -1286,7 +1304,12 @@ impl Session {
         let paint = read_paint(shape).ok()?;
         let (camera, viewport) = paint_view(shape, &paint);
         let path = state_of(shape);
-        Some(self.path_surface_with_visibility(&path.points, &path.corners, path.closed, camera, viewport, &paint.hidden_materials))
+        let context = PickCtx { mesh: &self.mesh, bvh: &self.bvh, camera: &camera, viewport };
+        Some(if path.closed && path.fill {
+            lasso_surface_positions(context, &path, &paint.hidden_materials)
+        } else {
+            path_surface_positions(context, &path.points, &path.corners, path.closed, &paint.hidden_materials)
+        })
     }
 
     /// Paint the Path tool's curve with the current brush (or fill it when closed and filled)
@@ -1294,24 +1317,36 @@ impl Session {
     fn paint_path(&mut self, viewport: Vec2) -> Result<Value> {
         let (uv, closed) = (self.tool.path.uv, self.tool.path.closed);
         let fill = closed && self.tool.path.fill;
-        let (pts, corners): (Vec<Vec2>, Vec<bool>) =
+        if !uv && !fill {
+            if self.tool.path.points.is_empty() {
+                return Err(EngineError::Other("the path has no points: click the surface to add some".into()));
+            }
+
+            // Keep only control points while streaming samples into the active stroke
+            let (points, corners) = (self.tool.path.points.clone(), self.tool.path.corner_flags());
+            let (mesh, bvh, camera) = (self.mesh.clone(), self.bvh.clone(), self.camera);
+            let hidden_materials = self.path_hidden_materials.clone();
+            let context = PickCtx { mesh: &mesh, bvh: &bvh, camera: &camera, viewport };
+
+            let path = SurfacePath::new(context, &points, &corners, closed, &hidden_materials);
+            let samples = path.first().into_iter().chain(path.segments(STEP_PX).flat_map(|(_, samples)| samples));
+            return Ok(json!({ "stamps": self.stroke_surface_points(samples, viewport, path.all_visible())? }));
+        }
+
+        let (points, corners): (Vec<Vec2>, Vec<bool>) =
             self.path_view_points(viewport).into_iter().enumerate().filter_map(|(i, p)| Some((p?, self.tool.path.is_corner(i)))).unzip();
-        if pts.is_empty() {
+
+        if points.is_empty() {
             return Err(EngineError::Other("the path has no points: click the surface to add some".into()));
         }
 
-        if fill && pts.len() < 3 {
+        if fill && points.len() < 3 {
             return Err(EngineError::Other("a filled path needs at least three points".into()));
         }
 
-        let curve = spline_with_corners(&pts, &corners, closed, if uv { STEP_UV } else { STEP_PX });
-        Ok(if fill {
-            json!({ "filledTiles": self.lasso_fill(curve, uv, viewport)? })
-        } else if uv {
-            json!({ "tiles": self.stroke_uv_points(&curve)? })
-        } else {
-            json!({ "stamps": self.stroke_points(&curve, viewport)? })
-        })
+        let curve = spline_with_corners(&points, &corners, closed, if uv { STEP_UV } else { STEP_PX });
+
+        if fill { Ok(json!({ "filledTiles": self.lasso_fill(curve, uv, viewport)? })) } else { Ok(json!({ "tiles": self.stroke_uv_points(&curve)? })) }
     }
 
     /// Fill the inside of `polygon` (viewport pixels over the visible surface, or texture coordinates); returns the touched tiles
@@ -1343,13 +1378,14 @@ impl Session {
             let copy_depth = brush.size * (bounds_max - bounds_min).length().max(MIN_BRUSH_SCALE) * brush.depth;
             let eye = self.camera.eye();
             let camera_distance = self.camera.distance.max(MIN_BRUSH_SCALE);
+            let material = self.doc.project.texture_set(texture_set)?.material;
 
             // Bound the search using the farthest bounding-box corner; acceptance still uses the actual hit
             let max_copy_depth =
                 if brush.screen_space { copy_depth * (bounds_min - eye).abs().max((bounds_max - eye).abs()).length() / camera_distance } else { copy_depth };
 
-            fill_coverage(&mut canvas, &uv_buffer, |texel, _| {
-                let Some(surface) = uv_buffer.surface(mesh, texel) else { return 0.0 };
+            // Test lasso coverage and occlusion for each surface that shares the texel
+            fill_coverage_surfaces(&mut canvas, mesh, material, &uv_buffer, |_, surface| {
                 let mut best = 0.0f32;
 
                 for inverse in &inverses {
@@ -1883,6 +1919,30 @@ mod tests {
         let off_mesh = session.path_surface(&[Vec3::new(10.0, 0.0, 0.0), Vec3::new(11.0, 0.0, 0.0)], false, session.camera, Vec2::splat(400.0));
         assert!(!off_mesh.is_empty());
         assert!(off_mesh.iter().flatten().all(Option::is_none));
+    }
+
+    #[test]
+    fn an_all_visible_path_samples_each_segment_on_the_screen_curve() {
+        use texturecraft_paint::{pick, spline_segments_with_corners};
+
+        let mut session = Session::new_project("t", texturecraft_geom::primitives::sphere(1.0, 24, 12), "builtin:test", None, 128).unwrap();
+        session.camera.set_angles(0.0, 0.0);
+        let viewport = Vec2::splat(400.0);
+        let screen = [Vec2::new(200.0, 200.0), Vec2::new(150.0, 200.0), Vec2::new(200.0, 150.0)];
+        let context = PickCtx { mesh: &session.mesh, bvh: &session.bvh, camera: &session.camera, viewport };
+        let points = screen.map(|point| pick(&context, point).unwrap().pos);
+        let expected = spline_segments_with_corners(&screen, &[], false, SURFACE_STEP_PX);
+        let actual = session.path_surface(&points, false, session.camera, viewport);
+
+        assert_eq!(actual.len(), expected.len());
+        for (index, (segment, samples)) in actual.iter().zip(&expected).enumerate() {
+            let expected = std::iter::once(&screen[index]).chain(samples);
+            assert_eq!(segment.len(), samples.len() + 1);
+            for (actual, screen) in segment.iter().zip(expected) {
+                let expected = pick(&context, *screen).unwrap().pos;
+                assert!(actual.is_some_and(|point| point.distance(expected) < 1e-5), "segment {index} follows the screen curve");
+            }
+        }
     }
 
     #[test]

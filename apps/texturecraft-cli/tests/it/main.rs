@@ -22,7 +22,8 @@ where
     T: Into<OsString>,
 {
     let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = texturecraft_cli::run(args, &mut out, &mut err);
+    // As on a computer without the AI-MCP flag, whatever flags this one has: `mcp` never looks for the open window.
+    let code = texturecraft_cli::run_without_window(args, &mut out, &mut err);
     Outcome { code, out: String::from_utf8_lossy(&out).into_owned(), err: String::from_utf8_lossy(&err).into_owned() }
 }
 
