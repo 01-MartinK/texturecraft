@@ -73,8 +73,11 @@ impl BakePaintMap {
                     if dabs <= EXACT_DAB_INDEX {
                         let first = (enter * dabs).ceil().max(1.0) as u64;
                         let last = (leave * dabs).floor().min(dabs) as u64;
+                        let span = *p - *prev;
+                        let use_f32_centers = span.is_finite();
                         for k in first..=last {
-                            self.dab(*prev + (*p - *prev) * (k as f32 / dabs as f32), radius, value, hardness, strength);
+                            let center = if use_f32_centers { *prev + span * (k as f32 / dabs as f32) } else { (from + delta * (k as f64 / dabs)).as_vec2() };
+                            self.dab(center, radius, value, hardness, strength);
                         }
                         continue;
                     }
@@ -128,11 +131,14 @@ impl BakePaintMap {
         let x1 = (((c.x + radius) * w as f32).ceil().min(w as f32)).max(0.0) as usize;
         let y0 = (((c.y - radius) * h as f32).floor().max(0.0)) as usize;
         let y1 = (((c.y + radius) * h as f32).ceil().min(h as f32)).max(0.0) as usize;
+        // At extreme radii a distance inside the brush can overflow when squared
+        let use_hypot = radius > f32::MAX.sqrt();
         for y in y0..y1 {
             let dv = (y as f32 + 0.5) / h as f32 - c.y;
             for x in x0..x1 {
                 let du = (x as f32 + 0.5) / w as f32 - c.x;
-                let t = (du * du + dv * dv).sqrt() / radius;
+                let distance = if use_hypot { du.hypot(dv) } else { (du * du + dv * dv).sqrt() };
+                let t = distance / radius;
                 if t >= 1.0 {
                     continue;
                 }

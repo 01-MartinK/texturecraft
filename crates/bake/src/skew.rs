@@ -123,6 +123,22 @@ mod tests {
     }
 
     #[test]
+    fn strokes_with_an_overflowing_uv_span_accumulate_each_dab() {
+        let radius = 3e38_f32;
+        let center = Vec2::splat(0.5);
+        let mut single = BakePaintMap::constant(0.0);
+        single.paint(&[center], radius, 1.0, 0.5, 0.25).unwrap();
+
+        let endpoints = [Vec2::new(-radius, center.y), Vec2::new(radius, center.y)];
+        for points in [endpoints, [endpoints[1], endpoints[0]]] {
+            let mut stroke = BakePaintMap::constant(0.0);
+            stroke.paint(&points, radius, 1.0, 0.5, 0.25).unwrap();
+
+            assert!(stroke.sample(center) > single.sample(center), "off-center dabs should also paint the crossing");
+        }
+    }
+
+    #[test]
     fn strokes_from_the_edge_of_f32_paint_their_crossing_promptly() {
         // Their length overflows f32 (and once made the dab loop run to u64::MAX)
         for (from, to) in [(Vec2::new(0.5, 0.5), Vec2::new(1e38, 0.5)), (Vec2::new(-1e38, 0.5), Vec2::new(1e38, 0.5))] {
