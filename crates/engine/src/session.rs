@@ -1722,7 +1722,13 @@ impl Session {
     /// for a missing image, excessive resolution or allocation failure. Where layers composite on
     /// the GPU, the renderer draws this view itself (`AuxSource::Image`).
     pub fn image_view_rgba(&self, extent: (u32, u32)) -> Option<Vec<u8>> {
-        if extent.0.max(extent.1) > texturecraft_core::MAX_RESOLUTION {
+        // A legal UV atlas can be wider or taller than a single block
+        if extent.0.max(extent.1) > texturecraft_core::MAX_RESOLUTION
+            && !self.doc.project.texture_sets.iter().any(|set| {
+                let (width, height) = set.size();
+                extent.0 <= width && extent.1 <= height
+            })
+        {
             return None;
         }
 
@@ -1733,7 +1739,7 @@ impl Session {
         let fallback = [0.0, 0.0, 0.0, 1.0];
         let texel = |x: usize, y: usize| image.rgba.get(y.min(height - 1) * width + x.min(width - 1)).copied().unwrap_or(fallback);
         let mut out = Vec::new();
-        out.try_reserve_exact(columns * rows * 4).ok()?;
+        out.try_reserve_exact(columns.checked_mul(rows)?.checked_mul(4)?).ok()?;
 
         for y in 0..rows {
             let v = ((y as f32 + 0.5) / rows as f32 * height as f32 - 0.5).max(0.0);

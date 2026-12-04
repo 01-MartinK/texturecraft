@@ -245,7 +245,7 @@ fn material_at(session: &Session, texels: &[(u32, u32)]) -> std::result::Result<
             padding: None,
             cancel: None,
         };
-        if let Some(samples) = crate::composite_device::samples(session.composite_device.as_deref(), &job, texels)? {
+        if let Some(samples) = crate::composite_device::samples(session.composite_device.as_deref(), &job, texels.iter().copied())? {
             return Ok(Some(samples));
         }
     }

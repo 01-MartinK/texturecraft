@@ -33,6 +33,7 @@ mod brush_input;
 mod brush_pipeline;
 mod clone_source;
 mod dab;
+mod dab_batch;
 mod gpu_brush_stroke;
 mod parameters;
 mod pickup_source;
@@ -305,6 +306,55 @@ mod tests {
         assert!(second.alpha == first_map, "the second stroke reuses the first one's map");
         assert_eq!(cleared.allocated().count(), 0, "the reused map starts without the old coverage");
         assert_alpha_pattern(&cpu.alpha, &actual, BrushAlpha::Round, "reused map");
+    }
+
+    #[test]
+    fn a_brush_append_retries_scratch_allocation_after_releasing_inputs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let size = 128;
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let uv = Arc::new(UvGBuffer::new(&mesh, 0, size, size));
+        let settings = BrushSettings::default();
+        let mut stroke = gpu
+            .renderer
+            .start_gpu_brush(
+                &gpu.device,
+                &gpu.queue,
+                BrushInput {
+                    bvh: Arc::new(Bvh::new(&mesh)),
+                    mesh,
+                    uv: uv.clone(),
+                    material: 0,
+                    depth: None,
+                    settings: settings.clone(),
+                    alpha_image: None,
+                    stencil: None,
+                    limit: None,
+                    clone: None,
+                    smudge: None,
+                },
+            )
+            .unwrap();
+        let releases = Arc::new(AtomicUsize::new(0));
+        stroke.set_release_inputs(Arc::new({
+            let releases = releases.clone();
+            move || {
+                releases.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+        let dab = UvStamp { center: Vec2::splat(0.5), radius: 0.2, angle: 0.0, flow: 0.5, hardness: 0.7, seed: 0, source: None };
+        stroke.failing_scratch_allocations = 1;
+
+        let tiles = stroke.append_uv(&[dab]).unwrap();
+        let actual = stroke.read_alpha(&tiles).unwrap();
+        let mut cpu = StrokeCanvas::new(size, size);
+        let shape = Shape::new(BrushAlpha::Round, None, None, settings.alpha_params);
+        rasterize_uv(&mut cpu, &uv, shape, &[dab]);
+
+        assert_eq!(releases.load(Ordering::Relaxed), 1);
+        assert_alpha_pattern(&cpu.alpha, &actual, BrushAlpha::Round, "retried brush append");
     }
 
     #[test]

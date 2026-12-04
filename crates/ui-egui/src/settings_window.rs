@@ -401,7 +401,7 @@ fn general(
     #[cfg(not(target_arch = "wasm32"))] (available_cores, available_ram_bytes): (u32, u64),
     #[cfg(not(target_arch = "wasm32"))] pick: &mut Option<SettingsFolder>,
 ) {
-    let tk = Tokens::get(ui.ctx());
+    let tokens = Tokens::get(ui.ctx());
     section(ui, n_("INTERFACE OPTIONS"));
     row(ui, tr("Language"), |ui, label| {
         let selected = if prefs.language == SYSTEM_LANGUAGE {
@@ -467,7 +467,9 @@ fn general(
 
     row(ui, tr("GPU memory budget"), |ui, label| {
         let mut automatic = prefs.gpu_memory_budget_mb == 0;
-        ui.checkbox(&mut automatic, tr("Auto")).labelled_by(label).on_hover_text(tr(
+        let toggle = ui.checkbox(&mut automatic, tr("Auto"));
+        toggle.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, toggle.enabled(), automatic, tr("Auto GPU memory budget")));
+        toggle.on_hover_text(tr(
             "How much GPU memory cached layer inputs (baked maps, images, Micro Details) may hold. Auto keeps them until the GPU refuses more memory (on Direct3D 12, and on Vulkan with memory budget support, at 90% of the system's GPU memory budget; elsewhere when an allocation fails), then frees them and composites again on the GPU. A number in megabytes frees those of the least recently used other texture sets once they hold that much; the texture set being composited keeps its own, so on its own it can hold more.",
         ));
         prefs.gpu_memory_budget_mb = match (automatic, prefs.gpu_memory_budget_mb) {
@@ -537,7 +539,7 @@ fn general(
     if !gpu_raytracing_enabled {
         ui.horizontal(|ui| {
             ui.add_space(12.0);
-            ui.label(RichText::new(tr(GPU_RAYTRACING_UNAVAILABLE)).color(tk.danger));
+            ui.label(RichText::new(tr(GPU_RAYTRACING_UNAVAILABLE)).color(tokens.danger));
         });
     }
 
@@ -628,7 +630,7 @@ fn general(
     row(ui, tr("Data folder"), |ui, label| {
         // The launcher fixes the Nightly data folder before the app starts
         if crate::has_data_root() {
-            ui.label(RichText::new(crate::data_dir().display().to_string()).small().color(tk.text_dim))
+            ui.label(RichText::new(crate::data_dir().display().to_string()).small().color(tokens.text_dim))
                 .labelled_by(label)
                 .on_hover_text(tr("TextureCraft Nightly keeps its data in its own profile."));
             return;

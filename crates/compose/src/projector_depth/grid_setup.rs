@@ -15,8 +15,6 @@ pub struct GridSetup {
     pub grid_side: usize,
     /// The mesh radius measured along the view's depth axis
     pub nearness_unit: f32,
-    /// The view point at the grid's upper corner
-    upper: Vec2,
 }
 
 impl GridSetup {
@@ -32,15 +30,8 @@ impl GridSetup {
             return None;
         }
 
-        let mut setup = Self { projected, origin: min, cell: Vec2::ZERO, grid_side, nearness_unit: view.unit(), upper: max };
-        setup.resize(grid_side);
-        Some(setup)
-    }
-
-    /// The same grid at `grid_side` cells across
-    pub(super) fn resize(&mut self, grid_side: usize) {
-        self.grid_side = grid_side;
-        self.cell = ((self.upper - self.origin) / grid_side.max(1) as f32).max(Vec2::splat(MIN_CELL_SIZE));
+        let cell = ((max - min) / grid_side.max(1) as f32).max(Vec2::splat(MIN_CELL_SIZE));
+        Some(Self { projected, origin: min, cell, grid_side, nearness_unit: view.unit() })
     }
 
     /// The triangles whose three corners the view sees, in mesh order

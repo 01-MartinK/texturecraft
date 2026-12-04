@@ -10,7 +10,7 @@
 //! * A **worker thread** evaluates one target at a time from a snapshot: on the GPU through the
 //!   [`CompositeDevice`] when the app gives one ([`ThumbService::set_composite_device`]), at a
 //!   reduced display size of the set; otherwise, or where the GPU compositor refuses the layer,
-//!   with [`texturecraft_compose::thumb::render`]. A GPU error leaves the thumbnail empty and
+//!   with [`ThumbPlan::render`]. A GPU error leaves the thumbnail empty and
 //!   is reported ([`ThumbService::take_errors`]), not redone on the CPU. On wasm32 (no threads)
 //!   one job runs per [`ThumbService::poll`] instead.
 //! * Results are kept in a **cache** counted in the cache ledger, which empties it of rows out of
@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use texturecraft_compose::cache_budget::LedgerShare;
-use texturecraft_compose::{BakedMaps, ImageStore, Inputs, PixelStore, THUMB_TEXELS, ThumbImage, ThumbOutput, ThumbPlan, ThumbTarget, thumb};
+use texturecraft_compose::{BakedMaps, ImageStore, Inputs, PixelStore, THUMB_TEXELS, ThumbImage, ThumbOutput, ThumbPlan, ThumbTarget};
 use texturecraft_core::Project;
 use texturecraft_geom::glam::Vec3;
 use texturecraft_geom::{Mesh, UvGBuffer};
@@ -106,13 +106,17 @@ impl ThumbSnapshot {
     /// Render `target`: the work of one job. On the device when the snapshot has one (a refusal
     /// renders on the CPU); its error is returned.
     pub fn render(&self, target: ThumbTarget) -> Result<Option<ThumbImage>, String> {
-        if let (Some(device), Some(set_gbuf)) = (&self.device, &self.set_gbuf) {
-            match self.render_on(device.as_ref(), set_gbuf, target) {
-                Ok(Some(image)) => return Ok(image),
-                Ok(None) => {}
-                Err(error) => return Err(error),
-            }
+        if self.cancel.load(Ordering::Acquire) {
+            return Err("the thumbnail was cancelled".into());
         }
+
+        let Some(plan) = ThumbPlan::new(&self.project, self.ts, target) else { return Ok(None) };
+        if let (Some(device), Some(set_gbuf)) = (&self.device, &self.set_gbuf)
+            && let Some(image) = self.render_on(device.as_ref(), set_gbuf, &plan)?
+        {
+            return Ok(Some(image));
+        }
+
         if self.cancel.load(Ordering::Acquire) {
             return Err("the thumbnail was cancelled".into());
         }
@@ -129,14 +133,12 @@ impl ThumbSnapshot {
             images: &self.images,
             bounds: self.bounds,
         };
-        Ok(thumb::render(&inp, target))
+        Ok(plan.render(&inp))
     }
 
-    /// `target` composited on `device` (None when it refuses the layer): at the set's size
+    /// The prepared plan composited on `device` (None when it refuses the layer): at the set's size
     /// halved down to at least [`THUMB_TEXELS`] per side, picked to a [`THUMB_TEXELS`] square
-    fn render_on(&self, device: &dyn CompositeDevice, set_gbuf: &Arc<UvGBuffer>, target: ThumbTarget) -> Result<Option<Option<ThumbImage>>, String> {
-        let Some(plan) = ThumbPlan::new(&self.project, self.ts, target) else { return Ok(Some(None)) };
-
+    fn render_on(&self, device: &dyn CompositeDevice, set_gbuf: &Arc<UvGBuffer>, plan: &ThumbPlan) -> Result<Option<ThumbImage>, String> {
         // A layer kept with the stack it reads draws among the other layers: the CPU cuts it out
         if !matches!(plan.output, ThumbOutput::Mask(_)) && !plan.draws_alone(self.ts) {
             return Ok(None);
@@ -157,7 +159,7 @@ impl ThumbSnapshot {
             cancel: Some(&self.cancel),
         };
         match device.thumbnail(&job, plan.output) {
-            Ok(image) => Ok(Some(Some(square(&image, THUMB_TEXELS)))),
+            Ok(image) => Ok(Some(square(image, THUMB_TEXELS))),
             Err(GpuFailure::Refused(_)) => Ok(None),
             Err(GpuFailure::Device(error)) => Err(error),
         }
@@ -170,9 +172,9 @@ impl ThumbSnapshot {
 }
 
 /// `image` picked to a `side` square at the nearest texels (the CPU thumbnails are square)
-fn square(image: &ThumbImage, side: u32) -> ThumbImage {
+fn square(image: ThumbImage, side: u32) -> ThumbImage {
     if (image.width, image.height) == (side, side) {
-        return image.clone();
+        return image;
     }
 
     let pick = |at: u32, length: u32| (u64::from(2 * at + 1) * u64::from(length) / u64::from(2 * side)) as u32;
@@ -329,6 +331,14 @@ impl Default for ThumbService {
     }
 }
 
+impl Drop for ThumbService {
+    fn drop(&mut self) {
+        if let Some(snapshot) = &self.snapshot {
+            snapshot.cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
 impl ThumbService {
     pub fn new() -> ThumbService {
         ThumbService::default()
@@ -381,8 +391,7 @@ impl ThumbService {
             return;
         }
 
-        // Jobs of the outgoing snapshot stop before their next attempt (their pictures are
-        // dropped anyway); jobs of the new one run
+        // Pending GPU compiles must stop polling once their snapshot is superseded
         if let Some(outgoing) = &self.snapshot {
             outgoing.cancel.store(true, Ordering::Release);
         }
@@ -575,6 +584,9 @@ impl ThumbService {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    mod thumb_device;
+    use thumb_device::ThumbDevice;
+
     use super::*;
     use texturecraft_core::Channel;
     use texturecraft_geom::primitives;
@@ -586,7 +598,9 @@ mod tests {
     fn held_worker() -> (ThumbService, std::sync::mpsc::Receiver<Job>, std::sync::mpsc::Sender<Done>) {
         let (sender, jobs) = std::sync::mpsc::channel();
         let (results, receiver) = std::sync::mpsc::channel();
-        let service = ThumbService { worker: Some(Worker { tx: sender, rx: receiver }), spawned: true, ..Default::default() };
+        let mut service = ThumbService::new();
+        service.worker = Some(Worker { tx: sender, rx: receiver });
+        service.spawned = true;
         (service, jobs, results)
     }
 
@@ -623,27 +637,6 @@ mod tests {
         eprintln!("20 unchanged snapshot comparisons, 4K normal + AO (256 MiB): {:?}", start.elapsed());
     }
 
-    /// Answers every thumbnail with `failure`, or with one color at the job's display size
-    struct ThumbDevice(Option<GpuFailure>);
-
-    impl CompositeDevice for ThumbDevice {
-        fn display_maps(&self, _job: &CompositeJob, _kinds: &[texturecraft_compose::DisplayKind]) -> Result<crate::composite_device::DisplayMaps, GpuFailure> {
-            Err(GpuFailure::Refused("thumbnails only".into()))
-        }
-
-        fn thumbnail(&self, job: &CompositeJob, _output: ThumbOutput) -> Result<ThumbImage, GpuFailure> {
-            if job.cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
-                return Err(GpuFailure::Device("the preview was cancelled".into()));
-            }
-            if let Some(failure) = &self.0 {
-                return Err(failure.clone());
-            }
-
-            let (width, height) = (job.gbuf.width >> job.shift, job.gbuf.height >> job.shift);
-            Ok(ThumbImage { width, height, rgba: [9, 8, 7, 6].repeat((width * height) as usize) })
-        }
-    }
-
     /// A job dispatched for one device stops once the app switches devices, instead of keeping
     /// the worker busy with a picture nobody shows
     #[test]
@@ -659,6 +652,22 @@ mod tests {
 
         service.set_composite_device(None);
         assert!(job.snapshot.render(target).is_err(), "the old device's job stops");
+    }
+
+    #[test]
+    fn dropping_the_service_cancels_dispatched_previews() {
+        let session = test_session().unwrap();
+        let target = ThumbTarget::Content { layer: session.selected_layer().unwrap(), channel: Channel::BaseColor };
+        let (mut service, jobs, _results) = held_worker();
+        service.set_composite_device(Some(Arc::new(ThumbDevice(None))));
+        service.begin_frame(&session, 0.0);
+        service.get(&session, target);
+        service.poll(&session);
+        let job = jobs.try_recv().unwrap();
+
+        drop(service);
+
+        assert!(job.snapshot.render(target).is_err());
     }
 
     /// The same GPU error on a new device is reported again

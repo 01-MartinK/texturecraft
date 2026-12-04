@@ -1,4 +1,8 @@
-use super::{PaintPlacement, ReplayScene, ReplayVisibility};
+use super::{
+    PaintPlacement, ReplayScene, ReplayVisibility,
+    replay_dabs::ReplayDabs,
+    replay_painter::{ReplayPainter, device_failed},
+};
 use crate::{EngineError, Result, uv_stroke_state::UvStrokeState};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -9,11 +13,9 @@ use texturecraft_bake::Progress;
 use texturecraft_compose::{MaskGray, PaintTarget, PixelStore};
 use texturecraft_core::Channel;
 use texturecraft_geom::{UvGBuffer, glam::Vec2};
-use texturecraft_paint::{
-    BrushSettings, CommitSource, RasterCtx, Shape, Staging, Stamp, StrokeCanvas, UvStamp, commit_layer, commit_mask, rasterize, rasterize_uv,
-};
+use texturecraft_paint::{BrushSettings, CommitSource, Staging, StrokeCanvas, UvStamp, commit_layer, commit_mask};
 
-use crate::brush_device::{BrushSurface, BrushTiles, DeviceStroke};
+use crate::brush_device::{BrushSurface, BrushTiles};
 use crate::gpu_failure::GpuFailure;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -48,6 +50,8 @@ impl RecordedPaint {
         let size = (gbuf.width, gbuf.height);
         let mut canvas = StrokeCanvas::new(size.0, size.1).with_stamp_blending(self.settings.stamp_blending);
         let cancelled = || progress.cancel.load(Relaxed);
+        let cancellation_error = || EngineError::Other("Texture set resize was cancelled".into());
+
         if let PaintPlacement::World { world } = &self.placement
             && visibility.as_ref().is_none_or(|cached| cached.view != world.view)
         {
@@ -60,8 +64,7 @@ impl RecordedPaint {
             *visibility = Some(ReplayVisibility { view: world.view.clone(), bvh, depth: Arc::new(depth) });
         }
 
-        // The backend is chosen first, so the dabs stream to it a batch at a time and a long
-        // stroke never holds all of its dabs at once
+        // Choose the backend before sampling so each batch can be released immediately
         let cached = visibility.as_ref().filter(|_| matches!(self.placement, PaintPlacement::World { .. }));
         let mut painter = self.painter(gbuf, scene, cached)?;
         match &self.placement {
@@ -78,21 +81,25 @@ impl RecordedPaint {
             PaintPlacement::Uv { samples, .. } => {
                 let mut stroke = UvStrokeState::default();
                 let mut pending = Vec::new();
-                let mut result = Ok(());
                 for &[u, v, pressure] in samples {
-                    if cancelled() || result.is_err() {
-                        break;
+                    if cancelled() {
+                        return Err(cancellation_error());
                     }
 
                     stroke.sample(&self.settings, Vec2::new(u, v), pressure, |batch| {
+                        if cancelled() {
+                            return Err(cancellation_error());
+                        }
+
                         pending.extend_from_slice(batch);
-                        if result.is_ok() && pending.len() >= DABS_PER_BATCH && !cancelled() {
-                            result = painter.paint(self, &mut canvas, gbuf, scene, ReplayDabs::Uv(&pending), &cancelled);
+                        if pending.len() >= DABS_PER_BATCH {
+                            painter.paint(self, &mut canvas, gbuf, scene, ReplayDabs::Uv(&pending), &cancelled)?;
                             pending.clear();
                         }
-                    });
+
+                        Ok(())
+                    })?;
                 }
-                result?;
                 if !cancelled() && !pending.is_empty() {
                     painter.paint(self, &mut canvas, gbuf, scene, ReplayDabs::Uv(&pending), &cancelled)?;
                 }
@@ -107,9 +114,11 @@ impl RecordedPaint {
                 }
             }
         }
-        if progress.cancel.load(Relaxed) {
-            return Err(EngineError::Other("Texture set resize was cancelled".into()));
+
+        if cancelled() {
+            return Err(cancellation_error());
         }
+
         painter.finish(&mut canvas)?;
 
         if !canvas.dirty.is_empty() {
@@ -162,91 +171,3 @@ impl RecordedPaint {
 /// Dabs per GPU submission (and per generated batch), so a cancel stops between them: the
 /// batch a 2D stroke's sampling emits. A working chunk only; a stroke's dabs are not limited.
 const DABS_PER_BATCH: usize = crate::uv_stroke_state::UV_STAMP_BATCH;
-
-fn device_failed(error: String) -> EngineError {
-    EngineError::Other(format!("The recorded strokes could not be repainted on the GPU: {error}"))
-}
-
-/// Where a replay paints its dabs
-enum ReplayPainter {
-    /// The brush device, with the tiles its dabs touched so far
-    Device { stroke: Box<dyn DeviceStroke>, tiles: BrushTiles },
-    /// The CPU, one dab at a time
-    Cpu,
-}
-
-impl ReplayPainter {
-    fn paint(
-        &mut self,
-        paint: &RecordedPaint,
-        canvas: &mut StrokeCanvas,
-        gbuf: &UvGBuffer,
-        scene: &ReplayScene<'_>,
-        dabs: ReplayDabs<'_>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<()> {
-        match self {
-            Self::Device { stroke, tiles } => {
-                let touched = match dabs {
-                    ReplayDabs::Uv(dabs) => stroke.append_uv(dabs),
-                    ReplayDabs::World(dabs, _) => stroke.append_world(dabs, true),
-                };
-                tiles.extend(touched.map_err(device_failed)?);
-            }
-            Self::Cpu => {
-                let library = paint.settings.library_alpha_image();
-                let shape = Shape::new(paint.settings.alpha, None, library.as_deref(), paint.settings.alpha_params);
-                match dabs {
-                    ReplayDabs::Uv(dabs) => {
-                        for dab in dabs {
-                            if cancelled() {
-                                break;
-                            }
-
-                            rasterize_uv(canvas, gbuf, shape, std::slice::from_ref(dab));
-                        }
-                    }
-                    ReplayDabs::World(dabs, visibility) => {
-                        let cached = visibility.ok_or_else(|| EngineError::Other("World paint visibility could not be recreated".into()))?;
-                        let PaintPlacement::World { world } = &paint.placement else { return Ok(()) };
-                        let context = RasterCtx {
-                            mesh: scene.mesh,
-                            bvh: &cached.bvh,
-                            gbuf,
-                            material: scene.material,
-                            depth: Some(&cached.depth),
-                            eye: world.view.camera.eye(),
-                            backface_culling: paint.settings.backface_culling,
-                            angle_fade: paint.settings.angle_fade,
-                            shape,
-                        };
-                        for dab in dabs {
-                            if cancelled() {
-                                break;
-                            }
-
-                            rasterize(canvas, &context, std::slice::from_ref(dab));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Read the device's coverage into `canvas` (the CPU painted into it directly)
-    fn finish(self, canvas: &mut StrokeCanvas) -> Result<()> {
-        if let Self::Device { stroke, tiles } = self {
-            let alpha = stroke.read_alpha(&tiles).map_err(device_failed)?;
-            canvas.dirty = alpha.allocated().collect();
-            canvas.alpha = alpha;
-        }
-        Ok(())
-    }
-}
-
-/// The dabs a recorded stroke repaints: texture-space dabs, or world dabs seen from its view
-enum ReplayDabs<'a> {
-    Uv(&'a [UvStamp]),
-    World(&'a [Stamp], Option<&'a ReplayVisibility>),
-}

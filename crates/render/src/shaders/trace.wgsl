@@ -7,10 +7,7 @@ const PI: f32 = 3.14159265358979;
 const TAU: f32 = 6.28318530717959;
 const BIG: f32 = 3.0e38;
 const WALK_STEPS: u32 = 48u;
-const SET_ENTRIES: u32 = 2048u;
-// SET_ENTRIES / 4: the height slope factors pack four sets to an entry
-const HEIGHT_Y_FACTOR_ENTRIES: u32 = 512u;
-
+// The host sizes SET_ENTRIES to the device in groups of four
 struct Params {
     inv_vp: mat4x4<f32>,
     forward: vec4<f32>, // xyz camera forward, w ray offset (eps)
@@ -23,7 +20,7 @@ struct Params {
     // Per texture set (array layer): width, height, bit mask of 1×1 placeholder kinds (bit 8: Smooth (Sobel) height to normal), height strength
     sets: array<vec4<f32>, SET_ENTRIES>,
     // Per texture set, four to an entry: how much more the height slope tilts down the texture than across it
-    height_y_factors: array<vec4<f32>, HEIGHT_Y_FACTOR_ENTRIES>,
+    height_y_factors: array<vec4<f32>, SET_ENTRIES / 4u>,
 };
 
 @group(0) @binding(0) var<uniform> P: Params;

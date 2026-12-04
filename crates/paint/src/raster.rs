@@ -349,37 +349,8 @@ type TriTexels<T> = (Vec<(u32, u32, T)>, Nearest, bool);
 /// still round apart, far rarer than at a texel edge).
 const CENTER_TIE: f32 = 1.0 / 16.0;
 
-/// The footprint texels nearest a stamp center in one triangle's volume: the nearest squared
-/// distance, and the texels (row-major index) that may tie with the nearest of all triangles,
-/// with their squared distance less the tie allowance.
-#[derive(Debug)]
-struct Nearest {
-    distance: f32,
-    candidates: Vec<(u64, f32)>,
-}
-
-impl Nearest {
-    fn new() -> Self {
-        Nearest { distance: f32::MAX, candidates: Vec::new() }
-    }
-
-    fn add(&mut self, index: u64, distance: f32, tie: f32) {
-        self.distance = self.distance.min(distance);
-
-        // A texel beyond this triangle's nearest by more than its allowance never ties
-        if distance - tie <= self.distance {
-            self.candidates.push((index, distance - tie));
-        }
-    }
-
-    /// The texel center (in texels) of the first row-major texel tied with the nearest of
-    /// `parts`; the origin when no texel lies in the volume
-    fn center<'a>(parts: impl Iterator<Item = &'a Nearest> + Clone, width: u32) -> [f32; 2] {
-        let nearest = parts.clone().map(|part| part.distance).fold(f32::MAX, f32::min);
-        let first = parts.flat_map(|part| &part.candidates).filter(|(_, reach)| *reach <= nearest).map(|(index, _)| *index).min();
-        first.map_or([0.0; 2], |index| [(index % u64::from(width)) as f32 + 0.5, (index / u64::from(width)) as f32 + 0.5])
-    }
-}
+mod nearest;
+use nearest::Nearest;
 
 /// A texel-space triangle with less double area than this (texels squared) has no usable barycentrics.
 const MIN_UV_TRIANGLE_AREA: f32 = 1e-12;
@@ -650,16 +621,24 @@ fn fill_overlapping_texels(
 
 /// Non-owner covers beyond the indexed edges shared with their owners, in triangle order:
 /// (texel index, covering triangle, barycentric weights of its vertices 1 and 2 at the texel
-/// centre). The GPU brush evaluates these surfaces next to each texel's owner.
-pub fn non_owner_covers(mesh: &Mesh, material: usize, gbuf: &UvGBuffer) -> Vec<(usize, u32, [f32; 2])> {
+/// centre). Returns None if the GPU brush could not store the complete list.
+pub fn non_owner_covers(mesh: &Mesh, material: usize, gbuf: &UvGBuffer, max_entries: usize) -> Option<Vec<(usize, u32, [f32; 2])>> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
     let triangles: Vec<_> = mesh.triangles_of(material).filter_map(|index| FillTriangle::new(mesh, index as u32, gbuf.width, gbuf.height)).collect();
-    triangles
+    let entry_count = AtomicUsize::new(0);
+    let batches = triangles
         .par_iter()
         .flat_map_iter(|triangle| {
             let mut covers = Vec::new();
             let Some(vertices) = mesh.tri(triangle.index as usize) else { return covers };
 
             for y in triangle.rows.clone() {
+                if entry_count.load(Relaxed) > max_entries {
+                    return Vec::new();
+                }
+
+                let previous_len = covers.len();
                 for x in triangle.columns.clone() {
                     let texel = (y * gbuf.width + x) as usize;
                     let owner = gbuf.tri[texel];
@@ -673,10 +652,27 @@ pub fn non_owner_covers(mesh: &Mesh, material: usize, gbuf: &UvGBuffer) -> Vec<(
                         covers.push((texel, triangle.index, bary));
                     }
                 }
+
+                // Count one row at a time to avoid contending on every covered texel
+                let added = covers.len() - previous_len;
+                if added != 0 && entry_count.fetch_add(added, Relaxed).saturating_add(added) > max_entries {
+                    return Vec::new();
+                }
             }
+
             covers
         })
-        .collect()
+        .collect_vec_list();
+    let entry_count = entry_count.into_inner();
+    if entry_count > max_entries {
+        return None;
+    }
+
+    let mut covers = Vec::with_capacity(entry_count);
+    for mut batch in batches {
+        covers.append(&mut batch);
+    }
+    Some(covers)
 }
 
 #[cfg(test)]
@@ -1610,7 +1606,7 @@ mod tests {
         let mesh = primitives::plane(2.0, 8);
         let gbuf = UvGBuffer::new(&mesh, 0, 128, 128);
         assert_eq!(gbuf.overlaps, 0, "a plain subdivided plane has no overlapping UVs");
-        assert!(non_owner_covers(&mesh, 0, &gbuf).is_empty(), "no texel has a non-owner cover, so fills scan owners only");
+        assert!(non_owner_covers(&mesh, 0, &gbuf, 0).unwrap().is_empty(), "no texel has a non-owner cover, so fills scan owners only");
 
         // A coverage that would paint every non-owner surface paints nothing: only owners count
         let mut canvas = StrokeCanvas::new(128, 128);
@@ -1643,7 +1639,7 @@ mod tests {
         assert!(gbuf.overlaps > 0, "the far-away triangle shares the first triangle's UVs");
 
         let plane_triangles = plane.triangle_count() as u32;
-        let covers = non_owner_covers(&mesh, 0, &gbuf);
+        let covers = non_owner_covers(&mesh, 0, &gbuf, gbuf.tri.len()).unwrap();
         assert!(!covers.is_empty(), "the UV-sharing triangles cover texels the other part owns");
 
         // The distant copy adds covers only in the UV footprint of triangle zero
@@ -1659,6 +1655,20 @@ mod tests {
             .map(|&(texel, _, _)| texel)
             .collect();
         assert!(outside.is_empty(), "no cover outside the shared UV island (triangle {plane_triangles} is the far one): {outside:?}");
+    }
+
+    #[test]
+    fn shared_uv_covers_respect_the_entry_limit() {
+        let mesh = two_parts_sharing_uvs();
+        let gbuf = UvGBuffer::new(&mesh, 0, 128, 128);
+        let full = non_owner_covers(&mesh, 0, &gbuf, usize::MAX).unwrap();
+        assert!(full.len() > 1, "both surfaces share many texels");
+
+        let fitting = non_owner_covers(&mesh, 0, &gbuf, full.len());
+        let too_many = non_owner_covers(&mesh, 0, &gbuf, full.len() - 1);
+
+        assert_eq!(fitting, Some(full));
+        assert!(too_many.is_none());
     }
 }
 

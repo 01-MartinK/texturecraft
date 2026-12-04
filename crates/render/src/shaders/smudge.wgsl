@@ -1,13 +1,6 @@
-// Smudge on the GPU brush, one stamp at a time as texturecraft_paint::Pickup::stamp: every stamp
-// reads what earlier stamps deposited at texels shifted by its movement.
-// smudge_measure: the stamp's raw opacity per texel (before the quick mask) into the scratch
-// (alpha_out), its texel bounding box and, in the 3D view, the nearest distance of a texel in its
-// volume. smudge_center: the first texel at that distance. smudge_resolve: the shift from the
-// stamp's lane's previous center and whether the stamp deposits. smudge_deposit: the stamp's
-// alpha and carried values into the stroke (and the lane) through `deposit_out`.
+// Measure all chunks before depositing so each stamp reads only earlier stamps
 
-// Per stamp: bounding box (min x, min y, max x, max y), nearest distance bits, nearest texel
-// index, deposits, shift x and y (i32 bits), lane, 2D view center x and y (f32 bits)
+// Stamp state holds bounds, nearest distance and index, deposit flag, shift, lane and 2D center
 @group(1) @binding(0) var<storage, read_write> stamp_state: array<atomic<u32>>;
 // Per lane: has a previous center, previous center x and y (f32 bits), unused
 @group(1) @binding(1) var<storage, read_write> lane_state: array<u32>;
@@ -21,12 +14,11 @@ struct Smudge {
     colors: u32,
     // u32 words per tile in deposit_out
     tile_words: u32,
-    // 1: every channel weighs its deposits by its source coverage (four per RGBA16 layer after
-    // the source's scalar values) and keeps its own alpha (R16 layers after the carried and the
-    // lanes' scalar values), scalar channels first, then colors (Pickup::stamp per channel)
+
+    // Per-channel mode appends source coverage and independent stroke and lane alphas in scalar-first order
     channel_alphas: u32,
-    // 1: a clone painted stamp by stamp, reading the source at clone_x, clone_y and never what the
-    // stroke deposited
+
+    // Clone stamps read the offset source even after the stroke has deposited paint
     clone_mode: u32,
     // Scalars keep the Rust layout (a vec2 would align to 8 bytes)
     clone_x: i32,
@@ -41,9 +33,8 @@ struct Smudge {
 @group(1) @binding(7) var carried_colors: texture_2d_array<u32>;
 @group(1) @binding(8) var lane_scalars: texture_2d_array<u32>;
 @group(1) @binding(9) var lane_colors: texture_2d_array<u32>;
-// Per tile: stroke alpha, lane alpha (isolated), then per scalar channel the stroke's and the
-// lane's values, then per color channel the stroke's and the lane's, then with per-channel
-// alphas each channel's stroke and lane alpha (rows of 256 bytes for R16, 512 for RGBA16)
+
+// Readback pairs stroke and lane values after their alpha planes, with optional per-channel alpha pairs last
 @group(1) @binding(10) var<storage, read_write> deposit_out: array<u32>;
 
 const STATE_MIN_X: u32 = 0u;
@@ -57,8 +48,8 @@ const STATE_UV_CENTER: u32 = 10u;
 const NO_DISTANCE: f32 = 3.402823466e38;
 // Lower bound when normalizing a nearly transparent pickup (MIN_BLEND_WEIGHT)
 const MIN_BLEND_WEIGHT: f32 = 1e-6;
-// How close (in squared texels of the triangle) a texel comes to the nearest and still ties with
-// it, the first row-major tied texel being the center (texturecraft_paint raster CENTER_TIE)
+
+// Break distance ties in row-major order using the CPU raster's squared-texel tolerance
 const CENTER_TIE: f32 = 0.0625;
 
 // A triangle's tie allowance in squared world units: CENTER_TIE times its world area per texel
@@ -74,8 +65,7 @@ fn center_tie(triangle: u32) -> f32 {
     return CENTER_TIE * world_area / uv_area;
 }
 
-// The owner's surface point at the texel center from full-precision barycentrics, as the CPU's
-// G-buffer has them (the packed ones are off by up to the triangle's texel extent / 65535)
+// Use full-precision barycentrics so large triangles pick the same center as the CPU
 fn owner_point(pixel: vec2<u32>, hit: vec2<u32>) -> vec3<f32> {
     let v = hit.x * 3u;
     let a = vertices[v];
@@ -107,8 +97,7 @@ fn volume_distance(dab: Dab, point: vec3<f32>) -> f32 {
     return dot(offset, offset);
 }
 
-// The nearest in-volume squared distance over the texel's owner and the other surfaces sharing
-// it, and the least of their distances less their triangle's tie allowance (NO_DISTANCE outside)
+// Check every surface sharing this texel against its own triangle's distance tolerance
 fn texel_distance(dab: Dab, pixel: vec2<u32>, hit: vec2<u32>) -> vec2<f32> {
     var nearest = volume_distance(dab, owner_point(pixel, hit));
     var reach = NO_DISTANCE;
@@ -135,8 +124,7 @@ fn texel_distance(dab: Dab, pixel: vec2<u32>, hit: vec2<u32>) -> vec2<f32> {
     return vec2(nearest, reach);
 }
 
-// The stamp's opacity at `pixel` as the CPU raster gathers it (before the quick mask), and its
-// nearest in-volume distance less the tie allowance (NO_DISTANCE outside) for the center
+// Measure opacity before Quick Mask and retain the adjusted distance for center selection
 fn smudge_texel(pixel: vec2<u32>, first: u32) -> vec2<f32> {
     let hit = textureLoad(uv_surface, vec2<i32>(pixel), 0).xy;
     if hit.x == NONE { return vec2(0.0, NO_DISTANCE); }
@@ -171,8 +159,7 @@ fn smudge_texel(pixel: vec2<u32>, first: u32) -> vec2<f32> {
     return vec2(max(opacity, 0.0), reach);
 }
 
-// The scratch: per tile the opacity per texel, and from the tile header's last word the
-// distance less the tie allowance per texel, which the center compares with the nearest
+// Each scratch tile holds opacity and a separate distance plane for center selection
 @compute @workgroup_size(8, 8)
 fn smudge_measure(@builtin(global_invocation_id) id: vec3<u32>) {
     let header = id.z * 6u;
@@ -203,8 +190,7 @@ fn smudge_center(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-// Rust's f32::round (half away from zero); the fraction is compared, as adding 0.5 rounds up a
-// value just below a half
+// Compare the fraction directly to match Rust's half-away-from-zero rounding near a half
 fn round_away(v: f32) -> f32 {
     let whole = floor(abs(v));
     return sign(v) * (whole + select(0.0, 1.0, abs(v) - whole >= 0.5));
@@ -272,8 +258,7 @@ fn blend_weights(previous: f32, stamp: f32) -> vec2<f32> {
     }
 }
 
-// What one texel deposits: its source texel, the stamp's alpha and the stroke's (or the lane's)
-// shared coverage seen at the source
+// An isolated lane reads its own deposited coverage at the source texel
 struct Deposit {
     deposits: bool,
     source: vec2<i32>,
@@ -321,8 +306,7 @@ fn own_or_zero(at: vec2<i32>, k: u32, lane: bool) -> f32 {
     return own_alpha(at, k, lane);
 }
 
-// What channel `k` sees deposited at the source: its own alpha there (the lane's when isolated),
-// or the shared coverage
+// Read per-channel coverage from the isolated lane when one is active
 fn channel_seen(d: Deposit, k: u32) -> f32 {
     if smudge.channel_alphas == 0u || smudge.clone_mode != 0u { return d.seen; }
     return own_alpha(d.source, k, smudge.isolated != 0u);
@@ -335,8 +319,7 @@ fn source_coverage(source: vec2<i32>, k: u32) -> f32 {
     return unit16(textureLoad(source_scalars, source, layer, 0)[k % 4u]);
 }
 
-// Channel `k`'s share of the stamp: the stamp times the coverage it reads, the deposits seen
-// over the source's coverage (Pickup::stamp's channel_alpha)
+// Weight each channel by its deposits over the source coverage, matching Pickup::stamp
 fn channel_stamp(d: Deposit, k: u32) -> f32 {
     let seen = channel_seen(d, k);
     return d.stamp * (seen + source_coverage(d.source, k) * (1.0 - seen));
@@ -356,8 +339,7 @@ fn blended(value: vec4<f32>, destination: vec4<u32>, weights: vec2<f32>) -> vec4
     return vec4(quantize(mixed.x), quantize(mixed.y), quantize(mixed.z), quantize(mixed.w));
 }
 
-// A value deposited into `old`: by the shared weights, or by the channel's own alpha `alpha`
-// (unchanged where its share of the stamp is none)
+// Keep the previous value when this channel contributes no alpha
 fn deposited(value: vec4<f32>, old: vec4<u32>, stroke_weights: vec2<f32>, alpha: f32, stamp: f32) -> vec4<u32> {
     if smudge.channel_alphas == 0u { return blended(value, old, stroke_weights); }
     let weights = blend_weights(alpha, stamp);

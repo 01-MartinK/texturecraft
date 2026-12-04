@@ -13,8 +13,8 @@ use crate::gpu_tile_pattern::{AtlasMips, RawPlane, TileImageAtlas};
 
 #[path = "gpu_depth_grid.rs"]
 mod depth_grid;
+pub(crate) use depth_grid::{DepthGrid, GpuProjectorDepth};
 use depth_grid::{FillGrids, depth_grids, missing_entry};
-pub(crate) use depth_grid::{GpuProjectorDepth, GridJob};
 
 pub(crate) const IMAGE_SOURCE_OPCODE: u32 = 14;
 pub(crate) const DECAL_PROJECTION: u32 = 9;

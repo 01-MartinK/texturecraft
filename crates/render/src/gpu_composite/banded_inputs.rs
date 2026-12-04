@@ -17,13 +17,8 @@ pub(super) struct BandedInputs {
     pub(super) bake: bool,
 }
 
-/// One chunk's banded inputs and its uniform words
-pub(super) struct BandInputs {
-    pub(super) surface: Option<wgpu::TextureView>,
-    pub(super) coverage: Option<wgpu::Buffer>,
-    pub(super) baked: Option<wgpu::TextureView>,
-    pub(super) words: [u32; 4],
-}
+mod band_inputs;
+pub(super) use band_inputs::BandInputs;
 
 /// The bytes one storage buffer may bind on `limits`
 fn binding_bytes(limits: &wgpu::Limits) -> u64 {
@@ -39,8 +34,7 @@ impl BandedInputs {
     /// Which inputs of `program` exceed the device whole. An error names an input that does
     /// not fit and cannot be banded: wider than the device, or read by a whole-set pass.
     pub(super) fn plan(limits: &wgpu::Limits, program: &CompositeProgram, whole_set_pass: bool) -> Result<Self, String> {
-        // A banded coverage slices the triangle grid per band: refuse a grid that does not match
-        // its size as the whole upload does
+        // Validate the full triangle grid before slicing it into row bands
         if let Some((map, _)) = &program.coverage {
             super::validate_triangle_grid(map)?;
         }
@@ -53,6 +47,7 @@ impl BandedInputs {
             if gbuf.width > dimension {
                 return Err("UV surface data exceeds the GPU limits".into());
             }
+
             banded.surface = true;
         }
         if let Some((map, _)) = &program.coverage
@@ -66,6 +61,7 @@ impl BandedInputs {
                 if baked.width > dimension {
                     return Err("Baked maps exceed the GPU texture dimensions".into());
                 }
+
                 banded.bake = true;
             }
         }
@@ -73,15 +69,13 @@ impl BandedInputs {
             return Ok(banded);
         }
 
-        // The UV surface and coverage share their first row (`Params.inputs.x`): band both
-        // where the program reads them
+        // Both inputs use the same first row from Params.inputs.x
         if banded.surface || banded.coverage {
             banded.surface = banded.surface || (program.surface.is_some() && (program.needs_surface || !program.geometry.parts.is_empty()));
             banded.coverage = program.coverage.is_some();
         }
 
-        // Inputs read across the whole set at once (curvature levels, micro details, generator
-        // fields, whole-set filters, wrapping fields) need the whole input
+        // Wrapping and whole-set stages need every input row
         let reason = if program.curvature_sizes.contains(&true) {
             Some("Curvature detail sizes")
         } else if !program.micro.is_empty() {
@@ -188,15 +182,6 @@ impl BandedInputs {
             _ => None,
         };
         Ok(BandInputs { surface, coverage, baked, words })
-    }
-}
-
-impl BandInputs {
-    /// The band uniform's words of whole inputs
-    pub(super) const WHOLE: [u32; 4] = [0; 4];
-
-    pub(super) fn write_uniform(words: [u32; 4], values: &mut [u32; packages::UNIFORM_WORDS]) {
-        values[packages::INPUTS..packages::INPUTS + 4].copy_from_slice(&words);
     }
 }
 

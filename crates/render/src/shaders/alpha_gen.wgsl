@@ -1,5 +1,4 @@
-// The built-in library alphas (paint/src/alphas.rs) generated on the GPU: one generator per kind,
-// ported from the CPU closures, which stay the GPU-off path and the oracle. Needs noise.wgsl.
+// Built-in alpha generators share their CPU oracle's shapes and use noise.wgsl
 
 struct Alpha {
     // kind (the generator's place in SHAPES, 31 for letters), side, seed, item count

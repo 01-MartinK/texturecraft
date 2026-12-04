@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use rayon::prelude::*;
-use texturecraft_engine::compose::{DisplayKind, ImageRes, all_tiles, tile_bytes};
+use texturecraft_engine::compose::{Composite, DisplayKind, ImageRes, all_tiles, tile_bytes};
 use texturecraft_engine::core::AoMixing;
 use texturecraft_engine::{Session, ViewMode};
 use texturecraft_render::displace::trace_geometry;
@@ -37,18 +37,8 @@ pub struct Gpu {
     gpu_views: bool,
 }
 
-/// What a texture set's GPU composite was made from: the mesh, the set's material revision and
-/// size, and the environment a lit program read
-#[derive(Clone, PartialEq)]
-struct GpuComposite {
-    mesh: u64,
-    revision: u64,
-    size: (u32, u32),
-    /// The environment's name, image and turn, for a program lit by it
-    environment: Option<(String, usize, f32)>,
-    /// Whether the GPU composited the set (false: the GPU refused it, so the CPU composites it)
-    on_gpu: bool,
-}
+mod gpu_composite;
+use gpu_composite::GpuComposite;
 
 impl Gpu {
     /// Errors when there is no GPU (or software) adapter.
@@ -73,6 +63,12 @@ impl Gpu {
             self.composited.clear();
             self.sets.clear();
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_next_composite(&mut self) {
+        self.set_gpu_compositing(true);
+        self.h.renderer.fail_next_gpu_attempts(2);
     }
 
     pub fn adapter(&self) -> &str {
@@ -133,7 +129,7 @@ impl Gpu {
         for set_index in 0..session.caches.len() {
             let mut tiles = session.take_uploads(set_index);
             let Some(cache) = session.caches.get(set_index) else { continue };
-            if reupload {
+            if reupload && !on_gpu[set_index] {
                 tiles = all_tiles(cache.size.0, cache.size.1);
             }
             let empty = Default::default();
@@ -192,6 +188,7 @@ impl Gpu {
                     }
                     continue;
                 }
+
                 sets_by_extent
                     .entry(texturecraft_render::aux_extent(set.size(), texturecraft_render::set_shift(set.size(), 0, max_side)))
                     .or_default()
@@ -248,7 +245,7 @@ impl Gpu {
         background: [[f32; 3]; 2],
     ) -> Result<(u32, u32, Vec<u8>), String> {
         self.sync(s)?;
-        let (scene, display) = trace_inputs(s, background);
+        let (scene, display) = trace_inputs(s, background, false);
         let h = &self.h;
         let tracer = match &mut self.tracer {
             Some(t) => t,
@@ -297,7 +294,7 @@ fn composite_set(h: &mut texturecraft_render::headless::Headless, session: &Sess
         }
         Err(Refused::Device(error)) => {
             *composited = None;
-            Err(format!("GPU layer compositing failed for texture set {}: {error}", ts + 1))
+            Err(format!("{error} (compositing layers for texture set {})", ts + 1))
         }
     }
 }
@@ -341,33 +338,38 @@ fn composite_mask(
     match h.renderer.composite_on_gpu(&h.device, &h.queue, ts, &program).map_err(Refused::of) {
         Ok(()) => Ok(true),
         Err(Refused::Cpu) => Ok(false),
-        Err(Refused::Device(error)) => Err(format!("GPU mask view failed for texture set {}: {error}", ts + 1)),
+        Err(Refused::Device(error)) => Err(format!("{error} (drawing the mask view for texture set {})", ts + 1)),
     }
 }
 
 /// The session's 3D view as the path tracers see it, and how Rendering mode shows it (denoised, on `background`).
-fn trace_inputs(s: &mut Session, background: [[f32; 3]; 2]) -> (TraceScene, TraceDisplay) {
-    s.update();
-    let sets: Vec<TraceSet> = s
+fn trace_inputs(session: &mut Session, background: [[f32; 3]; 2], cpu_shading: bool) -> (TraceScene, TraceDisplay) {
+    // GPU shading samples the renderer's textures, but displacement reads host height tiles
+    let needs_pixels = cpu_shading || session.doc.project.display.displacement;
+    if needs_pixels {
+        session.update();
+    }
+
+    let sets: Vec<TraceSet> = session
         .doc
         .project
         .texture_sets
         .iter()
-        .zip(&s.caches)
-        .map(|(ts, c)| TraceSet {
-            material: ts.material,
-            composite: c.composite.clone(),
-            height_strength: ts.atlas_height_strength(),
-            height_y_factor: ts.atlas_height_y_factor(),
-            height_in_normal: ts.height_in_normal(),
-            height_to_normal: ts.height_to_normal,
+        .zip(&session.caches)
+        .map(|(texture_set, cache)| TraceSet {
+            material: texture_set.material,
+            composite: if needs_pixels { cache.composite.clone() } else { Composite::with_size(&[], cache.size.0, cache.size.1) },
+            height_strength: texture_set.atlas_height_strength(),
+            height_y_factor: texture_set.atlas_height_y_factor(),
+            height_in_normal: texture_set.height_in_normal(),
+            height_to_normal: texture_set.height_to_normal,
         })
         .collect();
-    let d = &s.doc.project.display;
-    let env_image = d.environment_resource().and_then(|n| s.images.get(n));
-    let (mesh, bvh) = trace_geometry(&s.mesh, &s.bvh, &sets, d);
-    let scene = TraceScene::for_display(mesh, bvh, sets, d, env_image.map(|i| i.as_ref()));
-    (scene, TraceDisplay { denoise: true, background, ..TraceDisplay::from_display(d) })
+    let display = &session.doc.project.display;
+    let env_image = display.environment_resource().and_then(|n| session.images.get(n));
+    let (mesh, bvh) = trace_geometry(&session.mesh, &session.bvh, &sets, display);
+    let scene = TraceScene::for_display(mesh, bvh, sets, display, env_image.map(|i| i.as_ref()));
+    (scene, TraceDisplay { denoise: true, background, ..TraceDisplay::from_display(display) })
 }
 
 /// A progressive CPU path trace of the session's 3D view (the app's Rendering mode), finished
@@ -381,7 +383,7 @@ pub fn path_trace(
     background: [[f32; 3]; 2],
 ) -> Result<(u32, u32, Vec<u8>), String> {
     let mut tracer = Tracer::try_new(size[0], size[1])?;
-    let (scene, display) = trace_inputs(s, background);
+    let (scene, display) = trace_inputs(s, background, true);
     for _ in 0..samples {
         tracer.pass(&scene, &camera, settings);
     }
@@ -474,6 +476,10 @@ mod tests {
     /// GPU in row bands (no CPU tile), with the Base Color a device holding it whole composites
     #[test]
     fn a_set_larger_than_a_gpu_binding_renders_on_the_gpu_in_bands() {
+        if texturecraft_render::headless::Headless::for_required_tests().is_none() {
+            return;
+        }
+
         // UVs inset in the tile, so the set has uncovered texels and composites with UV padding
         let mut mesh = texturecraft_engine::geom::primitives::plane(2.0, 1);
         for uv in &mut mesh.uvs {
@@ -489,7 +495,7 @@ mod tests {
                 let limits = texturecraft_render::device_limits(adapter);
                 texturecraft_render::wgpu::Limits { max_storage_buffer_binding_size: binding.unwrap_or(limits.max_storage_buffer_binding_size), ..limits }
             };
-            let headless = texturecraft_render::headless::Headless::for_tests_with_limits(limits).ok()?;
+            let headless = texturecraft_render::headless::Headless::for_tests_with_limits(limits).expect("create the capped device on the available adapter");
             let mut gpu = Gpu {
                 h: headless,
                 mesh_id: 0,
@@ -505,10 +511,11 @@ mod tests {
             assert!(gpu.composited[0].as_ref().is_some_and(|done| done.on_gpu), "the GPU refused the set");
             assert!(!session.caches[0].dirty.is_empty(), "the CPU composited the set");
             let texture = gpu.h.renderer.display_textures()[0][0];
-            texturecraft_render::readback::Readback::blocking(&gpu.h.device, &gpu.h.queue, texture).map(|(_, _, texels)| texels)
+            texturecraft_render::readback::Readback::blocking(&gpu.h.device, &gpu.h.queue, texture).expect("read the composited texture").2
         };
-        let Some(banded) = render(Some(40 << 10)) else { return };
-        let Some(whole) = render(None) else { return };
+        let banded = render(Some(40 << 10));
+        let whole = render(None);
+
         assert!(banded.len() >= 1024 * 1024 * 4, "the set's Base Color was not composited");
         let differing = banded.iter().zip(&whole).filter(|(banded, whole)| banded != whole).count();
         assert_eq!(differing, 0, "the banded Base Color differs from the whole set's");
@@ -660,6 +667,30 @@ mod tests {
 
         assert!(second.as_chunks::<4>().0.iter().any(|pixel| pixel[0] > 200 && pixel[1] < 20));
         assert_eq!(gpu.h.renderer.aux_extent(1), Some((128, 128)));
+    }
+
+    #[test]
+    fn gpu_trace_only_composites_cpu_tiles_for_displacement() {
+        let mesh = texturecraft_engine::geom::primitives::plane(1.0, 2);
+        let mut session = Session::new_project("Trace", mesh, "builtin:plane", None, 256).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"color": [0.9, 0.2, 0.1]})).unwrap();
+        session.doc.project.display.displacement = false;
+        let dirty = session.caches[0].dirty.len();
+        assert!(dirty > 0);
+
+        let (scene, _) = trace_inputs(&mut session, texturecraft_render::DEFAULT_BACKGROUND, false);
+        let bytes: usize = scene.sets[0].composite.channels.values().map(|image| image.bytes()).sum();
+        eprintln!("undisplaced trace: dirty tiles {dirty} -> {}, channel bytes in scene {bytes}", session.caches[0].dirty.len());
+
+        assert_eq!(session.caches[0].dirty.len(), dirty);
+        assert!(scene.sets[0].composite.channels.is_empty());
+        assert!(Arc::ptr_eq(&scene.mesh, &session.mesh));
+
+        session.doc.project.display.displacement = true;
+        let (scene, _) = trace_inputs(&mut session, texturecraft_render::DEFAULT_BACKGROUND, false);
+
+        assert!(session.caches[0].dirty.is_empty());
+        assert!(!scene.sets[0].composite.channels.is_empty());
     }
 
     #[test]

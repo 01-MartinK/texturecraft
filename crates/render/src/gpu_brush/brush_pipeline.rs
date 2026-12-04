@@ -33,13 +33,8 @@ pub(crate) struct BrushPipeline {
     pub(super) no_covers: SurfaceCovers,
 }
 
-/// Per texel the first entry + 1 (0: none) in a list of covering triangles: each entry is the
-/// triangle (high bit on the texel's last entry) and the bits of its weights of vertices 1 and 2
-#[derive(Clone)]
-pub(super) struct SurfaceCovers {
-    pub(super) first: wgpu::TextureView,
-    pub(super) entries: wgpu::Buffer,
-}
+mod surface_covers;
+pub(super) use surface_covers::SurfaceCovers;
 
 /// Marks a texel's last covering triangle
 const LAST_COVER: u32 = 1 << 31;
@@ -191,13 +186,12 @@ impl BrushPipeline {
             return Ok((view, IMAGE_ALPHA_KIND));
         }
 
-        // A library alpha holds about one tip texel per set texel at the brush's full size (its
-        // radius is a fraction of the mesh's diagonal, taken as the set's side), never coarser
-        // than the CPU image, up to the device's texture side
+        // Match full-size brush texel density within the device limit while preserving CPU tip detail
         if let Some(alpha) = input.settings.library_alpha() {
             let side = library_tip_side(input.settings.size, (input.uv.width, input.uv.height), device.limits().max_texture_dimension_2d);
             return Ok((self.library_tip(device, queue, alpha, &input.settings.alpha_library_params, side)?, LIBRARY_ALPHA_KIND));
         }
+
         self.library_tip = None;
 
         let kind = match input.settings.alpha {
@@ -227,13 +221,18 @@ impl BrushPipeline {
         }
 
         self.covers = None;
-        let mut covers = texturecraft_paint::non_owner_covers(&input.mesh, input.material, &input.uv);
-        covers.par_sort_unstable_by_key(|&(texel, triangle, _)| (texel, triangle));
         let limits = device.limits();
-        let bytes = (covers.len().max(1) * 3 * size_of::<u32>()) as u64;
-        if bytes > limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) || covers.len() >= LAST_COVER as usize / 3 {
-            return Err("The surfaces sharing UVs exceed this adapter's buffer limits.".into());
+        let buffer_bytes = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        let entry_bytes = size_of::<[u32; 3]>() as u64;
+        let storage_entries = buffer_bytes / entry_bytes;
+        let refusal = || "The surfaces sharing UVs exceed this adapter's buffer limits.".to_owned();
+        if storage_entries == 0 {
+            return Err(refusal());
         }
+
+        let max_entries = storage_entries.min(u64::from(LAST_COVER / 3 - 1)) as usize;
+        let mut covers = texturecraft_paint::non_owner_covers(&input.mesh, input.material, &input.uv, max_entries).ok_or_else(refusal)?;
+        covers.par_sort_unstable_by_key(|&(texel, triangle, _)| (texel, triangle));
 
         let (width, height) = (input.uv.width, input.uv.height);
         let mut first = vec![0_u32; width as usize * height as usize];
@@ -403,6 +402,8 @@ impl BrushPipeline {
             tip,
             params,
             scratch: None,
+            #[cfg(test)]
+            failing_scratch_allocations: 0,
             projection,
             covers,
             written: Tiles::new(),

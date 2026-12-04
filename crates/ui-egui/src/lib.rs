@@ -1153,7 +1153,7 @@ impl TextureCraftApp {
                 #[cfg(not(target_arch = "wasm32"))]
                 let task = task.with_brush_device(self.gpu.as_ref().filter(|_| self.ui.prefs.gpu_compositing).and_then(gpu::GpuLink::resize_brush_device));
                 let progress = Arc::new(Progress::new());
-                let p = progress.clone();
+                let worker_progress = progress.clone();
                 #[cfg(not(target_arch = "wasm32"))]
                 let gpu = self
                     .render_state
@@ -1163,10 +1163,10 @@ impl TextureCraftApp {
                 let rx = spawn_worker("texturecraft-resize", move || {
                     #[cfg(not(target_arch = "wasm32"))]
                     if let Some((device, queue)) = gpu {
-                        return resize_on_gpu(task, &p, &device, &queue);
+                        return resize_on_gpu(task, &worker_progress, &device, &queue);
                     }
 
-                    task.run(&p)
+                    task.run(&worker_progress)
                 });
                 self.resize = Some(ResizeJob { progress, rx, project: self.session.project_id });
             }

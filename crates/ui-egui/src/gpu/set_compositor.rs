@@ -227,8 +227,8 @@ impl SetCompositor {
             session.display_stroke_pixels(ts, bounds)
         });
         let pixels = preview.as_ref().unwrap_or(&session.doc.pixels);
-        #[cfg(not(target_arch = "wasm32"))]
         // The stroke's coverage serves every set it feeds, in the same texels
+        #[cfg(not(target_arch = "wasm32"))]
         let brush = if let Some(brush) = session.device_stroke().filter(|_| stroke.is_some()) {
             let coverage = brush.stroke.as_any().downcast_ref::<GpuBrushStroke>().ok_or(n_("This painting tool uses CPU compositing."))?;
             let target = match brush.target {
@@ -248,6 +248,7 @@ impl SetCompositor {
             if brush.pickup && carried.is_none() {
                 return Err(n_("This painting tool uses CPU compositing."));
             }
+
             Some(LiveBrush { target, opacity: brush.opacity, erase: brush.erase, alpha: coverage.view(), stencil: coverage.stencil(), carried })
         } else {
             None

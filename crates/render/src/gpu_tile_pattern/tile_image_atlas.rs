@@ -9,6 +9,8 @@ pub(crate) struct TileImageAtlas {
     pub(super) color: Vec<RgbaRegion>,
     pub(super) color_mips: Vec<AtlasMips>,
     pub(super) raw: Vec<(Weak<Vec<f32>>, ImageRegion)>,
+    /// Projector planes in a composite share its surface mesh
+    projector_mesh: Option<Weak<texturecraft_geom::Mesh>>,
     pub(crate) view: wgpu::TextureView,
     /// Bytes of its texture, counted against the memory budget
     pub(crate) bytes: u64,
@@ -25,7 +27,9 @@ impl TileImageAtlas {
     }
 
     pub(crate) fn is_live(&self) -> bool {
-        self.images.iter().all(|image| image.strong_count() != 0) && self.raw.iter().all(|(texels, _)| texels.strong_count() != 0)
+        self.projector_mesh.as_ref().is_none_or(|mesh| mesh.strong_count() != 0)
+            && self.images.iter().all(|image| image.strong_count() != 0)
+            && self.raw.iter().all(|(texels, _)| texels.strong_count() != 0)
     }
 
     pub(crate) fn empty_view(device: &wgpu::Device) -> wgpu::TextureView {
@@ -154,9 +158,9 @@ impl TileImageAtlas {
         let mut raw_layout = Vec::new();
         for (plane, region) in raw.iter().zip(remaining) {
             match &plane.raster {
-                Some(job) => {
+                Some(grid) => {
                     let depth = depth.ok_or("The GPU projector depth passes are missing.")?;
-                    depth.raster_into((device, queue), job, &texture, region.origin)?;
+                    depth.raster_into((device, queue), &grid.pack()?, &texture, region.origin)?;
                 }
                 None => upload(region, &|index| plane.texels.get(index).copied().unwrap_or_default().to_bits())?,
             }
@@ -169,6 +173,7 @@ impl TileImageAtlas {
             color: color_layout,
             color_mips: color.iter().map(|&(_, mips)| mips).collect(),
             raw: raw_layout,
+            projector_mesh: raw.iter().find_map(|plane| plane.raster.as_ref()).map(|grid| grid.mesh.clone()),
             view,
             bytes: extent.into_iter().map(u64::from).product::<u64>() * size_of::<u32>() as u64,
         })

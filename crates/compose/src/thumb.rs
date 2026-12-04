@@ -37,47 +37,11 @@ pub struct ThumbImage {
     pub rgba: Vec<u8>,
 }
 
-/// What a thumbnail reads of its cut project ([`ThumbPlan`])
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ThumbOutput {
-    /// The enabled mask of `layer`, gray, opaque where the mesh covers the texture
-    Mask(LayerId),
-    /// The paint or fill layer's `channel` over nothing: straight value, coverage as alpha
-    Flat(Channel),
-    /// The folder's `channel` composited over the channel defaults, opaque where covered
-    Composite(Channel),
-}
+mod thumb_output;
+pub use thumb_output::ThumbOutput;
 
-/// The project a thumbnail composites (only the requested layer drawn, forced visible at
-/// Normal / 100 %, its effects cut after the previewed one) and what it reads of it
-pub struct ThumbPlan {
-    pub project: Project,
-    /// The layer drawn (the one asked for, or the owner of a previewed effect)
-    pub layer: LayerId,
-    pub output: ThumbOutput,
-}
-
-impl ThumbPlan {
-    /// The plan of `target` in texture set `texture_set`. None for an unknown layer or effect,
-    /// a layer without that channel, or a mask that does not exist.
-    pub fn new(project: &Project, texture_set: usize, target: ThumbTarget) -> Option<ThumbPlan> {
-        match target {
-            ThumbTarget::Content { layer, channel } => content_plan(project, texture_set, layer, channel, None),
-            ThumbTarget::Mask { layer } => mask_plan(project, texture_set, layer, None),
-            ThumbTarget::Stage { effect, channel } => {
-                let (owner, _) = project.effect(effect)?;
-                let in_mask = project.layers.get(&owner)?.mask.as_ref().is_some_and(|m| m.effects.iter().any(|e| e.id == effect));
-                if in_mask { mask_plan(project, texture_set, owner, Some(effect)) } else { content_plan(project, texture_set, owner, channel, Some(effect)) }
-            }
-        }
-    }
-
-    /// Whether the cut project draws only the requested layer (a layer reading the stack below
-    /// keeps the whole stack)
-    pub fn draws_alone(&self, texture_set: usize) -> bool {
-        self.project.texture_sets.get(texture_set).is_some_and(|set| set.stack == [self.layer])
-    }
-}
+mod thumb_plan;
+pub use thumb_plan::ThumbPlan;
 
 /// The thumbnail of `target`, computed at `inp.gbuf`'s size, which must be square (use a
 /// [`THUMB_TEXELS`] G-buffer; None otherwise). None for an unknown layer or effect, a layer without that channel, or a
@@ -86,20 +50,8 @@ pub fn render(inp: &Inputs, target: ThumbTarget) -> Option<ThumbImage> {
     if inp.gbuf.width != inp.gbuf.height {
         return None;
     }
-    let plan = ThumbPlan::new(inp.project, inp.ts, target)?;
-    let cut_inputs = Inputs { project: &plan.project, preview: None, block_scales: inp.block_scales.clone(), ..*inp };
-    let (width, height) = (inp.gbuf.width, inp.gbuf.height);
-    match plan.output {
-        ThumbOutput::Mask(layer) => mask(&cut_inputs, layer),
-        ThumbOutput::Flat(channel) => {
-            let flat = flatten_layer(&cut_inputs, plan.layer, &all_tiles(width, height))?;
-            Some(encode_flat(&flat, channel, width, height))
-        }
-        ThumbOutput::Composite(channel) => {
-            let comp = crate::eval::thumbnail::composite_layer(&cut_inputs, plan.layer, channel)?;
-            Some(encode_channel(&comp, channel, inp))
-        }
-    }
+
+    ThumbPlan::new(inp.project, inp.ts, target)?.render(inp)
 }
 
 /// Force the requested layer visible, retaining the stack needed by anchor readers.

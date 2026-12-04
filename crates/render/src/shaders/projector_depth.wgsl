@@ -1,7 +1,4 @@
-// A projector depth grid on the GPU: the raster of texturecraft_compose::projector_depth
-// (ProjectorDepth::raster) per triangle over every cell, keeping the nearest surface per cell with
-// an atomic maximum, then the lowest-numbered triangle at that nearness (the one the CPU raster
-// keeps, walking triangles in order with a strict "nearer"), then its nearness and slope.
+// Projector grids resolve equal nearness to the first mesh triangle, matching the CPU raster
 
 struct Params {
     origin: vec2<f32>,
@@ -15,7 +12,7 @@ struct Params {
     max_slope: f32,
     min_area: f32,
     edge_tolerance: f32,
-    _pad: u32,
+    rows_per_invocation: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -88,9 +85,8 @@ fn clear(@builtin(global_invocation_id) id: vec3<u32>) {
     atomicStore(&nearest[at], NO_TRIANGLE);
 }
 
-// Rasterize one triangle: keep its nearness (pass 0) or, where its nearness is the nearest, its
-// number (pass 1)
-fn raster(index: u32, record: bool) {
+// Restrict each invocation to its assigned rows in both depth and triangle passes
+fn raster(index: u32, slice: u32, record: bool) {
     if index >= params.triangle_count {
         return;
     }
@@ -98,10 +94,6 @@ fn raster(index: u32, record: bool) {
     let a = corners[triangle.x].xyz;
     let b = corners[triangle.y].xyz;
     let c = corners[triangle.z].xyz;
-    let surface = plane(a, b, c);
-    if !surface.seen {
-        return;
-    }
 
     // Coverage at cell centres
     let pa = (a.xy - params.origin) / params.cell;
@@ -112,10 +104,21 @@ fn raster(index: u32, record: bool) {
     let side = f32(params.side);
     let first = vec2<u32>(clamp(ceil(low - 0.5), vec2<f32>(0.0), vec2<f32>(side)));
     let end = vec2<u32>(clamp(floor(high - 0.5) + 1.0, vec2<f32>(0.0), vec2<f32>(side)));
+    let first_row = first.y + slice * params.rows_per_invocation;
+    let end_row = min(end.y, first_row + params.rows_per_invocation);
+    if first_row >= end_row {
+        return;
+    }
+
+    let surface = plane(a, b, c);
+    if !surface.seen {
+        return;
+    }
+
     let area = edge(pa, pb, pc);
     let facing = select(1.0, -1.0, area < 0.0 || (area == 0.0 && bitcast<u32>(area) != 0u));
     let tolerance = -params.edge_tolerance * abs(area);
-    for (var y = first.y; y < end.y; y++) {
+    for (var y = first_row; y < end_row; y++) {
         for (var x = first.x; x < end.x; x++) {
             let centre = vec2<f32>(f32(x) + 0.5, f32(y) + 0.5);
             // Written as "all inside" so a NaN weight rejects the cell, as on the CPU
@@ -130,9 +133,7 @@ fn raster(index: u32, record: bool) {
             }
             let at = y * params.side + x;
             if record {
-                // Close to the kept nearness: the passes are separate pipelines, which a compiler
-                // may fuse differently, so the rounding follows the size of every term summed
-                // (the slope products before they cancel, and the offset's own terms)
+                // Allow for rounding before slope terms cancel across separately compiled passes
                 let kept = unordered(atomicLoad(&nearness[at]));
                 let reach = abs(params.origin) + abs(centre * params.cell) + abs(a.xy);
                 let terms = abs(a.z) + dot(abs(surface.slope), reach);
@@ -148,16 +149,15 @@ fn raster(index: u32, record: bool) {
 
 @compute @workgroup_size(64)
 fn nearest_nearness(@builtin(global_invocation_id) id: vec3<u32>) {
-    raster(id.y * params.row_stride + id.x, false);
+    raster(id.y * params.row_stride + id.x, id.z, false);
 }
 
 @compute @workgroup_size(64)
 fn nearest_triangle(@builtin(global_invocation_id) id: vec3<u32>) {
-    raster(id.y * params.row_stride + id.x, true);
+    raster(id.y * params.row_stride + id.x, id.z, true);
 }
 
-// Each cell's nearest triangle as the CPU grid stores it: its nearness at the cell centre and its
-// slope across and up (nearness -inf where no surface is)
+// Each cell stores center nearness and slope, with negative infinity marking an empty cell
 @compute @workgroup_size(64)
 fn write_cells(@builtin(global_invocation_id) id: vec3<u32>) {
     let at = id.y * params.row_stride + id.x;

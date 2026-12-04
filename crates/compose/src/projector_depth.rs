@@ -73,7 +73,8 @@ impl ProjectorDepth {
     pub fn copy_setups(view: ProjectorView, mesh: &Mesh, symmetry: &FillSymmetry, center: Vec3, radius: f32) -> Vec<Option<GridSetup>> {
         let copies = FillCopies::new(symmetry, center, center, radius);
         let count = symmetry.copies() as usize;
-        (0..count).map(|index| GridSetup::new(view, mesh, Some(copies.copy(index as u32)), copy_grid_side(count))).collect()
+        let grid_side = copy_grid_side(count);
+        (0..count).map(|index| GridSetup::new(view, mesh, Some(copies.copy(index as u32)), grid_side)).collect()
     }
 
     /// Build the depth map of a borrowed mesh, if the projection uses depth culling.

@@ -19,97 +19,20 @@ const COLOR_ROW_BYTES: u32 = TILE * 8;
 const STAMP_WORDS: usize = 12;
 const LANE_WORDS: u64 = 4;
 
-/// The smudge pipelines of one brush kernel (alpha kind, shared surfaces)
-#[derive(Clone)]
-pub(crate) struct SmudgePipelines {
-    pub(super) measure: wgpu::ComputePipeline,
-    pub(super) center: wgpu::ComputePipeline,
-    pub(super) resolve: wgpu::ComputePipeline,
-    pub(super) deposit: wgpu::ComputePipeline,
-}
+mod smudge_pipelines;
+pub(crate) use smudge_pipelines::SmudgePipelines;
 
-impl SmudgePipelines {
-    pub(super) fn new(device: &wgpu::Device, shader: &wgpu::ShaderModule, inputs: &wgpu::BindGroupLayout, alpha_kind: u32, shared_surfaces: bool) -> Self {
-        let state = device
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("tc_smudge_state"), entries: &[crate::gpu_trace::storage(0, false)] });
+mod smudge_uniform;
+use smudge_uniform::SmudgeUniform;
 
-        // The measure reads the brush's non-filterable float textures (depth, tip): an explicit layout
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("tc_smudge_measure"),
-            bind_group_layouts: &[Some(inputs), Some(&state)],
-            immediate_size: 0,
-        });
-        let constants = [("alpha_kind", f64::from(alpha_kind)), ("shared_surfaces", f64::from(u8::from(shared_surfaces)))];
-        let pipeline = |entry: &str, layout: Option<&wgpu::PipelineLayout>| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("tc_smudge"),
-                layout,
-                module: shader,
-                entry_point: Some(entry),
-                compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
-                cache: None,
-            })
-        };
-        Self {
-            measure: pipeline("smudge_measure", Some(&layout)),
-            center: pipeline("smudge_center", Some(&layout)),
-            resolve: pipeline("smudge_resolve", None),
-            deposit: pipeline("smudge_deposit", None),
-        }
-    }
-}
+mod lane;
+use lane::Lane;
 
-#[repr(C)]
-#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-struct SmudgeUniform {
-    strength: f32,
-    isolated: u32,
-    scalars: u32,
-    colors: u32,
-    tile_words: u32,
-    /// 1 when every channel weighs its deposits by its source coverage and keeps its own alpha
-    channel_alphas: u32,
-    /// 1 for a clone painted stamp by stamp: it reads the source at `clone_offset`
-    clone_mode: u32,
-    clone_offset: [i32; 2],
-    padding: [u32; 3],
-}
+mod gpu_smudge;
+pub(super) use gpu_smudge::GpuSmudge;
 
-/// One symmetry copy's own alpha and carried values
-struct Lane {
-    alpha: wgpu::Texture,
-    scalars: wgpu::Texture,
-    colors: wgpu::Texture,
-}
-
-pub(super) struct GpuSmudge {
-    pipelines: SmudgePipelines,
-    uniform: wgpu::Buffer,
-    /// The carried channels with their layer in the scalar or the color textures
-    channels: Vec<(Channel, bool, u32)>,
-    /// Every channel keeps its own alpha: R16 layers after the scalar values in the carried and
-    /// the lanes' scalar maps (scalars first, then colors, see [`alpha_index`])
-    channel_alphas: bool,
-    isolated: bool,
-    tile_words: u32,
-    source: (wgpu::Texture, wgpu::Texture),
-    carried: (wgpu::Texture, wgpu::Texture),
-    /// Lane by symmetry copy (isolated) or the stroke's one lane, and the lanes' state
-    sources: Vec<Option<StampSource>>,
-    lanes: Vec<Lane>,
-    lane_state: wgpu::Buffer,
-    /// Bound in place of lane textures when the copies share the stroke's
-    blank: Lane,
-    /// One deposit output per chunk position, reused by every stamp (a stamp's chunks need their
-    /// own, as all of them deposit before any copies back)
-    outputs: Vec<wgpu::Buffer>,
-    /// Tests: fewer tiles per chunk than the device's limits allow
-    #[cfg(test)]
-    chunk_limit: Option<usize>,
-    /// Tests: how many deposit outputs the stroke allocated
-    #[cfg(test)]
-    output_allocations: usize,
-}
+mod stamp_chunk;
+use stamp_chunk::StampChunk;
 
 fn array_texture(device: &wgpu::Device, size: [u32; 2], layers: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
@@ -141,6 +64,7 @@ pub(crate) fn check_limits(device: &wgpu::Device) -> Result<(), String> {
     if device.limits().max_storage_buffers_per_shader_stage < 8 {
         return Err("adapter limits do not support the GPU smudge".into());
     }
+
     Ok(())
 }
 
@@ -170,6 +94,7 @@ pub(crate) fn source_layout(device: &wgpu::Device, size: [u32; 2], source: &[(Ch
     if scalars.max(colors) > device.limits().max_texture_array_layers {
         return Err("The carried channels exceed the adapter's texture array layers.".into());
     }
+
     Ok(channels)
 }
 
@@ -274,173 +199,6 @@ fn row_layout(bytes_per_row: u32) -> wgpu::TexelCopyBufferLayout {
     wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: None }
 }
 
-impl GpuSmudge {
-    /// Allocate the stroke's carried values (zero) for `source`, taking its values from `maps`
-    /// (composited on the GPU, [`source_layout`]) or uploading them from `source`.
-    pub(super) fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        pipelines: SmudgePipelines,
-        size: [u32; 2],
-        source: &SmudgeSource,
-        maps: Option<SourceMaps>,
-    ) -> Result<GpuSmudge, String> {
-        check_limits(device)?;
-        let channels = source_layout(device, size, &source.channels)?;
-        let scalars = channels.iter().filter(|(_, color, _)| !*color).count() as u32;
-        let colors = channels.len() as u32 - scalars;
-        let coverage = source.coverage.as_deref().filter(|coverage| coverage.len() == channels.len());
-        if source.coverage.is_some() && coverage.is_none() {
-            return Err("The smudge source's coverage does not match its channels.".into());
-        }
-        let channel_alphas = if coverage.is_some() { channels.len() as u32 } else { 0 };
-        if scalars + channel_alphas > device.limits().max_texture_array_layers {
-            return Err("The carried channels exceed the adapter's texture array layers.".into());
-        }
-        let source_maps = match maps {
-            Some(_) if coverage.is_some() => return Err("A composited smudge source has no per-channel coverage.".into()),
-            Some(maps) => maps,
-            None => upload_source_with(device, queue, size, &source.channels, &channels, coverage),
-        };
-        let lanes_per_tile = 1 + u32::from(source.isolated);
-        let tile_words = lanes_per_tile * (SCALAR_TILE_WORDS * (1 + scalars + channel_alphas) + COLOR_TILE_WORDS * colors);
-        let clone_offset = source.clone_offset.map_or([0; 2], |offset| super::brush_pipeline::clone_offset(offset, size));
-        let uniform = SmudgeUniform {
-            strength: source.strength,
-            isolated: u32::from(source.isolated),
-            scalars,
-            colors,
-            tile_words,
-            channel_alphas: u32::from(coverage.is_some()),
-            clone_mode: u32::from(source.clone_offset.is_some()),
-            clone_offset,
-            padding: [0; 3],
-        };
-        Ok(GpuSmudge {
-            pipelines,
-            uniform: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("tc_smudge"),
-                contents: bytemuck::bytes_of(&uniform),
-                usage: wgpu::BufferUsages::UNIFORM,
-            }),
-            channels,
-            channel_alphas: coverage.is_some(),
-            isolated: source.isolated,
-            tile_words,
-            source: source_maps,
-            carried: (
-                array_texture(device, size, scalars + channel_alphas, wgpu::TextureFormat::R16Uint),
-                array_texture(device, size, colors, wgpu::TextureFormat::Rgba16Uint),
-            ),
-            sources: Vec::new(),
-            lanes: Vec::new(),
-            lane_state: buffer(
-                device,
-                "tc_smudge_lanes",
-                LANE_WORDS * 4 * 8,
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-            ),
-            blank: Lane {
-                alpha: super::texture(device, [1, 1], wgpu::TextureFormat::R16Uint),
-                scalars: array_texture(device, [1, 1], 1, wgpu::TextureFormat::R16Uint),
-                colors: array_texture(device, [1, 1], 1, wgpu::TextureFormat::Rgba16Uint),
-            },
-            outputs: Vec::new(),
-            #[cfg(test)]
-            chunk_limit: None,
-            #[cfg(test)]
-            output_allocations: 0,
-        })
-    }
-
-    /// The lane of the copy `source` (the stroke's only lane unless isolated), its textures
-    /// allocated and its state slot zeroed when the copy first stamps
-    fn lane(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, size: [u32; 2], source: Option<StampSource>) -> u32 {
-        let source = source.filter(|_| self.isolated);
-        if let Some(index) = self.sources.iter().position(|known| *known == source) {
-            return index as u32;
-        }
-
-        let index = self.sources.len();
-        self.sources.push(source);
-        let needed = (index as u64 + 1) * LANE_WORDS * 4;
-        if needed > self.lane_state.size() {
-            let grown =
-                buffer(device, "tc_smudge_lanes", needed * 2, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
-            encoder.copy_buffer_to_buffer(&self.lane_state, 0, &grown, 0, Some(self.lane_state.size()));
-            self.lane_state = grown;
-        }
-        encoder.clear_buffer(&self.lane_state, index as u64 * LANE_WORDS * 4, Some(LANE_WORDS * 4));
-        if self.isolated {
-            let (scalars, colors) = self.layers();
-            self.lanes.push(Lane {
-                alpha: super::texture(device, size, wgpu::TextureFormat::R16Uint),
-                scalars: array_texture(device, size, scalars + self.alpha_layers(), wgpu::TextureFormat::R16Uint),
-                colors: array_texture(device, size, colors, wgpu::TextureFormat::Rgba16Uint),
-            });
-        }
-        index as u32
-    }
-
-    /// The carried values for the live compositor: one R16 layer per scalar channel, one RGBA16
-    /// layer per color channel, read in place
-    pub(super) fn live(&self) -> LiveCarried {
-        let channels = self
-            .channels
-            .iter()
-            .map(|&(channel, color, layer)| (channel, CarriedSlot { color, layer, component: 0, alpha: self.alpha_layer(color, layer) }))
-            .collect();
-        LiveCarried::new(&self.carried.0, &self.carried.1, [0; 2], channels)
-    }
-
-    /// Every chunk of a stamp of `tiles` tiles deposits before any copies back, so all reads see
-    /// the state before the stamp: each chunk position needs its own output, for its own chunk's
-    /// tiles (the last chunk may be partial)
-    fn reserve_outputs(&mut self, device: &wgpu::Device, tiles: usize, per_chunk: usize, binding: u64) {
-        for position in 0..tiles.div_ceil(per_chunk) {
-            let position_tiles = (tiles - position * per_chunk).min(per_chunk) as u64;
-            let output_bytes = position_tiles * u64::from(self.tile_words) * 4;
-            if self.outputs.get(position).is_none_or(|output| output.size() < output_bytes) {
-                let bytes = output_bytes.next_power_of_two().min(binding).max(output_bytes);
-                let output = buffer(device, "tc_smudge_output", bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
-                #[cfg(test)]
-                {
-                    self.output_allocations += 1;
-                }
-                match self.outputs.get_mut(position) {
-                    Some(slot) => *slot = output,
-                    None => self.outputs.push(output),
-                }
-            }
-        }
-    }
-
-    fn layers(&self) -> (u32, u32) {
-        let colors = self.channels.iter().filter(|(_, color, _)| *color).count() as u32;
-        (self.channels.len() as u32 - colors, colors)
-    }
-
-    /// The R16 layers of per-channel alphas after the scalar values (none without them)
-    fn alpha_layers(&self) -> u32 {
-        if self.channel_alphas { self.channels.len() as u32 } else { 0 }
-    }
-
-    /// The scalar-map layer of a channel's own alpha
-    fn alpha_layer(&self, color: bool, layer: u32) -> Option<u32> {
-        let scalars = self.layers().0;
-        self.channel_alphas.then(|| scalars + alpha_index(scalars, color, layer))
-    }
-}
-
-/// One chunk of a stamp's tiles with its bind groups
-struct StampChunk<'a> {
-    tiles: &'a [(u32, u32)],
-    inputs: wgpu::BindGroup,
-    stamp: wgpu::BindGroup,
-    deposit: (wgpu::BindGroup, wgpu::BindGroup),
-    output: &'a wgpu::Buffer,
-}
-
 fn run(encoder: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline, groups: [&wgpu::BindGroup; 2], workgroups: [u32; 3]) {
     let mut pass = encoder.begin_compute_pass(&Default::default());
     pass.set_pipeline(pipeline);
@@ -455,9 +213,7 @@ impl GpuBrushStroke {
         let Some(mut smudge) = self.smudge.take() else { return Err("The stroke has no GPU smudge.".into()) };
         let device = self.device.clone();
 
-        // The buffers the stamps need are allocated before any stamp changes lane state or
-        // deposits paint, so that phase alone is tried once more after the compositor freed its
-        // cached inputs when the GPU ran out of memory
+        // Reserve before changing lane state so memory recovery can retry without depositing paint twice
         let reserve = |stroke: &mut Self, smudge: &mut GpuSmudge| {
             let reserved = crate::gpu_trace::scoped(&device, "GPU smudge buffers", || stroke.reserve_smudge(smudge, &stamps)).and_then(|result| result);
             if reserved.is_err() {
@@ -487,6 +243,7 @@ impl GpuBrushStroke {
     fn smudge_chunking(&self, smudge: &GpuSmudge) -> Result<(usize, u64), String> {
         let limits = self.device.limits();
         let binding = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+
         // The scratch holds each tile's opacity and distance per texel
         let tile_bytes = (2 * TILE_BYTES).max(u64::from(smudge.tile_words) * 4);
         let per_chunk = ((binding / tile_bytes) as usize).min(limits.max_compute_workgroups_per_dimension as usize);
@@ -519,7 +276,7 @@ impl GpuBrushStroke {
     fn smudge_with(&mut self, smudge: &mut GpuSmudge, stamps: Vec<(Dab, Tiles, Option<StampSource>)>, uv: bool) -> Result<(), String> {
         let (device, queue) = (self.device.clone(), self.queue.clone());
         let size = [self.input.uv.width, self.input.uv.height];
-        let (per_chunk, binding) = self.smudge_chunking(smudge)?;
+        let (per_chunk, _) = self.smudge_chunking(smudge)?;
 
         let mut params = self.params;
         params.flags[0] = u32::from(uv);
@@ -529,6 +286,16 @@ impl GpuBrushStroke {
             usage: wgpu::BufferUsages::UNIFORM,
         });
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_smudge") });
+        let maps = [&smudge.source.0, &smudge.source.1, &smudge.carried.0, &smudge.carried.1].map(array_view);
+        let resolve_inputs = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("tc_smudge_resolve_inputs"),
+            layout: &smudge.pipelines.resolve.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.surface.0) },
+            ],
+        });
+
         for (dab, tiles, source) in stamps {
             if tiles.is_empty() {
                 continue;
@@ -548,15 +315,18 @@ impl GpuBrushStroke {
             });
             let dabs = storage(&device, "tc_brush_dabs", &[dab]);
             let tiles: Vec<(u32, u32)> = tiles.into_iter().collect();
-            // Reserved for the batch already (`reserve_smudge`): these only check
-            self.reserve_scratch(2 * tiles.len().min(per_chunk) as u64 * TILE_BYTES, binding);
-            smudge.reserve_outputs(&device, tiles.len(), per_chunk, binding);
             let chunk_count = tiles.len().div_ceil(per_chunk);
             let outputs = &smudge.outputs[..chunk_count];
             let scratch = self.scratch.as_ref().ok_or("brush scratch buffer missing")?;
             let lane_textures = smudge.lanes.get(lane as usize).filter(|_| smudge.isolated).unwrap_or(&smudge.blank);
             let lane_views = (lane_textures.alpha.create_view(&Default::default()), array_view(&lane_textures.scalars), array_view(&lane_textures.colors));
-            let maps = [&smudge.source.0, &smudge.source.1, &smudge.carried.0, &smudge.carried.1].map(array_view);
+
+            let stamp = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("tc_smudge_stamp"),
+                layout: &smudge.pipelines.measure.get_bind_group_layout(1),
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: state.as_entire_binding() }],
+            });
+
             let chunks: Vec<StampChunk> = tiles
                 .chunks(per_chunk)
                 .zip(outputs)
@@ -567,11 +337,6 @@ impl GpuBrushStroke {
                     }
                     let cells = storage(&device, "tc_brush_tiles", &cells);
                     let inputs = self.inputs_bind_group(&smudge.pipelines.measure.get_bind_group_layout(0), &uniform, &dabs, &cells, scratch);
-                    let stamp = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("tc_smudge_stamp"),
-                        layout: &smudge.pipelines.measure.get_bind_group_layout(1),
-                        entries: &[wgpu::BindGroupEntry { binding: 0, resource: state.as_entire_binding() }],
-                    });
                     let deposit_inputs = device.create_bind_group(&wgpu::BindGroupDescriptor {
                         label: Some("tc_smudge_deposit_inputs"),
                         layout: &smudge.pipelines.deposit.get_bind_group_layout(0),
@@ -600,48 +365,38 @@ impl GpuBrushStroke {
                             wgpu::BindGroupEntry { binding: 10, resource: output.as_entire_binding() },
                         ],
                     });
-                    StampChunk { tiles: chunk, inputs, stamp, deposit: (deposit_inputs, deposit), output }
+                    StampChunk { tiles: chunk, inputs, deposit: (deposit_inputs, deposit), output }
                 })
                 .collect();
-            let resolve = (
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("tc_smudge_resolve_inputs"),
-                    layout: &smudge.pipelines.resolve.get_bind_group_layout(0),
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.surface.0) },
-                    ],
-                }),
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("tc_smudge_resolve"),
-                    layout: &smudge.pipelines.resolve.get_bind_group_layout(1),
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: state.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 1, resource: smudge.lane_state.as_entire_binding() },
-                        wgpu::BindGroupEntry { binding: 2, resource: smudge.uniform.as_entire_binding() },
-                    ],
-                }),
-            );
+            let resolve_state = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("tc_smudge_resolve"),
+                layout: &smudge.pipelines.resolve.get_bind_group_layout(1),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: state.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: smudge.lane_state.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: smudge.uniform.as_entire_binding() },
+                ],
+            });
 
             // Measure the whole stamp before it resolves; reads see the state before the stamp
             let groups = |chunk: &StampChunk| [TILE / 16, TILE / 8, chunk.tiles.len() as u32];
             for chunk in &chunks {
-                run(&mut encoder, &smudge.pipelines.measure, [&chunk.inputs, &chunk.stamp], groups(chunk));
+                run(&mut encoder, &smudge.pipelines.measure, [&chunk.inputs, &stamp], groups(chunk));
             }
             if !uv {
                 for chunk in &chunks {
                     // The scratch holds the last chunk's distances: measure again when there are several
                     if chunks.len() > 1 {
-                        run(&mut encoder, &smudge.pipelines.measure, [&chunk.inputs, &chunk.stamp], groups(chunk));
+                        run(&mut encoder, &smudge.pipelines.measure, [&chunk.inputs, &stamp], groups(chunk));
                     }
-                    run(&mut encoder, &smudge.pipelines.center, [&chunk.inputs, &chunk.stamp], groups(chunk));
+                    run(&mut encoder, &smudge.pipelines.center, [&chunk.inputs, &stamp], groups(chunk));
                 }
             }
-            run(&mut encoder, &smudge.pipelines.resolve, [&resolve.0, &resolve.1], [1, 1, 1]);
+            run(&mut encoder, &smudge.pipelines.resolve, [&resolve_inputs, &resolve_state], [1, 1, 1]);
             for chunk in &chunks {
                 // The scratch holds the last chunk's opacity: measure again when there are several
                 if chunks.len() > 1 {
-                    run(&mut encoder, &smudge.pipelines.measure, [&chunk.inputs, &chunk.stamp], groups(chunk));
+                    run(&mut encoder, &smudge.pipelines.measure, [&chunk.inputs, &stamp], groups(chunk));
                 }
                 run(&mut encoder, &smudge.pipelines.deposit, [&chunk.deposit.0, &chunk.deposit.1], groups(chunk));
             }
@@ -817,6 +572,7 @@ impl GpuBrushStroke {
         let (scalars, colors) = smudge.layers();
         let tile_bytes = u64::from(SCALAR_TILE_WORDS * (1 + scalars) + COLOR_TILE_WORDS * colors) * 4;
         let limits = self.device.limits();
+
         // One readback of the whole stroke at its end: chunked as the alpha readback is
         let per_chunk = ((limits.max_buffer_size / tile_bytes) as usize).clamp(1, CHUNK);
         let (device, queue) = (&self.device, &self.queue);
@@ -955,8 +711,8 @@ mod tests {
         // Dab centers in UV: a drag right across the edge, a jump, then a drag up; mirrored copies drag left
         let mut path: Vec<Vec2> = (0..24).map(|i| Vec2::new(0.3 + i as f32 * 0.012, 0.5)).collect();
         path.extend((0..8).map(|i| Vec2::new(0.75, 0.6 - i as f32 * 0.01)));
-        // Last two: one tile per chunk, every chunk reading what lies before the stamp, and in the
-        // 3D view each chunk picking the center from its own distances
+
+        // Single-tile chunks must all read the pre-stamp state and pick the center in their own 3D view
         for (world, isolated, one_tile_chunks) in
             [(false, false, false), (true, false, false), (false, true, false), (true, true, false), (false, false, true), (true, false, true)]
         {
@@ -1080,8 +836,7 @@ mod tests {
         let settings = BrushSettings { alpha: BrushAlpha::Round, backface_culling: false, ..Default::default() };
         let channels = [Channel::Roughness, Channel::Metallic, Channel::BaseColor];
 
-        // Premultiplied paint with its coverage: Roughness left of x 48, Metallic half covered
-        // below y 70, Base Color in a band
+        // Vary channel coverage independently across both axes
         let paint: BTreeMap<Channel, TileImage> = channels
             .iter()
             .map(|&channel| {

@@ -909,29 +909,29 @@ impl CallbackTrait for TraceCallback {
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let state = match resources.remove::<TraceState>() {
-            Some(st) => Ok(st),
+            Some(trace_state) => Ok(trace_state),
             None => GpuTracer::new(device).map(|tracer| TraceState { tracer, scene: None, key: String::new(), resolved: None, last_sync: f64::MIN }),
         };
-        let result = state.and_then(|mut st| {
-            let r = match resources.get_mut::<crate::gpu::GpuState>() {
-                Some(gpu) => match self.run(&mut st, device, queue, encoder, &gpu.renderer) {
+        let result = state.and_then(|mut trace_state| {
+            let render_result = match resources.get_mut::<crate::gpu::GpuState>() {
+                Some(gpu) => match self.run(&mut trace_state, device, queue, encoder, &gpu.renderer) {
                     // Out of GPU memory: free the compositor's cached inputs and the traced scene, then try once more
                     Err(error) if texturecraft_render::gpu_memory::is_out_of_memory(&error) => {
                         log::warn!("GPU path tracing ran out of memory, freeing cached GPU inputs and retrying: {error}");
                         gpu.renderer.release_all_composite_inputs();
-                        st.tracer.release();
-                        (st.scene, st.resolved) = (None, None);
-                        st.key.clear();
-                        st.last_sync = f64::MIN;
-                        self.run(&mut st, device, queue, encoder, &gpu.renderer)
+                        trace_state.tracer.release();
+                        (trace_state.scene, trace_state.resolved) = (None, None);
+                        trace_state.key.clear();
+                        trace_state.last_sync = f64::MIN;
+                        self.run(&mut trace_state, device, queue, encoder, &gpu.renderer)
                     }
                     result => result,
                 },
                 None => Err("the viewport renderer is missing".into()),
             };
-            let samples = st.tracer.samples();
-            resources.insert(st);
-            r.map(|()| samples)
+            let samples = trace_state.tracer.samples();
+            resources.insert(trace_state);
+            render_result.map(|()| samples)
         });
         let mut status = self.status.lock().unwrap_or_else(PoisonError::into_inner);
         match result {

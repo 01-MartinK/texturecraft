@@ -1,11 +1,11 @@
 //! The projector depth grid rasterized on the GPU (shaders/projector_depth.wgsl), from the CPU
-//! raster's own setup ([`GridSetup`]) and to its rules, on every cell of the grid: no coarser grid
+//! raster's own setup (`GridSetup`) and to its rules, on every cell of the grid: no coarser grid
 //! for a mesh whose triangles cover many cells.
 
-use texturecraft_compose::projector_depth::{EDGE_TOLERANCE, GridSetup, MAX_SLOPE, MIN_SCREEN_AREA};
-use texturecraft_geom::Mesh;
-use texturecraft_geom::glam::Vec2;
+use texturecraft_compose::projector_depth::{EDGE_TOLERANCE, MAX_SLOPE, MIN_SCREEN_AREA};
 use wgpu::util::DeviceExt;
+
+use super::GridJob;
 
 /// Invocations per workgroup (`@workgroup_size` in projector_depth.wgsl)
 const WORKGROUP: u32 = 64;
@@ -13,30 +13,8 @@ const WORKGROUP: u32 = 64;
 /// Invocations per dispatch row: WebGPU allows 65535 workgroups along one dimension
 const ROW_STRIDE: u32 = 65_535 * WORKGROUP;
 
-/// What one grid rasterizes: the mesh's corners in the view and the triangles the view sees
-#[derive(Debug)]
-pub(crate) struct GridJob {
-    corners: Vec<[f32; 4]>,
-    triangles: Vec<[u32; 4]>,
-    origin: Vec2,
-    cell: Vec2,
-    pub(crate) side: u32,
-}
-
-impl GridJob {
-    pub(crate) fn new(setup: &GridSetup, mesh: &Mesh) -> Self {
-        let corners = setup.projected.iter().map(|corner| corner.map_or([0.0; 4], |corner| corner.extend(1.0).to_array())).collect();
-        let seen = |index: u32| setup.projected.get(index as usize).is_some_and(Option::is_some);
-        let triangles =
-            mesh.indices.as_chunks::<3>().0.iter().filter(|indices| indices.iter().all(|&index| seen(index))).map(|&[a, b, c]| [a, b, c, 0]).collect();
-        Self { corners, triangles, origin: setup.origin, cell: setup.cell, side: setup.grid_side as u32 }
-    }
-
-    /// Words per output row: three per cell, padded to the copy alignment
-    fn row_words(&self) -> u32 {
-        (self.side * 3).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT / 4)
-    }
-}
+// Bound nested raster loops so drivers with an iteration limit finish every row
+const MAX_CELLS_PER_INVOCATION: u32 = 32_768;
 
 /// The compiled passes of projector_depth.wgsl
 pub(crate) struct GpuProjectorDepth {
@@ -132,6 +110,8 @@ impl GpuProjectorDepth {
     /// The passes of `job` into a new encoder, and the buffer they write the plane to
     fn encode(&self, device: &wgpu::Device, job: &GridJob) -> (wgpu::CommandEncoder, wgpu::Buffer) {
         let cells = u64::from(job.side) * u64::from(job.side);
+        let rows_per_invocation = (MAX_CELLS_PER_INVOCATION / job.side.max(1)).max(1);
+        let raster_slices = job.side.div_ceil(rows_per_invocation).max(1);
         let params: [u32; 12] = [
             job.origin.x.to_bits(),
             job.origin.y.to_bits(),
@@ -144,7 +124,7 @@ impl GpuProjectorDepth {
             MAX_SLOPE.to_bits(),
             MIN_SCREEN_AREA.to_bits(),
             EDGE_TOLERANCE.to_bits(),
-            0,
+            rows_per_invocation,
         ];
         let init = |label: &str, contents: &[u8]| {
             // A binding needs at least one element
@@ -185,38 +165,43 @@ impl GpuProjectorDepth {
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tc_projector_depth"), timestamp_writes: None });
             pass.set_bind_group(0, &bind, &[]);
-            let mut dispatch = |pipeline: &wgpu::ComputePipeline, invocations: u64| {
+            let mut dispatch = |pipeline: &wgpu::ComputePipeline, invocations: u64, slices: u32| {
                 let groups = invocations.div_ceil(u64::from(WORKGROUP)).max(1);
                 let row = u64::from(ROW_STRIDE / WORKGROUP);
                 pass.set_pipeline(pipeline);
-                pass.dispatch_workgroups(groups.min(row) as u32, groups.div_ceil(row) as u32, 1);
+                pass.dispatch_workgroups(groups.min(row) as u32, groups.div_ceil(row) as u32, slices);
             };
-            dispatch(&self.clear, cells);
-            dispatch(&self.nearness, job.triangles.len() as u64);
-            dispatch(&self.nearest, job.triangles.len() as u64);
-            dispatch(&self.write, cells);
+            dispatch(&self.clear, cells, 1);
+            dispatch(&self.nearness, job.triangles.len() as u64, raster_slices);
+            dispatch(&self.nearest, job.triangles.len() as u64, raster_slices);
+            dispatch(&self.write, cells, 1);
         }
         (encoder, front)
     }
 
-    /// The plane of `job` read back, row by row without padding (tests compare it with the CPU grid)
+    /// Read the plane after copying it into a nonzero origin as the atlas does
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn read(&self, (device, queue): (&wgpu::Device, &wgpu::Queue), job: &GridJob) -> Result<Vec<f32>, String> {
-        let (mut encoder, front) = self.encode(device, job);
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        let width = job.side * 3;
+        let origin = [1, 1, 0];
+        let atlas = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("tc_projector_depth_staging"),
-            size: front.size(),
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+            size: wgpu::Extent3d { width: origin[0] + width, height: origin[1] + job.side, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Uint,
+            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
         });
-        encoder.copy_buffer_to_buffer(&front, 0, &staging, 0, front.size());
-        queue.submit([encoder.finish()]);
-        let slice = staging.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).map_err(|error| error.to_string())?;
-        let words: Vec<f32> = bytemuck::cast_slice(&slice.get_mapped_range().map_err(|error| error.to_string())?).to_vec();
-        let (row, width) = (job.row_words() as usize, job.side as usize * 3);
-        Ok(words.chunks(row).flat_map(|line| line[..width].iter().copied()).collect())
+        self.raster_into((device, queue), job, &atlas, origin)?;
+
+        let (atlas_width, _, bytes) = crate::readback::Readback::blocking(device, queue, &atlas).ok_or("projector atlas readback failed")?;
+        Ok(bytes
+            .chunks_exact(atlas_width as usize * 4)
+            .skip(origin[1] as usize)
+            .flat_map(|row| row.as_chunks::<4>().0.iter().skip(origin[0] as usize).map(|&word| f32::from_le_bytes(word)))
+            .collect())
     }
 }
 
@@ -227,7 +212,7 @@ mod tests {
     use texturecraft_compose::projector_depth::{GRID_SIDE, ProjectorDepth};
     use texturecraft_compose::projector_view::ProjectorView;
     use texturecraft_core::{Projection, Projector, UvTransform};
-    use texturecraft_geom::glam::Vec3;
+    use texturecraft_geom::{Mesh, glam::Vec3};
 
     use super::*;
     use crate::headless::Headless;
@@ -259,22 +244,35 @@ mod tests {
             Projection::Planar { scale: 1.0, axis: 2, offset: [0.0; 3], uv: UvTransform::default(), projector: Projector::depth_culled(), placed: None };
         let view = ProjectorView::of(&projection, mesh.bounds()).unwrap();
 
-        let grids = super::super::depth_grids(&mesh, &[(projection, None)]);
+        let grids = super::super::depth_grids(&mesh, mesh.bounds(), &[(projection, None)]);
         let grid = grids[0].as_ref().unwrap()[0].clone().unwrap();
         assert_eq!(grid.side as usize, GRID_SIDE, "the GPU route keeps the full grid");
 
         let passes = GpuProjectorDepth::new(&gpu.device).unwrap();
-        let actual = passes.read((&gpu.device, &gpu.queue), grid.plane.raster.as_deref().unwrap()).unwrap();
+        let actual = passes.read((&gpu.device, &gpu.queue), &grid.pack().unwrap()).unwrap();
         let cpu = ProjectorDepth::build(view, &mesh).unwrap();
         let expected = cpu.grid();
         assert_eq!(expected.grid_side, GRID_SIDE, "the CPU raster keeps the full grid");
-        assert_eq!((grid.origin, grid.cell, grid.unit), (expected.origin, expected.cell, expected.nearness_unit));
+        let directory = grid.entry(0);
+        assert_eq!(
+            directory[1..7],
+            [
+                expected.origin.x.to_bits(),
+                expected.origin.y.to_bits(),
+                expected.cell.x.to_bits(),
+                expected.cell.y.to_bits(),
+                GRID_SIDE as u32,
+                expected.nearness_unit.to_bits()
+            ]
+        );
         assert_eq!(actual.len(), expected.front.len() * 3);
         let close = |gpu: f32, cpu: f32| if cpu.is_finite() { (gpu - cpu).abs() <= 1e-4 * (1.0 + cpu.abs()) } else { gpu == cpu };
-        let differing =
-            actual.as_chunks::<3>().0.iter().zip(expected.front).filter(|(gpu, cpu)| !gpu.iter().zip(cpu.iter()).all(|(&gpu, &cpu)| close(gpu, cpu))).count();
+        let compared = actual.as_chunks::<3>().0.iter().zip(expected.front);
+        let missing = compared.clone().filter(|(gpu, cpu)| !gpu[0].is_finite() && cpu[0].is_finite()).count();
+        let differing = compared.filter(|(gpu, cpu)| !gpu.iter().zip(cpu.iter()).all(|(&gpu, &cpu)| close(gpu, cpu))).count();
         let covered = expected.front.iter().filter(|cell| cell[0].is_finite()).count();
+
         assert!(covered > expected.front.len() / 2, "the squares cover the view");
-        assert!(differing * 200 <= covered, "{differing} of {covered} cells differ");
+        assert!(differing * 200 <= covered, "{differing} of {covered} cells differ, including {missing} missing GPU cells");
     }
 }

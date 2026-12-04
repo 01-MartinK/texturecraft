@@ -51,12 +51,11 @@ struct Params {
     whole_compact: vec4<u32>,
     // Mask-view slots are one-based so zero can mark an inactive view
     mask_view: vec4<u32>,
-    // A layer thumbnail's channel slot and display encoding (0 sRGB, 1 signed, 2 as stored); a
-    // pickup source's slots, encodings and channel count (`pickup_texel`)
+
+    // Thumbnail and pickup outputs share channel slots and encoding words
     thumb: vec4<u32>,
-    // Tiling (BandedInputs): the first set row the UV surface and coverage inputs hold, the
-    // first bake row and rows per block the bake input holds (0: the whole bake), and the bake's
-    // full height
+
+    // Band origins locate surface, coverage and bake rows, with zero bake rows denoting a whole bake
     inputs: vec4<u32>,
 }
 
@@ -318,8 +317,7 @@ const TILE_IMAGE_ABSENT: u32 = 0xfffffffeu;
 // A decal alpha word naming a list of alpha candidates, or a list entry naming a tile-image table (DECAL_ALPHA_LIST in Rust)
 const DECAL_ALPHA_LIST: u32 = 0x80000000u;
 
-// The image record of the UV tile whose atlas block holds `uv` in tile-image table `table`: the
-// grid's columns and rows, then each block's image row by row (compose Texel::tile_image)
+// Tile-image tables list atlas block images in row-major order after the grid dimensions
 fn uv_tile_image(table: u32, uv: vec2<f32>) -> u32 {
     let grid = max(vec2(srgb[table], srgb[table + 1u]), vec2(1u));
     let pixel = vec2<u32>(uv * vec2<f32>(params.source.xy));
@@ -327,8 +325,7 @@ fn uv_tile_image(table: u32, uv: vec2<f32>) -> u32 {
     return srgb[table + 2u + block.y * grid.x + block.x];
 }
 
-// The image whose alpha crops a framed fill at `uv`: the frame's alpha word, or the first image
-// there of its list of candidates (compose Texel::shape_cover)
+// Use the frame's own alpha or the first matching image from its candidate list
 fn decal_alpha_image(word: u32, uv: vec2<f32>) -> u32 {
     if word == 0xffffffffu || (word & DECAL_ALPHA_LIST) == 0u {
         return word;
@@ -375,8 +372,7 @@ fn fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> {
     return decal_fill_value(placed, uv, surface);
 }
 
-// A sampled window (flag in `params.paint_window.z`) holds per tile only the texels at
-// multiples of the display step, row-major (CompositePaintWindow::Sampled)
+// Sampled paint tiles store only display-step texels in row-major order
 const SAMPLED_PAINT = 0x80000000u;
 
 fn stored_sample(layer: Operation, table: u32, origin: vec2<u32>, size: vec2<u32>, pixel: vec2<u32>, empty: vec4<f32>, sampled: bool) -> vec4<f32> {
@@ -925,8 +921,7 @@ fn padded_source(pixel: vec2<u32>) -> vec2<u32> {
 // Keep mask preview evaluation out of the material pipeline
 override composite_mask_preview: bool = false;
 
-// A layer thumbnail instead of the display maps: 1 the layer's content in one channel with its
-// coverage as alpha (layers composited over nothing), 2 the composited channel (a folder)
+// Content thumbnails use layer coverage as alpha while folder thumbnails use the composited channel
 override composite_thumb: u32 = 0u;
 
 // The value of destination `slot` (`channel_slot` in Rust) among the material values
@@ -949,8 +944,7 @@ fn thumb_slot_value(values: MaterialValues, slot: u32) -> vec3<f32> {
     return vec3(scalars[slot - 1u]);
 }
 
-// A thumbnail texel as the CPU's thumbnails encode it: colors to sRGB, signed values with 0 at
-// mid gray, the rest as stored; straight alpha
+// Encode straight alpha with sRGB colors and signed zero at mid gray
 fn thumb_texel(value: vec3<f32>, alpha: f32) -> u32 {
     let a = u32(clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24u;
     if params.thumb.y == 0u {
@@ -963,9 +957,7 @@ fn thumb_texel(value: vec3<f32>, alpha: f32) -> u32 {
     return (pack4x8unorm(vec4(clamp(shown, vec3(0.0), vec3(1.0)), 0.0)) & 0x00ffffffu) | a;
 }
 
-// A brush's pickup source (`set_pickup_output`): thumb.z channels whose slots thumb.x holds in
-// bytes and whose encodings thumb.y holds in two bits each (0 three components, 1 signed, 2
-// unsigned), encoded as the CPU stores them
+// Pickup slots occupy bytes in thumb.x and their encodings occupy two bits each in thumb.y
 fn pickup_component(values: MaterialValues, k: u32) -> u32 {
     if k >= params.thumb.z {
         return 0u;

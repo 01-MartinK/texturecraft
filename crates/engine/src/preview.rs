@@ -157,15 +157,17 @@ fn render_filter_preview(
     if p.insert_layer(0, layer, None, false).is_err() {
         return Ok(None);
     }
+
     let (pixels, baked, images) = (Default::default(), Default::default(), Default::default());
-    let texels: Vec<(u32, u32)> = (0..res).flat_map(|y| (0..res).map(move |x| (x, y))).collect();
+    let side = res as usize;
+    let texels = (0..side * side).map(|index| ((index % side) as u32, (index / side) as u32));
     let job =
         CompositeJob { project: &p, ts: 0, pixels: &pixels, mesh: &mesh, gbuf: &gbuf, baked: &baked, images: &images, shift: 0, padding: None, cancel: None };
-    let samples = match crate::composite_device::samples(device, &job, &texels)? {
+    let samples = match crate::composite_device::samples(device, &job, texels)? {
         Some(samples) => samples,
         None => cpu_samples(&p, &mesh, &gbuf, (&pixels, &baked, &images), res),
     };
-    Ok(Some(sphere_normals(size).enumerate().map(|(i, n)| n.and_then(|_| samples.get((i / size) * res as usize + i % size).copied())).collect()))
+    Ok(Some(sphere_normals(size).enumerate().map(|(i, n)| n.and_then(|_| samples.get(i).copied())).collect()))
 }
 
 /// The preview material's values at every texel, composited on the CPU

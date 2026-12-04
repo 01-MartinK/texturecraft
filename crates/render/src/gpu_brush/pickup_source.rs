@@ -74,8 +74,7 @@ fn compose_source(
     for (channels, maps, layer) in passes {
         let first = *channels.first().ok_or("A pickup source pass has no channel.")?;
         let mut program = match snapshot.target {
-            // A layer target is the brush material's fill alone in its own document: its
-            // composite is the fill's values, which cover every texel they reach
+            // A layer pickup composites the brush fill alone with full coverage wherever it reaches
             None | Some(PaintTarget::Layer(_)) => CompositeProgram::try_compile_thumbnail(&snapshot.project, &snapshot.pixels, snapshot.ts, first, false),
             Some(PaintTarget::Mask(owner)) => CompositeProgram::try_compile_mask_preview(&snapshot.project, &snapshot.pixels, snapshot.ts, owner, None, None),
         }?;

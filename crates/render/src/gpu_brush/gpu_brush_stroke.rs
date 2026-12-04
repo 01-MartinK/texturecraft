@@ -1,3 +1,4 @@
+use super::dab_batch::DabBatch;
 use super::{
     Arc, BTreeMap, BrushInput, CHUNK, Dab, DeviceExt, GpuStencil, PROJECTION_READBACK_TILES, PROJECTION_TILE_BYTES, Parameters, ProjectedTiles, ROW_BYTES,
     SpareAlpha, Stamp, SurfaceCovers, TILE, TILE_BYTES, TileDabs, TileImage, Tiles, UvStamp, Vec2, Visibility, buffer, buffer_copy, covered_tiles, extent,
@@ -16,6 +17,8 @@ pub struct GpuBrushStroke {
     pub(super) tip: wgpu::TextureView,
     pub(super) params: Parameters,
     pub(super) scratch: Option<wgpu::Buffer>,
+    #[cfg(test)]
+    pub(super) failing_scratch_allocations: u8,
     pub(super) projection: Option<(GpuStencil, wgpu::ComputePipeline)>,
     /// The other surfaces sharing a texel's UVs (an empty list on most meshes)
     pub(super) covers: SurfaceCovers,
@@ -58,6 +61,7 @@ impl GpuBrushStroke {
         if let Some(clone) = &self.clone_source {
             return Some(clone.live(self.params.clone_offset));
         }
+
         self.smudge.as_ref().map(super::smudge::GpuSmudge::live)
     }
 
@@ -68,11 +72,9 @@ impl GpuBrushStroke {
     /// World dabs; without `use_view` they skip the camera's visibility test and backface
     /// culling, as the CPU paints a 3D path's surface samples
     pub fn append_world_with(&mut self, stamps: &[Stamp], use_view: bool) -> Result<Tiles, String> {
-        let mut bins = TileDabs::new();
+        let mut batch = DabBatch::new(self.smudge.is_some());
         let input = &self.input;
         let size = Vec2::new(input.uv.width as f32, input.uv.height as f32);
-        let mut dabs = Vec::new();
-        let mut stamped = Vec::new();
         for stamp in stamps {
             if !stamp.radius.is_finite() || stamp.radius <= 0.0 || !stamp.center.is_finite() {
                 continue;
@@ -82,8 +84,7 @@ impl GpuBrushStroke {
                 Some(source) => (source.origin.extend(1.0).to_array(), source.to_source.to_cols_array_2d().map(|[x, y, z]| [x, y, z, 0.0])),
                 None => ([0.0; 4], [[0.0; 4]; 3]),
             };
-            let index = dabs.len() as u32;
-            dabs.push(Dab {
+            let dab = Dab {
                 center: stamp.center.extend(stamp.radius).to_array(),
                 normal: stamp.normal.extend(stamp.depth).to_array(),
                 tangent: stamp.tangent.extend(stamp.flow).to_array(),
@@ -92,7 +93,7 @@ impl GpuBrushStroke {
                 padding: [0; 3],
                 source,
                 to_source,
-            });
+            };
             let extent = stamp.world_extent();
             let mut touched = Tiles::new();
             input.bvh.query_box(stamp.center - extent, stamp.center + extent, |triangle| {
@@ -102,34 +103,21 @@ impl GpuBrushStroke {
                     touched.extend(covered_tiles(lo * size, hi * size, size));
                 }
             });
-            if self.smudge.is_some() {
-                stamped.push((touched.clone(), stamp.source));
-            }
-            for tile in touched {
-                bins.entry(tile).or_default().push(index);
-            }
+            batch.push(dab, touched, stamp.source);
         }
         let viewed = self.params;
         if !use_view {
             self.params.flags[1] = 0;
             self.params.view_scale[3] = 0.0;
         }
-        let painted = if self.smudge.is_some() {
-            let stamps = dabs.into_iter().zip(stamped).map(|(dab, (tiles, source))| (dab, tiles, source)).collect();
-            self.smudge_stamps(stamps, false)
-        } else {
-            self.dispatch(&bins, &dabs, false)
-        };
+        let painted = batch.paint(self, false);
         self.params = viewed;
-        painted?;
-        Ok(bins.into_keys().collect())
+        painted
     }
 
     pub fn append_uv(&mut self, stamps: &[UvStamp]) -> Result<Tiles, String> {
-        let mut bins = TileDabs::new();
+        let mut batch = DabBatch::new(self.smudge.is_some());
         let size = Vec2::new(self.input.uv.width as f32, self.input.uv.height as f32);
-        let mut dabs = Vec::new();
-        let mut stamped = Vec::new();
         for stamp in stamps {
             if !stamp.radius.is_finite() || stamp.radius <= 0.0 || !stamp.center.is_finite() {
                 continue;
@@ -138,8 +126,7 @@ impl GpuBrushStroke {
             let center = stamp.center * size;
             let radius = stamp.radius * size.x;
             let (sin, cos) = stamp.angle.to_radians().sin_cos();
-            let index = dabs.len() as u32;
-            dabs.push(Dab {
+            let dab = Dab {
                 center: [center.x, center.y, 0.0, radius],
                 normal: [0.0; 4],
                 tangent: [cos, sin, 0.0, stamp.flow],
@@ -148,23 +135,13 @@ impl GpuBrushStroke {
                 padding: [0; 3],
                 source: [0.0; 4],
                 to_source: [[0.0; 4]; 3],
-            });
+            };
             let reach = Vec2::splat(radius * Stamp::PLANAR_RADIUS_SCALE);
             let touched: Tiles = covered_tiles(center - reach, center + reach, size).collect();
-            if self.smudge.is_some() {
-                stamped.push((touched.clone(), stamp.source));
-            }
-            for tile in touched {
-                bins.entry(tile).or_default().push(index);
-            }
+            batch.push(dab, touched, stamp.source);
         }
-        if self.smudge.is_some() {
-            let stamps = dabs.into_iter().zip(stamped).map(|(dab, (tiles, source))| (dab, tiles, source)).collect();
-            self.smudge_stamps(stamps, true)?;
-        } else {
-            self.dispatch(&bins, &dabs, true)?;
-        }
-        Ok(bins.into_keys().collect())
+
+        batch.paint(self, true)
     }
 
     pub(super) fn dispatch(&mut self, tiles: &TileDabs, dabs: &[Dab], uv: bool) -> Result<(), String> {
@@ -172,6 +149,24 @@ impl GpuBrushStroke {
             return Ok(());
         }
 
+        let bytes = tiles.len().min(CHUNK) as u64 * TILE_BYTES;
+        if self.scratch.as_ref().is_none_or(|buffer| buffer.size() < bytes) {
+            let mut scratch = self.allocate_dispatch_scratch(bytes);
+            if let Err(error) = &scratch
+                && crate::gpu_memory::is_out_of_memory(error)
+                && let Some(release) = self.release_inputs.clone()
+            {
+                // Retry before any dab writes coverage
+                self.scratch = None;
+                log::warn!("GPU brush ran out of memory, freeing cached GPU inputs and retrying: {error}");
+                release();
+                scratch = self.allocate_dispatch_scratch(bytes);
+            }
+
+            self.scratch = Some(scratch?);
+        }
+
+        let scratch = self.scratch.as_ref().ok_or("brush scratch buffer missing")?;
         let mut params = self.params;
         params.flags[0] = u32::from(uv);
         self.written.extend(tiles.keys());
@@ -184,11 +179,6 @@ impl GpuBrushStroke {
                 usage: wgpu::BufferUsages::UNIFORM,
             });
             let dabs = storage(device, "tc_brush_dabs", dabs);
-            let bytes = coordinates.len().min(CHUNK) as u64 * TILE_BYTES;
-            if self.scratch.as_ref().is_none_or(|buffer| buffer.size() < bytes) {
-                self.scratch = Some(buffer(device, "tc_brush_scratch", bytes.next_power_of_two(), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC));
-            }
-            let scratch = self.scratch.as_ref().ok_or("brush scratch buffer missing")?;
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_brush") });
             for chunk in coordinates.chunks(CHUNK) {
                 let cells = self.tile_cells(chunk.iter().map(|&(&tile, indices)| (tile, indices.as_slice())));
@@ -207,6 +197,18 @@ impl GpuBrushStroke {
             queue.submit([encoder.finish()]);
             Ok::<_, String>(())
         })?
+    }
+
+    fn allocate_dispatch_scratch(&mut self, bytes: u64) -> Result<wgpu::Buffer, String> {
+        #[cfg(test)]
+        if let Some(remaining) = self.failing_scratch_allocations.checked_sub(1) {
+            self.failing_scratch_allocations = remaining;
+            return Err(crate::gpu_memory::out_of_memory_error("GPU brush scratch buffer", "simulated"));
+        }
+
+        crate::gpu_trace::scoped(&self.device, "GPU brush scratch buffer", || {
+            buffer(&self.device, "tc_brush_scratch", bytes.next_power_of_two(), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC)
+        })
     }
 
     /// The kernel's tile list: per tile its origin, dab offset and count, quick-mask and

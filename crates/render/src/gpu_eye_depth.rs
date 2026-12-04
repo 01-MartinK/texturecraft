@@ -2,6 +2,7 @@
 //! screen points and depth keys as the software raster ([`DepthRaster`]) and to the same rules,
 //! at any size the device's buffers allow.
 
+use texturecraft_geom::glam::Vec2;
 use texturecraft_geom::{Mesh, OrbitCamera};
 use texturecraft_paint::visibility::MIN_SCREEN_AREA;
 use texturecraft_paint::{DepthRaster, EyeDepth};
@@ -12,6 +13,9 @@ const WORKGROUP: u32 = 64;
 
 /// Invocations per dispatch row: WebGPU allows 65535 workgroups along one dimension
 const ROW_STRIDE: u32 = 65_535 * WORKGROUP;
+
+// Keep both pixel loops within software rasterizers' iteration budget
+const RASTER_TILE_SIDE: u32 = 128;
 
 /// The compiled passes of eye_depth.wgsl
 pub struct GpuEyeDepth {
@@ -93,13 +97,8 @@ impl GpuEyeDepth {
 
         let vertices: Vec<[f32; 4]> =
             raster.screen.iter().zip(&raster.vertex_depth).map(|(point, &key)| point.map_or([0.0; 4], |point| [point.x, point.y, key, 1.0])).collect();
-        let triangles: Vec<[u32; 4]> = (0..mesh.triangle_count())
-            .filter(|&triangle| include(triangle))
-            .filter_map(|triangle| {
-                let [a, b, c] = mesh.tri(triangle)?;
-                Some([a as u32, b as u32, c as u32, triangle as u32])
-            })
-            .collect();
+        let binding_limit = device.limits().max_storage_buffer_binding_size.min(device.limits().max_buffer_size);
+        let triangles = raster_jobs(mesh, &raster, include, binding_limit)?;
         let params: [u32; 12] = [
             raster.width,
             raster.height,
@@ -112,7 +111,7 @@ impl GpuEyeDepth {
             raster.scale.x.to_bits(),
             raster.scale.y.to_bits(),
             u32::from(raster.ortho),
-            0,
+            RASTER_TILE_SIDE,
         ];
 
         // Allocation failures (out of memory) come back as errors, not as wgpu's default panic
@@ -201,12 +200,73 @@ impl GpuEyeDepth {
     }
 }
 
+/// One record per visible triangle, followed by records for tiles beyond its first.
+fn raster_jobs(mesh: &Mesh, raster: &DepthRaster, include: impl Fn(usize) -> bool, binding_limit: u64) -> Result<Vec<[u32; 4]>, String> {
+    let mut jobs = Vec::new();
+    let max_jobs = (binding_limit / size_of::<[u32; 4]>() as u64).min(u64::from(u32::MAX));
+
+    let size = Vec2::new(raster.width as f32, raster.height as f32);
+    for (index, &[a, b, c]) in mesh.indices.as_chunks::<3>().0.iter().enumerate() {
+        if !include(index) {
+            continue;
+        }
+
+        let [Some(p), Some(q), Some(r)] = [a, b, c].map(|vertex| raster.screen.get(vertex as usize).copied().flatten()) else { continue };
+        let low = p.min(q).min(r).floor().clamp(Vec2::ZERO, size).as_uvec2();
+        let high = p.max(q).max(r).ceil().clamp(Vec2::ZERO, size).as_uvec2();
+        let tiles_x = high.x.saturating_sub(low.x).div_ceil(RASTER_TILE_SIDE);
+        let tiles_y = high.y.saturating_sub(low.y).div_ceil(RASTER_TILE_SIDE);
+        let tiles = u64::from(tiles_x) * u64::from(tiles_y);
+        if tiles == 0 {
+            continue;
+        }
+
+        // The nearest-triangle shader reserves the high bit for tolerated depth ties
+        if index >= 1 << 31 || jobs.len() as u64 + tiles > max_jobs {
+            return Err("The paint visibility raster exceeds this GPU's buffer limit.".into());
+        }
+
+        jobs.try_reserve(tiles as usize).map_err(|_| "Not enough memory for the paint visibility raster")?;
+        let first = jobs.len() as u32;
+        jobs.push([a, b, c, index as u32]);
+        for y in 0..tiles_y {
+            for x in u32::from(y == 0)..tiles_x {
+                jobs.push([first, x * RASTER_TILE_SIDE, y * RASTER_TILE_SIDE, u32::MAX]);
+            }
+        }
+    }
+
+    Ok(jobs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::headless::Headless;
     use texturecraft_geom::glam::Vec3;
     use texturecraft_geom::primitives;
+
+    #[test]
+    fn broad_coplanar_faces_keep_their_visible_pixels_and_first_triangle() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let eye_depth = GpuEyeDepth::new(&gpu.device).unwrap();
+        let mesh = Mesh {
+            positions: vec![Vec3::new(-1.0, -1.0, 0.0), Vec3::new(1.0, -1.0, 0.0), Vec3::new(1.0, 1.0, 0.0), Vec3::new(-1.0, 1.0, 0.0)],
+            indices: vec![0, 1, 2, 0, 2, 3, 0, 1, 2, 0, 2, 3],
+            ..Default::default()
+        };
+        let mut camera = OrbitCamera { yaw: 0.0, pitch: 0.0, ortho: true, ..Default::default() };
+        camera.frame(mesh.bounds().0, mesh.bounds().1);
+        let size = (1024, 768);
+
+        let cpu = EyeDepth::rasterize(&mesh, &camera, size.0, size.1, true, |_| true);
+        let actual = eye_depth.render((&gpu.device, &gpu.queue), &mesh, &camera, size, true, |_| true).unwrap();
+        let covered = cpu.triangle.iter().filter(|&&triangle| triangle < 2).count();
+        let mismatches = cpu.triangle.iter().zip(&actual.triangle).filter(|(left, right)| left != right).count();
+
+        assert!(covered > 100_000, "the faces must cover a large part of the frame");
+        assert!(mismatches * 200 <= covered, "{mismatches} triangle mismatches among {covered} covered pixels");
+    }
 
     /// The GPU buffer is the software raster's (a few silhouette pixels may round the other way),
     /// for depth alone and with triangles, perspective and orthographic, at a size the software

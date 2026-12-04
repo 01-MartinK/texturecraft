@@ -34,6 +34,7 @@ pub fn adapter() -> Result<wgpu::Adapter, String> {
         if let Some(a) = pick_adapter(&infos, &name, power).and_then(|i| adapters.into_iter().nth(i)) {
             return Ok(a);
         }
+
         log::warn!("no GPU adapter matches WGPU_ADAPTER_NAME `{name}`; choosing by power preference");
     }
     pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: power, ..Default::default() }))

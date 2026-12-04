@@ -35,6 +35,11 @@ pub(crate) fn eye_depth(
 
 #[cfg(test)]
 mod tests {
+    mod counting_device;
+    use counting_device::CountingDevice;
+    mod failing_device;
+    use failing_device::FailingDevice;
+
     use std::collections::BTreeSet;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -44,18 +49,6 @@ mod tests {
 
     use super::*;
     use crate::stroke_view::StrokeView;
-
-    /// Counts its rasters and hands back the software raster
-    struct CountingDevice(AtomicUsize);
-
-    /// Reports a GPU error for every raster
-    struct FailingDevice;
-
-    impl DepthDevice for FailingDevice {
-        fn eye_depth(&self, _: &Mesh, _: &OrbitCamera, _: (u32, u32), _: bool, _: &dyn Fn(usize) -> bool) -> Result<EyeDepth, String> {
-            Err("The GPU reported an error in a test".into())
-        }
-    }
 
     /// A device error reaches the caller: the software raster does not stand in for the GPU
     #[test]
@@ -67,20 +60,6 @@ mod tests {
         let result = view.visibility(&mesh, &bvh, None, Some(&FailingDevice));
 
         assert_eq!(result.err().as_deref(), Some("The GPU reported an error in a test"));
-    }
-
-    impl DepthDevice for CountingDevice {
-        fn eye_depth(
-            &self,
-            mesh: &Mesh,
-            camera: &OrbitCamera,
-            size: (u32, u32),
-            record_triangles: bool,
-            include: &dyn Fn(usize) -> bool,
-        ) -> Result<EyeDepth, String> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            Ok(EyeDepth::rasterize(mesh, camera, size.0, size.1, record_triangles, include))
-        }
     }
 
     /// A stroke's visibility asks the depth device for the camera's depth, with and without

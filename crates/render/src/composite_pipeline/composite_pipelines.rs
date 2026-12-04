@@ -21,6 +21,8 @@ pub(in crate::gpu_composite) struct CompositePipelines {
     /// another compile of them starts (a stroke's own composite, which frees cached inputs and
     /// retries) or the remembered variants are forgotten
     pickup_out_of_memory: BTreeSet<(PipelineFeatures, bool)>,
+    /// Viewport variants retrying a compile after releasing inputs
+    viewport_oom_retries: BTreeSet<(PipelineFeatures, bool)>,
 }
 
 /// The pipelines a compositor uses: its own, or when `shared` (a compositor on the device tests
@@ -64,7 +66,15 @@ fn compile_error(label: &str, error: String) -> String {
 
 impl CompositePipelines {
     pub(in crate::gpu_composite) fn new(supports_curvature: bool, supports_id: bool, supports_fields: bool) -> Self {
-        Self { supports_curvature, supports_id, supports_fields, variants: BTreeMap::new(), composited: BTreeMap::new(), pickup_out_of_memory: BTreeSet::new() }
+        Self {
+            supports_curvature,
+            supports_id,
+            supports_fields,
+            variants: BTreeMap::new(),
+            composited: BTreeMap::new(),
+            pickup_out_of_memory: BTreeSet::new(),
+            viewport_oom_retries: BTreeSet::new(),
+        }
     }
 
     /// Start compiling `program`'s pipelines without waiting (`get` returns them once ready).
@@ -87,6 +97,7 @@ impl CompositePipelines {
     pub(in crate::gpu_composite) fn forget(&mut self) {
         self.composited.clear();
         self.pickup_out_of_memory.clear();
+        self.viewport_oom_retries.clear();
     }
 
     /// Start compiling, without waiting, the variant a live clone or smudge stroke on texture
@@ -102,12 +113,15 @@ impl CompositePipelines {
         let Some(&(features, grouped)) = self.composited.get(&ts) else { return false };
         let key = (features.with_brush(), grouped);
 
-        // Repeating a pre-warm that ran out of memory frees nothing: wait until another compile
-        // of the variant has started
-        let started = self.variants.get(&key.0).is_some_and(|variants| variants.render[usize::from(grouped)].is_some());
+        // Wait for a foreground compile of whichever pass ran out of memory
+        let grouped_capture = grouped && key.0.material_anchors;
+        let started = self.variants.get(&key.0).is_some_and(|variants| {
+            variants.render[usize::from(grouped)].is_some() && (!key.0.spatial || variants.prepare[usize::from(grouped_capture)].is_some())
+        });
         if !started && self.pickup_out_of_memory.contains(&key) {
             return false;
         }
+
         self.pickup_out_of_memory.remove(&key);
 
         match self.variant(device, layout, key.0, grouped, !cfg!(target_arch = "wasm32"), compiles) {
@@ -141,6 +155,32 @@ impl CompositePipelines {
         compiles: &Arc<PipelineCompiles>,
     ) -> Result<Option<(wgpu::ComputePipeline, Option<wgpu::ComputePipeline>)>, String> {
         self.variant(device, layout, PipelineFeatures::of(program), program.groups.depth != 0, asynchronous, compiles)
+    }
+
+    /// Request one retry on a compile OOM and keep that decision while the worker compiles
+    pub(in crate::gpu_composite) fn retry_viewport_compile(&mut self, program: &CompositeProgram, result: &Result<bool, String>) -> bool {
+        let out_of_memory = result.as_ref().is_err_and(|error| crate::gpu_memory::is_out_of_memory(error));
+        if matches!(result, Ok(false)) || (!out_of_memory && self.viewport_oom_retries.is_empty()) {
+            return false;
+        }
+
+        let key = (PipelineFeatures::of(program), program.groups.depth != 0);
+        if out_of_memory && self.viewport_oom_retries.insert(key) {
+            return true;
+        }
+
+        self.viewport_oom_retries.remove(&key);
+        false
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(in crate::gpu_composite) fn simulate_viewport_compile_oom(&mut self, program: &CompositeProgram) -> Option<()> {
+        let variants = self.variants.get_mut(&PipelineFeatures::of(program))?;
+        let (sender, compiled) = mpsc::sync_channel(1);
+        let error = crate::gpu_memory::out_of_memory_error("viewport pipeline", "simulated");
+        sender.send(Err(error)).ok()?;
+        variants.render[usize::from(program.groups.depth != 0)] = Some(PipelineSlot::Compiling(compiled));
+        Some(())
     }
 
     fn variant(
@@ -205,8 +245,7 @@ impl CompositePipelines {
                 return PipelineSlot::Compiling(compiled);
             }
 
-            // A compile in place is checked as well: an invalid pipeline (one that ran out of
-            // memory included) must not be cached as Ready, or a retry would reuse it
+            // Cache a pipeline only after its validation and allocation scopes succeed
             #[cfg(not(target_arch = "wasm32"))]
             let pipeline = match compile_checked(device, label, compile) {
                 Ok(pipeline) => pipeline,
@@ -251,7 +290,8 @@ fn ready_slot(slot: &mut Option<PipelineSlot>, compile: impl FnOnce() -> Pipelin
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
-    use super::{PipelineSlot, compile_checked, compile_error, ready_slot};
+    use super::{CompositePipelines, PipelineFeatures, PipelineSlot, PipelineVariants, compile_checked, compile_error, ready_slot};
+    use crate::headless::Headless;
 
     /// A compile that ran out of GPU memory is compiled again on the next request; any other
     /// failure stays failed
@@ -266,7 +306,43 @@ mod tests {
         assert!(ready_slot(&mut slot, || PipelineSlot::Failed("not compiled: the slot holds a failure".into()), true).is_err());
         assert!(slot.is_some(), "a validation failure stays");
     }
-    use crate::headless::Headless;
+
+    #[test]
+    fn pickup_prewarm_waits_for_a_foreground_retry_after_a_prepare_oom() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let device = &gpu.device;
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor::default());
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn ready() {}".into()),
+        });
+        let ready = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: Some(&layout),
+            module: &module,
+            entry_point: Some("ready"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let features = PipelineFeatures { spatial: true, ..Default::default() };
+        let pickup_features = features.with_brush();
+        let mut pipelines = CompositePipelines::new(false, false, false);
+        pipelines.composited.insert(0, (features, false));
+        let oom = crate::gpu_memory::out_of_memory_error("pickup prepare", "simulated");
+        pipelines.variants.insert(
+            pickup_features,
+            PipelineVariants { module, render: [Some(PipelineSlot::Ready(ready.clone())), None], prepare: [Some(PipelineSlot::Failed(oom)), None] },
+        );
+        let compiles = Default::default();
+
+        assert!(!pipelines.prewarm_pickup(device, &layout, 0, &compiles));
+        assert!(!pipelines.prewarm_pickup(device, &layout, 0, &compiles));
+        let variant = pipelines.variants.get_mut(&pickup_features).unwrap();
+        assert!(variant.prepare[0].is_none(), "prewarm must leave the failed prepare slot to the foreground");
+
+        variant.prepare[0] = Some(PipelineSlot::Ready(ready));
+        assert!(pipelines.prewarm_pickup(device, &layout, 0, &compiles), "prewarm can observe the foreground retry");
+    }
 
     /// A compile that runs out of GPU memory keeps the device's error, so the renderer frees its
     /// cached inputs and retries instead of treating it as a refusal.

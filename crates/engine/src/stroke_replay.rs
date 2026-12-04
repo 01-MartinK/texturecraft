@@ -15,7 +15,9 @@ mod recorded_paint;
 mod recorded_target;
 mod recorded_uv_dab;
 mod replay_archive;
+mod replay_dabs;
 mod replay_pack;
+mod replay_painter;
 mod replay_scene;
 mod replay_visibility;
 mod resize_replays;
@@ -104,58 +106,16 @@ fn ordinary_set(project: &Project, target: PaintTarget) -> Option<(usize, usize)
 
 #[cfg(test)]
 mod tests {
+    mod tile_brush;
+    use tile_brush::TileBrush;
+    mod tile_stroke;
+    use tile_stroke::TileStroke;
+
     use serde_json::json;
     use texturecraft_core::Channel;
     use texturecraft_geom::{glam::Vec2, primitives};
 
     use crate::{Session, execute};
-
-    /// Full coverage on the tile under each texture-space dab, or a GPU error for every append
-    struct TileBrush {
-        fail: bool,
-    }
-
-    struct TileStroke {
-        size: (u32, u32),
-        fail: bool,
-    }
-
-    impl crate::brush_device::BrushDevice for TileBrush {
-        fn start(&self, surface: crate::brush_device::BrushSurface) -> Result<Box<dyn crate::brush_device::DeviceStroke>, crate::gpu_failure::GpuFailure> {
-            Ok(Box::new(TileStroke { size: (surface.uv.width, surface.uv.height), fail: self.fail }))
-        }
-    }
-
-    impl crate::brush_device::DeviceStroke for TileStroke {
-        fn append_world(&mut self, _: &[texturecraft_paint::Stamp], _: bool) -> Result<crate::brush_device::BrushTiles, String> {
-            Err("texture-space strokes only".into())
-        }
-
-        fn append_uv(&mut self, stamps: &[texturecraft_paint::UvStamp]) -> Result<crate::brush_device::BrushTiles, String> {
-            use texturecraft_texel::TILE;
-            if self.fail {
-                return Err("The GPU reported an error in a test".into());
-            }
-
-            Ok(stamps.iter().map(|stamp| ((stamp.center.x * self.size.0 as f32) as u32 / TILE, (stamp.center.y * self.size.1 as f32) as u32 / TILE)).collect())
-        }
-
-        fn read_alpha(&self, tiles: &crate::brush_device::BrushTiles) -> Result<texturecraft_texel::TileImage, String> {
-            let mut alpha = texturecraft_texel::TileImage::new(self.size.0, self.size.1, 1);
-            for &(x, y) in tiles {
-                alpha.set_tile(x, y, Some(std::sync::Arc::new(vec![u16::MAX; texturecraft_texel::TILE_AREA])));
-            }
-            Ok(alpha)
-        }
-
-        fn read_projection(&self, _: &crate::brush_device::BrushTiles) -> Result<crate::brush_device::ProjectedTiles, String> {
-            Err("no projection".into())
-        }
-
-        fn as_any(&self) -> &dyn std::any::Any {
-            self
-        }
-    }
 
     /// A resize repaints recorded strokes through the brush device; its error fails the resize
     /// (no CPU repaint), and without a device the CPU repaints them
@@ -179,6 +139,7 @@ mod tests {
                 assert!(error.contains("The GPU reported an error in a test"), "{error}");
                 continue;
             }
+
             session.apply_resize(resized.unwrap()).unwrap();
 
             // The tile corner lies beyond the brush: only the device's full tile paints it

@@ -1,12 +1,9 @@
-// The paint camera's eye-distance buffer on the GPU: the software raster of
-// texturecraft_paint::visibility (EyeDepth::rasterize) per triangle, keeping the nearest depth key
-// per pixel with an atomic minimum, then the lowest-numbered triangle at that depth (the one the
-// software raster keeps, walking triangles in order with a strict "nearer"), then eye distances.
+// Eye-depth ties keep the first mesh triangle, as the software raster does
 
 struct Params {
     width: u32,
     height: u32,
-    triangle_count: u32,
+    job_count: u32,
     // Invocations per dispatch row (a large mesh dispatches in two dimensions)
     row_stride: u32,
     depth_min: f32,
@@ -15,13 +12,13 @@ struct Params {
     min_area: f32,
     scale: vec2<f32>,
     ortho: u32,
-    _pad: u32,
+    tile_side: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
 // Per vertex: screen x, y (pixels, origin top-left), depth key, and 1 when in front of the camera
 @group(0) @binding(1) var<storage, read> vertices: array<vec4<f32>>;
-// Per included triangle: its three vertices and its number in the mesh
+// A job holds three vertices and a triangle ID, or a triangle job index and tile offset
 @group(0) @binding(2) var<storage, read> triangles: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read_write> depth: array<atomic<u32>>;
 @group(0) @binding(4) var<storage, read_write> nearest: array<atomic<u32>>;
@@ -65,13 +62,18 @@ fn clear(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-// Rasterize one triangle: keep its depth (pass 0) or, where its depth is the nearest, its number
-// (pass 1)
+// Each invocation handles one triangle tile for the minimum-depth or triangle-ID pass
 fn raster(index: u32, record: bool) {
-    if index >= params.triangle_count {
+    if index >= params.job_count {
         return;
     }
-    let triangle = triangles[index];
+    var triangle = triangles[index];
+    var offset = vec2<u32>(0u);
+    if triangle.w == NO_TRIANGLE {
+        offset = triangle.yz;
+        triangle = triangles[triangle.x];
+    }
+
     let a = vertices[triangle.x];
     let b = vertices[triangle.y];
     let c = vertices[triangle.z];
@@ -79,11 +81,6 @@ fn raster(index: u32, record: bool) {
         return;
     }
     let size = vec2<f32>(f32(params.width), f32(params.height));
-    let top_row = max(floor(min(a.y, min(b.y, c.y))), 0.0);
-    let bottom_row = min(ceil(max(a.y, max(b.y, c.y))), size.y);
-    if !(bottom_row > top_row) {
-        return;
-    }
     let area = perp_dot(b.xy - a.xy, c.xy - a.xy);
     if abs(area) < params.min_area {
         return;
@@ -91,13 +88,11 @@ fn raster(index: u32, record: bool) {
 
     let low = floor(min(a.xy, min(b.xy, c.xy)));
     let high = ceil(max(a.xy, max(b.xy, c.xy)));
-    let left = u32(max(low.x, 0.0));
-    let right = min(u32(max(min(high.x, size.x), 0.0)), params.width);
-    let top = u32(max(low.y, 0.0));
-    let bottom = min(u32(max(min(high.y, size.y), 0.0)), params.height);
+    let first = vec2<u32>(clamp(low, vec2<f32>(0.0), size)) + offset;
+    let end = min(vec2<u32>(clamp(high, vec2<f32>(0.0), size)), first + params.tile_side);
     let tolerance = -params.edge_tolerance;
-    for (var row = top; row < bottom; row++) {
-        for (var column = left; column < right; column++) {
+    for (var row = first.y; row < end.y; row++) {
+        for (var column = first.x; column < end.x; column++) {
             let sample = vec2<f32>(f32(column) + 0.5, f32(row) + 0.5);
             let first = perp_dot(c.xy - b.xy, sample - b.xy) / area;
             let second = perp_dot(a.xy - c.xy, sample - c.xy) / area;
@@ -113,10 +108,7 @@ fn raster(index: u32, record: bool) {
 
             let at = row * params.width + column;
             if record {
-                // Within one step of the kept key: the passes are separate pipelines, which a
-                // compiler may fuse differently. A triangle at exactly the kept key wins over one
-                // only within the step (a farther surface one step behind); eye_distance drops
-                // the mark.
+                // Separate pipelines can round a key differently, so exact matches outrank one-step ties
                 let stored = atomicLoad(&depth[at]);
                 let mine = ordered(key);
                 if mine == stored {

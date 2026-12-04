@@ -12,22 +12,8 @@ use texturecraft_texel::srgb_to_linear;
 use crate::gpu_failure::GpuFailure;
 use crate::preview::Sample;
 
-/// Texture set `ts` of `project` on `mesh`, with `gbuf` at the set's size, composited at the
-/// set's size halved `shift` times (every 2^shift-th texel); display maps pad UV islands from
-/// `padding` (coverage and radius in set texels) when given. The device stops before its next
-/// composite once `cancel` is set (and answers a device error nobody waits for).
-pub struct CompositeJob<'a> {
-    pub project: &'a Project,
-    pub ts: usize,
-    pub pixels: &'a PixelStore,
-    pub mesh: &'a Arc<Mesh>,
-    pub gbuf: &'a Arc<UvGBuffer>,
-    pub baked: &'a BakedMaps,
-    pub images: &'a ImageStore,
-    pub shift: u32,
-    pub padding: Option<(&'a Arc<UvGBuffer>, u32)>,
-    pub cancel: Option<&'a AtomicBool>,
-}
+mod composite_job;
+pub use composite_job::CompositeJob;
 
 /// The display maps' size and each map's bytes
 pub type DisplayMaps = ((u32, u32), Vec<Vec<u8>>);
@@ -50,7 +36,11 @@ pub trait CompositeDevice: Send + Sync {
 /// Values come from the 8-bit display maps; roughness is the displayed one (1 − glossiness on
 /// specular/glossiness sets). Maps smaller than the set (a device whose textures cannot hold it)
 /// are read at the matching texel.
-pub(crate) fn samples(device: Option<&dyn CompositeDevice>, job: &CompositeJob, texels: &[(u32, u32)]) -> Result<Option<Vec<Sample>>, String> {
+pub(crate) fn samples(
+    device: Option<&dyn CompositeDevice>,
+    job: &CompositeJob,
+    texels: impl Iterator<Item = (u32, u32)>,
+) -> Result<Option<Vec<Sample>>, String> {
     let Some(device) = device else { return Ok(None) };
     let set = (job.gbuf.width, job.gbuf.height);
     let (size, maps) = match device.display_maps(job, &[DisplayKind::BaseColor, DisplayKind::Orm, DisplayKind::Height]) {
@@ -67,10 +57,10 @@ pub(crate) fn samples(device: Option<&dyn CompositeDevice>, job: &CompositeJob, 
     if base.len() != texels_in_set * 4 || orm.len() != texels_in_set * 4 || height.len() != texels_in_set * 8 {
         return Err("the GPU returned display maps of the wrong size".into());
     }
+
     let byte = |map: &[u8], texel: usize, k: usize| map.get(texel * 4 + k).map_or(0.0, |&value| f32::from(value) / 255.0);
     let samples = texels
-        .iter()
-        .map(|&(x, y)| {
+        .map(|(x, y)| {
             let (x, y) = (u64::from(x) * u64::from(size.0) / u64::from(set.0), u64::from(y) * u64::from(size.1) / u64::from(set.1));
             let texel = y as usize * width + x as usize;
             let height = height.get(texel * 8..texel * 8 + 2).map_or(0.0, |h| half::f16::from_le_bytes([h[0], h[1]]).to_f32());
@@ -82,51 +72,13 @@ pub(crate) fn samples(device: Option<&dyn CompositeDevice>, job: &CompositeJob, 
 
 #[cfg(test)]
 mod tests {
+    mod fake_device;
+    use fake_device::FakeDevice;
+
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
     use crate::orb_preview::OrbPreview;
-
-    /// Answers every composite with `failure`, or with mid-gray base color, metallic 1,
-    /// roughness 0 and height 0.25 everywhere; counts its composites
-    struct FakeDevice {
-        failure: Option<GpuFailure>,
-        composites: AtomicUsize,
-        /// Halvings past the job's shift (a device whose textures cannot hold the set)
-        reduced: u32,
-    }
-
-    impl CompositeDevice for FakeDevice {
-        fn display_maps(&self, job: &CompositeJob, kinds: &[DisplayKind]) -> Result<DisplayMaps, GpuFailure> {
-            self.composites.fetch_add(1, Ordering::Relaxed);
-            if let Some(failure) = &self.failure {
-                return Err(failure.clone());
-            }
-
-            let size = (job.gbuf.width >> (job.shift + self.reduced), job.gbuf.height >> (job.shift + self.reduced));
-            let texels = (size.0 * size.1) as usize;
-            let height = half::f16::from_f32(0.25).to_le_bytes();
-            let maps = kinds
-                .iter()
-                .map(|kind| match kind {
-                    DisplayKind::Orm => [255, 0, 255, 128].repeat(texels),
-                    DisplayKind::Height => [height[0], height[1], 0, 0, 0, 0, 0, 0].repeat(texels),
-                    _ => [188, 188, 188, 255].repeat(texels),
-                })
-                .collect();
-            Ok((size, maps))
-        }
-
-        fn thumbnail(&self, job: &CompositeJob, _output: ThumbOutput) -> Result<ThumbImage, GpuFailure> {
-            self.composites.fetch_add(1, Ordering::Relaxed);
-            if let Some(failure) = &self.failure {
-                return Err(failure.clone());
-            }
-
-            let (width, height) = (job.gbuf.width >> job.shift, job.gbuf.height >> job.shift);
-            Ok(ThumbImage { width, height, rgba: [1, 2, 3, 4].repeat((width * height) as usize) })
-        }
-    }
 
     fn device(failure: Option<GpuFailure>) -> FakeDevice {
         FakeDevice { failure, composites: AtomicUsize::new(0), reduced: 0 }

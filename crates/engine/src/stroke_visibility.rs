@@ -47,22 +47,15 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    mod counting_device;
+    use counting_device::CountingDevice;
+
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use texturecraft_geom::{Mesh, OrbitCamera, primitives};
 
     use super::*;
     use crate::depth_device::DepthDevice;
-
-    /// Counts its rasters and hands back the software raster
-    struct CountingDevice(AtomicUsize);
-
-    impl DepthDevice for CountingDevice {
-        fn eye_depth(&self, mesh: &Mesh, camera: &OrbitCamera, size: (u32, u32), record: bool, include: &dyn Fn(usize) -> bool) -> Result<EyeDepth, String> {
-            self.0.fetch_add(1, Ordering::Relaxed);
-            Ok(EyeDepth::rasterize(mesh, camera, size.0, size.1, record, include))
-        }
-    }
 
     /// Turning GPU compositing on between two strokes of one view rasterizes the camera depth on
     /// the device instead of reusing the CPU's

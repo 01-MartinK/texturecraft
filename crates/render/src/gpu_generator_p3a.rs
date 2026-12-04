@@ -16,7 +16,6 @@
 
 use bytemuck::Zeroable;
 use texturecraft_core::{BakedMap, ChannelKind, Generator, GeneratorGrayscale, GeneratorKind, KindControls, Projection, Sampling, Source};
-use texturecraft_geom::Mesh;
 use texturecraft_geom::glam::Vec3;
 
 use super::{ImageUse, Operation, ProceduralInputs, TilePatterns, bind_tile_source, generator_p1, generator_stage, source_operation};
@@ -117,8 +116,7 @@ const EMPTY_IMAGE_SLOT: Source = Source::Uniform([0.0; 3]);
 
 /// Write the mesh's half diagonal over its longest side into the P3a operations that read the
 /// evenly scaled bounds position (`uniform_position_input` in eval.rs)
-pub(super) fn bind_bounds(operations: &mut [Operation], mesh: &Mesh) {
-    let (low, high) = mesh.bounds();
+pub(super) fn bind_bounds(operations: &mut [Operation], (low, high): (Vec3, Vec3)) {
     let radius = ((high - low).length() * 0.5).max(MIN_MESH_RADIUS);
     let longest = (high - low).max_element().max(MIN_BOUNDS_EXTENT);
     let reads_bounds = |op: &Operation| op.ids[1] == GENERATOR_KIND_OPCODE && matches!(op.procedural[0], DISTANCE_KIND | LINEAR_GRADIENT_KIND);
@@ -405,12 +403,20 @@ mod tests {
 
         use crate::gpu_composite::{BANDED_UPLOADS, CompositeRegion, UPLOAD_WAITS};
 
-        let tightened = |side: u32, binding: u64| {
-            Headless::for_tests_with_limits(move |adapter| wgpu::Limits {
-                max_texture_dimension_2d: side,
-                max_storage_buffer_binding_size: binding,
-                ..crate::device_limits(adapter)
+        if Headless::for_required_tests().is_none() {
+            return;
+        }
+
+        let tightened = |side: u32, binding: Option<u64>| {
+            Headless::for_tests_with_limits(move |adapter| {
+                let limits = crate::device_limits(adapter);
+                wgpu::Limits {
+                    max_texture_dimension_2d: side,
+                    max_storage_buffer_binding_size: binding.unwrap_or(limits.max_storage_buffer_binding_size),
+                    ..limits
+                }
             })
+            .expect("create the capped device on the available adapter")
         };
         let world_normal = |side: u32| {
             let stored = (0..side * side).flat_map(|index| [(index % side) as f32 / side as f32, 0.3 + 0.4 * ((index / side) % 7) as f32 / 6.0, 0.8]).collect();
@@ -425,7 +431,7 @@ mod tests {
         let (pixels, images) = (PixelStore::default(), ImageStore::default());
 
         // The bake: 512 rows per block, two blocks, on a device whose texture side is 512
-        let Ok(mut gpu) = tightened(512, 1 << 30) else { return };
+        let mut gpu = tightened(512, None);
         let (mut project, owner) = generator_project(generator.clone(), BlendMode::Normal, 1.0);
         project.texture_sets[0].resolution = 512;
         let blur = Effect::new(project.alloc_id(), EffectKind::Filter(Filter::Blur { radius: 6.0, wrap: false }));
@@ -440,7 +446,7 @@ mod tests {
         assert!(BANDED_UPLOADS.get() >= 3, "the bake composited in {} bands", BANDED_UPLOADS.get());
 
         // The coverage: 1024 rows of 32 words (128 KiB), on a device binding 40 KiB per storage buffer
-        let Ok(mut gpu) = tightened(1024, 40 << 10) else { return };
+        let mut gpu = tightened(1024, Some(40 << 10));
         let (mut project, owner) = generator_project(generator, BlendMode::Normal, 1.0);
         project.texture_sets[0].resolution = 1024;
         let mesh = Arc::new(primitives::sphere(1.0, 16, 8));
@@ -451,8 +457,8 @@ mod tests {
         UPLOAD_WAITS.set(0);
         assert_matches_cpu(&mut gpu, &case, Tolerance::POINT, "coverage larger than a binding");
         assert!(BANDED_UPLOADS.get() >= 3, "the coverage composited in {} bands", BANDED_UPLOADS.get());
-        // The bands' coverage counts toward the uploads in flight: a mask without paint still
-        // waits for earlier bands before the next band's inputs exceed what one binding holds
+
+        // Include coverage in the in-flight budget even when a mask has no paint
         assert!(UPLOAD_WAITS.get() >= 1, "no wait for earlier bands' inputs");
     }
 }

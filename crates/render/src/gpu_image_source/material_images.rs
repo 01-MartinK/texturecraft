@@ -112,11 +112,11 @@ impl MaterialImages {
     /// The mesh the program composites: its frame, and the depth grids of the depth-culled
     /// fills, one raw plane per distinct grid. Called by `CompositeProgram::set_surface_inputs`
     /// before the atlas reads [`Self::raw_planes`].
-    pub(crate) fn set_surface(&mut self, mesh: &Arc<Mesh>) {
-        self.mesh_frame = Some(mesh_frame(mesh.bounds()));
+    pub(crate) fn set_surface(&mut self, mesh: &Arc<Mesh>, bounds: (Vec3, Vec3)) {
+        self.mesh_frame = Some(mesh_frame(bounds));
         let requests: Vec<_> = self.depths.iter().map(|(projection, symmetry, _)| (projection.clone(), *symmetry)).collect();
         let mut planes: Vec<RawPlane> = Vec::new();
-        let grids = depth_grids(mesh, &requests)
+        let grids = depth_grids(mesh, bounds, &requests)
             .into_iter()
             .map(|grids| {
                 let grids = grids?;
@@ -124,8 +124,8 @@ impl MaterialImages {
                     .iter()
                     .map(|grid| {
                         let grid = grid.as_ref()?;
-                        let index = planes.iter().position(|plane| Arc::ptr_eq(&plane.texels, &grid.plane.texels)).unwrap_or_else(|| {
-                            planes.push(grid.plane.clone());
+                        let index = planes.iter().position(|plane| Arc::ptr_eq(&plane.texels, &grid.identity)).unwrap_or_else(|| {
+                            planes.push(grid.plane());
                             planes.len() - 1
                         });
                         Some(index)
@@ -143,16 +143,13 @@ impl MaterialImages {
         self.mesh_frame
     }
 
-    pub(crate) fn append_words(&self, words: &mut Vec<u32>, atlas: Option<&TileImageAtlas>, mesh: Option<&Mesh>) -> (Vec<u32>, Vec<u32>) {
+    pub(crate) fn append_words(&self, words: &mut Vec<u32>, atlas: Option<&TileImageAtlas>, has_surface: bool) -> (Vec<u32>, Vec<u32>) {
         let entry_offsets: Vec<u32> =
             atlas.map_or_else(Vec::new, |atlas| self.atlas.iter().enumerate().map(|(index, (image, _))| atlas.append_rgba(words, index, image.srgb)).collect());
         let image_offsets: Vec<_> = (0..self.names.len())
             .map(|slot| self.entries.get(slot).copied().flatten().and_then(|entry| entry_offsets.get(entry).copied()).unwrap_or(u32::MAX))
             .collect();
-        let normalization = mesh.map(|mesh| {
-            let (lo, hi) = mesh.bounds();
-            ((lo + hi) * 0.5, ((hi - lo).length() * 0.5).max(1e-4))
-        });
+        let normalization = self.mesh_frame.filter(|_| has_surface);
         let decal_offsets = self
             .decals
             .iter()

@@ -29,13 +29,13 @@
 //!     `&mut ProceduralInputs`; `place_cover` runs after every source kind (uniform and anchor
 //!     too), since the CPU's coverage applies to all of them.
 //!   - [`image_use`] picks the `ImageUse` that `source_operation` registers an image source with.
-//!   - `MaterialImages::register_decal(frame, sources, sampling)` gets the fill's sampling.
+//!   - `MaterialImages::register_decal(frame, alpha_images)` records the frame and its crop sources.
 //!   - Mip chains: `MaterialImages::atlas_images` returns an `AtlasMips` per colour image
 //!     (`ImageRes::mip_chain`, or `linear_mip_chain` for an sRGB colour read); the atlas uploads
 //!     the levels and `append_rgba` sets flag bit 9 and appends the level origins.
-//!   - Depth culling: `MaterialImages::set_surface(mesh)` runs in `set_surface_inputs` before
-//!     the atlas is built; it sets the grids up there with `GridSetup` / `copy_setups`
-//!     (compose), returns them from `raw_planes()` as `RawPlane`s the atlas rasterizes on the GPU
+//!   - Depth culling: `MaterialImages::set_surface` runs in `set_surface_inputs` before
+//!     the atlas is built. It shares plane identities across recompiles. On an atlas miss,
+//!     each plane uses the CPU grid setup and is packed for rasterization on the GPU
 //!     (`GpuProjectorDepth`), and reads their origins with `TileImageAtlas::append_raw`.
 //!   - P1 owns `gpu_tile_pattern.rs`'s atlas (`TileImageAtlas`, `AtlasMips`, `RawPlane`) from P0b on.
 //! - Band-wide values go in [`band_uniform`] (`params.packages[0]` in WGSL).
@@ -1362,6 +1362,16 @@ mod tests {
 
         assert_eq!(first.len(), CULLED_FILLS, "one grid per view");
         assert!(first.iter().zip(&second).all(|(before, after)| Arc::ptr_eq(&before.texels, &after.texels)), "the recompile rebuilt a grid");
+
+        let grid = first[0].raster.clone().unwrap();
+        assert!(grid.pack().is_ok());
+
+        drop(first);
+        drop(second);
+        drop(gbuf);
+        drop(mesh);
+
+        assert!(grid.pack().is_err(), "closing the scene retained the source geometry");
     }
 
     /// 64 radial copies of a small cropped planar fill read with Bilinear HQ cost the bands so

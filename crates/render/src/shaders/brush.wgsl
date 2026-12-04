@@ -281,8 +281,7 @@ fn copy_visible(dab: Dab, point: vec3<f32>, view: BrushView) -> bool {
     return test.y && ray_visible(allowed, view.geometric, view.direction);
 }
 
-// What a clone's source lets through at `pixel`, as Pickup::stamp weighs each dab: nothing beyond
-// the set or off the UV islands, else the cloned layer's coverage there (offset: the packed tile)
+// A clone contributes only on covered source texels inside the UV islands
 fn clone_factor(pixel: vec2<u32>, offset: u32) -> f32 {
     if params.clone_mode == 0u { return 1.0; }
     let source = vec2<i32>(pixel) + vec2(params.clone_x, params.clone_y);
@@ -346,8 +345,7 @@ fn texel_surface(triangle: u32, weights: vec3<f32>) -> TexelSurface {
     return surface;
 }
 
-// One world dab's opacity on one surface point. `tested` and `hidden` keep the point's own
-// visibility between the dabs of one texel
+// Cache each surface point's visibility across its world dabs
 fn world_opacity(dab: Dab, surface: TexelSurface, limit: f32, tested: ptr<function, bool>, hidden: ptr<function, bool>) -> f32 {
     let offset = surface.point - dab.center.xyz;
     let local = vec2(dot(offset, dab.tangent.xyz), dot(offset, dab.bitangent.xyz)) / dab.center.w;
@@ -400,8 +398,7 @@ fn uv_opacity(dab: Dab, pixel: vec2<u32>) -> f32 {
     return stamp_shape(local, dab.bitangent.w, dab.seed, dab.center.w) * dab.tangent.w;
 }
 
-// The strongest opacity of one dab on the other surfaces sharing the texel (CPU: the strongest
-// coverage per texel before the stamp blends)
+// Blend the strongest coverage among surfaces sharing this texel
 fn cover_opacity(dab: Dab, first: u32, limit: f32) -> f32 {
     var strongest = 0.0;
     var entry = first - 1u;

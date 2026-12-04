@@ -455,6 +455,7 @@ mod tests {
             material.opacity = 0.6;
             material.blend = BlendMode::Multiply;
             layer.content_effects.push(material);
+
             // A white mask, so the tile without an image shows the layer's own fill there
             let mut mask = Mask::new(MaskBackground::White);
             mask.effects.push(Effect::new(project.alloc_id(), EffectKind::Fill { source: tiled.clone(), projection, sampling: Sampling::default() }));

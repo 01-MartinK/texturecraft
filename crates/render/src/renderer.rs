@@ -1452,8 +1452,7 @@ impl Renderer {
 
         self.quick_mask = None;
 
-        // A late overview from the previous mesh must never replace the current textures; the new
-        // mesh's overview may replace the previous mesh's
+        // Discard overviews arriving after their mesh has been replaced
         for set in &mut self.sets {
             set.pending_seed = None;
             set.written = false;
@@ -1468,28 +1467,26 @@ impl Renderer {
             brush.clear_visibility();
         }
 
-        let verts = subdivide::vertices(mesh);
-        let mk = |label: &str, data: &[u8], usage: wgpu::BufferUsages| upload_buffer(device, queue, label, data, usage);
-        let mut idx_bytes = bytemuck::cast_slice::<u32, u8>(&mesh.indices).to_vec();
-        idx_bytes.resize(idx_bytes.len().next_multiple_of(4), 0);
-        let vb = mk("tc_vb", bytemuck::cast_slice(&verts), wgpu::BufferUsages::VERTEX);
-        let ib = mk("tc_ib", &idx_bytes, wgpu::BufferUsages::INDEX);
+        let vertices = subdivide::vertices(mesh);
+        let upload = |label: &str, data: &[u8], usage: wgpu::BufferUsages| upload_buffer(device, queue, label, data, usage);
+        let vb = upload("tc_vb", bytemuck::cast_slice(&vertices), wgpu::BufferUsages::VERTEX);
+        let ib = upload("tc_ib", bytemuck::cast_slice(&mesh.indices), wgpu::BufferUsages::INDEX);
         let draws: Vec<(u32, u32, usize)> = mesh.submeshes.iter().map(|s| (s.start, s.count, s.material)).collect();
 
         // Use polygon edges for each material's wireframe
-        let mut line_idx: Vec<u32> = Vec::new();
+        let mut line_indices: Vec<u32> = Vec::new();
         let mut line_draws = Vec::new();
-        for (m, edges) in mesh.wire_edges().into_iter().enumerate() {
-            let start = line_idx.len() as u32;
-            line_idx.extend(edges.into_iter().flat_map(|(a, b)| [a, b]));
-            line_draws.push((start, line_idx.len() as u32 - start, m));
+        for (material, edges) in mesh.wire_edges().into_iter().enumerate() {
+            let start = line_indices.len() as u32;
+            line_indices.extend(edges.into_iter().flat_map(|(a, b)| [a, b]));
+            line_draws.push((start, line_indices.len() as u32 - start, material));
         }
-        let lines = mk("tc_lines", bytemuck::cast_slice(&line_idx), wgpu::BufferUsages::INDEX);
+        let lines = upload("tc_lines", bytemuck::cast_slice(&line_indices), wgpu::BufferUsages::INDEX);
         let (lo, hi) = mesh.bounds();
         let (center, radius) = ((lo + hi) * 0.5, ((hi - lo).length() * 0.5).max(1e-3));
         let triangles = mesh.indices.len() / 3;
-        let world_per_uv = subdivide::world_per_uv(&verts, &mesh.indices).unwrap_or(radius);
-        let coarse = (subdivide::level_for(triangles) > 0).then(|| (verts, mesh.indices.clone()));
+        let world_per_uv = subdivide::world_per_uv(&vertices, &mesh.indices).unwrap_or(radius);
+        let coarse = (subdivide::level_for(triangles) > 0).then(|| (vertices, mesh.indices.clone()));
         let geo = Geometry { vb, ib, draws, triangles };
         self.mesh = Some(MeshGpu { id, geo, coarse, dense: None, world_per_uv, lines, line_draws, center, radius });
         self.content_rev += 1;
@@ -1693,8 +1690,7 @@ impl Renderer {
             None => stroke,
         };
 
-        // A device error keeps the compositor and its cached inputs (a retry may free them), but
-        // not a library tip or surface covers its error may have left invalid
+        // Keep retryable compositor inputs and discard brush resources the device may have invalidated
         if !matches!(stroke, Ok(Ok(_))) {
             brush.forget_failed_start();
         }
@@ -1862,6 +1858,7 @@ impl Renderer {
         let region = if resized { None } else { program.region };
         let mut submitted = None;
         let mut in_place = [false; DisplayKind::ALL.len()];
+
         // Owned, so the retry below can borrow the renderer mutably
         let compiles = self.compiles.clone();
         let compile = (self.asynchronous_compile, self.shared_test_pipelines, &compiles);
@@ -1919,8 +1916,7 @@ impl Renderer {
             let result = unsplittable_paint_is_out_of_memory(result, out_of_memory.as_ref());
             let out_of_memory_now = matches!(&result, Err(error) | Ok(Err(error)) if crate::gpu_memory::is_out_of_memory(error));
 
-            // Free every cached input of every set, keeping the compiled pipelines, and try once
-            // more with half the paint window
+            // Keep compiled pipelines while retrying with half the paint window
             if out_of_memory_now && !retried {
                 out_of_memory = first_error(&result);
                 let slots = in_place.into_iter().enumerate().filter_map(|(slot, reused)| reused.then_some(slot));
@@ -1985,6 +1981,7 @@ impl Renderer {
         let mut reuse = (old.texture.width(), old.texture.height()) == (width, height);
         let region = if reuse { program.region } else { None };
         let mut submitted = None;
+
         // Owned, so the retry below can borrow the renderer mutably
         let compiles = self.compiles.clone();
         let compile = (self.asynchronous_compile, self.shared_test_pipelines, &compiles);
@@ -1992,8 +1989,7 @@ impl Renderer {
         let mut retried = false;
         let mut out_of_memory = None;
 
-        // The viewport composite's budget and recovery: evict other sets' inputs past the budget,
-        // and after running out of GPU memory free every cached input and try once more
+        // Budget eviction spares the active set but an allocation retry releases all cached inputs
         let tex = loop {
             let set = self.sets.get(ts).ok_or("texture set does not exist")?;
             let old = set.tex.get(slot).ok_or("The GPU aux texture is missing.")?;
@@ -2266,8 +2262,7 @@ impl Renderer {
             }
         }
 
-        // Pending WebGPU textures receive tiles before replacing their placeholders
-        // Error scopes contain writes if a pending allocation is rejected
+        // Keep pending texture writes inside their allocation error scopes
         let pending = set.pending.get(kind_index).and_then(Option::as_ref).map(|p| &p.tex);
         let Some(texture) = pending.or(set.tex.get(kind_index)) else { return };
         let out_of_memory_scope = pending.is_some().then(|| device.push_error_scope(wgpu::ErrorFilter::OutOfMemory));
@@ -2341,8 +2336,7 @@ impl Renderer {
         let slot = DisplayKind::ALL.len();
         let mut retried = false;
 
-        // Out of GPU memory: free the uploaded coverage and the compositor's cached inputs, and
-        // try once more on the GPU
+        // Release coverage and compositor inputs before retrying the GPU allocation
         let (gpu, tex, reused) = loop {
             let set = self.sets.get(ts).ok_or("texture set does not exist")?;
             let old = set.tex.get(slot).ok_or("The GPU aux texture is missing.")?;
@@ -2404,6 +2398,7 @@ impl Renderer {
         let tex = loop {
             let set = self.sets.get(ts).ok_or("texture set does not exist")?;
             let old = set.tex.get(slot).ok_or("The GPU aux texture is missing.")?;
+
             // The pass overwrites every texel, so even the retry draws into the installed texture
             let reuse = (old.texture.width(), old.texture.height()) == extent;
             let mut gpu = self.aux_view.take().unwrap_or_else(|| AuxViewGpu::new(device));
@@ -2458,6 +2453,7 @@ impl Renderer {
                     self.release_all_composite_inputs();
                     retried = true;
                 }
+
                 // The caller reports the error; no CPU view replaces it
                 Err(error) => {
                     gpu.release_sources();
@@ -2836,37 +2832,37 @@ impl Renderer {
     fn targets(&mut self, device: &wgpu::Device, id: u64, size: [u32; 2], bloom: bool, fx: bool, refraction: bool) -> Option<&mut ViewTargets> {
         let side = device.limits().max_texture_dimension_2d;
         let size = [size[0].clamp(1, side), size[1].clamp(1, side)];
-        if self.views.get(&id).is_none_or(|v| v.size != size) {
-            let v = self.create_targets(device, size);
-            self.views.insert(id, v);
+        if self.views.get(&id).is_none_or(|targets| targets.size != size) {
+            let targets = self.create_targets(device, size);
+            self.views.insert(id, targets);
         }
-        if refraction && self.views.get(&id).is_some_and(|v| v.behind.is_none()) {
+        if refraction && self.views.get(&id).is_some_and(|targets| targets.behind.is_none()) {
             self.ensure_mip_pipeline(device, self.hdr_format);
-            let b = self.create_behind(device, size);
-            self.views.get_mut(&id)?.behind = Some(b);
+            let behind = self.create_behind(device, size);
+            self.views.get_mut(&id)?.behind = Some(behind);
         }
-        if fx && self.views.get(&id).is_some_and(|v| v.fx.is_none()) {
-            let f = self.create_fx(device, size);
-            self.views.get_mut(&id)?.fx = Some(f);
+        if fx && self.views.get(&id).is_some_and(|targets| targets.fx.is_none()) {
+            let effects = self.create_fx(device, size);
+            self.views.get_mut(&id)?.fx = Some(effects);
         }
         if bloom
-            && let Some(v) = self.views.get(&id)
-            && v.bloom.is_none()
+            && let Some(targets) = self.views.get(&id)
+            && targets.bloom.is_none()
         {
-            let (b, post_bg) = self.create_bloom(device, v);
-            let v = self.views.get_mut(&id)?;
-            v.bloom = Some(b);
-            v.post_bg = post_bg;
+            let (bloom_targets, post_bg) = self.create_bloom(device, targets);
+            let targets = self.views.get_mut(&id)?;
+            targets.bloom = Some(bloom_targets);
+            targets.post_bg = post_bg;
         }
         let (env_view, shadow_view) = (&self.env.view, &self.shadow.view);
         let (bgl, env_sampler, shadow_sampler) = (&self.globals_bgl, &self.env_sampler, &self.shadow_sampler);
-        let v = self.views.get_mut(&id)?;
-        if v.globals_bg.is_none() {
-            v.globals_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let targets = self.views.get_mut(&id)?;
+        if targets.globals_bg.is_none() {
+            targets.globals_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("tc_globals"),
                 layout: bgl,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: v.globals.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 0, resource: targets.globals.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(env_view) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(env_sampler) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(shadow_view) },
@@ -2874,7 +2870,7 @@ impl Renderer {
                 ],
             }));
         }
-        Some(v)
+        Some(targets)
     }
 
     /// Index ranges of `ranges` (first, count, material) whose texture set is visible (and is
@@ -3591,6 +3587,50 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn asynchronous_pipeline_oom_releases_inputs_and_retries_both_preview_modes() {
+        use std::time::{Duration, Instant};
+        use texturecraft_core::{Channel, Fill, Layer, LayerKind, Mask, MaskBackground, Project, Source, TextureSet};
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        gpu.renderer.shared_test_pipelines = false;
+        let mut project = Project::new("Compile retry", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, 64));
+        let id = project.alloc_id();
+        let fill = Fill { sources: [(Channel::BaseColor, Source::Uniform([0.6, 0.3, 0.2]))].into(), ..Default::default() };
+        let mut layer = Layer::new(id, "Fill", LayerKind::Fill(fill), &[Channel::BaseColor]);
+        layer.mask = Some(Mask::new(MaskBackground::White));
+        project.insert_layer(0, layer, None, false).unwrap();
+        let material = CompositeProgram::try_compile_region(&project, &Default::default(), 0, None).unwrap();
+        let mask = CompositeProgram::try_compile_mask_preview(&project, &Default::default(), 0, id, None, None).unwrap();
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((64, 64), 0), ((64, 64), 0)], 1);
+
+        for program in [&material, &mask] {
+            gpu.renderer.set_asynchronous_compile(false);
+            gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 1, program).unwrap();
+            assert!(gpu.renderer.compositor.as_ref().unwrap().last_use.contains_key(&1));
+            gpu.renderer.set_asynchronous_compile(true);
+            gpu.renderer.compositor.as_mut().unwrap().simulate_viewport_compile_oom(program).unwrap();
+
+            let started = Instant::now();
+            let result = loop {
+                let result = gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, program);
+                if result.as_ref().err().map(String::as_str) != Some(crate::gpu_composite::GPU_PIPELINES_PENDING) {
+                    break result;
+                }
+
+                assert!(started.elapsed() < Duration::from_secs(30), "the compile retry never finished");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+
+            assert_eq!(result, Ok(()), "a compile refusal must retry for mask mode {}", program.is_mask_preview());
+            let compositor = gpu.renderer.compositor.as_ref().unwrap();
+            assert!(!compositor.last_use.contains_key(&1), "the retry released the other set's cached inputs");
+            assert!(compositor.last_use.contains_key(&0), "the requested set composited after the retry");
+        }
+    }
+
     /// A picked clone or smudge tool starts compiling the variant its live stroke composites
     /// with: the set's last composite's, with the brush package (`brush::uses_shader`, which a
     /// stroke's carried values turn on, is the only feature they change)
@@ -3619,6 +3659,7 @@ mod tests {
             if composited.as_ref().err().map(String::as_str) != Some(crate::gpu_composite::GPU_PIPELINES_PENDING) {
                 break;
             }
+
             std::thread::sleep(std::time::Duration::from_millis(5));
             composited = h.renderer.composite_on_gpu(&h.device, &h.queue, 0, &program);
         }
@@ -3633,6 +3674,7 @@ mod tests {
             if ready {
                 break;
             }
+
             std::thread::sleep(std::time::Duration::from_millis(5));
             ready = h.renderer.prewarm_pickup_composite(&h.device, 0);
         }

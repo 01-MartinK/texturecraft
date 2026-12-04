@@ -975,74 +975,17 @@ fn the_eraser_erases_only_through_the_stencils_gray() {
     assert_ne!(base_color_at(&session, WHITE_DAB_X), right_painted, "white stencil lets the eraser through");
 }
 
-/// A GPU brush covering every tile, whose stroke readback or stencil readback fails
-struct FailingReadback {
-    alpha: bool,
-}
+#[path = "session/failing_readback.rs"]
+mod failing_readback;
+use failing_readback::FailingReadback;
 
-struct FailingReadbackStroke {
-    alpha: bool,
-    size: (u32, u32),
-}
+#[path = "session/failing_readback_stroke.rs"]
+mod failing_readback_stroke;
+use failing_readback_stroke::FailingReadbackStroke;
 
-impl texturecraft_engine::brush_device::BrushDevice for FailingReadback {
-    fn start(
-        &self,
-        surface: texturecraft_engine::brush_device::BrushSurface,
-    ) -> Result<Box<dyn texturecraft_engine::brush_device::DeviceStroke>, texturecraft_engine::gpu_failure::GpuFailure> {
-        Ok(Box::new(FailingReadbackStroke { alpha: self.alpha, size: (surface.uv.width, surface.uv.height) }))
-    }
-}
-
-impl FailingReadbackStroke {
-    fn tiles(&self) -> texturecraft_engine::brush_device::BrushTiles {
-        use texturecraft_engine::texel::TILE;
-        (0..self.size.1 / TILE).flat_map(|y| (0..self.size.0 / TILE).map(move |x| (x, y))).collect()
-    }
-}
-
-impl texturecraft_engine::brush_device::DeviceStroke for FailingReadbackStroke {
-    fn append_world(&mut self, _: &[texturecraft_engine::paint::Stamp], _: bool) -> Result<texturecraft_engine::brush_device::BrushTiles, String> {
-        Ok(self.tiles())
-    }
-
-    fn append_uv(&mut self, _: &[texturecraft_engine::paint::UvStamp]) -> Result<texturecraft_engine::brush_device::BrushTiles, String> {
-        Ok(self.tiles())
-    }
-
-    fn read_alpha(&self, tiles: &texturecraft_engine::brush_device::BrushTiles) -> Result<texturecraft_engine::texel::TileImage, String> {
-        use texturecraft_engine::texel::{TILE_AREA, TileImage};
-        if self.alpha {
-            return Err("The GPU reported an error in a test".into());
-        }
-
-        let mut alpha = TileImage::new(self.size.0, self.size.1, 1);
-        for &(x, y) in tiles {
-            alpha.set_tile(x, y, Some(std::sync::Arc::new(vec![u16::MAX; TILE_AREA])));
-        }
-        Ok(alpha)
-    }
-
-    fn read_projection(&self, _: &texturecraft_engine::brush_device::BrushTiles) -> Result<texturecraft_engine::brush_device::ProjectedTiles, String> {
-        Err("The GPU reported an error in a test".into())
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-/// A GPU brush that does not start, with `failure`
-struct NotStarting(texturecraft_engine::gpu_failure::GpuFailure);
-
-impl texturecraft_engine::brush_device::BrushDevice for NotStarting {
-    fn start(
-        &self,
-        _: texturecraft_engine::brush_device::BrushSurface,
-    ) -> Result<Box<dyn texturecraft_engine::brush_device::DeviceStroke>, texturecraft_engine::gpu_failure::GpuFailure> {
-        Err(self.0.clone())
-    }
-}
+#[path = "session/not_starting.rs"]
+mod not_starting;
+use not_starting::NotStarting;
 
 /// A device error at the GPU brush start fails the stroke; only a refusal paints on the CPU
 #[test]
@@ -1092,7 +1035,7 @@ fn a_failed_gpu_brush_readback_is_returned_not_painted_on_the_cpu() {
         }
         execute(&mut session, "tool.material", &json!({"channel": "baseColor", "color": [1.0, 0.0, 0.0]})).unwrap();
         session.brush_device = Some(texturecraft_engine::brush_device::BrushBackend {
-            device: std::sync::Arc::new(FailingReadback { alpha }),
+            device: std::sync::Arc::new(FailingReadback { alpha, allow_first_projection: false }),
             surface: std::sync::Arc::downgrade(&session.caches[0].gbuf),
         });
         let before = session.doc.clone();
@@ -1110,8 +1053,74 @@ fn a_failed_gpu_brush_readback_is_returned_not_painted_on_the_cpu() {
     }
 }
 
-/// A whole 2D stroke keeps its GPU brush until the commit: a failed stencil readback fails it,
-/// the CPU does not sample the stencil instead
+#[test]
+fn a_failed_mask_stroke_preserves_an_intervening_rename_without_keeping_its_mask() {
+    let mut session = session();
+    execute(&mut session, "layer.add.fill", &json!({"color": "#FF0000"})).unwrap();
+    let layer = session.selected_layer_id().unwrap();
+    let original_name = session.doc.project.layers[&layer].name.clone();
+    session.target = texturecraft_engine::StackTarget::Mask;
+    session.brush_device = Some(texturecraft_engine::brush_device::BrushBackend {
+        device: std::sync::Arc::new(FailingReadback { alpha: true, allow_first_projection: false }),
+        surface: std::sync::Arc::downgrade(&session.caches[0].gbuf),
+    });
+
+    session.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
+    assert!(session.doc.project.layers[&layer].mask.is_some());
+    execute(&mut session, "layer.rename", &json!({"name": "Renamed during stroke"})).unwrap();
+    let error = session.end_stroke().unwrap_err().to_string();
+
+    assert!(error.contains("The GPU reported an error in a test"), "{error}");
+    assert_eq!(session.doc.project.layers[&layer].name, "Renamed during stroke");
+    assert!(session.doc.project.layers[&layer].mask.is_none(), "the failed stroke must not hide the layer");
+    session.undo().unwrap();
+    assert_eq!(session.doc.project.layers[&layer].name, original_name);
+    assert!(session.doc.project.layers[&layer].mask.is_none(), "undoing the rename must not resurrect the mask");
+    session.redo().unwrap();
+    assert_eq!(session.doc.project.layers[&layer].name, "Renamed during stroke");
+    assert!(session.doc.project.layers[&layer].mask.is_none());
+}
+
+#[test]
+fn failed_readback_preserves_independent_paint_on_the_same_layer() {
+    for (size, allow_first_projection) in [(256, false), (1024, true)] {
+        let mut session = session_at(size);
+        execute(&mut session, "layer.add.paint", &Value::Null).unwrap();
+        let layer = session.selected_layer_id().unwrap();
+        let alpha = !allow_first_projection;
+        if !alpha {
+            let name = half_black_stencil(&mut session);
+            execute(&mut session, "tool.projection", &Value::Null).unwrap();
+            execute(&mut session, "tool.stencil", &json!({"image": name, "scale": 1.0, "tile": true})).unwrap();
+        }
+
+        session.brush_device = Some(texturecraft_engine::brush_device::BrushBackend {
+            device: std::sync::Arc::new(FailingReadback { alpha, allow_first_projection }),
+            surface: std::sync::Arc::downgrade(&session.caches[0].gbuf),
+        });
+        session.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
+        session
+            .edit("Independent paint", |session| {
+                session.doc.pixels.layer_mut(layer, Channel::BaseColor, (size, size)).set(3, 4, &[0, u16::MAX, 0, u16::MAX]);
+                Ok(())
+            })
+            .unwrap();
+        let edited = session.doc.clone();
+        let history = session.history_labels();
+
+        let error = session.end_stroke().unwrap_err().to_string();
+
+        assert!(error.contains(if alpha { "The GPU reported an error in a test" } else { "GPU stencil readback failed" }), "{error}");
+        assert!(same_document(&session.doc, &edited), "the failed stroke must preserve the independent paint at {size}");
+        assert_eq!(session.history_labels(), history);
+        session.undo().unwrap();
+        assert!(!same_document(&session.doc, &edited));
+        session.redo().unwrap();
+        assert!(same_document(&session.doc, &edited));
+    }
+}
+
+/// A whole 2D stroke uses the device's stencil readback when committing
 #[test]
 fn a_whole_uv_stroke_reads_its_stencil_from_the_device() {
     let mut session = session_at(TEXTURE_SIZE);
@@ -1120,7 +1129,7 @@ fn a_whole_uv_stroke_reads_its_stencil_from_the_device() {
     execute(&mut session, "tool.stencil", &json!({"image": name, "scale": 1.0, "tile": true})).unwrap();
     execute(&mut session, "tool.material", &json!({"channel": "baseColor", "color": [1.0, 0.0, 0.0]})).unwrap();
     session.brush_device = Some(texturecraft_engine::brush_device::BrushBackend {
-        device: std::sync::Arc::new(FailingReadback { alpha: false }),
+        device: std::sync::Arc::new(FailingReadback { alpha: false, allow_first_projection: false }),
         surface: std::sync::Arc::downgrade(&session.caches[0].gbuf),
     });
     let before = session.doc.clone();

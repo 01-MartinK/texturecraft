@@ -53,10 +53,7 @@ const CARRIED_ALPHA: u32 = 0x10000u;
 @group(0) @binding(20) var carried_scalars: texture_2d_array<u32>;
 @group(0) @binding(21) var carried_colors: texture_2d_array<u32>;
 
-// The straight value a clone or smudge carries to `pixel`, with 1 in alpha (or the channel's own
-// stroke alpha), or 0 where its source lies beyond the set. `ext.w` is CarriedSlot::descriptor:
-// bit 1 color, bits 2-3 the component, bits 4-15 the layer, bit 16 an own alpha in the scalar
-// layer from bit 17; the clone offset is the brush's band uniform.
+// CarriedSlot::descriptor packs color, component, value layer and optional scalar alpha layer into ext.w
 fn carried_value(layer: Operation, pixel: vec2<u32>) -> vec4<f32> {
     let at = vec2<i32>(pixel) + bitcast<vec2<i32>>(params.packages[6].xy);
     if any(at < vec2(0)) || any(at >= vec2<i32>(params.source.xy)) {

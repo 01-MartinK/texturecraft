@@ -1,6 +1,4 @@
-// The mesh-map, image and ID-mask views of a texture set's aux texture, sampled from their
-// source texels as their CPU producers sample them (`mesh_maps::mesh_map_rgba`,
-// `Session::image_view_rgba`, `Session::id_mask_view_rgba`)
+// Auxiliary views use the same texel coordinates as the CPU mesh-map, image and ID-mask views
 
 struct AuxParams {
     // 0: mesh map through the block scales, 1: image bilinear, 2: ID mask image at texel centres
@@ -22,8 +20,7 @@ struct AuxParams {
     pad: u32,
 }
 
-// The source's values, one float per texel in row order: a row-major array of `components`
-// floats per source texel, wrapped across this texture's rows, then its layers
+// Pack row-major source components across texture rows and then array layers
 @group(0) @binding(0) var values: texture_2d_array<f32>;
 @group(0) @binding(1) var scales: texture_2d<f32>;
 @group(0) @binding(2) var<uniform> params: AuxParams;
@@ -48,8 +45,7 @@ fn texel(x: u32, y: u32) -> vec3<f32> {
     return vec3(value(first), value(first + 1u), value(first + 2u));
 }
 
-// `BlockScales::bake_uv`: the working atlas position in the uniform bake atlas, or none
-// (negative) in a block's unused part
+// Negative bake coordinates mark the unused part of a block
 fn bake_uv(uv: vec2<f32>) -> vec2<f32> {
     if params.block == 0u {
         return uv;

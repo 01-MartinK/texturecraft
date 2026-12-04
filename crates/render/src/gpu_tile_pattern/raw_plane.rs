@@ -7,5 +7,5 @@ use super::Arc;
 pub(crate) struct RawPlane {
     pub(crate) size: [u32; 2],
     pub(crate) texels: Arc<Vec<f32>>,
-    pub(crate) raster: Option<Arc<crate::gpu_image_source::GridJob>>,
+    pub(crate) raster: Option<Arc<crate::gpu_image_source::DepthGrid>>,
 }

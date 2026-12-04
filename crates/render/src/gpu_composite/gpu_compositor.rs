@@ -451,6 +451,12 @@ impl GpuCompositor {
         self.use_count += 1;
         self.last_use.insert(ts, self.use_count);
         let budget = self.memory_budget;
+
+        // Auto tracks recency for a later budget change but evicts only on allocation failure
+        if budget == u64::MAX {
+            return;
+        }
+
         while self.held_bytes() > budget {
             // Grids no set reads go first
             if !self.orphan_grids.is_empty() {
@@ -643,6 +649,7 @@ impl GpuCompositor {
         if size.0.max(rows) > device.limits().max_texture_dimension_2d {
             return Err("Baked maps exceed the GPU texture dimensions".into());
         }
+
         self.baked.remove(&ts);
         let bytes = u64::from(size.0) * u64::from(rows) * size_of::<[u32; 4]>() as u64;
 
@@ -886,6 +893,7 @@ impl GpuCompositor {
                 if program.needs_surface && gbuf.bary.len() != gbuf.tri.len() {
                     return Err("The UV surface is missing barycentric data.".into());
                 }
+
                 let vertices = if program.needs_surface { Self::surface_vertices(device, mesh)? } else { self.default_vertices.clone() };
                 (self.default_surface.clone(), vertices)
             }
@@ -1037,8 +1045,7 @@ impl GpuCompositor {
                 let geometry_start = words.len();
                 words.extend(&program.geometry.words);
                 let offsets = program.tile_patterns.append_words(&mut words, atlas);
-                let mesh = program.surface.as_ref().map(|(mesh, _)| mesh.as_ref());
-                let (images, decals) = program.material_images.append_words(&mut words, atlas, mesh);
+                let (images, decals) = program.material_images.append_words(&mut words, atlas, program.surface.is_some());
 
                 // Side-table words that name an image hold its record offset (`pack_image`)
                 for &(word, image) in &program.image_words {
@@ -1101,17 +1108,15 @@ impl GpuCompositor {
             contents: if operations.is_empty() { bytemuck::bytes_of(&empty_operation) } else { bytemuck::cast_slice(operations.as_ref()) },
             usage: wgpu::BufferUsages::STORAGE,
         });
+
         // The memory retry's halved window; a texel whose paint it cannot hold takes what the device binds
         let device_words = max_paint_words(&limits);
         let mut max_words = device_words.min(self.paint_word_limit.unwrap_or(usize::MAX));
-        // Without UV padding (a coverage of radius 0 only hides uncovered texels) or filter
-        // stages the composite reads paint only at its display texels: paint is read only through
-        // `base_content(texel)`, whose texel the main pass builds at `display_pixel * step` and
-        // only filter stages (fields, anchors, captures) build elsewhere. A reduced composite
-        // (a thumbnail) then uploads only those texels.
+
+        // Without padding or filter stages, base_content reads only the display texels
         let sampled = (shift, shift > 0 && halo == 0 && program.filters.stages.is_empty());
-        // The UV padding of a field texel reaches its radius past the field's halo, and bilinear
-        // projections and height slopes read one row past a texel
+
+        // Allow padding beyond the filter halo and one neighbor row for interpolation or slopes
         let reach = halo.saturating_add(radius).saturating_add(1);
         let inputs_fit = |chunk| !banded.any() || banded.fit(&limits, program, source_size.1, input_rows(chunk, shift, reach, source_size.1));
         let windows = match paint_windows(program, region, source_size, sampled, halo, max_words, &inputs_fit) {
@@ -1442,6 +1447,7 @@ impl GpuCompositor {
                 device.poll(wgpu::PollType::Wait { submission_index: last_submission.take(), timeout: None }).map_err(|e| e.to_string())?;
                 pending_bytes = 0;
             }
+
             // The paint buffer holds the paint alone; the banded inputs have buffers of their own
             let upload_size = paint_bytes.max(4).next_power_of_two().min((max_words * 4) as u64);
             if self.paint_upload.as_ref().is_none_or(|buffer| buffer.size() < paint_bytes) {
@@ -1617,7 +1623,27 @@ impl GpuCompositor {
             return Err("The GPU cannot bind a CPU material underlay.".into());
         }
 
-        Ok(self.pipelines().get(device, &self.pipeline_layout, program, self.asynchronous, &self.compiles)?.is_some())
+        let poll = |compositor: &Self| {
+            compositor
+                .pipelines()
+                .get(device, &compositor.pipeline_layout, program, compositor.asynchronous, &compositor.compiles)
+                .map(|pipelines| pipelines.is_some())
+        };
+        let result = poll(self);
+        if !self.pipelines().retry_viewport_compile(program, &result) {
+            return result;
+        }
+
+        log::warn!("GPU viewport pipeline compilation ran out of memory, freeing cached GPU inputs and retrying");
+        self.release_all_inputs();
+        let retry = poll(self);
+        self.pipelines().retry_viewport_compile(program, &retry);
+        retry
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn simulate_viewport_compile_oom(&mut self, program: &CompositeProgram) -> Option<()> {
+        self.pipelines().simulate_viewport_compile_oom(program)
     }
 
     /// Start compiling `program`'s pipelines on worker threads without compositing.

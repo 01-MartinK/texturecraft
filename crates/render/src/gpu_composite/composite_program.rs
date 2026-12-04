@@ -230,15 +230,15 @@ impl CompositeProgram {
 
     /// Mesh-space projections and generators share the viewport's surface and bake inputs.
     pub fn set_surface_inputs(&mut self, mesh: &Arc<Mesh>, gbuf: &Arc<UvGBuffer>, baked: Option<&BakedMaps>) -> Result<(), &'static str> {
-        // P1's projector depth grids, before the atlas reads them
-        self.material_images.set_surface(mesh);
+        let bounds = mesh.bounds();
+        self.material_images.set_surface(mesh, bounds);
         if self.needs_surface || !self.geometry.parts.is_empty() {
             self.surface = Some((mesh.clone(), gbuf.clone()));
         }
         self.geometry.resolve(mesh);
 
         // P3a and P1: the mesh's bounds the 3D generators and the generator controls scale their position by
-        generator_p3a::bind_bounds(&mut self.operations, mesh);
+        generator_p3a::bind_bounds(&mut self.operations, bounds);
 
         // P3b: what the whole-map generator fields read
         self.p3b_fields.set_inputs(mesh, gbuf, baked);
@@ -256,6 +256,7 @@ impl CompositeProgram {
         }
         self.baked = baked.map(|baked| BakedInputs::new(baked, self.bake_rows)).transpose()?.flatten();
         self.id_bake = baked.filter(|_| self.operations.iter().any(|op| op.ids[1] == COLOR_SELECTION_OPCODE && op.procedural[2] != 0)).and_then(IdBake::new);
+
         // A thumbnail writes only its own output (a pickup source selects the Normal map itself)
         if !self.mask_preview && !self.is_thumbnail() && self.baked.as_ref().is_some_and(|baked| baked.maps[1].is_some()) {
             self.display_outputs |= display_bit(DisplayKind::Normal);
