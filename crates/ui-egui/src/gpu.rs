@@ -539,8 +539,8 @@ impl GpuLink {
         self.composite_device.clone().filter(|_| self.gpu_composite_enabled && self.prefer_gpu_layers)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     /// The GPU brush for repainting recorded strokes on a resize: any view, while layers composite on the GPU
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn resize_brush_device(&self) -> Option<Arc<dyn brush_device::BrushDevice>> {
         if !self.gpu_composite_enabled || !self.prefer_gpu_layers {
             return None;
@@ -549,6 +549,7 @@ impl GpuLink {
         self.brush_device.clone()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn brush_device(&self, session: &Session) -> Option<brush_device::BrushBackend> {
         let ts = session.ts();
         if !self.gpu_composite_enabled || !self.prefer_gpu_layers {

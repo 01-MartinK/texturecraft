@@ -1141,8 +1141,8 @@ impl TextureCraftApp {
         match self.session.resize_task_to(ts, width, height) {
             Ok(task) => {
                 // Recorded strokes repaint on the GPU brush in every view and mode while GPU compositing is on
-                let brush = self.gpu.as_ref().filter(|_| self.ui.prefs.gpu_compositing).and_then(gpu::GpuLink::resize_brush_device);
-                let task = task.with_brush_device(brush);
+                #[cfg(not(target_arch = "wasm32"))]
+                let task = task.with_brush_device(self.gpu.as_ref().filter(|_| self.ui.prefs.gpu_compositing).and_then(gpu::GpuLink::resize_brush_device));
                 let progress = Arc::new(Progress::new());
                 let p = progress.clone();
                 #[cfg(not(target_arch = "wasm32"))]
