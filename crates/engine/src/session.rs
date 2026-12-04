@@ -576,6 +576,8 @@ pub struct Session {
     pub depth_device: Option<Arc<dyn crate::depth_device::DepthDevice>>,
     /// Composites the orb previews on the GPU (None: on the CPU)
     pub composite_device: Option<Arc<dyn crate::composite_device::CompositeDevice>>,
+    /// Flattens layers and folders on the GPU while set (see [`crate::flatten_device`])
+    pub flatten_device: Option<Arc<dyn crate::flatten_device::FlattenDevice>>,
     pub doc: Document,
     pub mesh: Arc<Mesh>,
     /// Unique per loaded mesh and UV layout (GPU caches compare it).
@@ -632,6 +634,8 @@ pub struct Session {
     pub clipboard: Option<(Document, LayerId)>,
     /// Channel blending copied from an effect (see [`crate::effect_blending_cmds`])
     pub blending_clipboard: Option<crate::effect_blending_cmds::CopiedBlending>,
+    /// Mask copied from a layer (see [`crate::mask_clipboard`])
+    pub mask_clipboard: Option<crate::copied_mask::CopiedMask>,
     /// Decoded image resources (rebuilt from `doc.resources` by `Session::sync_images`).
     pub images: texturecraft_compose::ImageStore,
     /// Resource names whose decoded pixels match a library alpha.
@@ -704,6 +708,7 @@ impl Session {
             brush_device: None,
             depth_device: None,
             composite_device: None,
+            flatten_device: None,
             doc,
             mesh_id: next_mesh_id(),
             project_id: next_mesh_id(),
@@ -738,6 +743,7 @@ impl Session {
             display_stroke_end: None,
             clipboard: None,
             blending_clipboard: None,
+            mask_clipboard: None,
             images: Default::default(),
             library_alphas: BTreeSet::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -789,6 +795,7 @@ impl Session {
         }
 
         next.viewport = self.viewport;
+        next.flatten_device = self.flatten_device.take();
         next.export_presets = std::mem::take(&mut self.export_presets);
         next.brush_presets = std::mem::take(&mut self.brush_presets);
         next.templates = std::mem::take(&mut self.templates);

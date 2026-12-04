@@ -30,6 +30,7 @@ pub mod gpu_composite;
 mod gpu_curvature;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod gpu_eye_depth;
+pub mod gpu_flatten;
 mod gpu_image_source;
 pub mod gpu_memory;
 mod gpu_neighbourhood;

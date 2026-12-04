@@ -1445,6 +1445,9 @@ impl eframe::App for TextureCraftApp {
                     self.toast(text, true);
                 }
             }
+
+            // Flattening runs on the GPU unless the GPU is turned off or composites nothing
+            self.session.flatten_device = if self.ui.prefs.gpu_compositing { self.gpu.as_ref().and_then(gpu::GpuLink::flatten_device) } else { None };
         }
         control::poll(self, ctx);
         shelf_updates::tick(self, ctx);

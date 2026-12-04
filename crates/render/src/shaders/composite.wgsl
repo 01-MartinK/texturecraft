@@ -856,6 +856,18 @@ fn writes_display(kind: u32) -> bool {
     return (params.program.z & (1u << kind)) != 0u;
 }
 
+// A flatten capture's x for the mask of the folder whose group opens at operation w
+const MASK_CAPTURE: u32 = 0xffffffffu;
+
+// A flatten capture's texel: four f32 in the first output plane
+fn write_capture(index: u32, value: vec4<f32>) {
+    let at = 4u * index;
+    output[at] = bitcast<u32>(value.x);
+    output[at + 1u] = bitcast<u32>(value.y);
+    output[at + 2u] = bitcast<u32>(value.z);
+    output[at + 3u] = bitcast<u32>(value.w);
+}
+
 fn display_index(kind: u32, index: u32) -> u32 {
     // Normal and Height need two words per texel while other active outputs need one
     let earlier = params.program.z & ((1u << kind) - 1u);
@@ -1016,6 +1028,9 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         output[2u * index + 1u] = 0u;
         return;
     }
+
+    // FlattenCapture::band_uniform defines the capture slots, start modes and mask sentinel
+    let capture = params.packages[3];
     if composite_mask_preview && !covered {
         output[index] = 0xff000000u;
         return;
@@ -1049,6 +1064,23 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
             lobe_values[index] = underlay_value(underlay, pixel, index + 12u, vec3(lobe_values[index])).x;
         }
     }
+    if capture.z == 1u {
+        let start = bitcast<f32>(capture.w);
+        base = vec3(start);
+        normal = vec3(start);
+        for (var slot = 0u; slot < 6u; slot++) {
+            scalars[slot] = start;
+        }
+        for (var slot = 0u; slot < 4u; slot++) {
+            lobe_colors[slot] = vec3(start);
+        }
+        for (var slot = 0u; slot < 9u; slot++) {
+            lobe_values[slot] = start;
+        }
+    }
+
+    // The layer alone: premultiplied value and coverage over nothing
+    var alone = vec4(0.0);
     var last_mask = 0xffffffffu;
     var mask_value = 1.0;
     var triangle = 0xffffffffu;
@@ -1067,6 +1099,21 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         end = first + 1u;
     }
     for (var i = first; covered && i < end; i++) {
+        // A folder flatten over the stack below starts every slot again where the folder draws
+        if capture.z >= 2u && i + 2u == capture.z {
+            let start = bitcast<f32>(capture.w);
+            base = vec3(start);
+            normal = vec3(start);
+            for (var slot = 0u; slot < 6u; slot++) {
+                scalars[slot] = start;
+            }
+            for (var slot = 0u; slot < 4u; slot++) {
+                lobe_colors[slot] = vec3(start);
+            }
+            for (var slot = 0u; slot < 9u; slot++) {
+                lobe_values[slot] = start;
+            }
+        }
         let layer = layers[i];
         let group = composite_groups && layer.ids.y == BEGIN_GROUP;
         if composite_groups && layer.ids.y == END_GROUP {
@@ -1085,12 +1132,19 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         // A folder's mask, or a layer's mask when its mask range changes
         if composite_mask_preview || group || (layer.effects.y != 0u && last_mask != layer.effects.x) {
             var mask = 0.0;
-            if composite_mask_preview || !group || geometry_allows(layer.constraints.x, triangle) {
+            if group && (layer.ids.w & OPEN_GROUP) != 0u {
+                mask = 1.0;
+            } else if composite_mask_preview || !group || geometry_allows(layer.constraints.x, triangle) {
                 mask = layer_mask(layer, texel, layer.effects.y);
                 if !composite_mask_preview {
                     mask = mask_with_height(layer, texel, mask);
                 }
             }
+            if group && capture.x == MASK_CAPTURE && i == capture.w {
+                write_capture(index, vec4(mask, 0.0, 0.0, 0.0));
+                return;
+            }
+
             if composite_mask_preview {
                 if params.thumb.z != 0u {
                     output[2u * index] = to_u16(mask);
@@ -1107,7 +1161,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
             } else {
                 if mask <= 0.0 {
                     // The instruction stores the first operation after its END_GROUP
-                    i = layer.ids.w - 1u;
+                    i = (layer.ids.w & ~OPEN_GROUP) - 1u;
                     continue;
                 }
 
@@ -1134,6 +1188,18 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
             let own = select(vec3(source.x), source, destination == 0u || destination == 7u || (destination >= 8u && destination < 12u));
             thumb_value = mix(thumb_value, own, weight);
             thumb_cover = mix(thumb_cover, 1.0, weight);
+        }
+        if capture.y != 0u {
+            // Only the captured slot of the layer's draw (every draw, or from operation y - 2 on), its blending left out
+            if destination == capture.x - 1u && (capture.y == 1u || i + 2u >= capture.y) {
+                let shown = clamp(weight, 0.0, 1.0);
+                alone = vec4(alone.rgb * (1.0 - shown) + source * shown, alone.a + shown * (1.0 - alone.a));
+            }
+
+            // From an operation on, the stack composites as usual for the layer's anchor points and material
+            if capture.y == 1u {
+                continue;
+            }
         }
 
         // FXC tries to unroll the layer loop if its local array writes use dynamic indices
@@ -1194,6 +1260,36 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         output[index] = thumb_texel(thumb_slot_value(MaterialValues(base, normal, scalars, lobe_colors, lobe_values), params.thumb.x), 1.0);
         return;
     }
+    if capture.x != 0u {
+        if capture.y != 0u {
+            write_capture(index, alone);
+            return;
+        }
+
+        // A folder's mask that never opened its group: nothing shown
+        if capture.x == MASK_CAPTURE {
+            write_capture(index, vec4(0.0));
+            return;
+        }
+
+        // The captured slot's composited value
+        let slot = capture.x - 1u;
+        var value = vec3(0.0);
+        if slot == 0u {
+            value = base;
+        } else if slot == 7u {
+            value = normal;
+        } else if slot >= 12u {
+            value = vec3(lobe_values[slot - 12u]);
+        } else if slot >= 8u {
+            value = lobe_colors[slot - 8u];
+        } else {
+            value = vec3(scalars[slot - 1u]);
+        }
+        write_capture(index, vec4(value, 1.0));
+        return;
+    }
+
     output[index] = pack_srgb(base, scalars[0]);
     let ao = clamp(display_ao * f32(to_u16(scalars[1])) / 65535.0, 0.0, 1.0);
     let roughness = select(to_u16(scalars[2]) >> 8u, 255u - (to_u16(lobe_values[8]) >> 8u), params.source.w != 0u);

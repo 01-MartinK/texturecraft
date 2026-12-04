@@ -113,6 +113,7 @@ mod curvature_cache;
 mod curvature_resources;
 mod filter_plan;
 mod filter_stage;
+mod flatten_capture;
 mod geometry_masks;
 mod gpu_compositor;
 mod id_bake;
@@ -138,6 +139,7 @@ use curvature_cache::CurvatureCache;
 use curvature_resources::CurvatureResources;
 use filter_plan::FilterPlan;
 use filter_stage::FilterStage;
+pub use flatten_capture::FlattenCapture;
 use geometry_masks::GeometryMasks;
 pub(crate) use gpu_compositor::GpuCompositor;
 use id_bake::IdBake;
@@ -3252,6 +3254,8 @@ mod paint_window_tests {
             udim_layout: None,
             p3b_fields: p3b::FieldPlan::default(),
             micro: generator_p2::MicroPlan::default(),
+            capture: None,
+            draws: Vec::new(),
         }
     }
 

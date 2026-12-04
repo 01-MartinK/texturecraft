@@ -127,6 +127,9 @@ pub struct Layer {
     /// Geometry mask: the mesh parts (submesh names) the layer shows on; None shows it on all.
     #[serde(default)]
     pub geometry_mask: Option<Vec<String>>,
+    /// The folder (instance) a Flatten made this fill layer of, so a later Flatten all instances leaves that one alone
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flattened_from: Option<LayerId>,
 }
 
 /// Mask with height: partial mask values follow the layer's own height, so a transition
@@ -218,6 +221,7 @@ impl Layer {
             color_tag: None,
             height_mask: HeightMask::default(),
             geometry_mask: None,
+            flattened_from: None,
         }
     }
 

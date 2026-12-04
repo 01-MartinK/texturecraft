@@ -69,6 +69,8 @@ mod set_compositor;
 mod viewport_brush_device;
 #[cfg(not(target_arch = "wasm32"))]
 mod viewport_depth_device;
+#[cfg(not(target_arch = "wasm32"))]
+mod viewport_flatten_device;
 
 use composite_key::CompositeKey;
 use composite_work::CompositeWork;
@@ -83,6 +85,8 @@ use set_compositor::SetCompositor;
 use viewport_brush_device::ViewportBrushDevice;
 #[cfg(not(target_arch = "wasm32"))]
 use viewport_depth_device::ViewportDepthDevice;
+#[cfg(not(target_arch = "wasm32"))]
+use viewport_flatten_device::ViewportFlattenDevice;
 
 /// The low poly's hard edges without a UV seam (vertex pairs) per material
 pub type MissingSeamEdges = Vec<Vec<(u32, u32)>>;
@@ -361,6 +365,8 @@ pub struct GpuLink {
     /// Composites the shelf and orb material previews
     #[cfg(not(target_arch = "wasm32"))]
     composite_device: Option<Arc<dyn texturecraft_engine::composite_device::CompositeDevice>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    flatten_device: Option<Arc<dyn texturecraft_engine::flatten_device::FlattenDevice>>,
     pub(crate) prefer_gpu_layers: bool,
     /// The device's largest texture side, which can halve a set's display beyond `shift`
     max_texture_side: u32,
@@ -497,6 +503,8 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         depth_device: Some(Arc::new(ViewportDepthDevice { render_state: rs.clone(), passes: Default::default() })),
         #[cfg(not(target_arch = "wasm32"))]
         composite_device: Some(Arc::new(PreviewCompositeDevice::new(rs.clone(), preview_memory_budget_mb.clone()))),
+        #[cfg(not(target_arch = "wasm32"))]
+        flatten_device: Some(Arc::new(ViewportFlattenDevice(rs.clone()))),
         prefer_gpu_layers: true,
         max_texture_side: rs.device.limits().max_texture_dimension_2d,
         memory_budget_mb: 0,
@@ -564,6 +572,12 @@ impl GpuLink {
         }
 
         self.brush_device.clone()
+    }
+
+    /// The device that flattens layers while the GPU composites them
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn flatten_device(&self) -> Option<Arc<dyn texturecraft_engine::flatten_device::FlattenDevice>> {
+        self.flatten_device.clone().filter(|_| self.gpu_composite_enabled)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1673,6 +1687,8 @@ pub(crate) mod tests {
             depth_device: None,
             #[cfg(not(target_arch = "wasm32"))]
             composite_device: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            flatten_device: None,
             prefer_gpu_layers: true,
             max_texture_side: u32::MAX,
             memory_budget_mb: 0,
