@@ -21,6 +21,7 @@ pub mod bridge;
 pub mod budgets;
 pub mod desktop_prefs;
 pub mod headless;
+pub mod headless_flattener;
 pub mod live;
 pub mod render;
 pub mod rpc;

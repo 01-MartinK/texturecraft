@@ -50,6 +50,9 @@ row, with the channels drawn by its source.
 result as image resources, and hides the folder; it is refused for a texture set with several UV
 tiles, for a visible folder holding an anchor point that a layer outside it reads, and for a
 folder whose layers' blend modes go past a channel's range (an image would clip the result).
+`layer.flattenInstances {layer?}` flattens every instance of the layer (or of an instance's
+source), in every texture set, as `layer.flatten` does, in one undo step, and replies `{layers}`;
+the source layer stays as it is.
 
 `mask.export {layer?, path}` writes the layer's evaluated mask as a 16-bit grayscale PNG at the
 texture set's resolution: black where the mesh does not cover the texture, with the orientation
@@ -887,6 +890,9 @@ with `material.apply` instead. The command rejects linked MaterialCraft fills. T
 - `effect.add.colorSelection {layer?, color?, tolerance?}` and `mask.add.heightCombination {layer?}` add a
   colour selection or a compare mask (this layer's height against the layers below) to a layer's mask,
   making the mask first when it has none; both return `{effect}`.
+- `mask.copy {layer?}` (Ctrl+Alt+C) copies the mask a layer draws with, painted pixels included, and
+  `mask.paste {layer?}` (Ctrl+Alt+V) replaces the layer's own mask with it in one undo step (an instance
+  gets a mask of its own), in any texture set; the pixels are resampled to that set's size.
 - `effect.filter.restoreDefaults {effect?}` puts a filter's parameters back to its defaults (name,
   channels and blending stay) and returns `{changed}`.
 - `layer.fill.resetProjection {layer? | effect?}` puts the Fill section back to a new fill's (same

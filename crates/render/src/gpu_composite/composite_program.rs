@@ -58,6 +58,10 @@ pub struct CompositeProgram {
     pub(super) p3b_fields: p3b::FieldPlan,
     /// P2: the micro details the generators read
     pub(super) micro: generator_p2::MicroPlan,
+    /// A flatten capture's f32 output in place of the display maps
+    pub(super) capture: Option<super::FlattenCapture>,
+    /// A flatten program's layer draws: each stack layer and the operation its draw starts at
+    pub(super) draws: Vec<(LayerId, u32)>,
 }
 
 impl CompositeProgram {
@@ -93,6 +97,31 @@ impl CompositeProgram {
 
     pub fn is_mask_preview(&self) -> bool {
         self.mask_preview
+    }
+
+    /// Write `capture`'s four f32 per texel in place of the display maps (a mask preview: its mask)
+    pub fn set_capture(&mut self, capture: super::FlattenCapture) {
+        self.capture = Some(capture);
+        self.display_outputs = display_bit(DisplayKind::BaseColor);
+    }
+
+    pub fn is_capture(&self) -> bool {
+        self.capture.is_some()
+    }
+
+    /// Whether the program has a draw of layer `id` (flatten programs only), also one at the end of the program
+    pub fn has_draw(&self, id: LayerId) -> bool {
+        self.draws.iter().any(|(draw, _)| *draw == id)
+    }
+
+    /// The operation where the first draw of layer `id` starts (flatten programs only); none when it draws nothing at the end of the program
+    pub fn draw_start(&self, id: LayerId) -> Option<u32> {
+        self.draws.iter().find(|(draw, _)| *draw == id).map(|(_, start)| *start).filter(|&start| start < self.layer_count)
+    }
+
+    /// The operation where folder `id`'s first draw opens its group (flatten programs only); none when it draws no group there
+    pub fn group_start(&self, id: LayerId) -> Option<u32> {
+        self.draw_start(id).filter(|&start| self.operations.get(start as usize).is_some_and(|op| op.ids[1] == BEGIN_GROUP))
     }
 
     /// Work per output texel that sizes bands and submissions: Tile Generator placements per
@@ -233,14 +262,24 @@ impl CompositeProgram {
         brush: Option<LiveBrush>,
     ) -> Result<Self, &'static str> {
         let mut remaining = generator_p2::MAX_CAPTURE_PROGRAMS;
-        Self::compile_with_capture_budget(project, pixels, ts, first_layer, region, brush, &mut remaining)
+        Self::compile_with_capture_budget(project, pixels, ts, (first_layer, None), region, brush, &mut remaining)
     }
 
+    /// [`Self::try_compile_region`] for a flatten capture ([`Self::set_capture`]): every fill
+    /// draws, also one at its channel's default with nothing under it, as the CPU's flatten lays it
+    /// down. The folders `open` draw their contents whole: their masks still publish their anchor
+    /// points, but neither hide the folder nor limit its contents to its geometry.
+    pub fn try_compile_flatten(project: &Project, pixels: &PixelStore, ts: usize, open: &[LayerId]) -> Result<Self, &'static str> {
+        let mut remaining = generator_p2::MAX_CAPTURE_PROGRAMS;
+        Self::compile_with_capture_budget(project, pixels, ts, (0, Some(open)), None, None, &mut remaining)
+    }
+
+    /// `first_layer`, and for a flatten (every fill draws) its open folders
     pub(super) fn compile_with_capture_budget(
         project: &Project,
         pixels: &PixelStore,
         ts: usize,
-        first_layer: usize,
+        (first_layer, flatten): (usize, Option<&[LayerId]>),
         region: Option<CompositeRegion>,
         brush: Option<LiveBrush>,
         remaining: &mut usize,
@@ -269,14 +308,20 @@ impl CompositeProgram {
         let stencil_pigment = brush.as_ref().is_some_and(|brush| brush.stencil.is_some());
 
         // Each draw carries the Scale and Rotation of the folders holding it (an instanced folder's too)
+        let mut draws = Vec::new();
         let mut layers: Vec<_> = stack.iter().rev().map(|&id| (StackWork::Layer(id, 0, 0), ContentsOffset::NONE)).collect();
         while let Some((work, around)) = layers.pop() {
             let (id, depth, inherited_geometry) = match work {
-                StackWork::Layer(id, depth, geometry) => (id, depth, geometry),
+                StackWork::Layer(id, depth, geometry) => {
+                    if flatten.is_some() {
+                        draws.push((id, operations.len() as u32));
+                    }
+                    (id, depth, geometry)
+                }
                 StackWork::EndGroup(start) => {
                     let end = operations.len() as u32 + 1;
                     let weights = operations[start].ids[2];
-                    operations[start].ids[3] = end;
+                    operations[start].ids[3] |= end;
                     operations.push(Operation { ids: [0, END_GROUP, weights, 0], ..Operation::zeroed() });
                     group_depth -= 1;
                     continue;
@@ -300,6 +345,9 @@ impl CompositeProgram {
                 // A folder's Scale and Rotation (an instanced folder's too) re-place every fill inside it
                 let children_around = around.then(*contents);
 
+                // An open folder's contents keep only the geometry of the folders around it
+                let open = flatten.is_some_and(|open| open.contains(&id));
+
                 // Keep the group boundary when anchors escape its geometry restriction
                 if mask.is_none()
                     && set.channels.iter().all(|&(channel, _)| {
@@ -307,7 +355,8 @@ impl CompositeProgram {
                     })
                     && (geometry_mask == 0 || !groups::children_publish_anchors(project, children, depth + 1))
                 {
-                    layers.extend(children.iter().rev().map(|&child| (StackWork::Layer(child, depth + 1, geometry_mask), children_around)));
+                    let children_geometry = if open { inherited_geometry } else { geometry_mask };
+                    layers.extend(children.iter().rev().map(|&child| (StackWork::Layer(child, depth + 1, children_geometry), children_around)));
                     continue;
                 }
 
@@ -353,23 +402,24 @@ impl CompositeProgram {
                     .and_then(|len| LOOKUP_WORDS.checked_add(len))
                     .ok_or("The GPU group settings are too large.")?;
                 procedural.ramp_words.extend(weights.map(f32::to_bits));
-                let open = operations.len();
+                let begin_at = operations.len();
                 let mut op = Operation {
-                    ids: [0, BEGIN_GROUP, weight_offset, 0],
+                    ids: [0, BEGIN_GROUP, weight_offset, if open { groups::OPEN_GROUP } else { 0 }],
                     effects: [begin, count, 0, 0],
                     constraints: [geometry_mask, 0, height_params[0], height_params[1]],
                     ..Operation::zeroed()
                 };
                 op.balance[1] = background;
                 operations.push(op);
-                mask_layers.push((id, around, open as u32));
-                procedural.anchors.draw_ranges.push(open as u32..open as u32 + 1);
+                mask_layers.push((id, around, begin_at as u32));
+                procedural.anchors.draw_ranges.push(begin_at as u32..begin_at as u32 + 1);
                 group_depth += 1;
                 groups.depth = groups.depth.max(group_depth);
-                layers.push((StackWork::EndGroup(open), ContentsOffset::NONE));
+                layers.push((StackWork::EndGroup(begin_at), ContentsOffset::NONE));
 
-                // The group tests its geometry before entering. Children still apply their own masks
-                layers.extend(children.iter().rev().map(|&child| (StackWork::Layer(child, depth + 1, 0), children_around)));
+                // An open group applies its geometry only when publishing anchors
+                let children_geometry = if open { inherited_geometry } else { 0 };
+                layers.extend(children.iter().rev().map(|&child| (StackWork::Layer(child, depth + 1, children_geometry), children_around)));
                 continue;
             }
 
@@ -510,7 +560,8 @@ impl CompositeProgram {
                 let slot = channel_slot(channel);
 
                 // Neutral fills can reset a channel only after its first contribution
-                if !non_default[slot as usize]
+                if flatten.is_none()
+                    && !non_default[slot as usize]
                     && painted.is_none()
                     && brush_value.is_none()
                     && content_count == 0
@@ -651,6 +702,8 @@ impl CompositeProgram {
             udim_layout: layout,
             p3b_fields: p3b::FieldPlan::new(procedural.p3b_fields, set.material),
             micro: procedural.micro,
+            capture: None,
+            draws,
         })
     }
 
@@ -748,6 +801,8 @@ impl CompositeProgram {
             udim_layout: layout,
             p3b_fields: p3b::FieldPlan::new(procedural.p3b_fields, set.material),
             micro: procedural.micro,
+            capture: None,
+            draws: Vec::new(),
         })
     }
 }

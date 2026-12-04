@@ -216,7 +216,7 @@ pub(super) fn write_band_uniform(program: &CompositeProgram, values: &mut [u32; 
         fill_projection::band_uniform(program),
         point::band_uniform(program),
         stack::band_uniform(program),
-        [0; 4],
+        super::FlattenCapture::band_uniform(program.capture),
         [0; 4],
         lighting::band_uniform(program),
         brush::band_uniform(program),

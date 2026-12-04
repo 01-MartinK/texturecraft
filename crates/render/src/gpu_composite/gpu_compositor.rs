@@ -13,6 +13,9 @@ use super::{
     pre_pass_budget, pre_pass_paint_words, scratch_limit, udim, validate_triangle_grid, write_input, write_separate_bakes,
 };
 
+/// Bytes per texel a flatten capture writes: four f32 ([`super::FlattenCapture`])
+const CAPTURE_BYTES_PER_TEXEL: u32 = 16;
+
 pub(crate) struct GpuCompositor {
     pub(super) pipelines: Arc<std::sync::Mutex<CompositePipelines>>,
     /// The renderer's compile progress and disk cache
@@ -666,9 +669,13 @@ impl GpuCompositor {
 
         // P2: the anchor heights micro details read, composited by their capture programs first
         let captures = if program.micro.captures_anchors() { generator_p2::compose_captures(self, gpu, (ts, source_size), program)? } else { Vec::new() };
+
         let base = textures.first().ok_or("The GPU output textures are missing.")?;
-        let extent = (base.width(), base.height());
+        let extent = if program.is_capture() { source_size } else { (base.width(), base.height()) };
         let region = region.map(|r| r.viewport(shift, extent)).unwrap_or(CompositeRegion { min: [0; 2], max: [extent.0, extent.1] });
+
+        // Capture output starts at row zero even when its source band starts later
+        let output_top = if program.is_capture() { region.min[1] } else { 0 };
         let width = region.max[0].saturating_sub(region.min[0]);
         let height = region.max[1].saturating_sub(region.min[1]);
         if width == 0 || height == 0 {
@@ -764,7 +771,8 @@ impl GpuCompositor {
                 return None;
             }
 
-            let bytes_per_texel = kind.bytes_per_texel() as u32;
+            // A flatten capture writes four f32 per texel
+            let bytes_per_texel = if program.capture.is_some() { CAPTURE_BYTES_PER_TEXEL } else { kind.bytes_per_texel() as u32 };
             let offset = words_per_pixel;
             words_per_pixel += u64::from(bytes_per_texel / 4);
             Some((offset, bytes_per_texel))
@@ -1391,7 +1399,7 @@ impl GpuCompositor {
                             buffer: &scratch,
                             layout: wgpu::TexelCopyBufferLayout { offset: stride * offset, bytes_per_row: Some(pitch * bytes_per_texel), rows_per_image: None },
                         },
-                        wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x: left, y: top, z: 0 }, ..texture.as_image_copy() },
+                        wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x: left, y: top - output_top, z: 0 }, ..texture.as_image_copy() },
                         wgpu::Extent3d { width, height: rows, depth_or_array_layers: 1 },
                     );
                 }

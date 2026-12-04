@@ -96,6 +96,17 @@ impl Headless {
         Self::with_limits(crate::device_limits)
     }
 
+    /// A windowless compositor on a hardware adapter, matching the viewport's software and GL fallback
+    pub fn for_compositing() -> Result<Headless, String> {
+        let adapter = adapter()?;
+        let info = adapter.get_info();
+        if info.device_type == wgpu::DeviceType::Cpu || info.backend == wgpu::Backend::Gl {
+            return Err(format!("{} ({:?}) composites layers on the CPU", info.name, info.backend));
+        }
+
+        Self::from_adapter(adapter, crate::device_limits, None)
+    }
+
     /// [`Headless::new`] for a test: the device lives in a turn of its own, so no two tests of
     /// the process touch a GPU at once. Wgpu's GL backend gives up on a context another thread
     /// holds for long (llvmpipe on few cores), and the NVIDIA driver can deadlock when one test

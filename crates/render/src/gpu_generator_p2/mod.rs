@@ -441,7 +441,7 @@ pub(super) fn compile_captures(
 
     for anchor in anchors {
         let captured = capture_project(project, ts, anchor)?;
-        let mut program = CompositeProgram::compile_with_capture_budget(&captured, pixels, ts, 0, None, None, remaining)?;
+        let mut program = CompositeProgram::compile_with_capture_budget(&captured, pixels, ts, (0, None), None, None, remaining)?;
         program.micro.capture = true;
         program.display_outputs |= display_bit(DisplayKind::Height);
         plan.captures.push(MicroCapture { anchor, program: Box::new(program) });

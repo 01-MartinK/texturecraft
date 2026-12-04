@@ -184,10 +184,19 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
         let channel = params.anchor.x;
         let color_channel = channel == 0u || (channel >= 7u && channel <= 11u);
         var result = params.anchor_default.rgb;
+
+        // Match the folder capture's black or white starting value
+        let flatten_start = params.packages[3];
+        if flatten_start.z == 1u {
+            result = vec3(bitcast<f32>(flatten_start.w));
+        }
         var parents: array<vec3<f32>, FOLDER_LEVELS>;
         var group_masks: array<f32, FOLDER_LEVELS>;
         var depth = 0u;
         for (var i = first; i < end; i++) {
+            if flatten_start.z >= 2u && i + 2u == flatten_start.z {
+                result = vec3(bitcast<f32>(flatten_start.w));
+            }
             let input = i == input_step;
             var source = layers[select(i, params.field_layout.z - 1u, input)];
             if capture && !input {
@@ -220,7 +229,7 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
 
                 if composite_groups && source.ids.y == BEGIN_GROUP {
                     parents[depth] = result;
-                    group_masks[depth] = value;
+                    group_masks[depth] = select(value, 1.0, (source.ids.w & OPEN_GROUP) != 0u);
                     depth += 1u;
                     continue;
                 }
