@@ -243,6 +243,7 @@ fn material_at(session: &Session, texels: &[(u32, u32)]) -> std::result::Result<
             images: &session.images,
             shift: 0,
             padding: None,
+            cancel: None,
         };
         if let Some(samples) = crate::composite_device::samples(session.composite_device.as_deref(), &job, texels)? {
             return Ok(Some(samples));

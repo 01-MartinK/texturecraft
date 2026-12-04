@@ -1,5 +1,6 @@
 //! A bounded, disposable material image for a viewport with a cold composite.
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use texturecraft_compose::{BakedMaps, Composite, DisplayKind, ImageStore, Inputs, PixelStore, all_tiles, composite_tiles, kinds_for, tile_bytes};
 use texturecraft_core::{AoMixing, Channel, Project};
@@ -68,11 +69,13 @@ impl Session {
 impl OverviewSnapshot {
     /// The overview composited on `device` when given (at the set's size halved by the
     /// overview's step, reading every step-th texel); without a device, or when it refuses the
-    /// material, on the CPU. A device error is returned, not redone on the CPU.
-    pub fn render(&self, device: Option<&dyn CompositeDevice>) -> Result<MaterialOverview, String> {
+    /// material, on the CPU. A device error is returned, not redone on the CPU. Once `cancel`
+    /// is set the device stops before its next composite and nothing composites on the CPU.
+    pub fn render(&self, device: Option<&dyn CompositeDevice>, cancel: Option<&AtomicBool>) -> Result<MaterialOverview, String> {
         if let Some(device) = device {
-            match self.on_device(device) {
+            match self.on_device(device, cancel) {
                 Ok(overview) => return Ok(overview),
+                Err(GpuFailure::Refused(_)) if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) => return Err("the overview was cancelled".into()),
                 Err(GpuFailure::Refused(_)) => {}
                 Err(GpuFailure::Device(error)) => return Err(error),
             }
@@ -81,7 +84,7 @@ impl OverviewSnapshot {
         self.on_cpu().ok_or_else(|| "the texture set no longer exists".to_string())
     }
 
-    fn on_device(&self, device: &dyn CompositeDevice) -> Result<MaterialOverview, GpuFailure> {
+    fn on_device(&self, device: &dyn CompositeDevice, cancel: Option<&AtomicBool>) -> Result<MaterialOverview, GpuFailure> {
         let set = self.project.texture_sets.get(self.ts).ok_or_else(|| GpuFailure::Refused("the texture set no longer exists".into()))?;
         let job = CompositeJob {
             project: &self.project,
@@ -93,6 +96,7 @@ impl OverviewSnapshot {
             images: &self.images,
             shift: self.shift,
             padding: self.padding.as_ref().map(|coverage| (coverage, crate::session::DISPLAY_PADDING)),
+            cancel,
         };
         let kinds: Vec<DisplayKind> = kinds_for(&set.channel_list()).collect();
         let (size, maps) = device.display_maps(&job, &kinds)?;

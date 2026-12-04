@@ -2,6 +2,7 @@
 //! the material overview) on the GPU without the engine depending on wgpu.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use texturecraft_compose::{BakedMaps, DisplayKind, ImageStore, PixelStore, ThumbImage, ThumbOutput};
 use texturecraft_core::Project;
@@ -13,7 +14,8 @@ use crate::preview::Sample;
 
 /// Texture set `ts` of `project` on `mesh`, with `gbuf` at the set's size, composited at the
 /// set's size halved `shift` times (every 2^shift-th texel); display maps pad UV islands from
-/// `padding` (coverage and radius in set texels) when given
+/// `padding` (coverage and radius in set texels) when given. The device stops before its next
+/// composite once `cancel` is set (and answers a device error nobody waits for).
 pub struct CompositeJob<'a> {
     pub project: &'a Project,
     pub ts: usize,
@@ -24,6 +26,7 @@ pub struct CompositeJob<'a> {
     pub images: &'a ImageStore,
     pub shift: u32,
     pub padding: Option<(&'a Arc<UvGBuffer>, u32)>,
+    pub cancel: Option<&'a AtomicBool>,
 }
 
 /// The display maps' size and each map's bytes
@@ -130,7 +133,7 @@ mod tests {
         let snapshot = session.overview_snapshot(0, 128).unwrap();
 
         let fake = device(None);
-        let overview = snapshot.render(Some(&fake)).unwrap();
+        let overview = snapshot.render(Some(&fake), None).unwrap();
         assert_eq!(overview.size, (128, 128));
         assert!(
             fake.composites.load(Ordering::Relaxed) == 1
@@ -138,8 +141,8 @@ mod tests {
         );
 
         let error = GpuFailure::Device("The GPU reported an error in a test".into());
-        assert_eq!(snapshot.render(Some(&device(Some(error.clone())))).err(), Some(error.to_string()));
-        let refused = snapshot.render(Some(&device(Some(GpuFailure::Refused("a test refusal".into()))))).unwrap();
+        assert_eq!(snapshot.render(Some(&device(Some(error.clone()))), None).err(), Some(error.to_string()));
+        let refused = snapshot.render(Some(&device(Some(GpuFailure::Refused("a test refusal".into())))), None).unwrap();
         let on_cpu = session.material_overview(0, 128).unwrap();
         assert_eq!((refused.size, refused.maps), (on_cpu.size, on_cpu.maps));
     }

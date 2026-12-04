@@ -344,6 +344,16 @@ const UPLOAD_CHUNK: usize = 64;
 struct OverviewJob {
     ts: usize,
     result: std::sync::mpsc::Receiver<Result<texturecraft_engine::MaterialOverview, String>>,
+    /// Set when the job is dropped (reset, shift change, preview off, the set's composite
+    /// arrived): the worker stops before its next composite
+    cancel: Arc<AtomicBool>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for OverviewJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -355,12 +365,14 @@ impl OverviewJob {
         device: Arc<dyn texturecraft_engine::composite_device::CompositeDevice>,
     ) -> Option<OverviewJob> {
         let (sender, result) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = cancel.clone();
         let spawned = std::thread::Builder::new().name("material-overview".into()).spawn(move || {
             // The receiver is gone when the set was reset meanwhile: nothing waits for this one
-            let _ = sender.send(snapshot.render(Some(device.as_ref())));
+            let _ = sender.send(snapshot.render(Some(device.as_ref()), Some(&cancelled)));
         });
         match spawned {
-            Ok(_) => Some(OverviewJob { ts, result }),
+            Ok(_) => Some(OverviewJob { ts, result, cancel }),
             Err(error) => {
                 log::error!("The material overview could not start: {error}");
                 None
@@ -678,15 +690,29 @@ impl GpuLink {
         let global_reason = self.gpu_composite_reason(interactive);
         let mut submitted_stroke = false;
         let mut cpu_changed = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let overview_device = self.composite_device().is_some();
+        #[cfg(target_arch = "wasm32")]
+        let overview_device = false;
         for (ts, state) in self.compositors.iter_mut().enumerate() {
             let reason = match state.plan(session, ts, shift, global_reason, None, self.underlay_budget) {
                 Ok(program) => {
+                    // Until the set's first composite is accepted (its pipelines may still
+                    // compile), the composite device makes its overview off the UI thread; an
+                    // overview arriving after the composite does not replace it
+                    let first_composite = overview_device && program.as_ref().is_some_and(|program| !program.is_neutral());
                     if let Some(program) = program {
                         out.composites.push(state.submission(ts, program));
                         submitted_stroke |= session.pending_display_stroke(ts).is_some();
                         self.sent.entry(ts).or_default().extend(DisplayKind::ALL);
                     }
-                    self.pending_overviews.remove(&ts);
+                    if !first_composite {
+                        self.pending_overviews.remove(&ts);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if self.overview_job.as_ref().is_some_and(|job| job.ts == ts) {
+                            self.overview_job = None;
+                        }
+                    }
                     self.active_overviews.remove(&ts);
                     ""
                 }
@@ -973,7 +999,12 @@ impl GpuLink {
         let next_overview = {
             if !gpu_mask && let Some((ts, overview)) = OverviewJob::take(&mut self.overview_job, session) {
                 self.sent.entry(ts).or_default().extend(overview.maps.iter().map(|(kind, _)| *kind));
-                self.active_overviews.insert(ts);
+
+                // Turning the preview off clears it only from sets the CPU composites: a set the
+                // GPU composites shows its composite (or the overview until it arrives)
+                if !self.compositors.get(ts).is_some_and(SetCompositor::uses_gpu) {
+                    self.active_overviews.insert(ts);
+                }
                 out.overview = Some((ts, overview));
                 out.late_overview = true;
             }
@@ -2993,6 +3024,81 @@ pub(crate) mod tests {
         late.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
         let base = &gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize];
         assert_eq!((base.width(), base.height()), (size, size), "the late overview does not replace the composite");
+    }
+
+    /// A set the GPU composites shows its material overview from the composite device while its
+    /// first composite still waits for its pipelines
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_gpu_composited_set_shows_its_overview_before_its_composite() {
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let device = Arc::new(HeadlessPreviews::new(&gpu));
+        let size = 1024;
+        let mut session = Session::new_project("overview", primitives::plane(1.0, 1), "builtin:plane", None, size).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+        let mut link = link();
+        link.gpu_composite_enabled = true;
+        link.composite_device = Some(device.clone());
+
+        // The renderer answers every composite "pipelines pending", as while they compile
+        let mut frame = |link: &mut GpuLink, session: &mut Session| {
+            let mut scene = link.sync(session, None, None, 0, 0.0);
+            assert!(scene.composites.iter().all(|submission| submission.ts == 0 && !submission.program.is_neutral()));
+            for submission in std::mem::take(&mut scene.composites) {
+                submission.pending.store(true, Ordering::Release);
+            }
+            scene.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
+            scene.overview.is_some()
+        };
+        let mut arrived = frame(&mut link, &mut session);
+        assert!(link.compositors[0].uses_gpu() && link.overview_job.is_some(), "the GPU set's overview starts on the device");
+        for _ in 0..6000 {
+            if arrived {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            arrived = frame(&mut link, &mut session);
+        }
+        assert!(arrived && device.composited.load(Ordering::Relaxed) > 0, "the overview arrives from the device");
+        let base = &gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize];
+        assert_eq!((base.width(), base.height()), (size / 8, size / 8), "the set shows the overview before its composite");
+    }
+
+    /// Dropping an overview job (a reset, a shift change, the preview turned off, the set's
+    /// composite accepted) stops its worker before it composites
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_dropped_overview_job_stops_before_it_composites() {
+        use texturecraft_engine::composite_device::{CompositeDevice, CompositeJob, DisplayMaps};
+        use texturecraft_engine::gpu_failure::GpuFailure;
+
+        /// The test GPU's previews, telling whether each display-map composite succeeded
+        struct Watched(HeadlessPreviews, Mutex<std::sync::mpsc::Sender<bool>>);
+        impl CompositeDevice for Watched {
+            fn display_maps(&self, job: &CompositeJob, kinds: &[DisplayKind]) -> Result<DisplayMaps, GpuFailure> {
+                let maps = self.0.display_maps(job, kinds);
+                let _ = self.1.lock().unwrap().send(maps.is_ok());
+                maps
+            }
+
+            fn thumbnail(
+                &self,
+                job: &CompositeJob,
+                output: texturecraft_engine::compose::ThumbOutput,
+            ) -> Result<texturecraft_engine::compose::ThumbImage, GpuFailure> {
+                self.0.thumbnail(job, output)
+            }
+        }
+
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let (sender, composites) = std::sync::mpsc::channel();
+        let device = Arc::new(Watched(HeadlessPreviews::new(&gpu), Mutex::new(sender)));
+        let mut session = Session::new_project("overview", primitives::plane(1.0, 1), "builtin:plane", None, 512).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+        let job = OverviewJob::start(0, session.overview_snapshot(0, 128).unwrap(), device.clone());
+        drop(job);
+        let composited = composites.recv_timeout(std::time::Duration::from_secs(600)).expect("the worker answers");
+        assert!(!composited && device.0.composited.load(Ordering::Relaxed) == 0, "the dropped job does not composite");
     }
 
     /// The preview compositor on the test GPU (asynchronous, as the app's), counting the display

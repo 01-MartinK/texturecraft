@@ -146,6 +146,7 @@ impl ThumbSnapshot {
             images: &self.images,
             shift,
             padding: None,
+            cancel: None,
         };
         match device.thumbnail(&job, plan.output) {
             Ok(image) => Ok(Some(Some(square(&image, THUMB_TEXELS)))),

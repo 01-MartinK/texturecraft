@@ -33,7 +33,7 @@ impl CompositeDevice for PreviewCompositeDevice {
 }
 
 fn inputs<'a>(job: &CompositeJob<'a>) -> PreviewInputs<'a> {
-    let CompositeJob { project, ts, pixels, mesh, gbuf, baked, images, shift, padding } = *job;
+    let CompositeJob { project, ts, pixels, mesh, gbuf, baked, images, shift, padding, cancel: _ } = *job;
     PreviewInputs { project, ts, pixels, mesh, gbuf, baked, images, shift, padding }
 }
 
@@ -41,12 +41,18 @@ fn failure(failure: PreviewFailure) -> GpuFailure {
     match failure {
         PreviewFailure::Refused(reason) => GpuFailure::Refused(reason),
         PreviewFailure::Device(error) => GpuFailure::Device(error),
+        PreviewFailure::Cancelled => GpuFailure::Device("the preview was cancelled".into()),
     }
 }
 
-/// Run `prepared` on `compositor`, locking it only for each composite
-fn run(compositor: &Mutex<PreviewCompositor>, (device, queue): (&wgpu::Device, &wgpu::Queue), prepared: &PreparedPreview) -> Result<PreviewResult, GpuFailure> {
-    run_until_ready(prepared, |prepared| compositor.lock().unwrap_or_else(PoisonError::into_inner).run(device, queue, prepared)).map_err(failure)
+/// Run `prepared` on `compositor`, locking it only for each composite, until `job` is cancelled
+fn run(
+    compositor: &Mutex<PreviewCompositor>,
+    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    job: &CompositeJob,
+    prepared: &PreparedPreview,
+) -> Result<PreviewResult, GpuFailure> {
+    run_until_ready(prepared, job.cancel, |prepared| compositor.lock().unwrap_or_else(PoisonError::into_inner).run(device, queue, prepared)).map_err(failure)
 }
 
 /// [`CompositeDevice::display_maps`] on `compositor`
@@ -57,7 +63,7 @@ pub(super) fn display_maps(
     kinds: &[DisplayKind],
 ) -> Result<texturecraft_engine::composite_device::DisplayMaps, GpuFailure> {
     let prepared = PreparedPreview::maps(&inputs(job), kinds).map_err(failure)?;
-    match run(compositor, gpu, &prepared)? {
+    match run(compositor, gpu, job, &prepared)? {
         PreviewResult::Maps(maps) => Ok(maps),
         PreviewResult::Thumbnail(..) => Err(GpuFailure::Refused("the preview is not display maps".into())),
     }
@@ -71,7 +77,7 @@ pub(super) fn thumbnail(
     output: ThumbOutput,
 ) -> Result<ThumbImage, GpuFailure> {
     let prepared = PreparedPreview::thumbnail(&inputs(job), output).map_err(failure)?;
-    match run(compositor, gpu, &prepared)? {
+    match run(compositor, gpu, job, &prepared)? {
         PreviewResult::Thumbnail(width, height, rgba) => Ok(ThumbImage { width, height, rgba }),
         PreviewResult::Maps(_) => Err(GpuFailure::Refused("the preview is not a thumbnail".into())),
     }

@@ -9,6 +9,7 @@
 //! composites, never while the CPU compiles the program or the GPU compiles pipelines.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use texturecraft_compose::{BakedMaps, DisplayKind, ImageStore, PixelStore, ThumbOutput};
 use texturecraft_core::Project;
@@ -44,6 +45,8 @@ pub enum PreviewFailure {
     Refused(String),
     /// The GPU reported an error (after one retry when it ran out of memory)
     Device(String),
+    /// The caller cancelled the preview before it composited
+    Cancelled,
 }
 
 /// What a prepared preview reads back
@@ -112,12 +115,18 @@ impl PreparedPreview {
 }
 
 /// Run `prepared` until its pipelines are ready: `run` composites once (taking the caller's
-/// lock only for that) and answers None while the pipelines still compile
+/// lock only for that) and answers None while the pipelines still compile. Once `cancel` is
+/// set, it stops before the next composite.
 pub fn run_until_ready(
     prepared: &PreparedPreview,
+    cancel: Option<&AtomicBool>,
     mut run: impl FnMut(&PreparedPreview) -> Result<Option<PreviewResult>, PreviewFailure>,
 ) -> Result<PreviewResult, PreviewFailure> {
     loop {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
+            return Err(PreviewFailure::Cancelled);
+        }
+
         if let Some(result) = run(prepared)? {
             return Ok(result);
         }
@@ -150,7 +159,7 @@ impl PreviewCompositor {
         kinds: &[DisplayKind],
     ) -> Result<DisplayMaps, PreviewFailure> {
         let prepared = PreparedPreview::maps(inputs, kinds)?;
-        match run_until_ready(&prepared, |prepared| self.run(device, queue, prepared))? {
+        match run_until_ready(&prepared, None, |prepared| self.run(device, queue, prepared))? {
             PreviewResult::Maps(maps) => Ok(maps),
             PreviewResult::Thumbnail(..) => Err(refused("the preview is not display maps")),
         }
@@ -167,7 +176,7 @@ impl PreviewCompositor {
         thumb: ThumbOutput,
     ) -> Result<(u32, u32, Vec<u8>), PreviewFailure> {
         let prepared = PreparedPreview::thumbnail(inputs, thumb)?;
-        match run_until_ready(&prepared, |prepared| self.run(device, queue, prepared))? {
+        match run_until_ready(&prepared, None, |prepared| self.run(device, queue, prepared))? {
             PreviewResult::Thumbnail(width, height, rgba) => Ok((width, height, rgba)),
             PreviewResult::Maps(_) => Err(refused("the preview is not a thumbnail")),
         }
