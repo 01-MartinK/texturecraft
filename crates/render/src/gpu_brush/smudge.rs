@@ -200,7 +200,8 @@ fn alpha_index(scalars: u32, color: bool, layer: u32) -> u32 {
 /// value layers, four channels per layer
 fn upload_coverage(queue: &wgpu::Queue, maps: &SourceMaps, layout: &[(Channel, bool, u32)], coverage: &[TileImage]) {
     let scalars = layout.iter().filter(|(_, color, _)| !*color).count() as u32;
-    let mut indexed: Vec<(u32, &TileImage)> = layout.iter().zip(coverage).map(|((_, color, layer), image)| (alpha_index(scalars, *color, *layer), image)).collect();
+    let mut indexed: Vec<(u32, &TileImage)> =
+        layout.iter().zip(coverage).map(|((_, color, layer), image)| (alpha_index(scalars, *color, *layer), image)).collect();
     indexed.sort_by_key(|(index, _)| *index);
     for group in indexed.chunks(4) {
         let tiles: std::collections::BTreeSet<(u32, u32)> = group.iter().flat_map(|(_, image)| image.allocated()).collect();
@@ -655,7 +656,8 @@ impl GpuBrushStroke {
 
         self.validate_readback_tiles(tiles)?;
         let (width, height) = (self.input.uv.width, self.input.uv.height);
-        let layers: Vec<(Channel, u32)> = smudge.channels.iter().filter_map(|&(channel, color, layer)| Some((channel, smudge.alpha_layer(color, layer)?))).collect();
+        let layers: Vec<(Channel, u32)> =
+            smudge.channels.iter().filter_map(|&(channel, color, layer)| Some((channel, smudge.alpha_layer(color, layer)?))).collect();
         let mut alphas: BTreeMap<Channel, TileImage> = layers.iter().map(|(channel, _)| (*channel, TileImage::new(width, height, 1))).collect();
         if tiles.is_empty() || layers.is_empty() {
             return Ok(alphas);
@@ -732,7 +734,9 @@ impl GpuBrushStroke {
         for (index, (source, words)) in smudge.sources.iter().zip(state.as_chunks::<{ LANE_WORDS as usize }>().0).enumerate() {
             let previous = (words[0] != 0).then(|| [f32::from_bits(words[1]), f32::from_bits(words[2])]);
             let (carried, alphas) = match smudge.lanes.get(index).filter(|_| smudge.isolated) {
-                Some(lane) => (Some(self.read_maps(smudge, (&lane.alpha, &lane.scalars, &lane.colors), tiles)?), self.read_alphas_of(smudge, &lane.scalars, tiles)?),
+                Some(lane) => {
+                    (Some(self.read_maps(smudge, (&lane.alpha, &lane.scalars, &lane.colors), tiles)?), self.read_alphas_of(smudge, &lane.scalars, tiles)?)
+                }
                 None => (None, BTreeMap::new()),
             };
             lanes.push(SmudgeLane { source: *source, previous, carried, alphas });

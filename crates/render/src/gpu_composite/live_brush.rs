@@ -69,9 +69,10 @@ impl LiveBrush {
         let carried_fits = self.carried.as_ref().is_none_or(|carried| {
             fits(&carried.scalars)
                 && fits(&carried.colors)
-                && carried.channels.iter().all(|(channel, slot)| {
-                    slot.color == (channel.components() == 3) && slot.layer < 1 << 12 && slot.alpha.is_none_or(|layer| layer < 1 << 15)
-                })
+                && carried
+                    .channels
+                    .iter()
+                    .all(|(channel, slot)| slot.color == (channel.components() == 3) && slot.layer < 1 << 12 && slot.alpha.is_none_or(|layer| layer < 1 << 15))
         });
         if !carried_fits {
             return Err("The live clone values do not match the texture set.");

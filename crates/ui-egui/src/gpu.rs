@@ -2157,7 +2157,8 @@ pub(crate) mod tests {
             assert!(!link.compositors[0].failed.load(Ordering::Acquire), "the GPU refused the set");
             assert_eq!(link.compositor_status().0, "Layers: GPU");
             // Only a missing adapter skips the test: once the set composites, it reads back
-            let (width, height, image) = Readback::blocking(&headless.device, &headless.queue, headless.renderer.display_textures()[0][0]).expect("the composite reads back");
+            let (width, height, image) =
+                Readback::blocking(&headless.device, &headless.queue, headless.renderer.display_textures()[0][0]).expect("the composite reads back");
             Some(((width, height), image))
         };
         let Some((banded_extent, banded)) = composite(Some(256 << 10)) else { return };
@@ -3564,7 +3565,11 @@ pub(crate) mod tests {
             session.tool.path.points = points;
             let report = execute(&mut session, "tool.path", &json!({"viewport": [400, 400], "commit": true})).unwrap();
             let effect = texturecraft_engine::core::LayerId(report["committed"]["effect"].as_u64().unwrap());
-            assert!(!session.log.entries().iter().any(|entry| entry.message.starts_with("Brush: CPU") || entry.message.starts_with("GPU brush could not start")), "{:?}", session.log.entries().iter().map(|entry| entry.message.clone()).collect::<Vec<_>>());
+            assert!(
+                !session.log.entries().iter().any(|entry| entry.message.starts_with("Brush: CPU") || entry.message.starts_with("GPU brush could not start")),
+                "{:?}",
+                session.log.entries().iter().map(|entry| entry.message.clone()).collect::<Vec<_>>()
+            );
             session.doc.pixels.layer(effect, Channel::BaseColor).unwrap().clone()
         };
 

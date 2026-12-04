@@ -30,7 +30,14 @@ pub(super) struct SetCompositor {
 
 impl SetCompositor {
     pub(super) fn submission(&self, ts: usize, program: CompositeProgram) -> CompositeSubmission {
-        CompositeSubmission { ts, program, failed: self.failed.clone(), pending: self.pending.clone(), underlay_drawn: self.underlay_drawn.clone(), written: Default::default() }
+        CompositeSubmission {
+            ts,
+            program,
+            failed: self.failed.clone(),
+            pending: self.pending.clone(),
+            underlay_drawn: self.underlay_drawn.clone(),
+            written: Default::default(),
+        }
     }
 
     pub(super) fn uses_gpu(&self) -> bool {

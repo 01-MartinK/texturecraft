@@ -693,7 +693,9 @@ impl Pickup {
                 let alphas = if per_channel {
                     self.alphas
                         .iter()
-                        .map(|(channel, image)| (*channel, lane.alphas.get(channel).cloned().unwrap_or_else(|| TileImage::new(image.width(), image.height(), 1))))
+                        .map(|(channel, image)| {
+                            (*channel, lane.alphas.get(channel).cloned().unwrap_or_else(|| TileImage::new(image.width(), image.height(), 1)))
+                        })
                         .collect()
                 } else {
                     BTreeMap::new()

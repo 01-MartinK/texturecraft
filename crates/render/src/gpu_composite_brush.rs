@@ -287,7 +287,9 @@ mod tests {
         let values =
             BTreeMap::from([(Channel::BaseColor, [0.9, 0.1, 0.1]), (Channel::Height, [0.0; 3]), (Channel::Roughness, [0.0; 3]), (Channel::Metallic, [1.0; 3])]);
         let paint: BTreeMap<Channel, TileImage> = channels.iter().filter_map(|&channel| Some((channel, pixels.layer(layer_id, channel)?.clone()))).collect();
-        for (mode, own) in [(PickupMode::Clone { offset: OFFSET }, false), (PickupMode::Smudge { strength: 0.8 }, false), (PickupMode::Smudge { strength: 0.8 }, true)] {
+        for (mode, own) in
+            [(PickupMode::Clone { offset: OFFSET }, false), (PickupMode::Smudge { strength: 0.8 }, false), (PickupMode::Smudge { strength: 0.8 }, true)]
+        {
             let pickup =
                 if own { Pickup::from_paint(mode, paint.clone(), gbuf.clone(), channels) } else { Pickup::new(mode, source.clone(), gbuf.clone(), channels) };
             let input = crate::gpu_brush::BrushInput {

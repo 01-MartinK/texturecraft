@@ -609,8 +609,14 @@ mod tests {
         let wall = |shift: f32| [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].map(|(x, y)| Vec3::new(x + shift, y, 0.0));
         let uvs = [(0.1, 0.9), (0.9, 0.9), (0.1, 0.1), (0.9, 0.1)].map(|(u, v)| Vec2::new(u, v));
         let mesh = Arc::new(
-            Mesh::from_parts(wall(0.0).into_iter().chain(wall(4.0)).collect(), None, uvs.into_iter().chain(uvs).collect(), vec![0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7], "Walls")
-                .unwrap(),
+            Mesh::from_parts(
+                wall(0.0).into_iter().chain(wall(4.0)).collect(),
+                None,
+                uvs.into_iter().chain(uvs).collect(),
+                vec![0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7],
+                "Walls",
+            )
+            .unwrap(),
         );
         let (bvh, uv) = (Arc::new(Bvh::new(&mesh)), Arc::new(UvGBuffer::new(&mesh, 0, 64, 64)));
         assert!(uv.shared_surfaces);
