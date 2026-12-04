@@ -68,8 +68,9 @@ impl BandedInputs {
         }
 
         // The UV surface and coverage share their first row (`Params.inputs.x`): band both
+        // where the program reads them
         if banded.surface || banded.coverage {
-            banded.surface = program.surface.is_some();
+            banded.surface = banded.surface || (program.surface.is_some() && (program.needs_surface || !program.geometry.parts.is_empty()));
             banded.coverage = program.coverage.is_some();
         }
 

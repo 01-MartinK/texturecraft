@@ -1024,8 +1024,9 @@ impl GpuCompositor {
         // only filter stages (fields, anchors, captures) build elsewhere. A reduced composite
         // (a thumbnail) then uploads only those texels.
         let sampled = (shift, shift > 0 && halo == 0 && program.filters.stages.is_empty());
-        // The UV padding of a field texel reaches its radius past the field's halo
-        let reach = halo.saturating_add(radius);
+        // The UV padding of a field texel reaches its radius past the field's halo, and bilinear
+        // projections and height slopes read one row past a texel
+        let reach = halo.saturating_add(radius).saturating_add(1);
         let inputs_fit = |chunk| !banded.any() || banded.fit(&limits, program, source_size.1, input_rows(chunk, shift, reach, source_size.1));
         let windows = match paint_windows(program, region, source_size, sampled, halo, max_words, &inputs_fit) {
             Err(_) if max_words < device_words => {

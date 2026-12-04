@@ -396,7 +396,8 @@ mod tests {
     /// Tiling: a set whose baked maps (World Normal adds a second row block) are taller than
     /// the device's texture side, and one whose UV coverage exceeds its storage binding, composite
     /// on the GPU in row bands that upload only their rows, as the CPU does: a blurred mask
-    /// reads across the band edges, and a partial update across them matches the full one (the
+    /// reads across the band edges, and a partial update (from a band not at the set's top)
+    /// matches the full one (the
     /// mask preview is compared in the coverage case: a blurred mask's preview differs today)
     #[test]
     fn inputs_larger_than_the_device_composite_in_bands() {
