@@ -2148,29 +2148,32 @@ pub(crate) mod tests {
         link.gpu_composite_enabled = true;
         link.brush_device = Some(brush.clone());
 
-        // The first dab's texel after a frame, and the frame's errors; `fail` makes its composite fail on the device
-        let frame = |link: &mut GpuLink, s: &mut Session, fail: bool| -> ([u8; 4], Vec<(usize, String)>) {
+        // The first dab's texel after a frame, whether each composite of the frame covered the
+        // whole set, and the frame's errors; `fail` makes its composite fail on the device
+        let frame = |link: &mut GpuLink, s: &mut Session, fail: bool| -> ([u8; 4], Vec<bool>, Vec<(usize, String)>) {
             let scene = link.sync(s, None, None, 0, 0.0);
+            let whole = scene.composites.iter().map(|composite| composite.program.region().is_none()).collect();
             let gpu = &mut *brush.0.lock().unwrap();
             gpu.renderer.fail_next_gpu_attempts(if fail { 2 } else { 0 });
             let (_, errors, _) = scene.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
             gpu.renderer.fail_next_gpu_attempts(0);
             let gpu: &Headless = gpu;
-            (read_display(gpu, gpu.renderer.display_textures()[0][0], first_texel.x, first_texel.y), errors)
+            (read_display(gpu, gpu.renderer.display_textures()[0][0], first_texel.x, first_texel.y), whole, errors)
         };
-        let (neutral, errors) = frame(&mut link, &mut s, false);
+        let (neutral, _, errors) = frame(&mut link, &mut s, false);
         assert!(errors.is_empty(), "{errors:?}");
 
         s.brush_device = link.brush_device(&s);
         s.begin_stroke_uv(first, 1.0).unwrap();
         assert!(s.device_stroke().is_some());
-        let (_, errors) = frame(&mut link, &mut s, true);
+        let (_, _, errors) = frame(&mut link, &mut s, true);
         assert!(errors.iter().any(|(_, error)| texturecraft_render::gpu_memory::is_device_error(error)), "{errors:?}");
         assert_ne!(link.compositor_status().0, "Layers: CPU", "the set does not move to the CPU");
 
         s.continue_stroke_uv(second, 1.0);
-        let (shown, errors) = frame(&mut link, &mut s, false);
+        let (shown, whole, errors) = frame(&mut link, &mut s, false);
         assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(whole, [true], "the next composite redraws the whole set, not only the new dab's tiles");
         assert_ne!(shown, neutral, "the dab the failed composite missed shows with the next one");
     }
 

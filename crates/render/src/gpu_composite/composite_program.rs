@@ -65,6 +65,11 @@ pub struct CompositeProgram {
 }
 
 impl CompositeProgram {
+    /// The part of the set the program composites; None for the whole set
+    pub fn region(&self) -> Option<CompositeRegion> {
+        self.region
+    }
+
     /// Maximum size of a resident linear material underlay for this device.
     pub fn material_underlay_limit(limits: &wgpu::Limits) -> u64 {
         if limits.max_storage_buffers_per_shader_stage >= 7 && limits.max_bindings_per_bind_group >= 20 {
