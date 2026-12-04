@@ -560,12 +560,28 @@ mod tests {
         let mesh = Arc::new(primitives::plane(1.0, 1));
         let bvh = Arc::new(Bvh::new(&mesh));
         let uv = Arc::new(UvGBuffer::new(&mesh, 0, size, size));
-        let settings = BrushSettings { alpha_library: Some("scratches".into()), ..Default::default() };
-        let input = BrushInput { mesh, bvh, uv, material: 0, depth: None, settings, alpha_image: None, stencil: None, limit: None };
+        let settings = BrushSettings { alpha_library: Some("scratches".into()), size: 0.5, ..Default::default() };
+        let input = || BrushInput {
+            mesh: mesh.clone(),
+            bvh: bvh.clone(),
+            uv: uv.clone(),
+            material: 0,
+            depth: None,
+            settings: settings.clone(),
+            alpha_image: None,
+            stencil: None,
+            limit: None,
+        };
 
-        gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).unwrap();
+        // A failed start keeps no tip its error may have left invalid: the retry generates it
+        gpu.renderer.fail_next_gpu_attempts(1);
+        assert!(gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input()).is_err());
+        assert_eq!(gpu.renderer.library_tip_side(), None);
+        gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input()).unwrap();
 
         assert_eq!(gpu.renderer.library_tip_side(), Some(size.min(gpu.device.limits().max_texture_dimension_2d)));
+        assert_eq!(brush_pipeline::library_tip_side(0.05, (size, size), u32::MAX), 512, "a small brush keeps the CPU image's side");
+        assert_eq!(brush_pipeline::library_tip_side(0.5, (8192, 4096), 4096), 4096, "the device's texture side bounds the tip");
     }
 
     #[test]

@@ -1448,9 +1448,11 @@ impl Renderer {
 
         self.quick_mask = None;
 
-        // A late overview from the previous mesh must never replace the current textures
+        // A late overview from the previous mesh must never replace the current textures; the new
+        // mesh's overview may replace the previous mesh's
         for set in &mut self.sets {
             set.pending_seed = None;
+            set.written = false;
             set.pending.iter_mut().take(DisplayKind::ALL.len()).for_each(|slot| *slot = None);
         }
         if let Some(compositor) = &mut self.compositor {
@@ -1668,15 +1670,23 @@ impl Renderer {
             compositor.uv_surface(device, queue, &input.mesh, &input.uv).and_then(|surface| brush.begin(device, queue, input, surface))
         });
 
-        // A device error keeps the compositor and its cached inputs: a retry may free them
-        self.compositor = Some(compositor);
-        self.brush = Some(brush);
         // Tests: the simulated failure drops the stroke that did start
         #[cfg(any(test, feature = "test-support"))]
-        if let Some(left) = self.failing_gpu_attempts.checked_sub(1) {
-            self.failing_gpu_attempts = left;
-            return Err(crate::gpu_memory::out_of_memory_error("a test brush start", "simulated"));
+        let stroke = match self.failing_gpu_attempts.checked_sub(1) {
+            Some(left) => {
+                self.failing_gpu_attempts = left;
+                Err(crate::gpu_memory::out_of_memory_error("a test brush start", "simulated"))
+            }
+            None => stroke,
+        };
+
+        // A device error keeps the compositor and its cached inputs (a retry may free them), but
+        // not a library tip its error may have left invalid
+        if !matches!(stroke, Ok(Ok(_))) {
+            brush.forget_library_tip();
         }
+        self.compositor = Some(compositor);
+        self.brush = Some(brush);
         stroke?
     }
 

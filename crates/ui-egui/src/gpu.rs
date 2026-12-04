@@ -2938,6 +2938,7 @@ pub(crate) mod tests {
                 late = Some(scene);
                 break;
             }
+            assert!(scene.tiles.is_empty(), "the set's tiles wait for its overview");
         }
         let late = late.expect("the overview arrives");
         assert!(late.late_overview && device.composited.load(Ordering::Relaxed) > 0, "the overview comes from the device");

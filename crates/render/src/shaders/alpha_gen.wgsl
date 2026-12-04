@@ -4,9 +4,10 @@
 struct Alpha {
     // kind (the generator's place in SHAPES, 31 for letters), side, seed, item count
     header: vec4<u32>,
-    // the generator's settings (LibraryAlpha::gpu_spec), then the edge width in stamp units
+    // the generator's settings (LibraryAlpha::gpu_spec)
     values: array<vec4<f32>, 2>,
-    edge: vec4<f32>,
+    // the edge width in stamp units (f32 bits), the band's first row
+    band: vec4<u32>,
 }
 
 @group(0) @binding(0) var<uniform> alpha: Alpha;
@@ -28,7 +29,7 @@ fn step_smooth(e0: f32, e1: f32, x: f32) -> f32 {
 }
 
 fn soft_fill(d: f32, softness: f32) -> f32 {
-    return clamp(0.5 - d / (alpha.edge.x * softness), 0.0, 1.0);
+    return clamp(0.5 - d / (bitcast<f32>(alpha.band.x) * softness), 0.0, 1.0);
 }
 
 fn fill(d: f32) -> f32 {
@@ -292,12 +293,13 @@ fn shape(kind: u32, p: vec2<f32>) -> f32 {
 @compute @workgroup_size(8, 8)
 fn generate(@builtin(global_invocation_id) id: vec3<u32>) {
     let side = alpha.header.y;
-    if id.x >= side || id.y >= side { return; }
+    let texel = vec2(id.x, id.y + alpha.band.y);
+    if texel.x >= side || texel.y >= side { return; }
 
-    let centre = (vec2<f32>(id.xy) + 0.5) / f32(side);
+    let centre = (vec2<f32>(texel) + 0.5) / f32(side);
     let coverage = shape(alpha.header.x, vec2(centre.x * 2.0 - 1.0, 1.0 - centre.y * 2.0));
     let finite = coverage == coverage && abs(coverage) <= 3.40282347e38;
-    textureStore(level_out, vec2<i32>(id.xy), vec4(select(0.0, clamp(coverage, 0.0, 1.0), finite)));
+    textureStore(level_out, vec2<i32>(texel), vec4(select(0.0, clamp(coverage, 0.0, 1.0), finite)));
 }
 
 // The next level: the mean of each 2×2 block of the level above, as AlphaImage::new

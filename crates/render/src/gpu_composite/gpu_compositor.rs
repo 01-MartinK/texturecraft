@@ -350,7 +350,7 @@ impl GpuCompositor {
     /// After running out of GPU memory: the next update uploads paint in windows of half the
     /// largest one this update used, instead of asking for the same size again
     pub(crate) fn halve_paint_windows(&mut self) {
-        self.paint_word_limit = Some((self.largest_paint_words / 2).max(1));
+        self.paint_word_limit = (self.largest_paint_words > 1).then_some(self.largest_paint_words / 2);
     }
 
     /// Mark texture set `ts` as just composited, then evict the inputs of the least recently
@@ -731,6 +731,7 @@ impl GpuCompositor {
     ) -> Result<(), String> {
         let (device, queue) = gpu;
         let (ts, source_size, shift, region) = target;
+        self.largest_paint_words = 0;
 
         // P2: the anchor heights micro details read, composited by their capture programs first
         let captures = if program.micro.captures_anchors() { generator_p2::compose_captures(self, gpu, (ts, source_size), program)? } else { Vec::new() };
@@ -1004,8 +1005,16 @@ impl GpuCompositor {
             contents: if operations.is_empty() { bytemuck::bytes_of(&empty_operation) } else { bytemuck::cast_slice(operations.as_ref()) },
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let max_words = max_paint_words(&limits).min(self.paint_word_limit.unwrap_or(usize::MAX));
-        let windows = paint_windows(program, region, source_size, shift, halo, max_words)?;
+        // The memory retry's halved window; a texel whose paint it cannot hold takes what the device binds
+        let device_words = max_paint_words(&limits);
+        let mut max_words = device_words.min(self.paint_word_limit.unwrap_or(usize::MAX));
+        let windows = match paint_windows(program, region, source_size, shift, halo, max_words) {
+            Err(_) if max_words < device_words => {
+                max_words = device_words;
+                paint_windows(program, region, source_size, shift, halo, max_words)?
+            }
+            windows => windows?,
+        };
         self.largest_paint_words = windows.iter().map(|&(_, _, words)| words).max().unwrap_or(0);
 
         // The band uniform: the positional words, the field layout and the package vec4s

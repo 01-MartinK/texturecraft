@@ -88,6 +88,11 @@ impl BrushPipeline {
             .clone()
     }
 
+    /// Drop the generated library tip (a failed brush start may have left it invalid)
+    pub(crate) fn forget_library_tip(&mut self) {
+        self.library_tip = None;
+    }
+
     /// Tests: the side of the library alpha the last brush generated
     #[cfg(test)]
     pub(crate) fn library_tip_side(&self) -> Option<u32> {
@@ -95,20 +100,29 @@ impl BrushPipeline {
     }
 
     /// The library alpha `alpha` with `params`, generated on the GPU at `side` texels with its
-    /// mip chain (kept until another alpha, setting or side is asked for)
-    fn library_tip(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, alpha: &LibraryAlpha, params: &LibraryAlphaParams, side: u32) -> wgpu::TextureView {
+    /// mip chain (kept until another alpha, setting or side is asked for). A GPU error is
+    /// returned and nothing is kept, so the brush's memory retry generates it again.
+    fn library_tip(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        alpha: &LibraryAlpha,
+        params: &LibraryAlphaParams,
+        side: u32,
+    ) -> Result<wgpu::TextureView, String> {
         let key = (alpha.id.clone(), alpha.sanitized_parameters(params), side);
         if let Some((previous, view)) = &self.library_tip
             && *previous == key
         {
-            return view.clone();
+            return Ok(view.clone());
         }
 
         self.library_tip = None;
         let generator = self.alpha_generator.get_or_insert_with(|| AlphaGenerator::new(device));
-        let view = generator.generate(device, queue, &alpha.gpu_spec(params), side).create_view(&Default::default());
+        let texture = crate::gpu_trace::scoped(device, "library brush alpha", || generator.generate(device, queue, &alpha.gpu_spec(params), side))?;
+        let view = texture.create_view(&Default::default());
         self.library_tip = Some((key, view.clone()));
-        view
+        Ok(view)
     }
 
     fn brush_tip(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, input: &BrushInput) -> Result<(wgpu::TextureView, u32), String> {
@@ -125,12 +139,12 @@ impl BrushPipeline {
             return Ok((view, IMAGE_ALPHA_KIND));
         }
 
-        // A library alpha holds one tip texel per set texel for a stamp spanning the set (never
-        // coarser than the CPU image), up to the device's texture side
+        // A library alpha holds about one tip texel per set texel at the brush's full size (its
+        // radius is a fraction of the mesh's diagonal, taken as the set's side), never coarser
+        // than the CPU image, up to the device's texture side
         if let Some(alpha) = input.settings.library_alpha() {
-            let set_side = input.uv.width.max(input.uv.height).max(texturecraft_paint::alphas::BASE as u32);
-            let side = set_side.checked_next_power_of_two().unwrap_or(u32::MAX).min(device.limits().max_texture_dimension_2d);
-            return Ok((self.library_tip(device, queue, alpha, &input.settings.alpha_library_params, side), LIBRARY_ALPHA_KIND));
+            let side = library_tip_side(input.settings.size, (input.uv.width, input.uv.height), device.limits().max_texture_dimension_2d);
+            return Ok((self.library_tip(device, queue, alpha, &input.settings.alpha_library_params, side)?, LIBRARY_ALPHA_KIND));
         }
         self.library_tip = None;
 
@@ -268,4 +282,12 @@ impl BrushPipeline {
             spare_alpha: self.spare_alpha.clone(),
         })
     }
+}
+
+/// The side of a library tip for a brush of `size` (radius as a fraction of the mesh diagonal) on
+/// a set of `set` texels: the stamp's diameter in set texels as a power of two, at least the CPU
+/// image's side, at most `max_side`
+pub(super) fn library_tip_side(size: f32, set: (u32, u32), max_side: u32) -> u32 {
+    let diameter = (2.0 * size.max(0.0) * set.0.max(set.1) as f32).ceil().min(u32::MAX as f32) as u32;
+    diameter.max(texturecraft_paint::alphas::BASE as u32).checked_next_power_of_two().unwrap_or(u32::MAX).min(max_side.max(1))
 }
