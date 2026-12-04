@@ -18,6 +18,8 @@ mod settings_draft;
 mod settings_folder;
 mod settings_page;
 
+#[cfg(not(target_arch = "wasm32"))]
+use settings_draft::AGENTS;
 pub use settings_draft::SettingsDraft;
 #[cfg(not(target_arch = "wasm32"))]
 use settings_folder::SettingsFolder;
@@ -70,6 +72,13 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
     let frame_width = egui::Frame::window(&ctx.global_style()).total_margin().sum().x;
     let content_width = (viewport.width() - frame_width).clamp(0.0, PAGE_BUTTON.x + PAGE_WIDTH + CONTENT_WIDTH_ALLOWANCE_POINTS);
 
+    // The AI Agents page: on the desktop, with the suite's `AI-MCP` flag (TextureCraft had no agent settings before the
+    // ArtCraft Launcher's switch, so without the flag there is nothing to set)
+    let agents_page = agents_page_shown(app);
+    if draft.page == SettingsPage::Agents && !agents_page {
+        draft.page = SettingsPage::General;
+    }
+
     // The shortcut checker follows the working copy, so the page icon and the footer know of a shared shortcut
     crate::keymap::follow(&mut app.settings_bindings, &draft.keymap, ctx);
     let shortcut_conflict = crate::keymap::has_conflict(&app.settings_bindings);
@@ -96,7 +105,7 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
                         egui::ScrollArea::vertical().id_salt("settings_navigation").min_scrolled_height(0.0).max_height(page_height).show(ui, |ui| {
                             ui.vertical(|ui| {
                                 ui.set_width(PAGE_BUTTON.x);
-                                for page in SettingsPage::ALL {
+                                for page in SettingsPage::ALL.into_iter().chain(agents_page.then_some(SettingsPage::Agents)) {
                                     let warn = page == SettingsPage::Shortcuts && shortcut_conflict;
                                     if page_button(ui, page, draft.page == page, warn).clicked() {
                                         draft.page = page;
@@ -130,6 +139,14 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
                                         }
                                         SettingsPage::Shortcuts => {
                                             crate::keymap::actions_page(ui, &mut draft.keymap, &app.bindings, &mut app.settings_bindings);
+                                        }
+                                        SettingsPage::Agents =>
+                                        {
+                                            #[cfg(not(target_arch = "wasm32"))]
+                                            if let Some(agents) = &app.agents {
+                                                let status = agents.status().clone();
+                                                craft_automation::ui::agents::AgentsPage::new(AGENTS, &mut draft.agents, &status).mcp_flag(true).show(ui);
+                                            }
                                         }
                                         SettingsPage::Libraries => {
                                             libraries(
@@ -167,8 +184,36 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
     }
 }
 
+/// Whether Edit > Settings shows the AI Agents page: on the desktop with the suite's `AI-MCP` flag.
+#[cfg(not(target_arch = "wasm32"))]
+fn agents_page_shown(app: &TextureCraftApp) -> bool {
+    app.agents.as_ref().is_some_and(crate::agents::Agents::mcp_flag)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn agents_page_shown(_: &TextureCraftApp) -> bool {
+    false
+}
+
+/// OK on the AI Agents page: the agent settings saved where `texturecraft-cli mcp` reads them and applied to the
+/// agent link. A save that fails keeps the settings in use and says why.
+#[cfg(not(target_arch = "wasm32"))]
+fn apply_agent_settings(app: &mut TextureCraftApp, draft: &SettingsDraft) {
+    let Some(agents) = app.agents.as_mut() else { return };
+    let Some(next) = draft.agent_settings() else { return };
+    if &next == agents.settings() {
+        return;
+    }
+    if let Err(error) = agents.set(next) {
+        app.toast(trf("The AI agent settings were not saved: {error}", &[("error", &error)]), true);
+    }
+}
+
 /// OK: the working copy becomes the settings in use.
 fn apply(app: &mut TextureCraftApp, draft: SettingsDraft) {
+    #[cfg(not(target_arch = "wasm32"))]
+    apply_agent_settings(app, &draft);
+
     let libraries_changed = draft.prefs.libraries != app.ui.prefs.libraries;
     let previous_autosave_minutes = app.ui.prefs.autosave_minutes;
 

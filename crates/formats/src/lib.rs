@@ -41,6 +41,9 @@ pub mod presets;
 pub mod project_file;
 pub mod zip_read;
 
+/// Common filesystem limit for one path component
+const MAX_FILE_NAME_BYTES: usize = 255;
+
 pub use export::{
     Dest, ExportInput, ExportOptions, ExportPreset, ExportedFile, FileFormat, MAX_PREVIEW_SIDE, MapOverride, MapPreview, MapSpec, Padding, PlannedFile,
     SourceRef, VirtualMap, list_outputs, render_maps, skip_repeated_names,
@@ -318,29 +321,37 @@ fn create_temp_with_mode(
 ) -> Result<(std::path::PathBuf, BatchFile)> {
     // Bound retries when stale files, batch targets, or concurrent writers occupy candidate names
     const MAX_TEMP_ATTEMPTS: u32 = 256;
+    const MAX_PID_DIGITS: usize = u32::MAX.ilog10() as usize + 1;
+    const MAX_ATTEMPT_DIGITS: usize = (MAX_TEMP_ATTEMPTS - 1).ilog10() as usize + 1;
+    const TEMP_NAME_OVERHEAD_BYTES: usize = "....tmp".len() + MAX_PID_DIGITS + MAX_ATTEMPT_DIGITS;
 
-    // Capability-scoped writes keep a short temporary name in the output root so a parent folder
-    // that is replaced after staging cannot hide the staged file, and so a long nested export name
-    // cannot overflow the filesystem name limit. Each allocation gets its own identifier so a large
-    // batch, including backups of existing files, does not exhaust the shared 256-name retry set
+    let short_name = || {
+        // Give each staged file and backup its own retry range
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("export-{id}")
+    };
+
     let (parent, name) = match root {
         BatchRoot::Ambient => {
             let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or("out").to_owned();
+            let target = path.file_name().and_then(|name| name.to_str()).unwrap_or("out");
+
+            // Leave room for the process id, retry number and separators
+            let name = if target.len() > MAX_FILE_NAME_BYTES - TEMP_NAME_OVERHEAD_BYTES { short_name() } else { target.to_owned() };
             (parent.to_path_buf(), name)
         }
-        BatchRoot::Dir(_) => {
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            (std::path::PathBuf::from("."), format!("export-{id}"))
-        }
+        // Stage in the output root so a replaced subfolder cannot hide a staged file
+        BatchRoot::Dir(_) => (std::path::PathBuf::from("."), short_name()),
     };
 
+    let process_id = std::process::id();
     for attempt in 0..MAX_TEMP_ATTEMPTS {
-        let temporary_path = parent.join(format!(".{name}.{}.{attempt}.tmp", std::process::id()));
+        let temporary_path = parent.join(format!(".{name}.{process_id}.{attempt}.tmp"));
         if excluded.contains(&temporary_path) {
             continue;
         }
+
         match root.open_create_new(&temporary_path, unix_mode) {
             Ok(file) => return Ok((temporary_path, file)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
