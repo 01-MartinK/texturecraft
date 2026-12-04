@@ -9,7 +9,7 @@ use texturecraft_paint::CloneSource;
 use texturecraft_texel::{TILE, TileImage};
 
 use super::smudge::{SourceMaps, array_view, layer_copy, rows, source_layout, upload_source};
-use super::{GpuBrushStroke, ROW_BYTES, Tiles, buffer, extent, tile_copy};
+use super::{CHUNK, GpuBrushStroke, ROW_BYTES, Tiles, buffer, extent, tile_copy};
 use crate::gpu_composite::{CarriedSlot, LiveCarried};
 
 /// Bytes of one tile of a source layer (RGBA16 rows)
@@ -73,7 +73,8 @@ impl GpuBrushStroke {
 
         let layers = clone.layers();
         let tile_bytes = ALPHA_TILE_BYTES + LAYER_TILE_BYTES * layers.len() as u64;
-        let per_chunk = ((self.device.limits().max_buffer_size / tile_bytes) as usize).max(1);
+        // One readback of the whole stroke at its end: chunked as the alpha readback is
+        let per_chunk = ((self.device.limits().max_buffer_size / tile_bytes) as usize).clamp(1, CHUNK);
         let offset = self.params.clone_offset.map(i64::from);
         let scalar_layers = clone.channels.iter().filter(|(_, color, _)| !*color).count().div_ceil(4);
         let (device, queue) = (&self.device, &self.queue);

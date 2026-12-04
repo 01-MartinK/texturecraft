@@ -800,8 +800,9 @@ impl Session {
     }
 
     /// Identity and tiles of a supported live stroke since the display last drew it, on its own
-    /// texture set or another one it feeds. A pickup (clone, smudge, brush material) shows
-    /// through [`Session::display_stroke_pixels`].
+    /// texture set or another one it feeds. A pickup (clone, smudge, brush material) on the GPU
+    /// brush shows from the device's carried values, a CPU one through
+    /// [`Session::display_stroke_pixels`].
     pub fn pending_display_stroke(&self, ts: usize) -> Option<(u64, &BTreeSet<(u32, u32)>)> {
         let stroke = self.stroke.as_ref()?;
         let tiles = &stroke.display_tiles;

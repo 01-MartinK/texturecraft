@@ -8,7 +8,7 @@ use texturecraft_paint::{SmudgeLane, SmudgeSource, StampSource};
 use texturecraft_texel::{TILE, TILE_AREA, TileImage};
 use wgpu::util::DeviceExt;
 
-use super::{Dab, GpuBrushStroke, ROW_BYTES, TILE_BYTES, Tiles, buffer, extent, storage, tile_copy};
+use super::{CHUNK, Dab, GpuBrushStroke, ROW_BYTES, TILE_BYTES, Tiles, buffer, extent, storage, tile_copy};
 use crate::gpu_composite::{CarriedSlot, LiveCarried};
 
 /// u32 words of one R16 tile (rows of 256 bytes) and of one RGBA16 tile (rows of 512 bytes)
@@ -572,7 +572,8 @@ impl GpuBrushStroke {
         let (scalars, colors) = smudge.layers();
         let tile_bytes = u64::from(SCALAR_TILE_WORDS * (1 + scalars) + COLOR_TILE_WORDS * colors) * 4;
         let limits = self.device.limits();
-        let per_chunk = ((limits.max_buffer_size / tile_bytes) as usize).max(1);
+        // One readback of the whole stroke at its end: chunked as the alpha readback is
+        let per_chunk = ((limits.max_buffer_size / tile_bytes) as usize).clamp(1, CHUNK);
         let (device, queue) = (&self.device, &self.queue);
         let coordinates: Vec<_> = tiles.iter().copied().collect();
         for chunk in coordinates.chunks(per_chunk) {

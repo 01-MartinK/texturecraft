@@ -222,7 +222,7 @@ mod tests {
 
     /// A live clone and a live smudge read their carried values on the device as the CPU paints
     /// the same values: scalars packed four per source layer (clone) or one per layer (smudge),
-    /// the signed Height, Base Color, and a clone offset whose source runs past the set's edge
+    /// the signed Height, Base Color, and a clone offset whose stroke reaches up to the set's edge
     #[test]
     fn a_live_pickup_reads_its_carried_values_on_the_device() {
         use texturecraft_paint::{BrushAlpha, BrushSettings, Pickup, PickupMode, UvStamp};
