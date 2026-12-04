@@ -100,7 +100,7 @@ pub(super) struct GpuSmudge {
 
 fn array_texture(device: &wgpu::Device, size: [u32; 2], layers: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("tc_smudge_map"),
+        label: Some("tc_pickup_map"),
         size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: layers.max(1) },
         mip_level_count: 1,
         sample_count: 1,
@@ -804,5 +804,86 @@ mod tests {
             assert!(dragged, "{case}: the CPU smudge drags the edge");
             assert_eq!(tiles.iter().filter(|tile| tile.0 * TILE >= SIZE).count(), 0);
         }
+    }
+
+    /// Two walls 4 apart sharing their UVs, a smudge dragged on the wall that does not own the
+    /// texels in the G-buffer, exactly along a texel edge: every stamp's center is a tie between
+    /// two rows, and the GPU picks the same center as the CPU (the first row-major of the tied
+    /// texels, distances of the surface each texel's dab reaches)
+    #[test]
+    fn tied_smudge_centers_on_shared_uvs_match_the_cpu() {
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let wall = |shift: f32| [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].map(|(x, y)| Vec3::new(x + shift, y, 0.0));
+        let uvs = [(0.1, 0.9), (0.9, 0.9), (0.1, 0.1), (0.9, 0.1)].map(|(u, v)| Vec2::new(u, v));
+        let mesh = texturecraft_geom::Mesh::from_parts(
+            wall(0.0).into_iter().chain(wall(4.0)).collect(),
+            Some(vec![Vec3::Z; 8]),
+            uvs.into_iter().chain(uvs).collect(),
+            vec![0, 1, 2, 2, 1, 3, 4, 5, 6, 6, 5, 7],
+            "Walls sharing UVs",
+        )
+        .unwrap();
+        let mesh = Arc::new(mesh);
+        let bvh = Arc::new(Bvh::new(&mesh));
+        let uv = Arc::new(UvGBuffer::new(&mesh, 0, SIZE, SIZE));
+        assert!(uv.shared_surfaces);
+        let settings = BrushSettings { alpha: BrushAlpha::Round, backface_culling: false, ..Default::default() };
+        let shape = Shape::new(settings.alpha, None, None, settings.alpha_params);
+
+        // y 0 is v 0.5, the edge between texel rows 63 and 64; x -0.6 to 0.4 crosses the source's edge
+        let stamps: Vec<Stamp> = (0..24)
+            .map(|i| Stamp {
+                center: Vec3::new(-0.6 + i as f32 * 0.044, 0.0, 0.0),
+                normal: Vec3::Z,
+                tangent: Vec3::X,
+                bitangent: Vec3::Y,
+                radius: 0.12,
+                flow: 0.9,
+                hardness: 0.6,
+                depth: 1.0,
+                seed: 0,
+                source: None,
+            })
+            .collect();
+        let pickup = || Pickup::new(PickupMode::Smudge { strength: 0.8 }, source(), uv.clone(), CHANNELS);
+        let mut cpu = StrokeCanvas::new(SIZE, SIZE);
+        cpu.pickup = Some(pickup());
+        let input = BrushInput {
+            mesh: mesh.clone(),
+            bvh: bvh.clone(),
+            uv: uv.clone(),
+            material: 0,
+            depth: None,
+            settings: settings.clone(),
+            alpha_image: None,
+            stencil: None,
+            limit: None,
+            clone: None,
+            smudge: pickup().smudge_source(),
+        };
+        let mut stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).unwrap();
+        let context = RasterCtx {
+            mesh: &mesh,
+            bvh: &bvh,
+            gbuf: &uv,
+            material: 0,
+            depth: None,
+            eye: Vec3::new(0.0, 0.0, 4.0),
+            backface_culling: false,
+            angle_fade: settings.angle_fade,
+            shape,
+        };
+        rasterize(&mut cpu, &context, &stamps);
+        let tiles = stroke.append_world(&stamps).unwrap();
+        let (alpha, values) = stroke.read_carried(&tiles).unwrap();
+        let carried = &cpu.pickup.as_ref().unwrap().values;
+        let (alpha_differ, covered) = differing(&cpu.alpha, &alpha, &cpu.alpha, 64);
+        assert!(covered > 300 && alpha_differ == 0, "{alpha_differ}/{covered} alpha texels differ");
+        for channel in CHANNELS {
+            let (differ, _) = differing(&carried[&channel], &values[&channel], &cpu.alpha, 64);
+            assert_eq!(differ, 0, "{channel:?}: {differ}/{covered} texels differ");
+        }
+        let dragged = (52..80).any(|x| carried[&Channel::Roughness].get(x, SIZE / 2)[0] > to_u16(0.3));
+        assert!(dragged, "the CPU smudge drags the edge");
     }
 }
