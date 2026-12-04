@@ -874,10 +874,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     let index = id.y * params.program.y + id.x;
     let texel = LayerTexel(pixel, uv, surface, mask_bakes, projected);
 
-    // A flatten capture (gpu_flatten.rs) writes four f32 per texel: x the captured slot plus one,
-    // y 1 for the layer alone (2 plus an operation: the layer's draw from it, the stack composited),
-    // z 1 to start every slot at the f32 bits in w (2 plus an operation: start them there). x
-    // MASK_CAPTURE writes the mask of the folder whose group opens at operation w instead
+    // FlattenCapture::band_uniform defines the capture slots, start modes and mask sentinel
     let capture = params.packages[3];
     if composite_mask_preview && !covered {
         output[index] = 0xff000000u;
@@ -986,6 +983,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
                 write_capture(index, vec4(mask, 0.0, 0.0, 0.0));
                 return;
             }
+
             if composite_mask_preview {
                 output[index] = (u32(mask * 255.0 + 0.5) * 0x00010101u) | 0xff000000u;
                 return;
@@ -1104,6 +1102,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         write_capture(index, vec4(value, 1.0));
         return;
     }
+
     output[index] = pack_srgb(base, scalars[0]);
     let ao = clamp(display_ao * f32(to_u16(scalars[1])) / 65535.0, 0.0, 1.0);
     let roughness = select(to_u16(scalars[2]) >> 8u, 255u - (to_u16(lobe_values[8]) >> 8u), params.source.w != 0u);

@@ -417,8 +417,7 @@ impl CompositeProgram {
                 groups.depth = groups.depth.max(group_depth);
                 layers.push((StackWork::EndGroup(begin_at), ContentsOffset::NONE));
 
-                // The group tests its geometry before entering (an open one only for its anchor
-                // points). Children still apply their own masks
+                // An open group applies its geometry only when publishing anchors
                 let children_geometry = if open { inherited_geometry } else { 0 };
                 layers.extend(children.iter().rev().map(|&child| (StackWork::Layer(child, depth + 1, children_geometry), children_around)));
                 continue;

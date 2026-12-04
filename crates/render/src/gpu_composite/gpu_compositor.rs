@@ -18,6 +18,8 @@ const CAPTURE_BYTES_PER_TEXEL: u32 = 16;
 
 pub(crate) struct GpuCompositor {
     pub(super) pipelines: Arc<std::sync::Mutex<CompositePipelines>>,
+    /// The renderer's compile progress and disk cache
+    pub(super) compiles: Arc<crate::PipelineCompiles>,
     /// Compile new pipelines on worker threads (`set_asynchronous_compile`)
     pub(super) asynchronous: bool,
     pub(super) bindings: wgpu::BindGroupLayout,
@@ -71,12 +73,12 @@ impl GpuCompositor {
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn new(device: &wgpu::Device) -> Self {
-        Self::new_with(device, false)
+        Self::new_with(device, false, Arc::default())
     }
 
     /// `GpuCompositor::new`, taking the pipelines and kernels the tests on the shared device
     /// share when `shared` ([`crate::headless::Headless::for_tests`])
-    pub(crate) fn new_with(device: &wgpu::Device, shared: bool) -> Self {
+    pub(crate) fn new_with(device: &wgpu::Device, shared: bool, compiles: Arc<crate::PipelineCompiles>) -> Self {
         let binding = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
         let buffer = |ty| wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None };
         let uniform = buffer(wgpu::BufferBindingType::Uniform);
@@ -162,6 +164,7 @@ impl GpuCompositor {
             input_texture(device, "tc_composite_empty_brush_alpha", (1, 1), 1, wgpu::TextureFormat::R16Uint).create_view(&Default::default());
         Self {
             pipelines: pipelines::shared(shared, supports_curvature, supports_id, supports_fields),
+            compiles,
             shared_test_kernels: shared,
             asynchronous: false,
             bindings,
@@ -666,9 +669,13 @@ impl GpuCompositor {
 
         // P2: the anchor heights micro details read, composited by their capture programs first
         let captures = if program.micro.captures_anchors() { generator_p2::compose_captures(self, gpu, (ts, source_size), program)? } else { Vec::new() };
+
         let base = textures.first().ok_or("The GPU output textures are missing.")?;
-        let extent = (base.width(), base.height());
+        let extent = if program.is_capture() { source_size } else { (base.width(), base.height()) };
         let region = region.map(|r| r.viewport(shift, extent)).unwrap_or(CompositeRegion { min: [0; 2], max: [extent.0, extent.1] });
+
+        // Capture output starts at row zero even when its source band starts later
+        let output_top = if program.is_capture() { region.min[1] } else { 0 };
         let width = region.max[0].saturating_sub(region.min[0]);
         let height = region.max[1].saturating_sub(region.min[1]);
         if width == 0 || height == 0 {
@@ -724,7 +731,8 @@ impl GpuCompositor {
             let shared = self.shared_test_kernels;
             self.filter_gpu.get_or_insert_with(|| NeighbourhoodGpu::for_device(device, shared));
         }
-        let (pipeline, prepare) = self.pipelines().get(device, &self.pipeline_layout, program, self.asynchronous)?.ok_or(GPU_PIPELINES_PENDING)?;
+        let (pipeline, prepare) =
+            self.pipelines().get(device, &self.pipeline_layout, program, self.asynchronous, &self.compiles)?.ok_or(GPU_PIPELINES_PENDING)?;
         let coverage = self.coverage_buffer(device, program.coverage.as_ref().map(|(map, _)| map))?;
         let (surface, vertices) = self.surface_inputs(device, queue, program)?;
         let baked = self.baked_input(device, queue, ts, program.baked.as_ref())?;
@@ -1391,7 +1399,7 @@ impl GpuCompositor {
                             buffer: &scratch,
                             layout: wgpu::TexelCopyBufferLayout { offset: stride * offset, bytes_per_row: Some(pitch * bytes_per_texel), rows_per_image: None },
                         },
-                        wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x: left, y: top, z: 0 }, ..texture.as_image_copy() },
+                        wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x: left, y: top - output_top, z: 0 }, ..texture.as_image_copy() },
                         wgpu::Extent3d { width, height: rows, depth_or_array_layers: 1 },
                     );
                 }
@@ -1415,12 +1423,12 @@ impl GpuCompositor {
             return Err("The GPU cannot bind a CPU material underlay.".into());
         }
 
-        Ok(self.pipelines().get(device, &self.pipeline_layout, program, self.asynchronous)?.is_some())
+        Ok(self.pipelines().get(device, &self.pipeline_layout, program, self.asynchronous, &self.compiles)?.is_some())
     }
 
     /// Start compiling `program`'s pipelines on worker threads without compositing.
     pub(crate) fn prewarm(&mut self, device: &wgpu::Device, program: &CompositeProgram) {
-        self.pipelines().prewarm(device, &self.pipeline_layout, program);
+        self.pipelines().prewarm(device, &self.pipeline_layout, program, &self.compiles);
     }
 
     /// Compile new pipelines on worker threads (the app's viewport) or in place (tests, wasm).
@@ -1446,6 +1454,24 @@ mod tests {
     use crate::headless::Headless;
     use texturecraft_core::TextureSet;
     use texturecraft_geom::primitives;
+
+    #[test]
+    fn shared_pipelines_release_each_compositors_compile_state() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        if !gpu.shared_test_device {
+            return;
+        }
+
+        for _ in 0..3 {
+            let compiles = Arc::new(crate::PipelineCompiles::default());
+            let observer = Arc::downgrade(&compiles);
+            let compositor = GpuCompositor::new_with(&gpu.device, true, compiles);
+
+            drop(compositor);
+
+            assert!(observer.upgrade().is_none(), "shared pipelines must not keep a dropped compositor's cache or progress");
+        }
+    }
 
     /// The baked-map atlas is refused above its byte budget (the caller then falls back to the CPU)
     /// and accepted exactly at it, without caching anything for the refused set.

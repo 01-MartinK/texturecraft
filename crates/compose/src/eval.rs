@@ -5742,6 +5742,7 @@ pub fn flatten_layer(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Opti
         .map(|&(tx, ty)| {
             let nodes = plan(&visible_inputs, &[id], &channels, tx, ty, 0, Some(&fields));
             let Some(n) = nodes.first() else { return Vec::new() };
+
             let full = below_plan(&visible_inputs, (id, 0), &planned_channels, (tx, ty), Some(&fields), n.lights);
             let mut buffers: Vec<(Channel, Vec<u16>, bool)> =
                 n.chans.iter().filter_map(|c| Channel::ALL.get(c.ch).map(|ch| (*ch, vec![0u16; TILE_AREA * (c.comps + 1)], false))).collect();
@@ -5847,6 +5848,7 @@ fn shown_in_place(project: &Project, id: LayerId) -> Project {
         }
         layer = project.locate(id).and_then(|(_, parent, _)| parent);
     }
+
     shown
 }
 
@@ -5924,6 +5926,7 @@ pub fn flatten_folder(inputs: &Inputs, id: LayerId, tiles: &[(u32, u32)]) -> Res
                     else {
                         continue;
                     };
+
                     let (premultiplied, clipped) = folder_texel([low, high, shown, under], planned.comps, channel.kind() == ChannelKind::Signed);
 
                     // Clipping matters only where the folder mask exposes the result

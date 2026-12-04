@@ -3,20 +3,22 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
-use texturecraft_compose::eval::{FlatMaskTile, FlatTile, Inputs, flatten_folder, flatten_layer};
-use texturecraft_compose::{BakedMaps, ImageStore, PixelStore};
+use texturecraft_compose::PixelStore;
+use texturecraft_compose::eval::{FlatMaskTile, FlatTile, flatten_folder, flatten_layer};
 use texturecraft_core::{
     BlendMode, Channel, ChannelBlend, CompareOp, CompareSource, Effect, EffectKind, Fill, Filter, HeightMask, Layer, LayerId, LayerKind, Mask, MaskBackground,
     PbrValidate, Project, Source, TextureSet,
 };
-use texturecraft_geom::{Mesh, SubMesh, UvGBuffer, primitives};
-use texturecraft_texel::{TILE, to_u16, to_u16_signed};
+use texturecraft_texel::{to_u16, to_u16_signed};
 
 use super::{FlattenInputs, flatten_folder as gpu_folder, flatten_layer as gpu_layer};
 use crate::gpu_composite::oracle::headless;
 use crate::headless::Headless;
+
+mod scene;
+
+use scene::Scene;
 
 /// Texels across the test set
 const SIZE: u32 = 128;
@@ -86,60 +88,11 @@ fn folder(project: &mut Project, pixels: &mut PixelStore, place: Option<(LayerId
     folder
 }
 
-/// The plane, its G-buffer and every tile of the set
-struct Scene {
-    mesh: Arc<Mesh>,
-    gbuf: Arc<UvGBuffer>,
-    baked: BakedMaps,
-    images: ImageStore,
-    tiles: Vec<(u32, u32)>,
-}
-
-impl Scene {
-    fn new() -> Scene {
-        Scene::of(primitives::plane(1.0, 1))
-    }
-
-    /// The plane in two parts, a triangle each: "Plane" and "Other part"
-    fn in_two_parts() -> Scene {
-        let mut mesh = primitives::plane(1.0, 1);
-        let first = mesh.submeshes[0].clone();
-        mesh.submeshes[0].count = 3;
-        mesh.submeshes.push(SubMesh { name: "Other part".into(), start: 3, count: 3, ..first });
-        Scene::of(mesh)
-    }
-
-    fn of(mesh: Mesh) -> Scene {
-        let mesh = Arc::new(mesh);
-        let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, SIZE, SIZE));
-        let tiles = (0..SIZE / TILE).flat_map(|ty| (0..SIZE / TILE).map(move |tx| (tx, ty))).collect();
-        Scene { mesh, gbuf, baked: BakedMaps::default(), images: ImageStore::default(), tiles }
-    }
-
-    fn cpu<'a>(&'a self, project: &'a Project, pixels: &'a PixelStore) -> Inputs<'a> {
-        Inputs {
-            project,
-            ts: 0,
-            mesh: &self.mesh,
-            gbuf: &self.gbuf,
-            pixels,
-            baked: &self.baked,
-            block_scales: project.texture_sets[0].block_scales(),
-            preview: None,
-            images: &self.images,
-            bounds: self.mesh.bounds(),
-        }
-    }
-
-    fn gpu<'a>(&'a self, project: &'a Project, pixels: &'a PixelStore) -> FlattenInputs<'a> {
-        FlattenInputs { project, pixels, images: &self.images, mesh: &self.mesh, gbuf: &self.gbuf, baked: &self.baked, ts: 0, tiles: &self.tiles }
-    }
-}
-
 /// The largest difference between the GPU's and the CPU's tiles, after checking they hold the same tiles
 fn difference(gpu: &[FlatTile], cpu: &[FlatTile], label: &str) -> u16 {
     let keyed = |tiles: &[FlatTile]| tiles.iter().map(|(channel, tile, data)| ((channel.index(), *tile), data.clone())).collect::<BTreeMap<_, _>>();
     let (keyed_gpu, keyed_cpu) = (keyed(gpu), keyed(cpu));
+
     // A repeated channel and tile would replace its earlier entry in the map
     assert_eq!((keyed_gpu.len(), keyed_cpu.len()), (gpu.len(), cpu.len()), "{label}: no channel and tile twice");
     assert_eq!(keyed_gpu.keys().collect::<Vec<_>>(), keyed_cpu.keys().collect::<Vec<_>>(), "{label}: the same channels and tiles");

@@ -18,6 +18,7 @@ impl ViewportFlattenDevice {
         if !gpu_flatten::available(&self.0.device) {
             return Err(DeviceError::Unavailable("the viewport's adapter cannot composite on the GPU".into()));
         }
+
         let mut renderer = self.0.renderer.write();
         let gpu = renderer.callback_resources.get_mut::<GpuState>().ok_or_else(|| DeviceError::Unavailable("the GPU renderer is not set up".into()))?;
         let inputs = FlattenInputs {

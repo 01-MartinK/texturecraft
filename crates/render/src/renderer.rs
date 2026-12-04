@@ -22,6 +22,7 @@
 //! mesh ([`crate::subdivide`]) moved along its normals by the height channel in the vertex shader.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use texturecraft_compose::{DisplayKind, ImageRes};
@@ -700,8 +701,10 @@ pub struct Renderer {
     /// The compositor takes the pipelines the tests on the shared device share
     /// (`Renderer::share_test_pipelines`)
     shared_test_pipelines: bool,
-    /// The flatten captures' output, kept for the next capture of the same size
+    /// One band of flatten output, reused while the width matches and the band fits
     capture_texture: Option<wgpu::Texture>,
+    /// The compositor's compile round and pipeline cache (`Renderer::pipeline_compiles`)
+    compiles: Arc<crate::PipelineCompiles>,
     quick_mask: Option<QuickMaskGpu>,
     #[cfg(not(target_arch = "wasm32"))]
     brush: Option<crate::gpu_brush::BrushPipeline>,
@@ -1356,6 +1359,7 @@ impl Renderer {
             asynchronous_compile: false,
             shared_test_pipelines: false,
             capture_texture: None,
+            compiles: Arc::default(),
             quick_mask: None,
             #[cfg(not(target_arch = "wasm32"))]
             brush: None,
@@ -1655,7 +1659,7 @@ impl Renderer {
             return Err("adapter limits do not support the GPU brush".into());
         }
 
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines);
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles);
         let (compositor, brush, stroke) = crate::gpu_trace::scoped(device, "GPU brush startup", || {
             let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
             let mut brush = self.brush.take().unwrap_or_else(|| crate::gpu_brush::BrushPipeline::new(device));
@@ -1682,10 +1686,23 @@ impl Renderer {
 
     /// A compositor compiling on worker threads when `asynchronous`, and taking the tests' shared
     /// pipelines when `shared`
-    fn new_compositor(device: &wgpu::Device, (asynchronous, shared): (bool, bool)) -> GpuCompositor {
-        let mut compositor = GpuCompositor::new_with(device, shared);
+    fn new_compositor(device: &wgpu::Device, (asynchronous, shared, compiles): (bool, bool, &Arc<crate::PipelineCompiles>)) -> GpuCompositor {
+        let mut compositor = GpuCompositor::new_with(device, shared, compiles.clone());
         compositor.set_asynchronous_compile(asynchronous);
         compositor
+    }
+
+    /// The composite pipelines compiling now (the viewport's notice) and the pipeline cache they use
+    pub fn pipeline_compiles(&self) -> Arc<crate::PipelineCompiles> {
+        self.compiles.clone()
+    }
+
+    /// Keep the composite pipelines in a file in `folder` for this device, its driver and
+    /// `app_version`, reading what an earlier start kept (Vulkan only: other backends rely on
+    /// their driver's cache). Pipelines compiled before this call do not go into the file.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_pipeline_cache(&mut self, device: &wgpu::Device, folder: &std::path::Path, app_version: &str) -> bool {
+        self.compiles.open_cache(device, folder, app_version)
     }
 
     /// Let the compositor take the compiled pipelines the tests on the shared device share
@@ -1713,7 +1730,7 @@ impl Renderer {
             return;
         }
 
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines);
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles);
         self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile)).prewarm(device, program);
     }
 
@@ -1724,7 +1741,7 @@ impl Renderer {
             return Ok(true);
         }
 
-        let compile = (true, self.shared_test_pipelines);
+        let compile = (true, self.shared_test_pipelines, &self.compiles);
         self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile)).pipelines_ready(device, program)
     }
 
@@ -1778,7 +1795,7 @@ impl Renderer {
         let region = if resized { None } else { program.region };
         let mut submitted = None;
         let mut in_place = [false; DisplayKind::ALL.len()];
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines);
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles);
         let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
         let result = crate::gpu_trace::scoped(device, "viewport GPU composite", || {
             let mut maps: Vec<_> = DisplayKind::ALL
@@ -1857,8 +1874,13 @@ impl Renderer {
         if cfg!(target_arch = "wasm32") || !GpuCompositor::supports(device) {
             return Err("GPU flattening is unavailable on this device".into());
         }
+
         if !program.is_capture() {
             return Err("The program is not a flatten capture.".into());
+        }
+
+        if rows.is_empty() || rows.end > size.1 || size.0 == 0 {
+            return Err("The flatten capture is outside the texture set.".into());
         }
 
         match self.capture_once((device, queue), (ts, size), rows.clone(), program) {
@@ -1880,17 +1902,18 @@ impl Renderer {
         rows: std::ops::Range<u32>,
         program: &CompositeProgram,
     ) -> Result<Vec<f32>, (String, bool)> {
-        let compile = (false, self.shared_test_pipelines);
+        let compile = (false, self.shared_test_pipelines, &self.compiles);
         let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
         compositor.set_asynchronous_compile(false);
-        let reused = self.capture_texture.take().filter(|texture| (texture.width(), texture.height()) == size);
+        let band_height = rows.end - rows.start;
+        let reused = self.capture_texture.take().filter(|texture| texture.width() == size.0 && texture.height() >= band_height);
         let region = CompositeRegion { min: [0, rows.start], max: [size.0, rows.end] };
         let mut submitted = None;
         let result = crate::gpu_trace::scoped_memory(device, "GPU flatten", || {
             let texture = reused.unwrap_or_else(|| {
                 device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("tc_flatten_capture"),
-                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    size: wgpu::Extent3d { width: size.0, height: band_height, depth_or_array_layers: 1 },
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
@@ -1902,11 +1925,14 @@ impl Renderer {
             compositor.compose((device, queue), program, (ts, size, 0, Some(region)), &[&texture], &mut submitted).map(|()| texture)
         });
         compositor.set_asynchronous_compile(self.asynchronous_compile);
+
         // A GPU error drops the compositor; a refusal keeps it
         let composed = result?;
         self.compositor = Some(compositor);
         let texture = composed.map_err(|reason| (reason, false))?;
-        let read = crate::gpu_trace::scoped_memory(device, "GPU flatten readback", || crate::readback::Readback::blocking_rows(device, queue, &texture, rows));
+        let read = crate::gpu_trace::scoped_memory(device, "GPU flatten readback", || {
+            crate::readback::Readback::blocking_rows(device, queue, &texture, 0..band_height)
+        });
         self.capture_texture = Some(texture);
         let (_, _, bytes) = read?.ok_or(("The GPU flatten result could not be read back.".to_string(), false))?;
         Ok(bytes.as_chunks::<4>().0.iter().map(|word| f32::from_le_bytes(*word)).collect())
@@ -1931,7 +1957,7 @@ impl Renderer {
         let reuse = (old.texture.width(), old.texture.height()) == (width, height);
         let region = if reuse { program.region } else { None };
         let mut submitted = None;
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines);
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles);
         let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
         let result = crate::gpu_trace::scoped(device, "viewport GPU mask preview", || {
             let tex = if reuse {
@@ -3660,6 +3686,40 @@ mod tests {
         assert_ne!(&full[outside..], kind.default_texel(), "the material reaches outside the requested region");
         assert_eq!(&regional[outside..], &full[outside..], "the replacement must populate the far corner");
         assert!(regional == full, "the replacement matches a full composite");
+    }
+
+    #[test]
+    fn a_flatten_capture_reuses_one_band_and_preserves_source_rows() {
+        use crate::gpu_composite::{FlattenCapture, channel_slot};
+        use texturecraft_compose::PixelStore;
+        use texturecraft_core::{Channel, Layer, LayerKind, Project, TextureSet};
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        const BAND_ROWS: u32 = 8 * TILE;
+        let side = 2 * BAND_ROWS;
+        let size = (side, side);
+        let channel = Channel::BaseColor;
+        let mut project = Project::new("Banded capture", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, side));
+        let id = project.alloc_id();
+        project.insert_layer(0, Layer::new(id, "Two bands", LayerKind::Paint, &[channel]), None, false).unwrap();
+        let mut pixels = PixelStore::default();
+        let image = pixels.layer_mut(id, channel, size);
+        image.set(0, 0, &[u16::MAX, 0, 0, u16::MAX]);
+        image.set(0, BAND_ROWS, &[0, u16::MAX, 0, u16::MAX]);
+        let mut program = CompositeProgram::try_compile_flatten(&project, &pixels, 0, &[]).unwrap();
+        program.set_capture(FlattenCapture { slot: channel_slot(channel), alone: true, ..FlattenCapture::default() });
+
+        let first = gpu.renderer.capture_on_gpu(&gpu.device, &gpu.queue, (0, size), 0..BAND_ROWS, &program).unwrap();
+        let texture = gpu.renderer.capture_texture.clone().unwrap();
+        let second = gpu.renderer.capture_on_gpu(&gpu.device, &gpu.queue, (0, size), BAND_ROWS..BAND_ROWS + TILE, &program).unwrap();
+
+        assert_eq!(&first[..4], &[1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(&second[..4], &[0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(second.len(), (size.0 * TILE * 4) as usize);
+        assert_eq!(gpu.renderer.capture_texture.as_ref(), Some(&texture));
+        eprintln!("capture texture {} × {} ({} bytes)", texture.width(), texture.height(), u64::from(texture.width()) * u64::from(texture.height()) * 16);
+        assert_eq!(texture.height(), BAND_ROWS);
     }
 
     #[test]

@@ -172,6 +172,7 @@ fn flatten_all_instances_flattens_each_instance_in_one_undo_step_and_keeps_the_s
     let src = id(execute(&mut s, "layer.add.fill", &json!({"roughness": 0.8})).unwrap(), "layer");
     let here = id(execute(&mut s, "layer.instance", &json!({"layer": src.0, "ts": 0})).unwrap(), "layer");
     let there = id(execute(&mut s, "layer.instance", &json!({"layer": here.0, "ts": 1})).unwrap(), "layer");
+
     // An instance drawn through `here` (as a document may hold one) draws the source, not `here`'s masked result
     s.doc.project.layer_mut(there).unwrap().kind = LayerKind::Instance { source: here };
     execute(&mut s, "mask.add.black", &json!({"layer": here.0})).unwrap();
@@ -210,6 +211,41 @@ fn flatten_all_instances_of_a_folder_does_not_flatten_them_twice() {
 
     assert!(execute(&mut s, "layer.flattenInstances", &json!({"layer": folder.0})).is_err());
     assert_eq!(s.doc.project, flattened, "nothing flattens twice");
+}
+
+#[test]
+fn a_refused_batch_flatten_keeps_the_selected_mask_and_discards_earlier_fills() {
+    let mut session = session();
+    let original = session.selected_layer().unwrap();
+    let folder = id(execute(&mut session, "layer.add.group", &Value::Null).unwrap(), "layer");
+    execute(&mut session, "layer.add.fill", &json!({"roughness": 0.3})).unwrap();
+    execute(&mut session, "layer.select", &json!({"layer": original.0})).unwrap();
+    let first = id(execute(&mut session, "layer.instance", &json!({"layer": folder.0, "ts": 0})).unwrap(), "layer");
+    execute(&mut session, "layer.instance", &json!({"layer": folder.0, "ts": 1})).unwrap();
+    execute(&mut session, "mask.add.white", &json!({"layer": first.0})).unwrap();
+    let single_tile_layout = std::mem::replace(&mut session.doc.project.texture_sets[1].uv_tiles, vec![1001, 1002]);
+    let before = session.doc.project.clone();
+    let steps = session.history_labels().len();
+    let images = session.images.len();
+
+    let error = execute(&mut session, "layer.flattenInstances", &json!({"layer": folder.0})).unwrap_err();
+
+    assert!(error.to_string().contains("several UV tiles"), "{error}");
+    assert_eq!(session.doc.project, before);
+    assert_eq!(session.history_labels().len(), steps);
+    assert_eq!(session.images.len(), images);
+    assert_eq!(session.selected_layer(), Some(first));
+    assert_eq!(session.target, texturecraft_engine::session::StackTarget::Mask);
+
+    session.doc.project.texture_sets[1].uv_tiles = single_tile_layout;
+    let completed = execute(&mut session, "layer.flattenInstances", &json!({"layer": folder.0})).unwrap();
+
+    let fills = completed["layers"].as_array().unwrap();
+    assert_eq!(fills.len(), 2);
+    for (set, fill) in fills.iter().enumerate() {
+        assert_eq!(session.selected[&set], LayerId(fill.as_u64().unwrap()));
+    }
+    assert_eq!(session.target, texturecraft_engine::session::StackTarget::Content);
 }
 
 /// The first run's fill and instance keep their link when renamed and across save and reopen: no name decides it

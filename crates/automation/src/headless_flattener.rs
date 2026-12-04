@@ -22,6 +22,7 @@ impl HeadlessFlattener {
         if !gpu_flatten::available(&gpu.device) {
             return Err(DeviceError::Unavailable(format!("{} cannot composite on the GPU", gpu.adapter_name)));
         }
+
         let inputs = FlattenInputs {
             project: request.project,
             pixels: request.pixels,
@@ -38,7 +39,7 @@ impl HeadlessFlattener {
 
 /// The flattener's device: an error the flatten's own scopes miss is logged, not raised
 fn device() -> Result<Headless, String> {
-    let gpu = Headless::new()?;
+    let gpu = Headless::for_compositing()?;
     gpu.device.on_uncaptured_error(Arc::new(|error: texturecraft_render::wgpu::Error| log::warn!("GPU flatten error: {error}")));
     Ok(gpu)
 }
@@ -50,5 +51,24 @@ impl FlattenDevice for HeadlessFlattener {
 
     fn flatten_folder(&self, request: &FlattenRequest<'_>, folder: LayerId) -> Result<Result<FlattenedFolder, FlattenFolderError>, DeviceError> {
         self.run(request, |gpu, inputs| gpu_flatten::flatten_folder((&gpu.device, &gpu.queue), &mut gpu.renderer, inputs, folder))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::device;
+
+    #[test]
+    fn a_software_adapter_leaves_flattening_to_the_cpu() {
+        if std::env::var_os("TC_CI_LAVAPIPE").is_none() {
+            return;
+        }
+
+        let adapter = texturecraft_render::headless::adapter().expect("Lavapipe adapter").get_info();
+        assert_eq!(adapter.device_type, texturecraft_render::wgpu::DeviceType::Cpu);
+
+        let result = device();
+
+        assert!(result.is_err_and(|reason| reason.contains("composites layers on the CPU")));
     }
 }

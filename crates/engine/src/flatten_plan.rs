@@ -16,6 +16,14 @@ pub(crate) enum FlattenPlan {
 }
 
 impl FlattenPlan {
+    /// The set in which a new fill should be selected once the edit succeeds
+    pub(crate) fn replacement_set(&self) -> Option<usize> {
+        match self {
+            Self::Layer { .. } => None,
+            Self::Folder { ts, .. } => Some(*ts),
+        }
+    }
+
     /// The undo step name of this flatten alone
     pub(crate) fn label(&self) -> &'static str {
         match self {

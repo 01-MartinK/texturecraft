@@ -4,38 +4,19 @@
 use std::sync::Arc;
 
 use serde_json::json;
-use texturecraft_engine::compose::FlattenFolderError;
-use texturecraft_engine::compose::eval::{FlatTile, FlattenedFolder};
 use texturecraft_engine::core::{Channel, LayerId};
-use texturecraft_engine::flatten_device::{DeviceError, FlattenDevice, FlattenRequest};
+use texturecraft_engine::flatten_device::DeviceError;
 use texturecraft_engine::geom::primitives;
-use texturecraft_engine::texel::TILE_AREA;
 use texturecraft_engine::{Session, execute};
 
-/// Lays down one roughness tile of its own, has no usable GPU, or fails; finds every folder out of range
-struct Device {
-    error: Option<DeviceError>,
-}
+mod test_flatten_device;
 
-/// The roughness tile the device lays down: a ramp no flatten of the test's fill gives
-fn device_tile() -> Vec<u16> {
-    (0..TILE_AREA * 2).map(|at| at as u16).collect()
-}
-
-impl FlattenDevice for Device {
-    fn flatten_layer(&self, _: &FlattenRequest<'_>, _: LayerId) -> Result<Vec<FlatTile>, DeviceError> {
-        self.error.clone().map_or(Ok(vec![(Channel::Roughness, (0, 0), device_tile())]), Err)
-    }
-
-    fn flatten_folder(&self, _: &FlattenRequest<'_>, _: LayerId) -> Result<Result<FlattenedFolder, FlattenFolderError>, DeviceError> {
-        Ok(Err(FlattenFolderError::ValueOutOfRange))
-    }
-}
+use test_flatten_device::{TestFlattenDevice, device_tile};
 
 fn session(error: Option<DeviceError>) -> (Session, LayerId) {
     let mut s = Session::new_project("t", primitives::sphere(1.0, 24, 12), "builtin:sphere", None, 128).unwrap();
     let layer = LayerId(execute(&mut s, "layer.add.fill", &json!({"roughness": 0.3})).unwrap()["layer"].as_u64().unwrap());
-    s.flatten_device = Some(Arc::new(Device { error }));
+    s.flatten_device = Some(Arc::new(TestFlattenDevice { error }));
     (s, layer)
 }
 

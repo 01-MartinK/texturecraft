@@ -5,7 +5,7 @@
 
 use texturecraft_compose::FlattenFolderError;
 use texturecraft_compose::eval::{FlatMaskTile, FlatTile, FlattenedFolder, folder_texel, lights_material};
-use texturecraft_core::{BlendMode, Channel, ChannelKind, Layer, LayerId, Mask, MaskBackground, Project};
+use texturecraft_core::{BlendMode, Channel, ChannelKind, Layer, LayerId, Project};
 use texturecraft_geom::NO_TRI;
 use texturecraft_texel::{TILE, TILE_AREA, to_u16, to_u16_signed};
 
@@ -13,6 +13,10 @@ use crate::Renderer;
 use crate::gpu_composite::{CompositeProgram, FlattenCapture, channel_slot};
 
 mod flatten_inputs;
+mod flatten_probe;
+mod probe_stack;
+
+use flatten_probe::FlattenProbe;
 
 pub use flatten_inputs::FlattenInputs;
 
@@ -24,9 +28,7 @@ pub fn available(device: &wgpu::Device) -> bool {
     !cfg!(target_arch = "wasm32") && crate::gpu_composite::GpuCompositor::supports(device)
 }
 
-/// Rows a capture composites and reads back at once, so a large set never sits in host memory
-/// whole. This bounds the work and the readback of one pass, not the capture texture: that stays
-/// the size of the whole texture set (1 GiB at 8192 x 8192) for as long as the renderer keeps it.
+/// Rows of capture output held on the GPU and read back at once
 const BAND_ROWS: u32 = 8 * TILE;
 
 /// Layer `layer` alone (its content times its mask) as premultiplied (value, coverage) tiles per
@@ -50,15 +52,16 @@ pub fn flatten_layer(gpu: Gpu<'_>, renderer: &mut Renderer, inputs: &FlattenInpu
 
     let set = project.texture_set(inputs.ts).map_err(|error| error.to_string())?;
     let channels = drawn_channels(content, &set.channel_list());
+    let tile_bands = bands(inputs);
 
-    // Over the stack, each channel draws on its own: the layer's other channels keep their blending for the material it reads
+    // Preserve other channels' blending when evaluating this channel against the stack
     let mut flat = Vec::new();
     let mut shared = None;
     for channel in channels.iter().copied() {
         let mut own;
         let (program, from) = if over_stack {
-            let alone = alone_project(project, inputs.ts, layer, &shown, (content.id, &[channel]), false)?;
-            own = compile(inputs, &alone)?;
+            let alone = FlattenProbe::new(project, inputs.ts, layer, &shown, (content.id, &[channel]), false)?;
+            own = alone.compile(inputs)?;
             let drawn = alone.drawn.filter(|&drawn| own.has_draw(drawn)).ok_or("The layer's draw is missing from its program.")?;
 
             // A layer drawing nothing in this channel lays nothing down
@@ -66,12 +69,12 @@ pub fn flatten_layer(gpu: Gpu<'_>, renderer: &mut Renderer, inputs: &FlattenInpu
             (&mut own, Some(from))
         } else {
             if shared.is_none() {
-                shared = Some(compile(inputs, &alone_project(project, inputs.ts, layer, &shown, (content.id, &channels), false)?)?);
+                shared = Some(FlattenProbe::new(project, inputs.ts, layer, &shown, (content.id, &channels), false)?.compile(inputs)?);
             }
             (shared.as_mut().ok_or("The layer's program is missing.")?, None)
         };
         program.set_capture(FlattenCapture { slot: channel_slot(channel), alone: true, from, ..FlattenCapture::default() });
-        for (rows, tiles) in bands(inputs) {
+        for (rows, tiles) in &tile_bands {
             let values = renderer.capture_on_gpu(gpu.0, gpu.1, (inputs.ts, set.size()), rows.clone(), program)?;
             flat.extend(tiles.iter().filter_map(|&tile| layer_tile(inputs, channel, (&values, rows.start), tile)));
         }
@@ -103,26 +106,25 @@ pub fn flatten_folder(
     let set = project.texture_set(inputs.ts).map_err(|error| error.to_string())?;
     let channels = drawn_channels(drawn, &set.channel_list());
 
-    // The stack below (drawn before the folder), the folder over it, and over black and white
+    // Compile the stack below the folder and the folder drawn over that stack
     let walk = project.walk(inputs.ts);
     let at = walk.iter().position(|&(id, _)| id == folder).ok_or("The folder's place is missing.")?;
     let below: Vec<LayerId> = walk.iter().take(at).map(|&(id, _)| id).collect();
     let mut with_folder = below.clone();
     with_folder.push(folder);
-    let under = compile(inputs, &alone_project(project, inputs.ts, folder, &below, (drawn.id, &[]), false)?)?;
-    let shown_project = alone_project(project, inputs.ts, folder, &with_folder, (drawn.id, &channels), false)?;
-    let shown = compile(inputs, &shown_project)?;
+    let under = FlattenProbe::new(project, inputs.ts, folder, &below, (drawn.id, &[]), false)?.compile(inputs)?;
+    let shown_project = FlattenProbe::new(project, inputs.ts, folder, &with_folder, (drawn.id, &channels), false)?;
+    let shown = shown_project.compile(inputs)?;
 
-    // Over black and white: alone, or with the shown probe, every slot started again where the
-    // folder draws, when a layer in it reads anchor points or the stack (a folder drawing nothing lays nothing down either way)
+    // Preserve lower anchors and stack reads when restarting the folder over black and white
     let draw = shown_project.drawn.filter(|&id| shown.has_draw(id)).ok_or("The folder's draw is missing from its program.")?;
     let from = shown.draw_start(draw).filter(|_| tree.iter().any(|layer| layer.reads_stack()));
     let alone = match from {
         Some(_) => None,
-        None => Some(compile(inputs, &alone_project(project, inputs.ts, folder, &[folder], (drawn.id, &channels), false)?)?),
+        None => Some(FlattenProbe::new(project, inputs.ts, folder, &[folder], (drawn.id, &channels), false)?.compile(inputs)?),
     };
 
-    // The CPU gives mask tiles for an enabled mask or a geometry part (it reads the parts of the folder's own layer)
+    // Match the CPU mask for an enabled mask or a geometry restriction on the folder row
     let masked = mask_owner.mask.as_ref().is_some_and(|mask| mask.enabled) || own.geometry_mask.is_some();
     let mut mask = match masked && !channels.is_empty() {
         true => Some(folder_mask(inputs, folder, (drawn.id, &channels), &with_folder)?),
@@ -154,10 +156,12 @@ pub fn flatten_folder(
                 }
             }
         }
+
         if let Some(values) = &mask {
             masks.extend(tiles.iter().map(|&tile| mask_tile(inputs, (values, rows.start), tile)));
         }
     }
+
     Ok(Ok((content, masks)))
 }
 
@@ -165,8 +169,8 @@ pub fn flatten_folder(
 /// the mask with its geometry and height parts where the folder's group opens. A folder with only
 /// a geometry part (no enabled mask) gets a white mask, so its group opens and its parts limit it.
 fn folder_mask(inputs: &FlattenInputs<'_>, folder: LayerId, content: (LayerId, &[Channel]), shown: &[LayerId]) -> Result<CompositeProgram, String> {
-    let alone = alone_project(inputs.project, inputs.ts, folder, shown, content, true)?;
-    let mut program = compile(inputs, &alone)?;
+    let alone = FlattenProbe::new(inputs.project, inputs.ts, folder, shown, content, true)?;
+    let mut program = alone.compile(inputs)?;
     let at = alone.drawn.and_then(|drawn| program.group_start(drawn)).ok_or("The folder's mask is missing from its program.")?;
     program.set_capture(FlattenCapture { mask: Some(at), ..FlattenCapture::default() });
     Ok(program)
@@ -194,13 +198,17 @@ fn drawn_tree<'a>(project: &'a Project, folder: &Layer) -> Vec<&'a Layer> {
     let mut todo: Vec<(LayerId, usize)> = folder.children().iter().map(|&id| (id, 0)).collect();
     while let Some((id, depth)) = todo.pop() {
         let Some(layer) = project.layers.get(&id).filter(|layer| layer.visible && depth <= 2 * texturecraft_core::project::MAX_DEPTH) else { continue };
+
         drawn.push(layer);
-        if let Some(content) = project.content_layer(id).filter(|content| content.id != id) {
-            drawn.push(content);
+        if let Some(content) = project.content_layer(id) {
+            if content.id != id {
+                drawn.push(content);
+            }
+
+            todo.extend(content.children().iter().map(|&child| (child, depth + 1)));
         }
-        let children = project.content_layer(id).map_or(&[][..], Layer::children);
-        todo.extend(children.iter().map(|&child| (child, depth + 1)));
     }
+
     drawn
 }
 
@@ -212,182 +220,6 @@ fn lights_material_of(layer: &Layer) -> bool {
 /// The channels of texture set channels `set` that `drawn` lays down (enabled, not off or at zero opacity)
 fn drawn_channels(drawn: &Layer, set: &[Channel]) -> Vec<Channel> {
     set.iter().copied().filter(|&channel| drawn.blend(channel).is_some_and(|blend| blend.mode != BlendMode::Disable && blend.opacity > 0.0)).collect()
-}
-
-/// What a probe draws: its document, what draws the shown target, the copies of paint layers
-/// with the layer whose painted pixels they read, and the folders it draws whole
-struct Alone {
-    project: Project,
-    drawn: Option<LayerId>,
-    aliases: Vec<(LayerId, LayerId)>,
-    open: Vec<LayerId>,
-}
-
-/// `project` whose texture set `ts` draws only `shown` and the folders holding `target` (a shown
-/// target folder with its contents). The probes change copies, never the layers themselves, so
-/// every instance elsewhere (of the target, of a folder holding it or of the layer it draws) keeps
-/// drawing them as they are. The holding folders' copies draw in place, whole: visible, their masks
-/// publishing their anchor points but hiding nothing, every channel at Normal full opacity, and
-/// listing only what the probe keeps. A shown `target` draws visible and `channels` of the layer it
-/// draws (`content`) blend Normal at full opacity; a folder draws whole too, or with `masked` with
-/// its mask (a white one when it has no enabled mask). The target and the folders holding it are forced
-/// visible, as the CPU's flatten forces them.
-fn alone_project(
-    project: &Project,
-    ts: usize,
-    target: LayerId,
-    shown: &[LayerId],
-    (content, channels): (LayerId, &[Channel]),
-    masked: bool,
-) -> Result<Alone, String> {
-    let mut alone = project.clone();
-    let set = alone.texture_set(ts).map_err(|error| error.to_string())?;
-    let (set_channels, stack) = (set.channel_list(), set.stack.clone());
-    let holding = holding_folders(project, target)?;
-    if let Some(layer) = alone.layers.get_mut(&target) {
-        layer.visible = true;
-    }
-
-    let mut aliases = Vec::new();
-    let mut open = Vec::new();
-    let drawn = shown.contains(&target).then(|| isolated_target(&mut alone, (target, content), channels, &mut aliases));
-    if let Some(drawn) = drawn.filter(|&drawn| alone.content_layer(drawn).is_some_and(Layer::is_group)) {
-        if masked {
-            with_mask(&mut alone, drawn);
-        } else {
-            open.push(drawn);
-        }
-    }
-    let probe = Probe { holding: &holding, shown, target: (target, drawn), set_channels: &set_channels };
-    let stack = probe.list(&mut alone, &stack, 0, &mut open);
-    alone.texture_sets.get_mut(ts).ok_or("The texture set is missing.")?.stack = stack;
-    Ok(Alone { project: alone, drawn, aliases, open })
-}
-
-/// Folder `id` with an enabled mask: its own, its source's, or a white one
-fn with_mask(project: &mut Project, id: LayerId) {
-    let owner = project.mask_owner(id);
-    if project.layers.get(&owner).and_then(|layer| layer.mask.as_ref()).is_some_and(|mask| mask.enabled) {
-        return;
-    }
-    if let Some(layer) = project.layers.get_mut(&id) {
-        layer.mask = Some(Mask::new(MaskBackground::White));
-    }
-}
-
-/// What a probe of [`alone_project`] draws
-struct Probe<'a> {
-    holding: &'a [LayerId],
-    shown: &'a [LayerId],
-    /// The target and what draws in its place when it is shown
-    target: (LayerId, Option<LayerId>),
-    set_channels: &'a [Channel],
-}
-
-impl Probe<'_> {
-    /// `list` (a stack or a folder's children) with only what the probe draws: a copy of each
-    /// holding folder (drawn whole, listed in `open`), the target's draw, and the shown layers
-    fn list(&self, project: &mut Project, list: &[LayerId], depth: usize, open: &mut Vec<LayerId>) -> Vec<LayerId> {
-        let mut kept = Vec::new();
-        for &id in list {
-            if self.holding.contains(&id) && depth <= texturecraft_core::project::MAX_DEPTH {
-                let Some(mut copy) = project.layers.get(&id).cloned() else { continue };
-                let children = self.list(project, copy.children(), depth + 1, open);
-                if let texturecraft_core::LayerKind::Group { children: listed, .. } = &mut copy.kind {
-                    *listed = children;
-                }
-                copy.visible = true;
-                for &channel in self.set_channels {
-                    copy.channels.insert(channel, texturecraft_core::ChannelBlend { mode: BlendMode::Normal, opacity: 1.0 });
-                }
-                let copy = insert_copy(project, copy);
-                open.push(copy);
-                kept.push(copy);
-            } else if id == self.target.0 {
-                kept.extend(self.target.1);
-            } else if self.shown.contains(&id) {
-                kept.push(id);
-            }
-        }
-        kept
-    }
-}
-
-/// What draws in place of a shown `target`: a copy of the layer it draws (`content`) with `channels`
-/// at Normal full opacity, so the content's other draws keep it as it is. A paint layer's copy
-/// reads its pixels (`aliases`).
-fn isolated_target(project: &mut Project, (target, content): (LayerId, LayerId), channels: &[Channel], aliases: &mut Vec<(LayerId, LayerId)>) -> LayerId {
-    let Some(copy) = project.layers.get(&content).cloned() else { return target };
-    let paint = matches!(copy.kind, texturecraft_core::LayerKind::Paint);
-    let drawn = insert_copy(project, copy);
-    if paint {
-        aliases.push((drawn, content));
-    }
-    full_blend(project, drawn, channels);
-    if target == content {
-        return shown_layer(project, drawn);
-    }
-
-    // An instance, through any other instances, draws the content's copy
-    let Some(mut copy) = project.layers.get(&target).cloned() else { return drawn };
-    copy.kind = texturecraft_core::LayerKind::Instance { source: drawn };
-    let copy = insert_copy(project, copy);
-    shown_layer(project, copy)
-}
-
-/// `id` forced visible
-fn shown_layer(project: &mut Project, id: LayerId) -> LayerId {
-    if let Some(layer) = project.layers.get_mut(&id) {
-        layer.visible = true;
-    }
-    id
-}
-
-/// Add `copy` under a new id and give that id
-fn insert_copy(project: &mut Project, mut copy: Layer) -> LayerId {
-    copy.id = project.alloc_id();
-    let id = copy.id;
-    project.layers.insert(id, copy);
-    id
-}
-
-/// The folders holding `id`, innermost first
-fn holding_folders(project: &Project, id: LayerId) -> Result<Vec<LayerId>, String> {
-    let mut holding = Vec::new();
-    let mut parent = project.locate(id).ok_or("The layer is not in a stack.")?.1;
-    for _ in 0..=texturecraft_core::project::MAX_DEPTH {
-        let Some(folder) = parent else { break };
-        holding.push(folder);
-        parent = project.locate(folder).and_then(|(_, parent, _)| parent);
-    }
-    Ok(holding)
-}
-
-/// Channels `channels` of layer `id` blending Normal at full opacity
-fn full_blend(project: &mut Project, id: LayerId, channels: &[Channel]) {
-    let Some(layer) = project.layers.get_mut(&id) else { return };
-    for (channel, blend) in &mut layer.channels {
-        if channels.contains(channel) {
-            blend.mode = BlendMode::Normal;
-            blend.opacity = 1.0;
-        }
-    }
-}
-
-/// A probe's program; a paint layer's copy reads the layer's pixels (shared tiles, packed once)
-fn compile(inputs: &FlattenInputs<'_>, alone: &Alone) -> Result<CompositeProgram, String> {
-    let mut pixels = std::borrow::Cow::Borrowed(inputs.pixels);
-    for &(copy, layer) in &alone.aliases {
-        for channel in Channel::ALL {
-            if let Some(image) = inputs.pixels.layer(layer, channel) {
-                pixels.to_mut().layers.insert((copy, channel), image.clone());
-            }
-        }
-    }
-    let mut program = CompositeProgram::try_compile_flatten(&alone.project, &pixels, inputs.ts, &alone.open)?;
-    program.set_surface_inputs(inputs.mesh, inputs.gbuf, Some(inputs.baked))?;
-    program.set_tile_images(inputs.images);
-    Ok(program)
 }
 
 /// The covered texels of tile `(tx, ty)`: (index in a band of rows from `top`, offset in the tile)
@@ -471,6 +303,7 @@ fn folder_tile(
         if clipped && mask.map_or(1.0, |mask| texel(mask, at)[0]) > 0.0 {
             return Err(FlattenFolderError::ValueOutOfRange);
         }
+
         let Some(premultiplied) = premultiplied else { continue };
 
         laid_down = true;

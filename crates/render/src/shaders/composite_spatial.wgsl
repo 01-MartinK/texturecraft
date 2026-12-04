@@ -185,7 +185,7 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
         let color_channel = channel == 0u || (channel >= 7u && channel <= 11u);
         var result = params.anchor_default.rgb;
 
-        // A flatten over black or white starts the stack there (gpu_flatten.rs), again where the folder draws
+        // Match the folder capture's black or white starting value
         let flatten_start = params.packages[3];
         if flatten_start.z == 1u {
             result = vec3(bitcast<f32>(flatten_start.w));

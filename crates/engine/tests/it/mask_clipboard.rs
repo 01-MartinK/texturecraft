@@ -63,3 +63,29 @@ fn a_mask_reading_an_image_the_session_lacks_is_refused_without_a_change() {
     assert!(pasted.is_err_and(|error| error.to_string().contains("import it first")));
     assert!(s.doc.project.layer(target).unwrap().mask.is_none());
 }
+
+#[test]
+fn a_pasted_mask_checks_the_anchor_read_by_a_filter_input() {
+    let mut session = Session::new_project("t", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+    let below_anchor = layer(&mut session);
+    let anchor_layer = layer(&mut session);
+    let anchor = execute(&mut session, "effect.add.anchor", &json!({"layer": anchor_layer.0})).unwrap()["effect"].clone();
+    let source = layer(&mut session);
+    execute(&mut session, "mask.add.white", &json!({"layer": source.0})).unwrap();
+    let bevel = execute(&mut session, "effect.add.filter", &json!({"layer": source.0, "target": "mask", "filter": "bevelSmooth"})).unwrap()["effect"].clone();
+    execute(&mut session, "layer.fill.set", &json!({"effect": bevel, "input": "distanceMap", "anchor": anchor})).unwrap();
+    let above_anchor = layer(&mut session);
+    execute(&mut session, "mask.copy", &json!({"layer": source.0})).unwrap();
+    let history_before = session.history_labels().len();
+
+    let refused = execute(&mut session, "mask.paste", &json!({"layer": below_anchor.0}));
+
+    assert!(refused.is_err_and(|error| error.to_string().contains("anchor point must be on a layer below")));
+    assert!(session.doc.project.layer(below_anchor).unwrap().mask.is_none());
+    assert_eq!(session.history_labels().len(), history_before);
+
+    execute(&mut session, "mask.paste", &json!({"layer": above_anchor.0})).unwrap();
+
+    let pasted = session.doc.project.layer(above_anchor).unwrap().mask.as_ref().unwrap();
+    assert_eq!(pasted.effects[0].inputs["distanceMap"].anchor().unwrap().0, anchor.as_u64().unwrap());
+}

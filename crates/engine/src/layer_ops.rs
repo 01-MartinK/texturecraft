@@ -1,7 +1,7 @@
 //! Layer clipboard (copy, cut, paste across texture sets), flatten, and resampling of painted
 //! pixels when a texture set changes size.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 use texturecraft_compose::FlattenFolderError;
@@ -222,12 +222,17 @@ fn to_all_sets(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     let id = layer_param(s, "layer.flatten", p)?;
+
     s.update();
     let plan = plan_flatten(s, id)?;
+    let replacement_set = plan.replacement_set();
     let (flat, decoded_images) = s.edit(plan.label(), |s| apply_flatten(s, plan))?;
 
-    // Cache decoded images only after the undoable document edit succeeds
     s.images.extend(decoded_images);
+    if let Some(set) = replacement_set {
+        s.select_one(set, flat);
+    }
+    s.target = StackTarget::Content;
 
     Ok(json!({ "layer": flat.0 }))
 }
@@ -245,6 +250,7 @@ fn flatten_instances(s: &mut Session, p: &Value) -> Result<Value> {
     // One instance at a time: a flattened instance keeps its look, so the next one reads the same
     s.update();
     let mut added_images = Vec::new();
+    let mut replacements = BTreeMap::new();
     let flattened = s.edit("Flatten all instances", |s| {
         // Each instance draws the source as it stands: one drawing through another instance would read that one's flattened pixels
         for &instance in &instances {
@@ -256,8 +262,12 @@ fn flatten_instances(s: &mut Session, p: &Value) -> Result<Value> {
         let mut flattened = Vec::new();
         for instance in instances {
             let plan = plan_flatten(s, instance)?;
+            let replacement_set = plan.replacement_set();
             let (flat, decoded) = apply_flatten(s, plan)?;
             flattened.push(flat.0);
+            if let Some(set) = replacement_set {
+                replacements.insert(set, flat);
+            }
 
             // A folder flattened later bakes the layers below it, this one's new fill included
             added_images.extend(decoded.iter().filter(|(name, _)| !s.images.contains_key(name)).map(|(name, _)| name.clone()));
@@ -273,6 +283,12 @@ fn flatten_instances(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let flattened = flattened?;
+
+    // Selection lives outside the document rollback
+    for (set, fill) in replacements {
+        s.select_one(set, fill);
+    }
+    s.target = StackTarget::Content;
 
     Ok(json!({ "layers": flattened }))
 }
@@ -339,7 +355,6 @@ fn apply_flatten(s: &mut Session, plan: FlattenPlan) -> Result<(LayerId, Decoded
             flattened.content_effects.clear();
             flattened.height_mask = Default::default();
             flattened.channels = channels.into_iter().filter(|(channel, _)| set_channels.contains(channel)).collect();
-            s.target = StackTarget::Content;
             Ok((id, Vec::new()))
         }
         FlattenPlan::Folder { ts, folder, drawn, size, images, mask } => apply_folder(s, ts, &folder, &drawn, size, images, mask),
@@ -358,17 +373,19 @@ fn plan_folder(s: &Session, ts: usize, folder: Layer, drawn: Layer) -> Result<Fl
         return Err(EngineError::Other("a layer outside the folder reads one of its anchor points: flattening would change it".into()));
     }
 
-    let size = s.caches.get(ts).ok_or_else(|| EngineError::Other("texture set not ready".into()))?.size;
-    let tiles: Vec<(u32, u32)> = s.caches.get(ts).map(|cache| cache.covered_tiles.iter().copied().collect()).unwrap_or_default();
-    // The GPU's answer stands, an out-of-range folder included; the CPU flattens only without a usable GPU
-    let flattened = match s.on_flatten_device(ts, &tiles, |device, request| device.flatten_folder(request, folder.id)) {
+    let cache = s.caches.get(ts).ok_or_else(|| EngineError::Other("texture set not ready".into()))?;
+    let size = cache.size;
+    let tiles = cache.covered_tiles.as_slice();
+
+    // Preserve the GPU's range verdict when a device can evaluate the folder
+    let flattened = match s.on_flatten_device(ts, tiles, |device, request| device.flatten_folder(request, folder.id)) {
         Some(Ok(flattened)) => flattened,
         Some(Err(DeviceError::Failed(reason))) => return Err(gpu_failed("folder", &reason)),
         Some(Err(DeviceError::Unavailable(reason))) => {
             log::info!("folder {} flattens on the CPU: {reason}", folder.id.0);
-            cpu_folder(s, ts, folder.id, &tiles)?
+            cpu_folder(s, ts, folder.id, tiles)?
         }
-        None => cpu_folder(s, ts, folder.id, &tiles)?,
+        None => cpu_folder(s, ts, folder.id, tiles)?,
     };
     let (content, mask) = flattened.map_err(|error| {
         EngineError::Other(match error {
@@ -428,8 +445,6 @@ fn apply_folder(
 
     let flat = s.doc.project.insert_layer(ts, layer, Some(folder.id), false)?;
     s.doc.project.layer_mut(folder.id)?.visible = false;
-    s.select_one(ts, flat);
-    s.target = StackTarget::Content;
     Ok((flat, decoded_images))
 }
 
@@ -565,15 +580,16 @@ impl Session {
         if self.doc.project.content_layer(id).is_none_or(Layer::is_group) {
             return Ok(None);
         }
-        let tiles: Vec<(u32, u32)> = cache.covered_tiles.iter().copied().collect();
-        match self.on_flatten_device(ts, &tiles, |device, request| device.flatten_layer(request, id)) {
+
+        let tiles = cache.covered_tiles.as_slice();
+        match self.on_flatten_device(ts, tiles, |device, request| device.flatten_layer(request, id)) {
             Some(Ok(flat)) => return Ok(Some(flat)),
             Some(Err(DeviceError::Failed(reason))) => return Err(gpu_failed("layer", &reason)),
             Some(Err(DeviceError::Unavailable(reason))) => log::info!("layer {} flattens on the CPU: {reason}", id.0),
             None => {}
         }
 
-        Ok(self.with_inputs(ts, |inp| texturecraft_compose::flatten_layer(inp, id, &tiles)))
+        Ok(self.with_inputs(ts, |inp| texturecraft_compose::flatten_layer(inp, id, tiles)))
     }
 
     /// `run` on the flatten device with texture set `ts`'s inputs over `tiles`; None without a device or a ready set

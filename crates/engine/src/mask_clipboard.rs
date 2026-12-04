@@ -2,6 +2,7 @@
 //! clipboard is its own, so a copied mask never pastes as a layer or an effect.
 
 use serde_json::{Value, json};
+use texturecraft_core::Source;
 
 use crate::commands::{CommandSpec, bad, has_layer, layer_param};
 use crate::copied_mask::CopiedMask;
@@ -50,6 +51,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     let owner = s.doc.project.mask_owner(layer);
     let mask = s.doc.project.layer(owner)?.mask.clone().ok_or_else(|| EngineError::Other("the layer has no mask".into()))?;
     let paint = mask.effects.iter().filter_map(|effect| s.doc.pixels.masks.get(&effect.id).map(|image| (effect.id, image.clone()))).collect();
+
     s.mask_clipboard = Some(CopiedMask { mask, paint });
     Ok(json!({ "copied": layer.0 }))
 }
@@ -61,9 +63,14 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
 
     // Each anchor point the mask reads must be below its new layer, and each image it reads loaded
     for effect in &copied.mask.effects {
-        for (anchor, channel) in effect.kind.anchors_read() {
+        let input_anchors = effect.inputs.values().filter_map(|source| match source {
+            Source::Anchor { anchor, channel, .. } => Some((*anchor, *channel)),
+            _ => None,
+        });
+        for (anchor, channel) in effect.kind.anchors_read().into_iter().chain(input_anchors) {
             anchor_source(s, CMD, layer, anchor, channel)?;
         }
+
         if let Some(missing) = effect.images_read().find(|name| !s.images.contains_key(*name)) {
             return Err(bad(CMD, format!("no image resource `{missing}` (the copied mask reads it; import it first)")));
         }
@@ -71,8 +78,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
 
     let (set, _, _) = s.doc.project.locate(layer).ok_or_else(|| EngineError::Other("the layer is not in a stack".into()))?;
     let size = s.doc.project.texture_set(set)?.size();
+
     s.edit("Paste mask", |s| {
-        let mut mask = copied.mask.clone();
+        let mut mask = copied.mask;
         for effect in &mut mask.effects {
             let old = effect.id;
             effect.id = s.doc.project.alloc_id();
@@ -95,5 +103,6 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
+
     Ok(json!({ "layer": layer.0 }))
 }

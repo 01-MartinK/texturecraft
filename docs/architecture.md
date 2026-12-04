@@ -69,7 +69,8 @@ Flatten layer, Flatten folder, Flatten all instances and Clone from layer work o
 the GPU while GPU compositing is on: `engine::flatten_device` is the hook, which the desktop app (its
 viewport device) and the CLI and MCP server (`automation::headless_flattener`, a device of its own)
 set. `render::gpu_flatten` runs the compositor's capture programs, which write four f32 per texel
-instead of the display maps, in bands of rows: a layer's content times its mask over nothing (over
+instead of the display maps, in bands of rows. The renderer reuses a texture that holds one band.
+A capture returns a layer's content times its mask over nothing (over
 the stack below it, composited as usual, when it reads anchor points or the stack or lights its own
 material), or one channel's composited value over the layers drawn before a folder, or over black or
 white (every slot started again where the folder draws when a layer in it reads anchor points or the
