@@ -176,6 +176,7 @@ mod section_page;
 #[cfg(not(target_arch = "wasm32"))]
 mod session_log_file;
 pub mod settings_window;
+mod shader_compile_notice;
 pub mod shader_settings;
 pub mod shelf;
 pub mod shelf_custom_preview;
@@ -336,6 +337,8 @@ pub struct TextureCraftApp {
     pub toasts: Vec<Toast>,
     /// Texture sets the GPU could not hold, and the text of the one sticky toast naming them.
     pub(crate) gpu_memory: (Vec<String>, Option<String>),
+    /// The viewport's notice while composite pipelines compile (`ui.inspect`'s `shaderCompile`)
+    pub(crate) shader_compile: Option<shader_compile_notice::ShaderCompileNotice>,
     pub bake: Option<BakeJob>,
     /// What the bake running now has done so far, for the summary when it ends
     pub bake_report: bake_report::BakeReport,
@@ -541,6 +544,7 @@ impl TextureCraftApp {
             agents: None,
             toasts: Vec::new(),
             gpu_memory: (Vec::new(), None),
+            shader_compile: None,
             bake: None,
             bake_report: Default::default(),
             auto_rebake: Default::default(),
@@ -1679,7 +1683,13 @@ pub fn work_cache_folder(pref: &str) -> std::path::PathBuf {
     cache.join("work")
 }
 
-/// The app's cache folder under the user's cache directory, or the Nightly profile's
+/// Where compiled GPU pipelines are kept between runs (Vulkan), one file per GPU, driver and app version.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn shader_cache_folder() -> std::path::PathBuf {
+    default_cache_folder().join("shaders")
+}
+
+/// The cache root in the Nightly profile or the user's cache directory, with a data-folder fallback.
 #[cfg(not(target_arch = "wasm32"))]
 fn default_cache_folder() -> std::path::PathBuf {
     if has_data_root() {

@@ -10,7 +10,8 @@
 //! [`Renderer::prepare`] and [`Renderer::blit`]. Fragment passes only, so it runs on WebGPU and
 //! WebGL2 too. Rendering mode's path tracer runs on the CPU ([`trace`]) or, where compute shaders
 //! exist (not WebGL2), on the GPU ([`gpu_trace`]).
-#![forbid(unsafe_code)]
+// `unsafe` only in `pipeline_cache` (AGENTS.md): wgpu's pipeline cache constructor is unsafe
+#![deny(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod bake_overlay;
@@ -51,6 +52,10 @@ mod missing_seam_gpu;
 pub mod neutral_material;
 pub mod overlay_quad;
 mod paint_window;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod pipeline_cache;
+mod pipeline_compile_progress;
+pub mod pipeline_compiles;
 pub mod readback;
 pub mod renderer;
 pub mod set_highlight;
@@ -62,6 +67,8 @@ pub use bake_visualization::BakeVisualization;
 pub use cage_geometry::CageGeometry;
 pub use neutral_material::NeutralMaterial;
 pub use overlay_quad::OverlayQuad;
+pub use pipeline_compile_progress::PipelineCompileProgress;
+pub use pipeline_compiles::PipelineCompiles;
 pub use renderer::{
     COLOR_FORMAT, DEFAULT_BACKGROUND, Frame, MSAA, Renderer, Shade, UV_VIEW_MAX_ZOOM, UV_VIEW_MIN_ZOOM, ViewKind, aux_extent, set_shift, uv_view_scale,
 };

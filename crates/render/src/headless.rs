@@ -81,7 +81,9 @@ fn device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), String
 }
 
 fn device_with_limits(adapter: &wgpu::Adapter, limits: wgpu::Limits) -> Result<(wgpu::Device, wgpu::Queue), String> {
-    let desc = wgpu::DeviceDescriptor { label: Some("tc_headless"), required_limits: limits, ..Default::default() };
+    // The pipeline cache where the adapter keeps one (Vulkan), as the desktop app asks for it
+    let required_features = adapter.features() & wgpu::Features::PIPELINE_CACHE;
+    let desc = wgpu::DeviceDescriptor { label: Some("tc_headless"), required_features, required_limits: limits, ..Default::default() };
     pollster::block_on(adapter.request_device(&desc)).map_err(|e| format!("no GPU device on {}: {e}", adapter.get_info().name))
 }
 

@@ -6239,6 +6239,7 @@ dependencies = [
  "pollster 0.4.0",
  "rayon",
  "serde",
+ "tempfile",
  "texturecraft-bake",
  "texturecraft-compose",
  "texturecraft-core",
