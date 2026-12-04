@@ -52,6 +52,11 @@ pub(crate) struct GpuCompositor {
     /// The projector depth raster's passes, compiled when a program first culls by depth
     pub(super) projector_depth: Option<crate::gpu_image_source::GpuProjectorDepth>,
     pub(super) paint_upload: Option<wgpu::Buffer>,
+    /// The memory retry's paint window: half the largest window the failed attempt uploaded
+    /// ([`Self::halve_paint_windows`]); None uses what the device binds
+    pub(crate) paint_word_limit: Option<usize>,
+    /// The largest paint window (words) the last update uploaded
+    pub(crate) largest_paint_words: usize,
     pub(super) underlay_binding: bool,
     pub(super) underlays: BTreeMap<usize, (Weak<MaterialUnderlay>, wgpu::Buffer)>,
     /// The working buffer of the last update, reused while the next one fits it
@@ -194,6 +199,8 @@ impl GpuCompositor {
             tile_images: BTreeMap::new(),
             projector_depth: None,
             paint_upload: None,
+            paint_word_limit: None,
+            largest_paint_words: 0,
             underlay_binding,
             underlays: BTreeMap::new(),
             scratch: None,
@@ -338,6 +345,12 @@ impl GpuCompositor {
         self.scratch = None;
         self.paint_upload = None;
         self.last_use.clear();
+    }
+
+    /// After running out of GPU memory: the next update uploads paint in windows of half the
+    /// largest one this update used, instead of asking for the same size again
+    pub(crate) fn halve_paint_windows(&mut self) {
+        self.paint_word_limit = Some((self.largest_paint_words / 2).max(1));
     }
 
     /// Mark texture set `ts` as just composited, then evict the inputs of the least recently
@@ -991,8 +1004,9 @@ impl GpuCompositor {
             contents: if operations.is_empty() { bytemuck::bytes_of(&empty_operation) } else { bytemuck::cast_slice(operations.as_ref()) },
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let max_words = max_paint_words(&limits);
+        let max_words = max_paint_words(&limits).min(self.paint_word_limit.unwrap_or(usize::MAX));
         let windows = paint_windows(program, region, source_size, shift, halo, max_words)?;
+        self.largest_paint_words = windows.iter().map(|&(_, _, words)| words).max().unwrap_or(0);
 
         // The band uniform: the positional words, the field layout and the package vec4s
         let band_values =
@@ -1149,6 +1163,7 @@ impl GpuCompositor {
                 let paint_words = pre_pass_paint_words(max_words);
                 let stripe_words = stripe_window.words(&program.paint, paint_words);
                 if let Some(words) = stripe_words {
+                    self.largest_paint_words = self.largest_paint_words.max(words);
                     upload(&stripe_window, words, &mut encoder, (&mut self.paint_upload, &mut packed));
                 }
                 for pass in &whole.stages.passes {
@@ -1213,6 +1228,7 @@ impl GpuCompositor {
                                     continue;
                                 };
 
+                                self.largest_paint_words = self.largest_paint_words.max(words);
                                 upload(&window, words, &mut encoder, (&mut self.paint_upload, &mut packed));
                                 #[cfg(all(test, not(target_arch = "wasm32")))]
                                 PRE_PASS_CHUNK_WINDOWS.set(PRE_PASS_CHUNK_WINDOWS.get() + 1);

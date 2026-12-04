@@ -1809,10 +1809,14 @@ impl Renderer {
         let compile = (self.asynchronous_compile, self.shared_test_pipelines);
         let budget = self.memory_budget.bytes();
         let mut retried = false;
+        let mut out_of_memory = None;
         let textures = loop {
             let set = self.sets.get(ts).ok_or("texture set does not exist")?;
             let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
             compositor.memory_budget = budget;
+            if !retried {
+                compositor.paint_word_limit = None;
+            }
             compositor.make_room(ts);
             let result = crate::gpu_trace::scoped(device, "viewport GPU composite", || {
                 let mut maps: Vec<_> = DisplayKind::ALL
@@ -1854,13 +1858,17 @@ impl Renderer {
                 }
                 None => result,
             };
-            let out_of_memory = matches!(&result, Err(error) | Ok(Err(error)) if crate::gpu_memory::is_out_of_memory(error));
+            let result = unsplittable_paint_is_out_of_memory(result, out_of_memory.as_ref());
+            let out_of_memory_now = matches!(&result, Err(error) | Ok(Err(error)) if crate::gpu_memory::is_out_of_memory(error));
 
-            // Free every cached input of every set, keeping the compiled pipelines, and try once more
-            if out_of_memory && !retried {
+            // Free every cached input of every set, keeping the compiled pipelines, and try once
+            // more with half the paint window
+            if out_of_memory_now && !retried {
+                out_of_memory = first_error(&result);
                 let slots = in_place.into_iter().enumerate().filter_map(|(slot, reused)| reused.then_some(slot));
                 self.invalidate_gpu_writes(ts, submitted.take(), slots);
                 compositor.release_all_inputs();
+                compositor.halve_paint_windows();
                 self.compositor = Some(compositor);
                 retried = true;
                 in_place = [false; DisplayKind::ALL.len()];
@@ -1922,6 +1930,7 @@ impl Renderer {
         let compile = (self.asynchronous_compile, self.shared_test_pipelines);
         let budget = self.memory_budget.bytes();
         let mut retried = false;
+        let mut out_of_memory = None;
 
         // The viewport composite's budget and recovery: evict other sets' inputs past the budget,
         // and after running out of GPU memory free every cached input and try once more
@@ -1930,6 +1939,9 @@ impl Renderer {
             let old = set.tex.get(slot).ok_or("The GPU aux texture is missing.")?;
             let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
             compositor.memory_budget = budget;
+            if !retried {
+                compositor.paint_word_limit = None;
+            }
             compositor.make_room(ts);
             let result = crate::gpu_trace::scoped(device, "viewport GPU mask preview", || {
                 let tex = if reuse {
@@ -1949,10 +1961,13 @@ impl Renderer {
                 }
                 None => result,
             };
-            let out_of_memory = matches!(&result, Err(error) | Ok(Err(error)) if crate::gpu_memory::is_out_of_memory(error));
-            if out_of_memory && !retried {
+            let result = unsplittable_paint_is_out_of_memory(result, out_of_memory.as_ref());
+            let out_of_memory_now = matches!(&result, Err(error) | Ok(Err(error)) if crate::gpu_memory::is_out_of_memory(error));
+            if out_of_memory_now && !retried {
+                out_of_memory = first_error(&result);
                 self.invalidate_gpu_writes(ts, submitted.take(), reuse.then_some(slot));
                 compositor.release_all_inputs();
+                compositor.halve_paint_windows();
                 self.compositor = Some(compositor);
                 retried = true;
 
@@ -3449,6 +3464,26 @@ fn highlight_shift(size: [u32; 2]) -> [f32; 4] {
     [half_extra_width * clip_per_pixel[0], half_extra_width * clip_per_pixel[1], 0.0, 0.0]
 }
 
+/// The memory retry's error when its halved paint window cannot split one texel's or one
+/// row's paint (a refusal would send the set to the CPU for what was a memory error)
+fn unsplittable_paint_is_out_of_memory<T>(result: Result<Result<T, String>, String>, out_of_memory: Option<&String>) -> Result<Result<T, String>, String> {
+    let unsplittable =
+        |error: &String| error.starts_with("Paint inputs for one GPU texel exceed") || error.starts_with("Paint inputs of the whole-set filter exceed");
+    match (result, out_of_memory) {
+        (Err(error), Some(first)) if unsplittable(&error) => Err(first.clone()),
+        (Ok(Err(error)), Some(first)) if unsplittable(&error) => Ok(Err(first.clone())),
+        (result, _) => result,
+    }
+}
+
+/// The error of a failed attempt
+fn first_error<T>(result: &Result<Result<T, String>, String>) -> Option<String> {
+    match result {
+        Err(error) | Ok(Err(error)) => Some(error.clone()),
+        Ok(Ok(_)) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3482,6 +3517,42 @@ mod tests {
             assert!(!compositor.last_use.contains_key(&1), "the {label} freed the other set's cached inputs");
             assert!(compositor.last_use.contains_key(&0), "the {label} counts toward the budget");
         }
+    }
+
+    /// The memory retry uploads paint in windows of half the size the failed attempt used,
+    /// instead of asking for the same window again
+    #[test]
+    fn a_composite_out_of_gpu_memory_retries_with_half_the_paint_window() {
+        use texturecraft_core::{Channel, Layer, LayerKind, Project, TextureSet};
+        let Some(mut h) = Headless::for_required_tests() else { return };
+        let size = 256;
+        let mut project = Project::new("Paint window retry", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, size));
+        let id = project.alloc_id();
+        project.insert_layer(0, Layer::new(id, "Paint", LayerKind::Paint, &[Channel::BaseColor]), None, false).unwrap();
+        let mut pixels = texturecraft_compose::PixelStore::default();
+        for y in 0..size {
+            for x in 0..size {
+                pixels.layer_mut(id, Channel::BaseColor, (size, size)).set(x, y, &[40_000, 20_000, 10_000, 65_535]);
+            }
+        }
+        let mesh = std::sync::Arc::new(texturecraft_geom::primitives::plane(1.0, 1));
+        let gbuf = std::sync::Arc::new(texturecraft_geom::UvGBuffer::new(&mesh, 0, size, size));
+        let mut program = crate::gpu_composite::CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
+        program.set_surface_inputs(&mesh, &gbuf, None).unwrap();
+        h.renderer.set_texture_sets(&h.device, &h.queue, &[((size, size), 0)], 1);
+        h.renderer.composite_on_gpu(&h.device, &h.queue, 0, &program).unwrap();
+        let whole = h.renderer.compositor.as_ref().unwrap().largest_paint_words;
+        assert!(whole > 0);
+
+        h.renderer.fail_next_gpu_attempts(1);
+        let result = h.renderer.composite_on_gpu(&h.device, &h.queue, 0, &program);
+
+        assert_eq!(result, Ok(()));
+        let retried = h.renderer.compositor.as_ref().unwrap().largest_paint_words;
+        assert!(retried > 0 && retried <= whole / 2, "the retry's window {retried} is not half of {whole}");
+        h.renderer.composite_on_gpu(&h.device, &h.queue, 0, &program).unwrap();
+        assert_eq!(h.renderer.compositor.as_ref().unwrap().largest_paint_words, whole, "the next composite binds what the device binds again");
     }
 
     /// The mask view shows a large set at its display size, halved only by the display shift or
