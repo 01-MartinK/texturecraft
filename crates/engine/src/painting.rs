@@ -701,7 +701,7 @@ impl Session {
         };
 
         if let Some(device) = &mut active.device {
-            match device.append_world(&stamps) {
+            match device.append_world(&stamps, use_view) {
                 Ok(tiles) => {
                     active.display_tiles.extend(&tiles);
                     active.canvas.dirty.extend(tiles);
@@ -1126,11 +1126,12 @@ impl Session {
     }
 
     /// Paint a 3D path in one stroke, using camera visibility only for screen-space samples.
-    pub(crate) fn stroke_surface_points(&mut self, samples: impl Iterator<Item = SurfaceSample>, viewport: Vec2, all_visible: bool) -> Result<usize> {
+    pub(crate) fn stroke_surface_points(&mut self, samples: impl Iterator<Item = SurfaceSample>, viewport: Vec2) -> Result<usize> {
         self.cancel_stroke();
 
-        // A mixed stroke needs one CPU canvas because the device applies view tests to every dab
-        self.start_stroke(viewport, false, None, all_visible)?;
+        // Surface samples (points hidden from the camera) paint without the view test, on the
+        // device as on the CPU
+        self.start_stroke(viewport, false, None, true)?;
         let mut stamp_count = 0usize;
         for sample in samples {
             match sample {
@@ -1371,7 +1372,7 @@ mod tests {
     }
 
     impl crate::brush_device::DeviceStroke for IdleStroke {
-        fn append_world(&mut self, _: &[texturecraft_paint::Stamp]) -> Result<crate::brush_device::BrushTiles, String> {
+        fn append_world(&mut self, _: &[texturecraft_paint::Stamp], _: bool) -> Result<crate::brush_device::BrushTiles, String> {
             Ok(Default::default())
         }
 
@@ -1480,7 +1481,7 @@ mod tests {
     }
 
     impl crate::brush_device::DeviceStroke for CountingStroke {
-        fn append_world(&mut self, _: &[texturecraft_paint::Stamp]) -> Result<crate::brush_device::BrushTiles, String> {
+        fn append_world(&mut self, _: &[texturecraft_paint::Stamp], _: bool) -> Result<crate::brush_device::BrushTiles, String> {
             self.appends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok([(0, 0)].into())
         }

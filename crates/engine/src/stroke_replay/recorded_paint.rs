@@ -157,7 +157,7 @@ impl RecordedPaint {
                         break;
                     }
 
-                    tiles.extend(stroke.append_world(batch).map_err(failed)?);
+                    tiles.extend(stroke.append_world(batch, true).map_err(failed)?);
                 }
             }
         }

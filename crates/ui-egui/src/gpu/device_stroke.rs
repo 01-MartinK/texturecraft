@@ -54,8 +54,8 @@ impl DeviceStroke {
 }
 
 impl brush_device::DeviceStroke for DeviceStroke {
-    fn append_world(&mut self, stamps: &[Stamp]) -> Result<brush_device::BrushTiles, String> {
-        self.stroke.append_world(stamps)
+    fn append_world(&mut self, stamps: &[Stamp], use_view: bool) -> Result<brush_device::BrushTiles, String> {
+        self.stroke.append_world_with(stamps, use_view)
     }
 
     fn append_uv(&mut self, stamps: &[UvStamp]) -> Result<brush_device::BrushTiles, String> {

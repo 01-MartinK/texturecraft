@@ -54,6 +54,12 @@ impl GpuBrushStroke {
     }
 
     pub fn append_world(&mut self, stamps: &[Stamp]) -> Result<Tiles, String> {
+        self.append_world_with(stamps, true)
+    }
+
+    /// World dabs; without `use_view` they skip the camera's visibility test and backface
+    /// culling, as the CPU paints a 3D path's surface samples
+    pub fn append_world_with(&mut self, stamps: &[Stamp], use_view: bool) -> Result<Tiles, String> {
         let mut bins = TileDabs::new();
         let input = &self.input;
         let size = Vec2::new(input.uv.width as f32, input.uv.height as f32);
@@ -95,12 +101,19 @@ impl GpuBrushStroke {
                 bins.entry(tile).or_default().push(index);
             }
         }
-        if self.smudge.is_some() {
-            let stamps = dabs.into_iter().zip(stamped).map(|(dab, (tiles, source))| (dab, tiles, source)).collect();
-            self.smudge_stamps(stamps, false)?;
-        } else {
-            self.dispatch(&bins, &dabs, false)?;
+        let viewed = self.params;
+        if !use_view {
+            self.params.flags[1] = 0;
+            self.params.view_scale[3] = 0.0;
         }
+        let painted = if self.smudge.is_some() {
+            let stamps = dabs.into_iter().zip(stamped).map(|(dab, (tiles, source))| (dab, tiles, source)).collect();
+            self.smudge_stamps(stamps, false)
+        } else {
+            self.dispatch(&bins, &dabs, false)
+        };
+        self.params = viewed;
+        painted?;
         Ok(bins.into_keys().collect())
     }
 

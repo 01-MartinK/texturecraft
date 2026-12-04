@@ -3531,6 +3531,56 @@ pub(crate) mod tests {
         assert!(s.doc.pixels.layer(layer, Channel::BaseColor).is_none());
     }
 
+    /// A 3D path with a control point the camera no longer sees paints on the GPU brush as on
+    /// the CPU: its surface samples skip the view test, its screen samples keep it
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_3d_path_with_a_hidden_point_paints_on_the_gpu_as_on_the_cpu() {
+        /// Counts the strokes the GPU brush started
+        struct Started(HeadlessBrush, std::sync::atomic::AtomicUsize);
+
+        impl brush_device::BrushDevice for Started {
+            fn start(&self, surface: brush_device::BrushSurface) -> Result<Box<dyn brush_device::DeviceStroke>, texturecraft_engine::gpu_failure::GpuFailure> {
+                let stroke = self.0.start(surface)?;
+                self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(stroke)
+            }
+        }
+
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let started = Arc::new(Started(HeadlessBrush(Mutex::new(gpu)), Default::default()));
+        let paint = |device: Option<Arc<dyn brush_device::BrushDevice>>| {
+            let mut session = Session::new_project("GPU path", primitives::sphere(1.0, 32, 16), "builtin:sphere", None, 128).unwrap();
+            session.update();
+            execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+            execute(&mut session, "tool.material", &json!({"channel": "baseColor", "solo": true, "color": [1.0, 0.0, 0.0]})).unwrap();
+            execute(&mut session, "tool.brush", &json!({"size": 4, "hardness": 60})).unwrap();
+            execute(&mut session, "tool.path", &json!({"points": [[140, 200], [200, 200], [260, 200]], "viewport": [400, 400]})).unwrap();
+
+            // Turned so the last point lies on the sphere's far side
+            session.camera.set_angles(session.camera.yaw - 1.4, session.camera.pitch);
+            session.brush_device = device.map(|device| brush_device::BrushBackend { device, surface: Arc::downgrade(&session.caches[0].gbuf) });
+            let report = execute(&mut session, "tool.path", &json!({"viewport": [400, 400], "commit": true})).unwrap();
+            let effect = texturecraft_engine::core::LayerId(report["committed"]["effect"].as_u64().unwrap());
+            assert!(!session.log.entries().iter().any(|entry| entry.message.starts_with("Brush: CPU")));
+            session.doc.pixels.layer(effect, Channel::BaseColor).unwrap().clone()
+        };
+
+        let cpu = paint(None);
+        let gpu = paint(Some(started.clone()));
+        assert!(started.1.load(std::sync::atomic::Ordering::Relaxed) > 0, "the path paints on the GPU brush");
+        let (mut covered, mut differing) = (0, 0);
+        for y in 0..128 {
+            for x in 0..128 {
+                let (expected, actual) = (cpu.get(x, y), gpu.get(x, y));
+                covered += usize::from(expected.iter().chain(&actual).any(|&value| value != 0));
+                differing += usize::from(expected.iter().zip(&actual).any(|(a, b)| a.abs_diff(*b) > 257));
+            }
+        }
+        assert!(covered > 100, "the path paints ({covered} texels)");
+        assert!(differing * 100 <= covered, "{differing} of {covered} texels differ");
+    }
+
     /// A resize repaints recorded world and texture-space strokes on the GPU brush as the CPU
     /// replay does
     #[cfg(not(target_arch = "wasm32"))]

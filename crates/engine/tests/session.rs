@@ -1002,7 +1002,7 @@ impl FailingReadbackStroke {
 }
 
 impl texturecraft_engine::brush_device::DeviceStroke for FailingReadbackStroke {
-    fn append_world(&mut self, _: &[texturecraft_engine::paint::Stamp]) -> Result<texturecraft_engine::brush_device::BrushTiles, String> {
+    fn append_world(&mut self, _: &[texturecraft_engine::paint::Stamp], _: bool) -> Result<texturecraft_engine::brush_device::BrushTiles, String> {
         Ok(self.tiles())
     }
 

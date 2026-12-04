@@ -127,7 +127,7 @@ mod tests {
     }
 
     impl crate::brush_device::DeviceStroke for TileStroke {
-        fn append_world(&mut self, _: &[texturecraft_paint::Stamp]) -> Result<crate::brush_device::BrushTiles, String> {
+        fn append_world(&mut self, _: &[texturecraft_paint::Stamp], _: bool) -> Result<crate::brush_device::BrushTiles, String> {
             Err("texture-space strokes only".into())
         }
 

@@ -30,7 +30,9 @@ pub trait BrushDevice: Send + Sync {
 }
 
 pub trait DeviceStroke: Send + Sync {
-    fn append_world(&mut self, stamps: &[Stamp]) -> std::result::Result<BrushTiles, String>;
+    /// World dabs; without `use_view` they skip the camera's visibility test and backface
+    /// culling (a 3D path's surface samples, as the CPU paints them)
+    fn append_world(&mut self, stamps: &[Stamp], use_view: bool) -> std::result::Result<BrushTiles, String>;
     fn append_uv(&mut self, stamps: &[UvStamp]) -> std::result::Result<BrushTiles, String>;
     fn read_alpha(&self, tiles: &BrushTiles) -> std::result::Result<TileImage, String>;
     fn read_projection(&self, tiles: &BrushTiles) -> std::result::Result<ProjectedTiles, String>;
