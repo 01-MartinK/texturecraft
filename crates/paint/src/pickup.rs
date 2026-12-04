@@ -26,6 +26,9 @@ pub const PICKUP_SOURCE_REFUSED: &str = "The GPU compositor cannot write the clo
 use lane::Lane;
 use pickup_reads::PickupReads;
 
+/// Per carried channel the source's straight values, and per channel its coverage
+type ChannelCoverage = (Vec<(Channel, TileImage)>, Vec<TileImage>);
+
 /// How a pickup stroke finds the values it deposits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PickupMode {
@@ -525,7 +528,7 @@ impl Pickup {
     /// Per carried channel the source's straight values (encoded, every covered tile present) and
     /// its coverage, for a pickup reading one layer's paint (`from_paint`, resampled where the
     /// paint has another size) or a layer's flattening (`from_layer`)
-    fn channel_coverage(&self) -> Option<(Vec<(Channel, TileImage)>, Vec<TileImage>)> {
+    fn channel_coverage(&self) -> Option<ChannelCoverage> {
         let tiles = covered_tiles(&self.gbuf);
         let (width, height) = (self.source.resolution, self.source.height);
         let mut channels = Vec::new();
