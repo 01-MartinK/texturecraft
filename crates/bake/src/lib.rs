@@ -72,6 +72,12 @@ fn validate(request: &BakeRequest) -> Result<(), BakeError> {
     if u32::try_from(width).is_err() || u32::try_from(height).is_err() {
         return invalid(format!("{columns} × {rows} UV tiles at {resolution} make a map wider than its size can record"));
     }
+
+    // The supersampled grid is indexed with the same type, so it must be addressable too
+    let samples = u64::from(settings.common.antialiasing.samples_per_axis());
+    if u32::try_from(width * samples).is_err() || u32::try_from(height * samples).is_err() {
+        return invalid(format!("{columns} × {rows} UV tiles at {resolution} with {samples}× supersampling make a map too wide to sample"));
+    }
     texel_count(width, height, 1)?;
 
     for (map, ray_settings) in [

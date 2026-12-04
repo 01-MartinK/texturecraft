@@ -28,7 +28,7 @@ impl HighPolyLoad {
 
         let mut joined = BakeMeshes { high: meshes.high.clone(), ..Default::default() };
         joined.high.push(added.clone());
-        joined.rebuild();
+        joined.rebuild().map_err(crate::EngineError::Other)?;
         Ok(Self { file_name: file.name, added, high: joined.high, merged: joined.merged, warnings: file.warnings })
     }
 
@@ -60,7 +60,9 @@ impl Session {
             let taken: Vec<&str> = meshes.high.iter().map(|high| high.name.as_str()).collect();
             added.name = unique_name(&load.file_name, &taken);
             meshes.high.push(added.clone());
-            meshes.rebuild();
+            if let Err(e) = meshes.rebuild() {
+                self.log.warn("Baker", e);
+            }
         }
 
         let textures = added.base_color.iter().flatten().filter(|color| !color.texels.is_empty()).count();

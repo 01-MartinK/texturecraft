@@ -23,7 +23,7 @@ pub use craft_control::agents::{LAUNCH_TIMEOUT, LaunchFn, WhenAppClosed};
 use serde_json::{Value, json};
 
 use crate::agents::{self, APP_NAME};
-use crate::{BridgeClient, Filesystem, Headless};
+use crate::{BridgeClient, DesktopPrefs, Filesystem, Headless};
 
 /// What plain `mcp` needs to find the window.
 pub struct LiveConfig {
@@ -43,6 +43,9 @@ pub struct LiveConfig {
     /// The default agent folder for an empty folder setting (`Documents/ArtCraft/Agents/TextureCraft`);
     /// tests replace it.
     pub default_folder: Option<PathBuf>,
+    /// The desktop app's saved settings, applied to a session without a window as `mcp --headless`
+    /// applies them (its render background, for one)
+    pub prefs: DesktopPrefs,
 }
 
 impl LiveConfig {
@@ -57,6 +60,7 @@ impl LiveConfig {
             launch_timeout: LAUNCH_TIMEOUT,
             allowed: agents::allowed_now,
             default_folder: shared::default_folder(APP_NAME),
+            prefs: DesktopPrefs::default(),
         }
     }
 }
@@ -92,7 +96,7 @@ pub struct Live {
 
 impl Live {
     pub fn new(cfg: LiveConfig) -> Self {
-        let LiveConfig { config_dir, when_closed, read_root, write_root, launch, launch_timeout, allowed, default_folder } = cfg;
+        let LiveConfig { config_dir, when_closed, read_root, write_root, launch, launch_timeout, allowed, default_folder, prefs } = cfg;
         let consent = move |dir: &Path| Consent::new(allowed(), agents::read_settings(dir));
         let connect = |w: &Window| Ok(Arc::new(BridgeClient::signed_in(w.port, w.token.clone())));
         let settings_dir = config_dir.clone();
@@ -109,7 +113,7 @@ impl Live {
                 (Filesystem::Workspace(workspace), answer)
             };
             let session = Headless::default_session().map_err(|e| e.to_string())?;
-            Ok(Arc::new(HeadlessRoute { session: Arc::new(Mutex::new(Headless::new(session, fs))), folders: answer }))
+            Ok(Arc::new(HeadlessRoute { session: Arc::new(Mutex::new(Headless::with_prefs(session, fs, &prefs))), folders: answer }))
         };
         let mut cfg = shared::LiveConfig::new(APP_NAME, config_dir, consent, connect, headless);
         cfg.when_closed = when_closed;

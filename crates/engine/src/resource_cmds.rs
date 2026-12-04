@@ -92,7 +92,7 @@ impl Session {
     /// (Max RAM for file work), checked from the image header before any pixel is decoded
     #[cfg(not(target_arch = "wasm32"))]
     pub fn import_resource_bytes_within(&mut self, file_name: &str, bytes: Vec<u8>, budget: u64) -> Result<String> {
-        let max_texels = budget.saturating_sub(bytes.len() as u64) / DECODED_TEXEL_BYTES;
+        let max_texels = max_texels_within(file_name, &bytes, budget)?;
         self.edit("Import resource", |session| session.add_image_resource_prefixed("", file_name, bytes, max_texels))
     }
 
@@ -222,9 +222,13 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "name": name }))
 }
 
-/// Bytes of one decoded texel (RGBA floats)
+/// Texels of an image that fit in `budget` bytes (Max RAM for file work) beside its `bytes`, while it
+/// decodes: the decoder's native buffer and the float copy are alive together
 #[cfg(not(target_arch = "wasm32"))]
-const DECODED_TEXEL_BYTES: u64 = 16;
+fn max_texels_within(file_name: &str, bytes: &[u8], budget: u64) -> Result<u64> {
+    let texel_bytes = texturecraft_formats::decode_working_bytes_per_texel(bytes).map_err(|error| EngineError::Other(format!("{file_name}: {error}")))?;
+    Ok(budget.saturating_sub(bytes.len() as u64) / texel_bytes)
+}
 
 /// Import the image at `path` while the file and its decoded pixels fit in `budget` bytes
 /// (Max RAM for file work): the read stops at the budget, and the image header is checked
@@ -233,7 +237,7 @@ const DECODED_TEXEL_BYTES: u64 = 16;
 fn import_file_within(s: &mut Session, path: &str, prefix: &str, budget: u64) -> Result<String> {
     let source = crate::resource_update_cmds::file_source(path);
     let bytes = read_image_file("resource.import", path, budget)?;
-    let max_texels = budget.saturating_sub(bytes.len() as u64) / DECODED_TEXEL_BYTES;
+    let max_texels = max_texels_within(path, &bytes, budget)?;
 
     s.edit("Import resource", |session| {
         let name = session.add_image_resource_prefixed(prefix, path, bytes, max_texels)?;
@@ -518,14 +522,15 @@ mod tests {
         let path = std::env::temp_dir().join(format!("texturecraft-import-within-{}.png", std::process::id()));
         std::fs::write(&path, &png).unwrap();
         let path_text = path.to_str().unwrap();
-        let fits = png.len() as u64 + 16 * DECODED_TEXEL_BYTES;
+        // The file, then 16 texels of the native samples beside their RGBA floats
+        let fits = png.len() as u64 + 16 * texturecraft_formats::decode_working_bytes_per_texel(&png).unwrap();
         let before = session.images.len();
 
         let refused = import_file_within(&mut session, path_text, "", fits - 1);
         let imported = import_file_within(&mut session, path_text, "", fits);
 
         std::fs::remove_file(&path).unwrap();
-        assert!(refused.is_err() && session.images.len() == before + 1, "16 texels do not fit in one byte less: {refused:?}");
+        assert!(refused.is_err() && session.images.len() == before + 1, "16 texels and their native samples do not fit in one byte less: {refused:?}");
         assert!(session.images.contains_key(&imported.unwrap()));
     }
 
@@ -533,12 +538,13 @@ mod tests {
     fn imported_bytes_decode_within_max_ram_for_file_work() {
         let mut session = crate::sample_session(128, 32).unwrap();
         let png = texturecraft_formats::gray16_png(4, 4, [0.5; 16].into_iter()).unwrap();
-        let fits = png.len() as u64 + 16 * DECODED_TEXEL_BYTES;
+        // The file, then 16 texels of the native samples beside their RGBA floats
+        let fits = png.len() as u64 + 16 * texturecraft_formats::decode_working_bytes_per_texel(&png).unwrap();
 
         let refused = session.import_resource_bytes_within("within.png", png.clone(), fits - 1);
         let imported = session.import_resource_bytes_within("within.png", png, fits);
 
-        assert!(refused.is_err(), "16 texels do not fit in one byte less");
+        assert!(refused.is_err(), "16 texels and their native samples do not fit in one byte less");
         assert!(session.images.contains_key(&imported.unwrap()));
     }
 

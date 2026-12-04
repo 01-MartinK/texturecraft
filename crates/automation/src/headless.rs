@@ -298,9 +298,9 @@ impl Headless {
         let bytes = self.read(path)?;
         let dir = Path::new(path).parent().and_then(|d| d.to_str()).filter(|d| !d.is_empty()).unwrap_or(".");
         // The references stay in the mesh's folder: a link out of it is not followed, under either access
-        let mut read = |rel: &str| match &self.fs {
-            Filesystem::Workspace(w) => w.read_reference(dir, rel),
-            Filesystem::TrustedLocal => texturecraft_formats::read_mesh_reference(Path::new(dir), rel),
+        let mut read = |rel: &str, max_bytes: u64| match &self.fs {
+            Filesystem::Workspace(w) => w.read_reference(dir, rel, max_bytes),
+            Filesystem::TrustedLocal => texturecraft_formats::read_mesh_reference(Path::new(dir), rel, max_bytes),
             Filesystem::Denied => texturecraft_formats::MeshReference::Missing,
         };
         texturecraft_formats::self_contained_mesh_confined(path, bytes, &mut read).map_err(|e| bad(format!("{path}: {e}")))

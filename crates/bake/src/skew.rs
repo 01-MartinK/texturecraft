@@ -142,5 +142,11 @@ mod tests {
         map.paint(&[Vec2::splat(-1e38), Vec2::splat(1e38)], 0.05, 1.0, 0.5, 1.0).unwrap();
         assert!(map.sample(Vec2::splat(0.5)) > 0.5, "the diagonal is painted");
         assert_eq!(map.sample(Vec2::new(0.5, 0.05)), 0.0, "the bottom edge off the diagonal keeps its value");
+
+        // An offset diagonal (y = x + 0.5) keeps its line instead of one bent by clamped ends
+        let mut map = BakePaintMap::constant(0.0).resized(16, 16).unwrap();
+        map.paint(&[Vec2::new(-1_000_000.0, -999_999.5), Vec2::new(1_000_000.0, 1_000_000.5)], 0.05, 1.0, 0.5, 1.0).unwrap();
+        assert!(map.sample(Vec2::new(0.25, 0.75)) > 0.5, "the offset diagonal is painted");
+        assert_eq!(map.sample(Vec2::new(0.75, 0.9)), 0.0, "texels off the offset diagonal keep their value");
     }
 }

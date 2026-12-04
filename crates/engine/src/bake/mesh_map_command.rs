@@ -232,7 +232,16 @@ impl Session {
     /// The merged high polys texture set `texture_set` bakes from, unless it bakes from the low poly
     fn bake_high(&self, texture_set: usize) -> Result<Option<MergedHigh>> {
         let set = self.doc.project.texture_set(texture_set)?;
-        Ok(if set.bake.high_poly.use_low_as_high { None } else { self.doc.bake_meshes.merged.clone() })
+        if set.bake.high_poly.use_low_as_high {
+            return Ok(None);
+        }
+
+        // High polys that could not be merged must not quietly bake from the low poly
+        let meshes = &self.doc.bake_meshes;
+        if meshes.merged.is_none() && !meshes.high.is_empty() {
+            return Err(EngineError::Other("the high poly meshes together hold more vertices or indices than one mesh can address".into()));
+        }
+        Ok(meshes.merged.clone())
     }
 
     /// Texture set `texture_set`'s cage mesh when it bakes from a high poly with a Custom File cage
@@ -342,7 +351,9 @@ impl Session {
 
         let before = self.doc.clone();
         let removed = self.doc.bake_meshes.high.remove(index);
-        self.doc.bake_meshes.rebuild();
+        if let Err(e) = self.doc.bake_meshes.rebuild() {
+            self.log.warn("Baker", e);
+        }
         self.push_history(REMOVE_HIGH_POLY_LABEL, before);
         Ok(removed)
     }
@@ -394,7 +405,9 @@ impl Session {
                 Err(e) => self.log.warn("Baker", format!("skipped high poly mesh: {e}")),
             }
         }
-        self.doc.bake_meshes.rebuild();
+        if let Err(e) = self.doc.bake_meshes.rebuild() {
+            self.log.warn("Baker", e);
+        }
         if let Some((name, bytes)) = cage {
             match self.cage_from_bytes(&name, bytes) {
                 Ok(cage) => self.doc.bake_meshes.cage = Some(cage),
@@ -451,7 +464,7 @@ fn high_remove(s: &mut Session, p: &Value) -> Result<Value> {
         if !s.doc.bake_meshes.high.is_empty() {
             let before = s.doc.clone();
             s.doc.bake_meshes.high.clear();
-            s.doc.bake_meshes.rebuild();
+            s.doc.bake_meshes.merged = None;
             s.push_history(REMOVE_HIGH_POLY_LABEL, before);
         }
         return Ok(meshes_json(s));

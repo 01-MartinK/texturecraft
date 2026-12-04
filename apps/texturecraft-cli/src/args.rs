@@ -38,7 +38,7 @@ pub(crate) struct PrefsArgs {
     #[arg(long, global = true)]
     pub(crate) no_prefs: bool,
     /// Folder of brushes, project templates and export templates (Settings > Files > Data folder)
-    #[arg(long, global = true, value_name = "DIR")]
+    #[arg(long, global = true, value_name = "DIR", value_parser = data_folder)]
     pub(crate) data_folder: Option<String>,
     /// Worker threads (0: one per logical CPU)
     #[arg(long, global = true, value_name = "N")]
@@ -72,6 +72,27 @@ fn cache_cap(text: &str) -> Result<CacheCap, String> {
     text.trim().parse::<u32>().map(|mib| CacheCap(Some(mib))).map_err(|_| format!("expected a number of MiB or auto, not {text}"))
 }
 
+/// `--data-folder`: the folder as an absolute path, a relative one taken from the working directory
+fn data_folder(text: &str) -> Result<String, String> {
+    // Empty keeps the default folder, as an empty saved setting does
+    if text.trim().is_empty() {
+        return Ok(text.to_owned());
+    }
+    if std::path::Path::new(text).is_absolute() {
+        return absolute_folder_in(std::path::Path::new(""), text);
+    }
+
+    let cwd = std::env::current_dir().map_err(|e| format!("cannot read the working directory for {text}: {e}"))?;
+    absolute_folder_in(&cwd, text)
+}
+
+/// `folder` made absolute against `cwd`; an absolute form that is not Unicode is refused rather than
+/// kept relative, which the saved settings would not accept and replace with the default folder
+fn absolute_folder_in(cwd: &std::path::Path, folder: &str) -> Result<String, String> {
+    let path = std::path::absolute(cwd.join(folder)).map_err(|e| format!("cannot make {folder} absolute: {e}"))?;
+    path.into_os_string().into_string().map_err(|path| format!("the folder {} is not valid Unicode from the working directory", path.to_string_lossy()))
+}
+
 impl PrefsArgs {
     /// The saved settings (or the defaults with --no-prefs) with the flags applied
     pub(crate) fn prefs(&self) -> texturecraft_automation::DesktopPrefs {
@@ -81,11 +102,9 @@ impl PrefsArgs {
 
     /// `prefs` with each given flag applied
     fn apply_to(&self, mut prefs: texturecraft_automation::DesktopPrefs) -> texturecraft_automation::DesktopPrefs {
-        // A relative folder is taken from the working directory, as the user typed it
+        // Already absolute: `data_folder` resolved it from the working directory
         if let Some(folder) = &self.data_folder {
-            // The folder is valid Unicode (clap refuses others); an absolute form that is not, from
-            // the working directory, keeps the folder as typed rather than naming another one
-            prefs.data_folder = std::path::absolute(folder).ok().and_then(|path| path.into_os_string().into_string().ok()).unwrap_or_else(|| folder.clone());
+            prefs.data_folder = folder.clone();
         }
         prefs.work_threads = self.threads.unwrap_or(prefs.work_threads);
         prefs.reserved_cores = self.reserved_cores.unwrap_or(prefs.reserved_cores);
@@ -568,5 +587,15 @@ mod tests {
         let args = [OsString::from("--data-folder"), OsString::from_vec(b"/data-\xff".to_vec()), "commands".into()];
 
         assert!(parse(&args, &|| false).is_err(), "a lossy copy would name another folder");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_data_folder_under_a_working_directory_that_is_not_unicode_is_refused() {
+        use std::os::unix::ffi::OsStringExt as _;
+        let cwd = std::path::PathBuf::from(OsString::from_vec(b"/work-\xff".to_vec()));
+
+        assert!(absolute_folder_in(&cwd, "studio").is_err(), "keeping it relative would fall back to the default folder");
+        assert_eq!(absolute_folder_in(std::path::Path::new("/work"), "studio").unwrap(), "/work/studio");
     }
 }

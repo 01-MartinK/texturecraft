@@ -46,7 +46,7 @@ type LocatedImage = (Vec<u8>, Option<texturecraft_core::ResourceSource>);
 /// Loads an image file named in the document with at most the given bytes
 type LocatedLoader<'a> = &'a dyn Fn(&str, u64) -> std::result::Result<LocatedImage, Skipped>;
 
-/// Bytes a decoded image holds per texel (RGBA floats)
+/// Bytes a decoded image keeps per texel (RGBA floats)
 const DECODED_TEXEL_BYTES: u64 = size_of::<[f32; 4]>() as u64;
 
 /// Why an image file of the material was not added
@@ -112,8 +112,15 @@ impl Session {
             let (bytes, source) = load(file, remaining_bytes)?;
             let file_bytes = bytes.len() as u64;
             let (width, height) = texturecraft_formats::image_dimensions(&bytes).map_err(|e| Skipped::Unreadable(e.to_string()))?;
-            let decoded_bytes = u64::from(width).saturating_mul(u64::from(height)).saturating_mul(DECODED_TEXEL_BYTES);
-            let left = remaining_bytes.checked_sub(file_bytes).and_then(|left| left.checked_sub(decoded_bytes)).ok_or(Skipped::OverBudget)?;
+            let texels = u64::from(width).saturating_mul(u64::from(height));
+
+            // While it decodes, the decoder's native buffer is alive beside the RGBA floats the import keeps
+            let working_texel_bytes = texturecraft_formats::decode_working_bytes_per_texel(&bytes).map_err(|e| Skipped::Unreadable(e.to_string()))?;
+            let working_bytes = texels.saturating_mul(working_texel_bytes);
+            remaining_bytes.checked_sub(file_bytes).and_then(|left| left.checked_sub(working_bytes)).ok_or(Skipped::OverBudget)?;
+
+            // Once decoded, only the file and the RGBA floats stay
+            let left = remaining_bytes.saturating_sub(file_bytes).saturating_sub(texels.saturating_mul(DECODED_TEXEL_BYTES));
 
             // A file skipped as unreadable holds nothing: only what the import keeps counts
             let image = texturecraft_formats::decode_image(&bytes).map_err(|e| Skipped::Unreadable(e.to_string()))?;

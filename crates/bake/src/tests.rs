@@ -951,6 +951,32 @@ fn uv_tiles_bake_side_by_side_in_one_atlas() {
     assert!(bake(&too_many, &Progress::new()).is_err());
 }
 
+/// A map whose supersampled grid is wider than its index type is refused before anything is allocated
+#[test]
+fn a_supersampled_grid_wider_than_its_index_type_is_refused() {
+    let m = quad();
+    let bvh = Bvh::new(&m);
+    let mut s = settings(64, &[BakedMap::Position]);
+    s.common = CommonBakeSettings { antialiasing: BakeAntialiasing::Subsampling8x8, ..s.common };
+    // 64 × 2^23 texels wide fits u32, its 8 samples a texel do not
+    let request = BakeRequest {
+        low_base_color: &[],
+        mesh: &m,
+        bvh: &bvh,
+        material: 0,
+        settings: &s,
+        high: None,
+        cage: None,
+        skew: None,
+        cage_paint: None,
+        tiles: (1 << 23, 1),
+    };
+
+    let error = validate(&request).unwrap_err();
+
+    assert!(matches!(&error, BakeError::Invalid(message) if message.contains("supersampling")), "{error}");
+}
+
 #[test]
 fn curvature_on_uv_tiles_matches_a_single_tile() {
     let one = primitives::rounded_box(Vec3::ONE, 0.15);

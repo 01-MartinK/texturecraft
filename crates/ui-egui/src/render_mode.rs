@@ -55,14 +55,18 @@ struct Work {
     tracer: Tracer,
 }
 
+/// A finished pass, or why the view could not be rendered
+type Traced = Result<Frame, String>;
+
 impl Work {
-    fn frame(&self) -> Frame {
-        Frame { width: self.tracer.width, height: self.tracer.height, rgba: self.tracer.rgba8(&self.display), samples: self.tracer.samples }
+    fn frame(&self) -> Traced {
+        let rgba = self.tracer.try_rgba8(&self.display)?;
+        Ok(Frame { width: self.tracer.width, height: self.tracer.height, rgba, samples: self.tracer.samples })
     }
 
     /// One more sample per pixel, or None when done.
     #[cfg(not(target_arch = "wasm32"))]
-    fn step(&mut self) -> Option<Frame> {
+    fn step(&mut self) -> Option<Traced> {
         if self.tracer.samples >= self.max_samples {
             return None;
         }
@@ -73,7 +77,7 @@ impl Work {
     /// Trace for about `budget_ms` of this frame (the web has one thread: the UI must keep
     /// running); a frame to show when a pass finished.
     #[cfg(target_arch = "wasm32")]
-    fn step_for(&mut self, budget_ms: f64) -> Option<Frame> {
+    fn step_for(&mut self, budget_ms: f64) -> Option<Traced> {
         let start = js_sys::Date::now();
         let mut rows = 4;
         while self.tracer.samples < self.max_samples {
@@ -97,12 +101,13 @@ impl Work {
 /// The running CPU render of one scene state.
 struct Job {
     key: String,
-    latest: Arc<Mutex<Option<Frame>>>,
+    latest: Arc<Mutex<Option<Traced>>>,
     started: f64,
     #[cfg(not(target_arch = "wasm32"))]
     cancel: Arc<AtomicBool>,
+    /// None when the view did not fit in memory
     #[cfg(target_arch = "wasm32")]
-    work: Work,
+    work: Option<Work>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -238,6 +243,8 @@ pub struct RenderView {
     /// Why the GPU tracer failed on the scene of this key (the CPU renders it instead).
     gpu_error: Option<(String, String)>,
     texture: Option<TextureHandle>,
+    /// Why the CPU could not render the current view (not enough memory for its size)
+    cpu_error: Option<String>,
     motion: Motion,
     shown: Option<(u32, u32, Vec<u8>)>,
     samples: u32,
@@ -368,15 +375,17 @@ fn display(app: &TextureCraftApp) -> TraceDisplay {
     TraceDisplay { denoise: app.ui.render.denoise, background: app.ui.prefs.background, ..TraceDisplay::from_display(&app.session.doc.project.display) }
 }
 
-fn work(app: &TextureCraftApp, size: (u32, u32)) -> Work {
-    Work {
+/// The CPU render of the view, or why a view of `size` does not fit in memory
+fn work(app: &TextureCraftApp, size: (u32, u32)) -> Result<Work, String> {
+    let tracer = Tracer::try_new(size.0, size.1)?;
+    Ok(Work {
         scene: trace_scene(app, true),
         camera: app.session.camera,
         settings: settings(app),
         display: display(app),
         max_samples: app.ui.render.max_samples.max(1),
-        tracer: Tracer::new(size.0, size.1),
-    }
+        tracer,
+    })
 }
 
 fn composite_revisions(session: &texturecraft_engine::Session, composites: bool) -> Vec<(u64, u64)> {
@@ -419,16 +428,28 @@ fn start(app: &TextureCraftApp, ctx: &egui::Context, key: String, size: (u32, u3
     #[cfg(not(target_arch = "wasm32"))]
     {
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut w = work(app, size);
+        let mut w = match work(app, size) {
+            Ok(w) => w,
+            Err(e) => {
+                *latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(Err(e));
+                return Job { key, latest, started, cancel };
+            }
+        };
         let (out, stop, ctx) = (latest.clone(), cancel.clone(), ctx.clone());
         let spawned = std::thread::Builder::new().name("texturecraft-render".into()).spawn(move || {
             while !stop.load(Ordering::Acquire) {
-                let Some(frame) = w.step() else { break };
+                let Some(traced) = w.step() else { break };
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                *out.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
+
+                // A view the image cannot be made for stops here; the error is shown
+                let failed = traced.is_err();
+                *out.lock().unwrap_or_else(PoisonError::into_inner) = Some(traced);
                 ctx.request_repaint();
+                if failed {
+                    break;
+                }
             }
         });
         if let Err(e) = spawned {
@@ -439,7 +460,8 @@ fn start(app: &TextureCraftApp, ctx: &egui::Context, key: String, size: (u32, u3
     #[cfg(target_arch = "wasm32")]
     {
         let _ = ctx;
-        Job { key, latest, started, work: work(app, size) }
+        let work = work(app, size).map_err(|e| *latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(Err(e))).ok();
+        Job { key, latest, started, work }
     }
 }
 
@@ -470,20 +492,30 @@ fn show_cpu(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect) {
     if app.render.job.as_ref().is_none_or(|job| job.key != render_key) {
         app.render.job = Some(start(app, &ctx, render_key, size));
         app.render.samples = 0;
+        app.render.cpu_error = None;
     }
 
     let now = ctx.input(|i| i.time);
     if let Some(job) = app.render.job.as_mut() {
         #[cfg(target_arch = "wasm32")]
-        {
-            if let Some(frame) = job.work.step_for(30.0) {
-                *job.latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(frame);
+        if let Some(work) = job.work.as_mut() {
+            let traced = work.step_for(30.0);
+            let running = work.tracer.samples < work.max_samples && !traced.as_ref().is_some_and(Result::is_err);
+            if traced.as_ref().is_some_and(Result::is_err) {
+                job.work = None;
             }
-            if job.work.tracer.samples < job.work.max_samples {
+            if let Some(traced) = traced {
+                *job.latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(traced);
+            }
+            if running {
                 ctx.request_repaint();
             }
         }
-        if let Some(frame) = job.latest.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        let traced = job.latest.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(Err(e)) = &traced {
+            app.render.cpu_error = Some(e.clone());
+        }
+        if let Some(Ok(frame)) = traced {
             let image = ColorImage::from_rgba_unmultiplied([frame.width as usize, frame.height as usize], &frame.rgba);
             match app.render.texture.as_mut() {
                 Some(texture) => texture.set(image, TextureOptions::LINEAR),
@@ -874,6 +906,9 @@ fn overlay(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, on_gpu: bool) {
         );
         if let Some((_, e)) = app.render.gpu_error.as_ref().filter(|_| !on_gpu && !app.ui.render.cpu) {
             line.on_hover_text(trf("The GPU couldn't render this scene: {error}", &[("error", e)]));
+        }
+        if let Some(e) = app.render.cpu_error.as_ref().filter(|_| !on_gpu) {
+            ui.label(RichText::new(trf("The CPU couldn't render this view: {error}", &[("error", e)])).size(11.0).color(tk.danger));
         }
         ui.add(egui::ProgressBar::new(app.render.samples as f32 / max as f32).desired_height(4.0));
         ui.horizontal(|ui| {

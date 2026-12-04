@@ -198,6 +198,13 @@ fn encoding_bytes(format: FileFormat, bit_depth: u8, component_count: u64, texel
     let sample_copies = if format == FileFormat::Exr { EXR_SAMPLE_COPIES } else { OTHER_SAMPLE_COPIES };
     let mut peak = resized_bytes.saturating_add(samples(component_count).saturating_mul(sample_copies));
 
+    // The TIFF codec holds the image's bytes, the typed samples it copies out of them and the
+    // uncompressed output it reserves at once
+    const TIFF_CODEC_BUFFERS: u64 = 3;
+    // The HDR codec holds the image's bytes and the typed samples it copies out of them while it
+    // writes the file: one byte per channel and a shared exponent a texel
+    const HDR_OUTPUT_BYTES_PER_TEXEL: u64 = 4;
+
     // Float gray widens to RGB (or RGBA): the widened floats, then their bytes beside them
     let widened = match (format, component_count) {
         (FileFormat::Hdr, 1 | 2) | (FileFormat::Tiff, 1) if format.holds_float(bit_depth) => Some(3),
@@ -207,6 +214,12 @@ fn encoding_bytes(format: FileFormat, bit_depth: u8, component_count: u64, texel
     if let Some(components) = widened {
         let widened_bytes = texels.saturating_mul(components).saturating_mul(size_of::<f32>() as u64);
         peak = peak.max(resized_bytes.saturating_add(widened_bytes)).max(widened_bytes.saturating_mul(2));
+        if format == FileFormat::Tiff {
+            peak = peak.max(widened_bytes.saturating_mul(TIFF_CODEC_BUFFERS));
+        }
+        if format == FileFormat::Hdr {
+            peak = peak.max(widened_bytes.saturating_mul(2).saturating_add(texels.saturating_mul(HDR_OUTPUT_BYTES_PER_TEXEL)));
+        }
     }
 
     // Integer channel remaps and PGM's gray copy the floats first, then quantize beside them
@@ -243,5 +256,23 @@ mod tests {
 
         // An integer format keeps its smaller estimate
         assert!(encoding_bytes(FileFormat::Png, 8, 1, texels, resized_bytes) < resized_bytes + 3 * texels);
+    }
+
+    #[test]
+    fn widened_float_estimates_hold_the_codec_buffers_together() {
+        let texels = 1024 * 1024;
+        let float_bytes = size_of::<f32>() as u64;
+
+        // Gray widens to RGB and gray-alpha to RGBA: three buffers of the widened samples
+        for (component_count, widened_components) in [(1, 3), (2, 4)] {
+            let resized_bytes = texels * component_count * float_bytes;
+            let widened_bytes = texels * widened_components * float_bytes;
+
+            assert!(encoding_bytes(FileFormat::Tiff, 32, component_count, texels, resized_bytes) >= 3 * widened_bytes, "{component_count} components");
+        }
+
+        // Float gray HDR: the image bytes and their typed copy, beside the file it writes
+        let widened_bytes = texels * 3 * float_bytes;
+        assert!(encoding_bytes(FileFormat::Hdr, 32, 1, texels, texels * float_bytes) > 2 * widened_bytes, "the HDR file counts too");
     }
 }

@@ -236,12 +236,13 @@ fn a_material_over_the_file_work_memory_fails_and_adds_nothing() {
     let mut s = session();
     let resources = s.doc.resources.len();
 
-    // The 4 x 4 file decodes to 256 bytes of RGBA floats: its file bytes fit, its pixels do not
-    let error = s.import_material_within(material.clone(), None, &load, file.len() as u64 + 100).unwrap_err();
+    // The file, then its 16 texels while the decoder's own pixels and the RGBA floats are held together
+    let fits = file.len() as u64 + 16 * texturecraft_formats::decode_working_bytes_per_texel(&file).unwrap();
+    let error = s.import_material_within(material.clone(), None, &load, fits - 1).unwrap_err();
 
     assert!(error.to_string().contains("Max RAM for file work"), "{error}");
     assert_eq!(s.doc.resources.len(), resources);
     assert!(!s.can_undo(), "no layer was added");
-    s.import_material_within(material, None, &load, file.len() as u64 + 256).unwrap();
+    s.import_material_within(material, None, &load, fits).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

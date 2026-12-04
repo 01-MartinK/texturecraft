@@ -87,12 +87,26 @@ impl BakePaintMap {
                     // Where the line crosses along = 0, from products of f32 coordinates (exact in f64), so
                     // ends far out on both sides do not cancel away the part near the map
                     let intercept = (from_across * to_along - from_along * to_across) / (to_along - from_along);
-                    let (first, last) = (from_along.min(to_along).max(low), from_along.max(to_along).min(high));
+                    let (mut first, mut last) = (from_along.min(to_along).max(low), from_along.max(to_along).min(high));
+
+                    // Clip the line against the reach square on the cross axis too, so the part dabbed is
+                    // the original line and not one bent by clamping its ends
+                    if slope != 0.0 {
+                        let (a, b) = ((low - intercept) / slope, (high - intercept) / slope);
+                        (first, last) = (first.max(a.min(b)), last.min(a.max(b)));
+                    } else if !(low..=high).contains(&intercept) {
+                        continue;
+                    }
+                    if first > last {
+                        continue;
+                    }
+
+                    // The clamp only absorbs rounding at the square's edge
                     let at = |along: f64| {
                         let across = (intercept + along * slope).clamp(low, high);
                         if along_x { DVec2::new(along, across) } else { DVec2::new(across, along) }
                     };
-                    let (start, end) = (at(first), at(last.max(first)));
+                    let (start, end) = (at(first), at(last));
                     let count = ((end - start).length() / f64::from(step)).ceil().max(1.0) as u64;
                     for k in 0..=count {
                         self.dab((start + (end - start) * (k as f64 / count as f64)).as_vec2(), radius, value, hardness, strength);

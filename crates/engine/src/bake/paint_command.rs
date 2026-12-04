@@ -169,10 +169,13 @@ fn load_image(path: &str) -> Result<BakePaintMap> {
 #[cfg(not(target_arch = "wasm32"))]
 fn load_image_within(path: &str, budget: u64) -> Result<BakePaintMap> {
     /// Bytes of one decoded texel (RGBA floats) and of its gray paint value, held together while it converts
-    const LOADED_TEXEL_BYTES: u64 = 16 + 4;
+    const CONVERTED_TEXEL_BYTES: u64 = size_of::<[f32; 4]>() as u64 + size_of::<f32>() as u64;
 
     let bytes = crate::resource_cmds::read_resource_file("bake.paint", std::path::Path::new(path), budget)?;
-    let max_texels = budget.saturating_sub(bytes.len() as u64) / LOADED_TEXEL_BYTES;
+
+    // The decoder's native buffer is dropped before the gray values exist, so the peak is the larger of the two stages
+    let decoding_texel_bytes = texturecraft_formats::decode_working_bytes_per_texel(&bytes).map_err(|error| bad("bake.paint", error.to_string()))?;
+    let max_texels = budget.saturating_sub(bytes.len() as u64) / decoding_texel_bytes.max(CONVERTED_TEXEL_BYTES);
     let image = texturecraft_formats::decode_image_within(&bytes, max_texels).map_err(|error| bad("bake.paint", error.to_string()))?;
     let mut values = Vec::new();
     values
@@ -191,17 +194,19 @@ fn load_image(_: &str) -> Result<BakePaintMap> {
 mod tests {
     #[test]
     fn a_paint_map_image_decodes_within_max_ram_for_file_work() {
-        let png = texturecraft_formats::gray16_png(4, 4, [0.5; 16].into_iter()).unwrap();
+        // A 16-bit colour file keeps its native samples beside the RGBA floats while it decodes
+        let (png, _) = texturecraft_formats::rgba16_resource(4, 4, &[0x8000; 4 * 16]).unwrap();
+        let decoding_texel_bytes = texturecraft_formats::decode_working_bytes_per_texel(&png).unwrap();
+        assert!(decoding_texel_bytes > 16 + 4, "the native samples outweigh the gray values here");
         let path = std::env::temp_dir().join(format!("texturecraft-paint-map-within-{}.png", std::process::id()));
         std::fs::write(&path, &png).unwrap();
-        // The file, then 16 texels of RGBA floats beside their gray values
-        let fits = png.len() as u64 + 16 * (16 + 4);
+        let fits = png.len() as u64 + 16 * decoding_texel_bytes;
 
         let refused = super::load_image_within(path.to_str().unwrap(), fits - 1);
         let loaded = super::load_image_within(path.to_str().unwrap(), fits);
 
         std::fs::remove_file(&path).unwrap();
-        assert!(refused.is_err(), "16 texels do not fit in one byte less");
+        assert!(refused.is_err(), "16 texels and their native samples do not fit in one byte less");
         assert_eq!(loaded.unwrap().values.len(), 16);
     }
 }

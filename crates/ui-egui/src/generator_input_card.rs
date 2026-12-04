@@ -28,26 +28,26 @@ pub(crate) fn input_card(
 ) {
     let tokens = Tokens::get(sheet.ui.ctx());
     let input = slot.id();
+
+    // The first tile in UDIM order that has an image stands for the set in the label and the picture
+    let tile = match source {
+        Some(Source::ImageTiles { tiles, .. }) => representative_tile(tiles, |name| app.session.images.contains_key(name)),
+        _ => None,
+    };
     let line = match (source, slot) {
         (None, GeneratorInputSlot::Map(map)) => trf("Mesh map: {map}", &[("map", &tr(baked_map_label(map)))]),
         (None, _) => tr("Empty").to_string(),
         (Some(Source::Uniform(_)), _) => tr("Uniform value").to_string(),
         (Some(Source::Image { name, .. }), _) => trf("Image: {name}", &[("name", name)]),
-        (Some(Source::ImageTiles { tiles, .. }), _) => {
-            let first = tiles.values().next().cloned().unwrap_or_default();
-            trf("Image: {name}", &[("name", &first)])
-        }
+        (Some(Source::ImageTiles { .. }), _) => trf("Image: {name}", &[("name", &tile.as_deref().unwrap_or_default())]),
         (Some(Source::Anchor { anchor, channel, .. }), _) => anchor_label(app, *anchor, *channel),
         (Some(Source::Procedural { .. }), _) => tr("Procedural").to_string(),
     };
 
     let image = match source {
         Some(Source::Image { name, .. }) => app.session.images.get(name).map(|image| app.thumbs.image(sheet.ui.ctx(), name, image)),
-
-        // The first tile in UDIM order that has an image stands for the set
-        Some(Source::ImageTiles { tiles, .. }) => {
-            let first = tiles.values().find_map(|name| app.session.images.get(name).map(|image| (name, image)));
-            first.map(|(name, image)| app.thumbs.image(sheet.ui.ctx(), name, image))
+        Some(Source::ImageTiles { .. }) => {
+            tile.as_ref().and_then(|name| app.session.images.get(name).map(|image| app.thumbs.image(sheet.ui.ctx(), name, image)))
         }
         _ => None,
     };
@@ -145,5 +145,24 @@ pub(crate) fn input_card(
     }
     if !in_card {
         sheet.close_card();
+    }
+}
+
+/// The tile that stands for a UDIM set: the first in UDIM order with a loaded image, else the
+/// first one (its name still says what the set reads)
+fn representative_tile(tiles: &std::collections::BTreeMap<u32, String>, loaded: impl Fn(&str) -> bool) -> Option<String> {
+    tiles.values().find(|name| loaded(name)).or_else(|| tiles.values().next()).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::representative_tile;
+
+    #[test]
+    fn a_udim_set_is_named_and_shown_by_the_same_tile() {
+        let tiles = [(1001, "unloaded.png".to_string()), (1002, "loaded.png".to_string())].into();
+
+        assert_eq!(representative_tile(&tiles, |name| name == "loaded.png").as_deref(), Some("loaded.png"), "the tile whose image is shown names the set");
+        assert_eq!(representative_tile(&tiles, |_| false).as_deref(), Some("unloaded.png"), "without images the first tile names it");
     }
 }

@@ -66,15 +66,44 @@ impl Default for DesktopPrefs {
 }
 
 impl DesktopPrefs {
-    /// The desktop app's saved settings; the defaults when there are none or they cannot be read
+    /// The desktop app's saved settings; the defaults when there are none or they cannot be read.
+    /// A saved value that is not valid keeps its default and is reported on stderr.
     pub fn load() -> DesktopPrefs {
-        settings_folder().and_then(|folder| std::fs::read(folder.join("ui.json")).ok()).and_then(|bytes| Self::from_ui_json(&bytes)).unwrap_or_default()
+        let saved = settings_folder().and_then(|folder| std::fs::read(folder.join("ui.json")).ok()).and_then(|bytes| Self::from_ui_json_reporting(&bytes));
+        let Some((prefs, invalid)) = saved else { return DesktopPrefs::default() };
+
+        for key in invalid {
+            eprintln!("texturecraft: the saved setting `{key}` is not valid and keeps its default");
+        }
+        prefs
     }
 
     /// The settings in a desktop `ui.json`; None when it is not one
     pub fn from_ui_json(bytes: &[u8]) -> Option<DesktopPrefs> {
+        Self::from_ui_json_reporting(bytes).map(|(prefs, _)| prefs)
+    }
+
+    /// The settings in a desktop `ui.json` and the keys whose values are not valid: those keep their
+    /// defaults while every valid one is kept. None when it is not one
+    fn from_ui_json_reporting(bytes: &[u8]) -> Option<(DesktopPrefs, Vec<String>)> {
         let state: serde_json::Value = serde_json::from_slice(bytes).ok()?;
-        serde_json::from_value(state.get("prefs")?.clone()).ok()
+        let saved = state.get("prefs")?.as_object()?;
+        if let Ok(prefs) = serde_json::from_value(serde_json::Value::Object(saved.clone())) {
+            return Some((prefs, Vec::new()));
+        }
+
+        // Each key alone, so one invalid value does not discard the others
+        let (mut valid, mut invalid) = (serde_json::Map::new(), Vec::new());
+        for (key, value) in saved {
+            let alone = serde_json::Value::Object(std::iter::once((key.clone(), value.clone())).collect());
+            if serde_json::from_value::<DesktopPrefs>(alone).is_ok() {
+                valid.insert(key.clone(), value.clone());
+            } else {
+                invalid.push(key.clone());
+            }
+        }
+        let prefs = serde_json::from_value(serde_json::Value::Object(valid)).ok()?;
+        Some((prefs, invalid))
     }
 
     /// Apply the limits to this process before its first command
@@ -192,6 +221,17 @@ mod tests {
         assert_eq!((prefs.project_open_limit_gib, prefs.undo_history_steps, prefs.gpu_raytracing), (32, 0, false));
         assert_eq!(prefs.save_ram_percent, DesktopPrefs::default().save_ram_percent);
         assert!(DesktopPrefs::from_ui_json(b"not json").is_none());
+    }
+
+    #[test]
+    fn an_invalid_saved_value_keeps_its_default_and_the_valid_ones_stay() {
+        let ui_json = br#"{"prefs": {"work_threads": "many", "data_folder": "/studio", "undo_history_steps": 0}}"#;
+
+        let (prefs, invalid) = DesktopPrefs::from_ui_json_reporting(ui_json).unwrap();
+
+        assert_eq!((prefs.data_folder.as_str(), prefs.undo_history_steps), ("/studio", 0));
+        assert_eq!(prefs.work_threads, DesktopPrefs::default().work_threads);
+        assert_eq!(invalid, ["work_threads"]);
     }
 
     #[test]

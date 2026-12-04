@@ -1,6 +1,7 @@
 //! Decoding imported image resources (fills, alphas, stencils).
 
 use craft_image_codecs::{ChannelLayout, CodecError, DecodeOptions, EncodeOptions, Format, Image, Limits, PngCompression, SampleType};
+use image::ImageDecoder;
 
 use crate::{FormatError, MAX_IMAGE_SIZE, Result};
 
@@ -31,6 +32,34 @@ pub fn decode_image_within(bytes: &[u8], max_texels: u64) -> Result<DecodedImage
         return decode_png(bytes, Limits::new(MAX_IMAGE_SIZE, MAX_IMAGE_SIZE, max_texels, u64::MAX));
     }
     decode_image_with_limits(bytes, max_texels, image::Limits::no_limits())
+}
+
+/// Bytes per texel that decoding `bytes` holds at its peak, read from the header without decoding any
+/// pixel: the decoder's native buffer (a PNG expands palette and sub-byte samples to whole bytes) is
+/// alive while the RGBA float copy is built; an image the decoder already gives as RGBA floats is not
+/// copied. Callers charge this per texel against Max RAM for file work, beside the file bytes.
+pub fn decode_working_bytes_per_texel(bytes: &[u8]) -> Result<u64> {
+    // A PNG the probe cannot read falls back to the general decoder's header, as `image_dimensions` does
+    if craft_image_codecs::detect(bytes) == Some(Format::Png)
+        && let Ok(model) = craft_image_codecs::png_probe::pixel_model(bytes)
+    {
+        return Ok(RGBA_FLOAT_BYTES + u64::from(model.bytes_per_pixel()));
+    }
+
+    // TGA has no magic signature; its decoder validates the header when no format was recognized
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| FormatError::Malformed { kind: "image", msg: error.to_string() })?;
+    let format = reader.format().unwrap_or(image::ImageFormat::Tga);
+    let decoder = image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
+        .into_decoder()
+        .map_err(|error| FormatError::Malformed { kind: "image", msg: error.to_string() })?;
+    let native = decoder.color_type();
+    if native == image::ColorType::Rgba32F {
+        return Ok(RGBA_FLOAT_BYTES);
+    }
+
+    Ok(RGBA_FLOAT_BYTES + u64::from(native.bytes_per_pixel()))
 }
 
 /// The width and height an image file's header gives, read without decoding any pixel
@@ -383,6 +412,25 @@ mod tests {
         });
 
         assert!(gray16_png(1, 1, values).is_err());
+    }
+
+    #[test]
+    fn decode_working_bytes_follow_the_native_pixel_size() {
+        let encode = |pixels: image::DynamicImage, format| {
+            let mut bytes = Vec::new();
+            pixels.write_to(&mut std::io::Cursor::new(&mut bytes), format).unwrap();
+            bytes
+        };
+        let gray8 = encode(image::DynamicImage::ImageLuma8(image::GrayImage::new(4, 4)), image::ImageFormat::Png);
+        let rgba8 = encode(image::DynamicImage::ImageRgba8(image::RgbaImage::new(4, 4)), image::ImageFormat::Png);
+        let rgba16 = encode(image::DynamicImage::ImageRgba16(image::ImageBuffer::new(4, 4)), image::ImageFormat::Png);
+        let rgba8_tga = encode(image::DynamicImage::ImageRgba8(image::RgbaImage::new(4, 4)), image::ImageFormat::Tga);
+
+        let [gray8, rgba8, rgba16, rgba8_tga] = [gray8, rgba8, rgba16, rgba8_tga].map(|file| decode_working_bytes_per_texel(&file).unwrap());
+
+        // The native buffer is alive beside the float copy, so a wider file costs more per texel
+        assert!(RGBA_FLOAT_BYTES < gray8 && gray8 < rgba8 && rgba8 < rgba16);
+        assert_eq!(rgba8_tga, rgba8, "the same native pixels cost the same in another format");
     }
 
     #[test]

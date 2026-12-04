@@ -360,13 +360,12 @@ impl Tracer {
         Tracer { width: w, height: h, samples: 0, row: 0, acc: vec![Px::default(); w as usize * h as usize] }
     }
 
-    /// [`Tracer::new`] that reports a view too large for memory instead of aborting
+    /// [`Tracer::new`] that reports a view too large for memory instead of aborting. The image
+    /// ([`Tracer::try_rgba8`]) allocates its own buffers and reports a failure the same way.
     pub fn try_new(width: u32, height: u32) -> Result<Tracer, String> {
         let (w, h) = (width.max(1), height.max(1));
-        let too_large = || format!("Not enough memory to path trace {w} x {h} pixels on the CPU");
-        let pixels = usize::try_from(u64::from(w) * u64::from(h)).map_err(|_| too_large())?;
-        let mut acc = Vec::new();
-        acc.try_reserve_exact(pixels).map_err(|_| too_large())?;
+        let pixels = usize::try_from(u64::from(w) * u64::from(h)).map_err(|_| out_of_memory(w, h))?;
+        let mut acc = pixel_buffer(pixels, w, h)?;
         acc.resize(pixels, Px::default());
         Ok(Tracer { width: w, height: h, samples: 0, row: 0, acc })
     }
@@ -415,12 +414,21 @@ impl Tracer {
         }
     }
 
-    /// Tone-mapped sRGB pixels, row-major from the top.
+    /// [`Tracer::try_rgba8`] in tests, where every view fits in memory
+    #[cfg(test)]
     pub fn rgba8(&self, d: &TraceDisplay) -> Vec<u8> {
+        self.try_rgba8(d).unwrap()
+    }
+
+    /// Tone-mapped sRGB pixels, row-major from the top; memory the system cannot give for the
+    /// image or the denoiser's buffers is an error, not an abort.
+    pub fn try_rgba8(&self, d: &TraceDisplay) -> Result<Vec<u8>, String> {
         let n = self.samples.max(1) as f32;
         let (w, h) = (self.width as f32, self.height as f32);
-        let denoised = if d.denoise { self.denoise() } else { Vec::new() };
-        let mut out = vec![0u8; self.acc.len() * 4];
+        let denoised = if d.denoise { self.denoise()? } else { Vec::new() };
+        let bytes = self.acc.len().checked_mul(4).ok_or_else(|| out_of_memory(self.width, self.height))?;
+        let mut out = pixel_buffer(bytes, self.width, self.height)?;
+        out.resize(bytes, 0u8);
         out.par_chunks_mut(4).zip(self.acc.par_iter()).enumerate().for_each(|(i, (o, px))| {
             let uv = Vec2::new(((i as u32 % self.width) as f32 + 0.5) / w, ((i as u32 / self.width) as f32 + 0.5) / h);
             let a = px.hits / n;
@@ -438,8 +446,21 @@ impl Tracer {
                 *o = 255;
             }
         });
-        out
+        Ok(out)
     }
+}
+
+/// The error of a view too large for memory
+fn out_of_memory(width: u32, height: u32) -> String {
+    format!("Not enough memory to path trace {width} x {height} pixels on the CPU")
+}
+
+/// An empty buffer with room for `len` items of a `width` × `height` view, or the error when the
+/// system cannot give that memory
+fn pixel_buffer<T>(len: usize, width: u32, height: u32) -> Result<Vec<T>, String> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(len).map_err(|_| out_of_memory(width, height))?;
+    Ok(buffer)
 }
 
 impl Tracer {
@@ -447,8 +468,10 @@ impl Tracer {
     /// reflectance (so texture detail stays sharp), filtered five times with growing steps, its
     /// weights falling off across normal, depth and luminance edges (scaled by the estimated
     /// noise), then multiplied back. Returns the mean radiance per pixel.
-    fn denoise(&self) -> Vec<Vec3> {
+    fn denoise(&self) -> Result<Vec<Vec3>, String> {
         let (w, h) = (self.width as usize, self.height as usize);
+        // Every buffer is reserved fallibly first; collecting into reserved room does not grow it
+        let (width, height) = (self.width, self.height);
         struct G {
             illum: Vec3,
             albedo: Vec3,
@@ -457,58 +480,56 @@ impl Tracer {
             var: f32,
             hit: bool,
         }
-        let guides: Vec<G> = self
-            .acc
-            .par_iter()
-            .map(|px| {
-                let n = px.hits.max(1.0);
-                let albedo = (px.albedo / n).max(Vec3::splat(0.02));
-                let mean = px.hit / n;
-                let var = (px.hit_lum2 / n - luminance(mean).powi(2)).max(0.0) / n;
-                let a = luminance(albedo).max(0.02);
-                G { illum: mean / albedo, albedo, normal: px.normal.normalize_or(Vec3::Z), depth: px.depth / n, var: var / (a * a), hit: px.hits > 0.0 }
-            })
-            .collect();
+        let mut guides: Vec<G> = pixel_buffer(self.acc.len(), width, height)?;
+        guides.par_extend(self.acc.par_iter().map(|px| {
+            let n = px.hits.max(1.0);
+            let albedo = (px.albedo / n).max(Vec3::splat(0.02));
+            let mean = px.hit / n;
+            let var = (px.hit_lum2 / n - luminance(mean).powi(2)).max(0.0) / n;
+            let a = luminance(albedo).max(0.02);
+            G { illum: mean / albedo, albedo, normal: px.normal.normalize_or(Vec3::Z), depth: px.depth / n, var: var / (a * a), hit: px.hits > 0.0 }
+        }));
         const H: [f32; 5] = [1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
-        let mut cur: Vec<(Vec3, f32)> = guides.iter().map(|g| (g.illum, g.var)).collect();
+        let mut cur: Vec<(Vec3, f32)> = pixel_buffer(guides.len(), width, height)?;
+        cur.extend(guides.iter().map(|g| (g.illum, g.var)));
         for step in [1usize, 2, 4, 8, 16] {
             let prev = cur;
-            cur = (0..w * h)
-                .into_par_iter()
-                .map(|i| {
-                    let (Some(p), Some(&(ip, vp))) = (guides.get(i), prev.get(i)) else { return (Vec3::ZERO, 0.0) };
-                    if !p.hit {
-                        return (ip, vp);
-                    }
-                    let (x, y) = ((i % w) as i64, (i / w) as i64);
-                    let sigma_l = 4.0 * vp.sqrt() + 1e-3;
-                    let (mut sum, mut wsum, mut vsum) = (Vec3::ZERO, 0.0f32, 0.0f32);
-                    for (j, hy) in H.iter().enumerate() {
-                        for (k, hx) in H.iter().enumerate() {
-                            let qx = x + (k as i64 - 2) * step as i64;
-                            let qy = y + (j as i64 - 2) * step as i64;
-                            if qx < 0 || qy < 0 || qx >= w as i64 || qy >= h as i64 {
-                                continue;
-                            }
-                            let qi = qy as usize * w + qx as usize;
-                            let (Some(q), Some(&(iq, vq))) = (guides.get(qi), prev.get(qi)) else { continue };
-                            if !q.hit {
-                                continue;
-                            }
-                            let wn = p.normal.dot(q.normal).max(0.0).powi(64);
-                            let wz = (-(p.depth - q.depth).abs() / (0.01 * p.depth.max(1e-3) * step as f32)).exp();
-                            let wl = (-(luminance(ip) - luminance(iq)).abs() / sigma_l).exp();
-                            let wt = hx * hy * wn * wz * wl;
-                            sum += iq * wt;
-                            wsum += wt;
-                            vsum += wt * wt * vq;
+            cur = pixel_buffer(w * h, width, height)?;
+            cur.par_extend((0..w * h).into_par_iter().map(|i| {
+                let (Some(p), Some(&(ip, vp))) = (guides.get(i), prev.get(i)) else { return (Vec3::ZERO, 0.0) };
+                if !p.hit {
+                    return (ip, vp);
+                }
+                let (x, y) = ((i % w) as i64, (i / w) as i64);
+                let sigma_l = 4.0 * vp.sqrt() + 1e-3;
+                let (mut sum, mut wsum, mut vsum) = (Vec3::ZERO, 0.0f32, 0.0f32);
+                for (j, hy) in H.iter().enumerate() {
+                    for (k, hx) in H.iter().enumerate() {
+                        let qx = x + (k as i64 - 2) * step as i64;
+                        let qy = y + (j as i64 - 2) * step as i64;
+                        if qx < 0 || qy < 0 || qx >= w as i64 || qy >= h as i64 {
+                            continue;
                         }
+                        let qi = qy as usize * w + qx as usize;
+                        let (Some(q), Some(&(iq, vq))) = (guides.get(qi), prev.get(qi)) else { continue };
+                        if !q.hit {
+                            continue;
+                        }
+                        let wn = p.normal.dot(q.normal).max(0.0).powi(64);
+                        let wz = (-(p.depth - q.depth).abs() / (0.01 * p.depth.max(1e-3) * step as f32)).exp();
+                        let wl = (-(luminance(ip) - luminance(iq)).abs() / sigma_l).exp();
+                        let wt = hx * hy * wn * wz * wl;
+                        sum += iq * wt;
+                        wsum += wt;
+                        vsum += wt * wt * vq;
                     }
-                    if wsum > 1e-8 { (sum / wsum, vsum / (wsum * wsum)) } else { (ip, vp) }
-                })
-                .collect();
+                }
+                if wsum > 1e-8 { (sum / wsum, vsum / (wsum * wsum)) } else { (ip, vp) }
+            }));
         }
-        cur.iter().zip(&guides).map(|((illum, _), g)| *illum * g.albedo).collect()
+        let mut mean = pixel_buffer(cur.len(), width, height)?;
+        mean.extend(cur.iter().zip(&guides).map(|((illum, _), g)| *illum * g.albedo));
+        Ok(mean)
     }
 }
 
@@ -1161,6 +1182,16 @@ mod tests {
 
         assert_eq!((wide.width, wide.height), (9000, 1), "no side is clamped");
         assert!(Tracer::try_new(u32::MAX, u32::MAX).is_err(), "too large for memory is an error, not an abort");
+    }
+
+    /// The image and the denoiser allocate beside the accumulation buffer: a view whose image does
+    /// not fit is an error, not an abort
+    #[test]
+    fn an_image_too_large_for_memory_is_an_error() {
+        let tracer = Tracer { width: u32::MAX, height: u32::MAX, samples: 1, row: 0, acc: Vec::new() };
+        let display = TraceDisplay { exposure: 1.0, aces: true, env_opacity: 1.0, denoise: true, background: crate::DEFAULT_BACKGROUND };
+
+        assert!(tracer.try_rgba8(&display).is_err());
     }
 
     #[test]

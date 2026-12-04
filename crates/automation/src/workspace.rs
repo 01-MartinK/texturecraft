@@ -90,18 +90,26 @@ impl AuthorizedWorkspace {
 
     /// File `rel` a mesh in folder `dir` (below the read root, `.` for the root itself) references:
     /// the folder is opened first and the file resolved beneath it, so a link that leaves the
-    /// mesh's folder is Outside, even when it stays inside the read root.
-    pub fn read_reference(&self, dir: &str, rel: &str) -> MeshReference {
+    /// mesh's folder is Outside, even when it stays inside the read root. A file larger than
+    /// `max_bytes` is TooLarge and not read.
+    pub fn read_reference(&self, dir: &str, rel: &str, max_bytes: u64) -> MeshReference {
         let Some(root) = self.read.as_ref() else { return MeshReference::Missing };
         let folder = if dir == "." { root.try_clone().ok() } else { relative_path(dir).ok().and_then(|dir| root.open_dir(dir).ok()) };
         let Some(folder) = folder else { return MeshReference::Missing };
         let Ok(rel) = relative_path(rel) else { return MeshReference::Outside };
+
+        // A reference into the guarded folder is refused as a direct read of it is
+        let below_root = if dir == "." { rel.clone() } else { Path::new(dir).join(&rel) };
+        if self.check_guard(self.read_path.as_deref(), &below_root, &rel.display().to_string()).is_err() {
+            return MeshReference::Outside;
+        }
         let file = match folder.open(&rel) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return MeshReference::Outside,
             Err(_) => return MeshReference::Missing,
         };
         match file.metadata() {
+            Ok(meta) if meta.is_file() && meta.len() > max_bytes => MeshReference::TooLarge(meta.len()),
             Ok(meta) if meta.is_file() => {
                 read_file(file, meta.len(), &rel.display().to_string()).map_or_else(|error| MeshReference::Failed(error.to_string()), MeshReference::Read)
             }
@@ -289,6 +297,20 @@ mod tests {
         let error = read_file(&b"pixels and more"[..], 6, "map.png").unwrap_err();
 
         assert!(error.to_string().contains("changed while it was read"), "{error}");
+    }
+
+    /// A mesh's reference into the guarded settings folder is Outside, as a direct read is refused
+    #[test]
+    fn a_mesh_reference_into_the_settings_folder_is_outside() {
+        let (inside, _, ws) = roots("guarded-reference");
+        std::fs::create_dir_all(inside.join("settings")).unwrap();
+        std::fs::write(inside.join("settings").join("control-token"), b"secret").unwrap();
+        std::fs::write(inside.join("albedo.png"), b"pixels").unwrap();
+        let ws = ws.denying_access_in(&inside.join("settings"));
+
+        assert!(matches!(ws.read_reference(".", "settings/control-token", u64::MAX), MeshReference::Outside));
+        assert!(matches!(ws.read_reference(".", "albedo.png", u64::MAX), MeshReference::Read(_)));
+        assert!(matches!(ws.read_reference(".", "albedo.png", 5), MeshReference::TooLarge(6)), "a file over the bytes left is not read");
     }
 
     #[test]

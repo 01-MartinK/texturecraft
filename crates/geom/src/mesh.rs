@@ -490,8 +490,25 @@ impl Mesh {
         i
     }
 
+    /// [`Mesh::append`] that refuses, changing nothing, when the vertices or indices together are
+    /// more than `u32` indices and submesh offsets can address
+    pub fn try_append(&mut self, other: &Mesh) -> Result<()> {
+        let addressable = |held: usize, added: usize| held.checked_add(added).is_some_and(|total| u32::try_from(total).is_ok());
+        if !addressable(self.positions.len(), other.positions.len()) || !addressable(self.indices.len(), other.indices.len()) {
+            return Err(GeomError::Invalid(format!(
+                "{} more vertices and {} more indices are more than one mesh can address",
+                other.positions.len(),
+                other.indices.len()
+            )));
+        }
+
+        self.append(other);
+        Ok(())
+    }
+
     /// Append `other`, offsetting indices; its submeshes keep their material indices shifted by
-    /// this mesh's material count.
+    /// this mesh's material count. Both together must stay addressable by `u32` (see
+    /// [`Mesh::try_append`] for meshes from files).
     pub fn append(&mut self, other: &Mesh) {
         let base = self.positions.len() as u32;
         let ibase = self.indices.len() as u32;

@@ -365,7 +365,7 @@ fn mcp(a: &McpArgs, prefs: &DesktopPrefs, window: bool, err: &mut dyn Write) -> 
             );
             TexturecraftMcp::bridge(BridgeClient::new(port, client_token(port, a.token.clone())?))
         }
-        None if a.live(window) => TexturecraftMcp::live(live_config(a)?),
+        None if a.live(window) => TexturecraftMcp::live(live_config(a, prefs)?),
         None => TexturecraftMcp::headless(Headless::with_prefs(Headless::default_session()?, workspace(&a.roots)?, prefs)),
     };
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(CliError::Serve)?;
@@ -375,7 +375,7 @@ fn mcp(a: &McpArgs, prefs: &DesktopPrefs, window: bool, err: &mut dyn Write) -> 
 /// Plain `mcp`: the app's settings folder (its connection file, token and agent settings), the
 /// closed-app override, the app beside this CLI to start, and the command's roots for a session
 /// without the window.
-fn live_config(a: &McpArgs) -> Result<texturecraft_automation::live::LiveConfig, CliError> {
+fn live_config(a: &McpArgs, prefs: &DesktopPrefs) -> Result<texturecraft_automation::live::LiveConfig, CliError> {
     use texturecraft_automation::live::LiveConfig;
     let dir = agents::settings_dir().ok_or_else(|| {
         CliError::Automation(texturecraft_automation::AutomationError::Other(
@@ -390,6 +390,7 @@ fn live_config(a: &McpArgs) -> Result<texturecraft_automation::live::LiveConfig,
     config.read_root.clone_from(&a.roots.read_root);
     config.write_root.clone_from(&a.roots.write_root);
     config.launch = std::env::current_exe().ok().and_then(|exe| agents::launcher(&exe));
+    config.prefs = prefs.clone();
     Ok(config)
 }
 

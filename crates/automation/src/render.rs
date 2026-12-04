@@ -212,7 +212,8 @@ pub fn path_trace(
     for _ in 0..samples {
         tracer.pass(&scene, &camera, settings);
     }
-    Ok((tracer.width, tracer.height, tracer.rgba8(&display)))
+    let rgba = tracer.try_rgba8(&display)?;
+    Ok((tracer.width, tracer.height, rgba))
 }
 
 /// How the viewport shades the session (the app's `viewport::shade`).
