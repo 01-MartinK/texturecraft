@@ -1422,20 +1422,27 @@ fn curve_on_screen(
     show: &impl Fn(&TextureCraftApp, Vec3) -> Option<Pos2>,
 ) -> ScreenCurve {
     if uv {
-        let Some(points) = path.points.iter().map(|p| show(app, *p)).collect::<Option<Vec<_>>>() else { return Vec::new() };
+        let Some(points) = path.points.iter().map(|point| show(app, *point)).collect::<Option<Vec<_>>>() else { return Vec::new() };
+
         return screen_segments(&points, &path.corners, path.closed)
             .into_iter()
             .map(|segment| segment.into_iter().map(|at| Some((at, true))).collect())
             .collect();
     }
 
-    let s = &app.session;
+    let session = &app.session;
     let surface = stored
-        .and_then(|(eid, index)| stored_surface(app, ui, eid, index))
-        .unwrap_or_else(|| Arc::new(s.path_surface_with_corners(&path.points, &path.corners, path.closed, s.camera, s.viewport)));
+        .and_then(|(effect, index)| stored_surface(app, ui, effect, index))
+        .unwrap_or_else(|| Arc::new(session.live_path_surface(path, session.camera, session.viewport)));
+
     surface
         .iter()
-        .map(|segment| segment.iter().map(|p| p.and_then(|p| show(app, p).map(|at| (at, !depth_test || path_point_visible(app, rect, p, at))))).collect())
+        .map(|segment| {
+            segment
+                .iter()
+                .map(|sample| sample.and_then(|point| show(app, point).map(|at| (at, !depth_test || path_point_visible(app, rect, point, at)))))
+                .collect()
+        })
         .collect()
 }
 

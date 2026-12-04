@@ -8,12 +8,13 @@ use texturecraft_compose::{MaskGray, PaintTarget};
 use texturecraft_core::{Channel, Effect, EffectKind, LayerId, LayerKind, Mask, MaskBackground, Source};
 use texturecraft_geom::glam::Vec2;
 use texturecraft_paint::{
-    CommitSource, PickCtx, Pickup, PickupMode, RasterCtx, Shape, Staging, Stroke, StrokeCanvas, SurfaceHit, commit_layer, commit_mask, pick, pick_filtered,
-    rasterize,
+    CommitSource, PickCtx, Pickup, PickupMode, RasterCtx, Shape, Staging, Stamp, Stroke, StrokeCanvas, SurfaceHit, commit_layer, commit_mask, pick,
+    pick_filtered, rasterize,
 };
 use texturecraft_texel::{TILE, TILE_AREA};
 
 use crate::brush_device::{BrushTiles, DeviceStroke, DeviceStrokePreview, ProjectedTiles};
+use crate::path_tool::SurfaceSample;
 use crate::session::{
     ActiveStroke, CloneFrom, DisplayStrokeEnd, QUICK_MASK_STROKE_LABEL, ReleasedDab, Session, StackTarget, Tool, history_label, next_mesh_id, stroke_template,
 };
@@ -210,8 +211,8 @@ impl Session {
             .collect()
     }
 
-    /// Common setup of 3D and 2D strokes, `first_uv` being where the stroke starts on the mesh (the Clone tool's destination anchor)
-    fn start_stroke(&mut self, viewport: Vec2, uv_mode: bool, first_uv: Option<Vec2>) -> Result<()> {
+    /// Set up a stroke and use `first_uv` as the Clone tool's destination anchor.
+    fn start_stroke(&mut self, viewport: Vec2, uv_mode: bool, first_uv: Option<Vec2>, allow_device: bool) -> Result<()> {
         // Texture size a stroke paints at before the texture set has a cache
         const FALLBACK_TEXTURE_SIZE: (u32, u32) = (1024, 1024);
 
@@ -366,12 +367,12 @@ impl Session {
             })
         };
 
-        // A projection can omit the stencil in the 2D view
-        // A path repaints its curve as a stroke
+        // Paths rasterize their outlines through the brush backend
         let gpu_tool = matches!(tool, Tool::Paint | Tool::Eraser | Tool::Projection | Tool::Path);
 
-        // The world shader can only evaluate the UV buffer's owner surface
-        let device = if gpu_tool
+        // The world shader only evaluates the surface that owns each texel
+        let device = if allow_device
+            && gpu_tool
             && canvas.pickup.is_none()
             && stencil.as_ref().is_none_or(|stencil| stencil.colors)
             && let Some(backend) = &self.brush_device
@@ -504,7 +505,7 @@ impl Session {
             _ => {}
         }
         let first_uv = if self.tool.tool == Tool::Clone { self.pick(screen, viewport).map(|h| h.uv) } else { None };
-        self.start_stroke(viewport, false, first_uv)?;
+        self.start_stroke(viewport, false, first_uv, true)?;
         Ok(self.continue_stroke(screen, pressure))
     }
 
@@ -518,7 +519,7 @@ impl Session {
             _ => {}
         }
 
-        self.start_stroke(self.viewport, true, Some(uv))?;
+        self.start_stroke(self.viewport, true, Some(uv), true)?;
         self.continue_stroke_uv(uv, pressure);
         Ok(())
     }
@@ -572,12 +573,18 @@ impl Session {
 
     /// Add a pointer sample to the active stroke. Returns whether it hit the mesh.
     pub fn continue_stroke(&mut self, screen: Vec2, pressure: f32) -> bool {
+        self.continue_stroke_with(true, |stroke, context| stroke.add(context, screen, pressure))
+    }
+
+    /// Generate a batch with the same view policy, then rasterize it.
+    fn continue_stroke_with(&mut self, use_view: bool, add: impl FnOnce(&mut Stroke, &PickCtx) -> Vec<Stamp>) -> bool {
         let Some(active) = self.stroke.as_mut() else { return false };
         let Some(cache) = self.caches.get_mut(active.ts) else { return false };
-        let material = self.doc.project.texture_sets.get(active.ts).map(|t| t.material).unwrap_or(0);
+        let material = self.doc.project.texture_sets.get(active.ts).map(|set| set.material).unwrap_or(0);
         let pick_context = PickCtx { mesh: &self.mesh, bvh: &active.bvh, camera: &active.camera, viewport: active.viewport };
-        let stamps = active.stroke.add(&pick_context, screen, pressure);
+        let stamps = add(&mut active.stroke, &pick_context);
         let hit = active.stroke.last_hit().is_some();
+
         if stamps.is_empty() {
             return hit;
         }
@@ -587,9 +594,9 @@ impl Session {
             bvh: &active.bvh,
             gbuf: &cache.gbuf,
             material,
-            depth: active.depth.as_deref(),
+            depth: active.depth.as_deref().filter(|_| use_view),
             eye: active.camera.eye(),
-            backface_culling: active.stroke.settings.backface_culling,
+            backface_culling: use_view && active.stroke.settings.backface_culling,
             angle_fade: active.stroke.settings.angle_fade,
             shape: Shape::new(
                 active.stroke.settings.alpha,
@@ -1002,6 +1009,43 @@ impl Session {
         self.end_stroke()?;
         let _ = hits;
         Ok(stamps)
+    }
+
+    /// Paint a 3D path in one stroke, using camera visibility only for screen-space samples.
+    pub(crate) fn stroke_surface_points(&mut self, samples: impl Iterator<Item = SurfaceSample>, viewport: Vec2, all_visible: bool) -> Result<usize> {
+        self.cancel_stroke();
+
+        // A mixed stroke needs one CPU canvas because the device applies view tests to every dab
+        self.start_stroke(viewport, false, None, all_visible)?;
+        let mut stamp_count = 0usize;
+        for sample in samples {
+            match sample {
+                SurfaceSample::Screen(screen) => {
+                    self.continue_stroke(screen, 1.0);
+                }
+                SurfaceSample::World(Some(hit)) => {
+                    self.continue_stroke_with(false, |stroke, context| stroke.add_surface(context, hit, 1.0));
+                }
+                SurfaceSample::World(None) => {
+                    if let Some(active) = self.stroke.as_mut() {
+                        active.stroke.lift();
+                    }
+                }
+            }
+
+            // CPU paths need only the count once a batch is rasterized
+            if let Some(active) = self.stroke.as_mut()
+                && active.device.is_none()
+                && active.replay.is_none()
+            {
+                stamp_count = stamp_count.saturating_add(active.stroke.stamps.len());
+                active.stroke.stamps.clear();
+            }
+        }
+
+        let remaining = self.stroke.as_ref().map_or(0, |active| active.stroke.stamps.len());
+        self.end_stroke()?;
+        Ok(stamp_count.saturating_add(remaining))
     }
 
     /// Paint a whole 2D view stroke through texture coordinates. Returns the touched tiles.

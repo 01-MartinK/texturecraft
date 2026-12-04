@@ -316,6 +316,29 @@ fn a_closed_stdout_is_not_an_error() {
     assert!(err.is_empty());
 }
 
+/// `mcp`'s window options: `--when-closed` takes one of the three choices and only means something
+/// for a session that may use the open window; `--bridge` takes neither, and still works for one
+/// release while it says it is going away.
+#[test]
+fn mcp_window_options() {
+    let dir = workdir("mcp-window");
+    let d = dir.to_str().unwrap();
+    assert!(usage_error(&["mcp", "--when-closed", "later"]).contains("launch, headless or error"));
+    // These in-process runs never find a window (no AI-MCP flag), and neither does --headless.
+    for args in [
+        vec!["mcp", "--when-closed", "launch", "--read-root", d, "--write-root", d],
+        vec!["mcp", "--headless", "--when-closed", "error", "--read-root", d, "--write-root", d],
+    ] {
+        assert!(usage_error(&args).contains("--when-closed"), "{args:?}");
+    }
+    for args in [vec!["mcp", "--bridge", "9878", "--headless"], vec!["mcp", "--bridge", "9878", "--when-closed", "headless"]] {
+        assert!(usage_error(&args).contains("--bridge"), "{args:?}");
+    }
+    let got = invoke(["mcp", "--bridge", "127.0.0.1:9", "--token", "short"]);
+    assert!(got.err.contains("deprecated") && got.err.contains("AI agents"), "{}", got.err);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn headless_mcp_requires_both_roots() {
     for args in [
