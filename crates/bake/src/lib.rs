@@ -41,6 +41,7 @@ use texturecraft_core::{BakedMap, CurvatureMethod};
 use texturecraft_geom::glam::{Vec2, Vec3};
 use texturecraft_geom::{Mesh, NO_TRI, Surface, UvGBuffer};
 use texturecraft_texel::DilationMap;
+use texturecraft_texel::dilate::DilationError;
 
 mod bake_paint_map;
 use crate::tracing::{CpuTracer, RayScene, Tracer};
@@ -332,7 +333,10 @@ fn bake_prepared(
         } else {
             let padding = || {
                 DilationMap::try_in_rectangular_blocks(&covered, width as u32, height as u32, Some(settings.common.dilation), (tile_width, tile_height))
-                    .map_err(|_| BakeError::OutOfMemory(format!("Not enough memory to pad a {width} x {height} map")))
+                    .map_err(|error| match error {
+                        DilationError::TooManyTexels { .. } => BakeError::OutOfMemory(format!("A {width} x {height} map is too large to pad")),
+                        DilationError::OutOfMemory(_) => BakeError::OutOfMemory(format!("Not enough memory to pad a {width} x {height} map")),
+                    })
             };
             let (padding, baked) = rayon::join(padding, bake_strip);
             baked?;

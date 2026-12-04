@@ -185,8 +185,9 @@ impl Mesh {
 
     /// Material of triangle `t`.
     pub fn material_of(&self, t: usize) -> Option<usize> {
-        let idx = (t * 3) as u32;
-        self.submeshes.iter().find(|s| idx >= s.start && idx < s.start.saturating_add(s.count)).map(|s| s.material)
+        // Compared as usize like `triangles_of`, so a range that ends past u32::MAX keeps its triangles
+        let offset = t.checked_mul(3)?;
+        self.submeshes.iter().find(|s| offset >= s.start as usize && offset - (s.start as usize) < s.count as usize).map(|s| s.material)
     }
 
     /// Triangle index range belonging to material `m` (all submeshes of that material).
@@ -533,7 +534,7 @@ impl Mesh {
         if let Some(bad) = indices.iter().find(|&&i| i as usize >= positions.len()) {
             return Err(GeomError::Invalid(format!("index {bad} out of range ({} vertices)", positions.len())));
         }
-        let count = indices.len() as u32;
+        let count = u32::try_from(indices.len()).map_err(|_| GeomError::Invalid(format!("{} indices, more than a submesh can hold", indices.len())))?;
         let mut m = Mesh {
             normals: normals.unwrap_or_default(),
             uvs,
@@ -642,6 +643,20 @@ mod tests {
         }
         assert_eq!(m.material_of(1), Some(0));
         assert_eq!(m.triangles_of(0).collect::<Vec<_>>(), vec![0, 1]);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn material_of_finds_triangles_of_a_range_that_ends_past_u32_max() {
+        let submesh = |material, start, count| SubMesh { name: String::new(), material, start, count };
+        let near_end = u32::MAX - 3;
+        let mesh = Mesh { submeshes: vec![submesh(1, 0, 3), submesh(5, near_end, 9)], ..Mesh::default() };
+        let first_triangle = near_end as usize / 3;
+
+        // The third triangle starts past u32::MAX and must not wrap onto the first submesh
+        assert_eq!([0, 1, 2].map(|i| mesh.material_of(first_triangle + i)), [Some(5); 3]);
+        assert_eq!(mesh.material_of(first_triangle + 3), None);
+        assert_eq!(mesh.material_of(0), Some(1));
     }
 
     #[test]

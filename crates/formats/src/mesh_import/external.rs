@@ -22,8 +22,11 @@ pub struct MeshFile {
 #[derive(Clone, Debug, PartialEq)]
 pub enum MeshReference {
     Read(Vec<u8>),
-    /// Missing or unreadable.
+    /// Missing, or not a file it can read.
     Missing,
+    /// It exists but reading it failed (it changed while it was read, not enough memory, an I/O
+    /// error): the cause, for the warning.
+    Failed(String),
     /// It leads outside the mesh's folder (through a link), so it was not read.
     Outside,
 }
@@ -32,7 +35,7 @@ impl MeshReference {
     pub fn into_bytes(self) -> Option<Vec<u8>> {
         match self {
             MeshReference::Read(bytes) => Some(bytes),
-            MeshReference::Missing | MeshReference::Outside => None,
+            MeshReference::Missing | MeshReference::Failed(_) | MeshReference::Outside => None,
         }
     }
 }
@@ -52,17 +55,30 @@ pub fn self_contained_mesh(name: &str, bytes: Vec<u8>, read: &mut dyn FnMut(&str
 /// is not read, and its warning says it is outside the folder.
 pub fn self_contained_mesh_confined(name: &str, bytes: Vec<u8>, read: &mut dyn FnMut(&str) -> MeshReference) -> Result<MeshFile> {
     let outside = std::cell::RefCell::new(Vec::<String>::new());
+    // The paths that could not be read and why
+    let failed = std::cell::RefCell::new(Vec::<(String, String)>::new());
     let mut read = |path: &str| match read(path) {
         MeshReference::Read(bytes) => Some(bytes),
         MeshReference::Missing => None,
+        MeshReference::Failed(cause) => {
+            failed.borrow_mut().push((path.to_string(), cause));
+            None
+        }
         MeshReference::Outside => {
             outside.borrow_mut().push(path.to_string());
             None
         }
     };
-    let message = |asset: &str| match below(asset) {
-        Some(path) if !outside.borrow().contains(&path) => format!("{name}: {asset} was not found next to the mesh"),
-        _ => format!("{name}: {asset} is outside the mesh's folder and was not read"),
+    let message = |asset: &str| {
+        let Some(path) = below(asset) else { return format!("{name}: {asset} is outside the mesh's folder and was not read") };
+        if let Some((_, cause)) = failed.borrow().iter().find(|(failed_path, _)| *failed_path == path) {
+            return format!("{name}: {asset} could not be read: {cause}");
+        }
+        if outside.borrow().contains(&path) {
+            format!("{name}: {asset} is outside the mesh's folder and was not read")
+        } else {
+            format!("{name}: {asset} was not found next to the mesh")
+        }
     };
     let mut warnings = Vec::new();
     let mut found = |asset: &str| {
@@ -152,7 +168,7 @@ impl MeshFolder {
         if !meta.is_file() {
             return MeshReference::Missing;
         }
-        crate::read_whole(opened, meta.len(), &file).map_or(MeshReference::Missing, MeshReference::Read)
+        crate::read_whole(opened, meta.len(), &file).map_or_else(|error| MeshReference::Failed(error.to_string()), MeshReference::Read)
     }
 }
 
@@ -182,10 +198,30 @@ pub(crate) fn below(asset: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+/// The "Max RAM for file work" share of available memory; the browser has no memory reading, so
+/// only a failed allocation stops the inlining there
+fn inline_budget_bytes() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        crate::configured_ram_budget()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        u64::MAX
+    }
+}
+
 /// A `.gltf` with its external buffers and images as base64 data URIs (unchanged when it has none).
 fn inline_gltf(bytes: Vec<u8>, found: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -> Result<Vec<u8>> {
+    inline_gltf_within(bytes, found, inline_budget_bytes())
+}
+
+/// [`inline_gltf`] with the data URIs together limited to `budget_bytes`: a file listed again is
+/// embedded again, so the entries, not the files, set the size
+fn inline_gltf_within(bytes: Vec<u8>, found: &mut dyn FnMut(&str) -> Option<Vec<u8>>, budget_bytes: u64) -> Result<Vec<u8>> {
     let mut doc: Value = serde_json::from_slice(&bytes).map_err(|e| malformed("glTF", e))?;
     let mut changed = false;
+    let mut inlined_bytes: u64 = 0;
     for key in ["buffers", "images"] {
         let Some(items) = doc.get_mut(key).and_then(Value::as_array_mut) else { continue };
         for item in items {
@@ -195,6 +231,16 @@ fn inline_gltf(bytes: Vec<u8>, found: &mut dyn FnMut(&str) -> Option<Vec<u8>>) -
             }
             let path = super::gltf::percent_decode(uri).ok_or_else(|| malformed("glTF", format!("URI \"{uri}\" is not valid UTF-8")))?;
             let Some(data) = found(&path) else { continue };
+
+            // Count the base64 text before it is built
+            let encoded_bytes = (data.len() as u64).div_ceil(3).saturating_mul(4);
+            inlined_bytes = inlined_bytes.saturating_add(encoded_bytes);
+            if inlined_bytes > budget_bytes {
+                return Err(FormatError::TooLarge(format!(
+                    "the files this glTF references need more than {budget_bytes} bytes once embedded (Max RAM for file work in the settings)"
+                )));
+            }
+
             let mime = match item.get("mimeType").and_then(Value::as_str) {
                 Some(m) => m.to_string(),
                 None if key == "buffers" => "application/octet-stream".into(),
@@ -295,6 +341,36 @@ mod tests {
         for outside in ["../a.png", "/etc/passwd", "C:/x.png", "C:x.png", "http://host/a.png", "file:///a.png", "", ".", "tex/../.."] {
             assert_eq!(below(outside), None, "{outside}");
         }
+    }
+
+    #[test]
+    fn a_failed_read_names_its_cause_and_a_missing_file_does_not() {
+        let gltf = br#"{"asset": {"version": "2.0"}, "buffers": [{"uri": "a.bin", "byteLength": 3}, {"uri": "b.bin", "byteLength": 3}]}"#.to_vec();
+        let mut read = |path: &str| match path {
+            "a.bin" => MeshReference::Failed("a.bin changed while it was read".into()),
+            _ => MeshReference::Missing,
+        };
+
+        let mesh = self_contained_mesh_confined("m.gltf", gltf, &mut read).unwrap();
+
+        assert_eq!(mesh.warnings.len(), 2, "{:?}", mesh.warnings);
+        assert!(mesh.warnings[0].contains("a.bin changed while it was read") && !mesh.warnings[0].contains("not found"), "{:?}", mesh.warnings);
+        assert!(mesh.warnings[1].contains("b.bin was not found next to the mesh"), "{:?}", mesh.warnings);
+    }
+
+    #[test]
+    fn inlined_gltf_references_stop_at_the_budget_however_often_a_file_is_listed() {
+        let entry = r#"{"uri": "big.bin", "byteLength": 300}"#;
+        let gltf = format!(r#"{{"asset": {{"version": "2.0"}}, "buffers": [{entry}, {entry}, {entry}]}}"#).into_bytes();
+        let file = vec![7u8; 300];
+        let embedded_bytes = 300u64.div_ceil(3) * 4;
+        let mut found = |_: &str| Some(file.clone());
+
+        let fits = inline_gltf_within(gltf.clone(), &mut found, 3 * embedded_bytes).unwrap();
+        let over = inline_gltf_within(gltf, &mut found, 3 * embedded_bytes - 1);
+
+        assert_eq!(String::from_utf8(fits).unwrap().matches("base64,").count(), 3);
+        assert!(matches!(over, Err(FormatError::TooLarge(message)) if message.contains("Max RAM for file work")));
     }
 
     #[test]

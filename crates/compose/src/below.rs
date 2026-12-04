@@ -401,11 +401,12 @@ impl BelowCache {
 
     /// The byte limit: the fixed budget (for the top level and as much again for a hot layer
     /// nested in folders, whose tiles hold the stack at two or more levels), or what the cache
-    /// holds plus what the cache ledger can still take.
+    /// holds plus what the cache ledger can still take, the room of caches used less recently
+    /// than this one included (they are evicted as it grows).
     pub fn limit(&self) -> usize {
         match self.budget {
             Some(budget) => budget.saturating_mul(self.levels.clamp(1, 2)),
-            None => self.bytes.saturating_add(self.ledger.ledger().headroom()),
+            None => self.bytes.saturating_add(self.ledger.ledger().headroom_beside(self.ledger.entry())),
         }
     }
 

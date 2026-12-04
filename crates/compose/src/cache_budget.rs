@@ -237,14 +237,35 @@ impl CacheLedger {
             let state = self.lock();
             (state.held, state.pending_bytes, state.cap, state.ram_percent)
         };
-        let mut room = cap.map_or(usize::MAX, |cap| cap.saturating_sub(held));
+        self.room(held, pending, 0, cap, ram_percent)
+    }
+
+    /// [`Self::headroom`] for the cache whose entry is `entry` (None: it has none yet), counting
+    /// the entries used less recently than it as room too: its growth evicts them first, so a
+    /// cache in use is not kept small by caches nothing has read for longer
+    pub fn headroom_beside(&self, entry: Option<u64>) -> usize {
+        let (held, pending, reclaimable, cap, ram_percent) = {
+            let state = self.lock();
+            let own_age = entry.and_then(|id| state.ages.get(&id).copied()).unwrap_or(u64::MAX);
+            let reclaimable = state.by_age.range(..own_age).fold(0usize, |sum, (_, slot)| sum.saturating_add(slot.bytes));
+            (state.held, state.pending_bytes, reclaimable, state.cap, state.ram_percent)
+        };
+        self.room(held, pending, reclaimable, cap, ram_percent)
+    }
+
+    /// The room left with `held` bytes counted, `pending` of them evicted but not yet freed and
+    /// `reclaimable` more of them evictable
+    fn room(&self, held: usize, pending: usize, reclaimable: usize, cap: Option<usize>, ram_percent: u8) -> usize {
+        let kept = held.saturating_sub(reclaimable);
+        let mut room = cap.map_or(usize::MAX, |cap| cap.saturating_sub(kept));
         let memory = (self.memory)();
         if memory.total != 0 {
             let share = usize::try_from(memory.total.saturating_mul(u64::from(ram_percent)) / 100).unwrap_or(usize::MAX);
             let available = usize::try_from(memory.available).unwrap_or(usize::MAX);
             // Taking x leaves the system x less, and memory is tight once the caches hold more than it has left
-            // Evicted bytes not yet freed come back to what is available, as in trim
-            room = room.min(share.saturating_sub(held)).min(available.saturating_add(pending).saturating_sub(held) / 2);
+            // Evicted bytes not yet freed come back to what is available, as in trim; evictable ones would too
+            let free = available.saturating_add(pending).saturating_add(reclaimable);
+            room = room.min(share.saturating_sub(kept)).min(free.saturating_sub(kept) / 2);
         }
 
         room
@@ -406,6 +427,23 @@ mod tests {
     fn ledger_with(total: u64, available: &Arc<AtomicU64>) -> Arc<CacheLedger> {
         let available = available.clone();
         CacheLedger::new(Box::new(move || Memory { total, available: available.load(Ordering::Relaxed) }))
+    }
+
+    #[test]
+    fn a_cache_may_grow_into_the_room_of_entries_used_less_recently_than_it() {
+        let available = Arc::new(AtomicU64::new(48 * GIB));
+        let ledger = ledger_with(64 * GIB, &available);
+        ledger.set_cap_bytes(Some(4 * GIB as usize));
+        let (cold, hot): (Cache, Cache) = (Arc::default(), Arc::default());
+        add(&ledger, &cold, 3 * GIB);
+        add(&ledger, &hot, GIB);
+        let hot_id = hot.lock().unwrap()[0].0.id;
+
+        assert_eq!(ledger.headroom(), 0, "the cap is full");
+        assert_eq!(ledger.headroom_beside(None) as u64, 4 * GIB, "a new cache counts every older entry as room");
+        assert_eq!(ledger.headroom_beside(Some(hot_id)) as u64, 3 * GIB, "the hot cache counts the cold entry, not itself");
+        let cold_id = cold.lock().unwrap()[0].0.id;
+        assert_eq!(ledger.headroom_beside(Some(cold_id)), 0, "the cold cache counts no newer entry");
     }
 
     #[test]

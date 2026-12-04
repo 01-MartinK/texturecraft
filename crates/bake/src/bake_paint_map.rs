@@ -9,7 +9,7 @@ const DAB_SPACING_PER_RADIUS: f32 = 0.25;
 const MIN_DAB_SPACING: f32 = 1e-5;
 /// Largest dab count whose indices f32 still tells apart (2^24): longer segments are dabbed from
 /// their part within reach of the map
-const EXACT_DAB_INDEX: f32 = 16_777_216.0;
+const EXACT_DAB_INDEX: f64 = 16_777_216.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BakePaintMap {
@@ -62,16 +62,15 @@ impl BakePaintMap {
         for (i, p) in points.iter().enumerate() {
             match i.checked_sub(1).and_then(|j| points.get(j)) {
                 Some(prev) => {
-                    let dabs = ((*p - *prev).length() / step).ceil().max(1.0);
-
                     // Only dabs that can reach the map are visited, so a stroke far off it costs nothing
                     let (from, delta) = (prev.as_dvec2(), p.as_dvec2() - prev.as_dvec2());
+                    let dabs = (delta.length() / f64::from(step)).ceil().max(1.0);
                     let Some((enter, leave)) = segment_within_reach(from, delta, f64::from(radius)) else { continue };
                     if dabs <= EXACT_DAB_INDEX {
-                        let first = (enter * f64::from(dabs)).ceil().max(1.0) as u64;
-                        let last = (leave * f64::from(dabs)).floor().min(f64::from(dabs)) as u64;
+                        let first = (enter * dabs).ceil().max(1.0) as u64;
+                        let last = (leave * dabs).floor().min(dabs) as u64;
                         for k in first..=last {
-                            self.dab(*prev + (*p - *prev) * (k as f32 / dabs), radius, value, hardness, strength);
+                            self.dab(*prev + (*p - *prev) * (k as f32 / dabs as f32), radius, value, hardness, strength);
                         }
                         continue;
                     }
@@ -83,11 +82,14 @@ impl BakePaintMap {
                     let (low, high) = (-f64::from(radius), 1.0 + f64::from(radius));
                     let to = p.as_dvec2();
                     let along_x = delta.x.abs() >= delta.y.abs();
-                    let (from_along, from_across, to_along) = if along_x { (from.x, from.y, to.x) } else { (from.y, from.x, to.y) };
-                    let slope = if along_x { delta.y / delta.x } else { delta.x / delta.y };
+                    let (from_along, from_across, to_along, to_across) = if along_x { (from.x, from.y, to.x, to.y) } else { (from.y, from.x, to.y, to.x) };
+                    let slope = (to_across - from_across) / (to_along - from_along);
+                    // Where the line crosses along = 0, from products of f32 coordinates (exact in f64), so
+                    // ends far out on both sides do not cancel away the part near the map
+                    let intercept = (from_across * to_along - from_along * to_across) / (to_along - from_along);
                     let (first, last) = (from_along.min(to_along).max(low), from_along.max(to_along).min(high));
                     let at = |along: f64| {
-                        let across = (from_across + (along - from_along) * slope).clamp(low, high);
+                        let across = (intercept + along * slope).clamp(low, high);
                         if along_x { DVec2::new(along, across) } else { DVec2::new(across, along) }
                     };
                     let (start, end) = (at(first), at(last.max(first)));

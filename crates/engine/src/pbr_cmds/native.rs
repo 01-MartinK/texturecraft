@@ -59,7 +59,7 @@ pub(super) fn find(cmd: &str, p: &Value) -> Result<Found> {
             paths.push(path);
         }
         let name = common_name(&list.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
-        return Ok(Found { source: Origin::Files(paths), files: list, name });
+        return Ok(Found { source: Origin::Files(paths), files: list, name, held_bytes: 0 });
     }
 
     let path = strp(p, "path").filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(cmd, "`path` (a folder or .zip) or `files` is required"))?;
@@ -76,17 +76,18 @@ pub(super) fn find(cmd: &str, p: &Value) -> Result<Found> {
             .or_else(|| root.file_name().map(|n| n.to_string_lossy().into_owned()));
         let root = if group.is_empty() { root } else { root.join(group.trim_end_matches('/')) };
         let files = files.into_iter().map(|(n, s)| (n.rsplit('/').next().unwrap_or(&n).to_string(), s)).collect();
-        return Ok(Found { source: Origin::Folder { root }, files, name });
+        return Ok(Found { source: Origin::Folder { root }, files, name, held_bytes: 0 });
     }
 
     if metadata.is_file() && path.to_ascii_lowercase().ends_with(".zip") {
         let bytes = found::read_regular(Path::new(path), import_memory_budget()).map_err(|error| bad(cmd, format!("cannot read {path}: {error}")))?;
+        let held_bytes = bytes.len() as u64;
         let mut zip = texturecraft_formats::zip_read::ZipFiles::open(bytes).map_err(|e| bad(cmd, format!("{path} is not a readable zip: {e}")))?;
         let files = zip.list(usize::MAX);
         let group = pick_group(cmd, &files)?;
         let files: FileList = files.into_iter().filter(|(n, _)| n.strip_prefix(group.as_str()).is_some_and(|rest| !rest.contains('/'))).collect();
         let name = if group.is_empty() { stem(path) } else { dir_name(group.trim_end_matches('/')) };
-        return Ok(Found { source: Origin::Zip(RefCell::new(zip)), files, name });
+        return Ok(Found { source: Origin::Zip(RefCell::new(zip)), files, name, held_bytes });
     }
 
     Err(bad(cmd, format!("{path} is not a folder or a .zip file")))

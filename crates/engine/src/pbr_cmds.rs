@@ -135,10 +135,11 @@ impl Session {
         self.import_pbr_with_budget(files, load, &|_| None, options, import_memory_budget())
     }
 
-    /// [`Session::import_pbr`] that records the disk files `locate` names, so the Resources Updater can read them again
+    /// [`Session::import_pbr`] that records the disk files `locate` names, so the Resources Updater can read them again.
+    /// The archive a source keeps in memory (`held_bytes`) counts against the budget first.
     #[cfg(not(target_arch = "wasm32"))]
-    fn import_pbr_located(&mut self, files: &FileList, load: Loader, locate: Locator, options: &PbrOptions) -> Result<Value> {
-        self.import_pbr_with_budget(files, load, locate, options, import_memory_budget())
+    fn import_pbr_located(&mut self, files: &FileList, load: Loader, locate: Locator, options: &PbrOptions, held_bytes: u64) -> Result<Value> {
+        self.import_pbr_with_budget(files, load, locate, options, import_memory_budget().saturating_sub(held_bytes))
     }
 
     fn import_pbr_with_budget(&mut self, files: &FileList, load: Loader, locate: Locator, options: &PbrOptions, memory_budget: u64) -> Result<Value> {
@@ -438,6 +439,7 @@ fn import_folder(s: &mut Session, p: &Value) -> Result<Value> {
         &|name, max_bytes| found.load(name, max_bytes),
         &|name| found.disk_path(name).map(|path| crate::resource_update_cmds::file_source(&path)),
         &options,
+        found.held_bytes,
     )
 }
 

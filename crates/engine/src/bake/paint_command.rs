@@ -168,11 +168,11 @@ fn load_image(path: &str) -> Result<BakePaintMap> {
 /// (Max RAM for file work), checked from the image header before any pixel is decoded
 #[cfg(not(target_arch = "wasm32"))]
 fn load_image_within(path: &str, budget: u64) -> Result<BakePaintMap> {
-    /// Bytes of one decoded texel (RGBA floats)
-    const DECODED_TEXEL_BYTES: u64 = 16;
+    /// Bytes of one decoded texel (RGBA floats) and of its gray paint value, held together while it converts
+    const LOADED_TEXEL_BYTES: u64 = 16 + 4;
 
     let bytes = crate::resource_cmds::read_resource_file("bake.paint", std::path::Path::new(path), budget)?;
-    let max_texels = budget.saturating_sub(bytes.len() as u64) / DECODED_TEXEL_BYTES;
+    let max_texels = budget.saturating_sub(bytes.len() as u64) / LOADED_TEXEL_BYTES;
     let image = texturecraft_formats::decode_image_within(&bytes, max_texels).map_err(|error| bad("bake.paint", error.to_string()))?;
     let mut values = Vec::new();
     values
@@ -194,7 +194,8 @@ mod tests {
         let png = texturecraft_formats::gray16_png(4, 4, [0.5; 16].into_iter()).unwrap();
         let path = std::env::temp_dir().join(format!("texturecraft-paint-map-within-{}.png", std::process::id()));
         std::fs::write(&path, &png).unwrap();
-        let fits = png.len() as u64 + 16 * 16;
+        // The file, then 16 texels of RGBA floats beside their gray values
+        let fits = png.len() as u64 + 16 * (16 + 4);
 
         let refused = super::load_image_within(path.to_str().unwrap(), fits - 1);
         let loaded = super::load_image_within(path.to_str().unwrap(), fits);

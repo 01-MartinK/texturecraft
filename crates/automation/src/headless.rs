@@ -342,7 +342,9 @@ impl Headless {
     pub fn import_resource(&mut self, path: &str) -> Result<Value, AutomationError> {
         self.require_project()?;
         let bytes = self.read(path)?;
-        Ok(json!({ "name": self.session.import_resource_bytes(path, bytes)? }))
+        // The same share of RAM as the app's resource.import
+        let budget = texturecraft_engine::formats::configured_ram_budget();
+        Ok(json!({ "name": self.session.import_resource_bytes_within(path, bytes, budget)? }))
     }
 
     /// Save a layer (default: the selected one) as a smart material file (`.tcmat`).

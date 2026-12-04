@@ -43,6 +43,12 @@ pub(crate) fn input_card(
 
     let image = match source {
         Some(Source::Image { name, .. }) => app.session.images.get(name).map(|image| app.thumbs.image(sheet.ui.ctx(), name, image)),
+
+        // The first tile in UDIM order that has an image stands for the set
+        Some(Source::ImageTiles { tiles, .. }) => {
+            let first = tiles.values().find_map(|name| app.session.images.get(name).map(|image| (name, image)));
+            first.map(|(name, image)| app.thumbs.image(sheet.ui.ctx(), name, image))
+        }
         _ => None,
     };
     let baked = match slot {

@@ -14,7 +14,7 @@ pub(super) fn run_bounded(
     canceled: &AtomicBool,
     deadline: std::time::Duration,
 ) -> Result<(bool, String)> {
-    let _running = RunningCook::start();
+    let _running = RunningCook::start()?;
     let started = std::time::Instant::now();
     // A synchronous engine command may already be running inside a Tokio context
     std::thread::scope(|scope| {

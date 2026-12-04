@@ -1,5 +1,11 @@
 //! UV padding: fill uncovered texels from their nearest covered texel.
 
+mod dilation_error;
+
+use std::convert::Infallible;
+
+pub use dilation_error::DilationError;
+
 /// No source texel.
 pub const NONE: u32 = u32::MAX;
 
@@ -28,26 +34,43 @@ impl DilationMap {
 
     pub fn in_rectangular_blocks(covered: &[bool], width: u32, height: u32, max_dist: Option<u32>, block: (u32, u32)) -> DilationMap {
         let n = (width as usize).saturating_mul(height as usize);
-        Self::fill(covered, width, height, max_dist, block, vec![NONE; n])
+        match Self::fill(covered, width, height, max_dist, block, vec![NONE; n], push_texel) {
+            Ok(map) => map,
+            Err(never) => match never {},
+        }
     }
 
-    /// [`DilationMap::in_rectangular_blocks`] that reports a map too large for memory instead of aborting
+    /// [`DilationMap::in_rectangular_blocks`] that reports a map the source indices cannot address
+    /// (more than `u32::MAX` texels) or that is too large for memory, instead of aliasing or aborting.
+    /// The map and the padding queues are both allocated fallibly.
     pub fn try_in_rectangular_blocks(
         covered: &[bool],
         width: u32,
         height: u32,
         max_dist: Option<u32>,
         block: (u32, u32),
-    ) -> Result<DilationMap, std::collections::TryReserveError> {
-        let n = (width as usize).saturating_mul(height as usize);
+    ) -> Result<DilationMap, DilationError> {
+        // A source index is a u32 and NONE is its largest value, so every texel needs an index below it
+        let texels = u64::from(width) * u64::from(height);
+        let n = usize::try_from(texels).ok().filter(|_| texels <= u64::from(NONE)).ok_or(DilationError::TooManyTexels { width, height })?;
+
         let mut src = Vec::new();
-        src.try_reserve_exact(n)?;
+        src.try_reserve_exact(n).map_err(DilationError::OutOfMemory)?;
         src.resize(n, NONE);
-        Ok(Self::fill(covered, width, height, max_dist, block, src))
+        Self::fill(covered, width, height, max_dist, block, src, try_push_texel)
     }
 
-    /// Pad into `src`, which holds `width × height` texels set to [`NONE`]
-    fn fill(covered: &[bool], width: u32, height: u32, max_dist: Option<u32>, block: (u32, u32), mut src: Vec<u32>) -> DilationMap {
+    /// Pad into `src`, which holds `width × height` texels set to [`NONE`]; `push` adds a texel to a
+    /// queue, where it fails when the queue cannot grow
+    fn fill<E>(
+        covered: &[bool],
+        width: u32,
+        height: u32,
+        max_dist: Option<u32>,
+        block: (u32, u32),
+        mut src: Vec<u32>,
+        push: impl Fn(&mut Vec<u32>, u32) -> Result<(), E>,
+    ) -> Result<DilationMap, E> {
         let n = src.len();
         let bsz = (if block.0 == 0 { u32::MAX } else { block.0 }, if block.1 == 0 { u32::MAX } else { block.1 });
         let is_covered = |i: usize| covered.get(i).copied().unwrap_or(false);
@@ -60,7 +83,7 @@ impl DilationMap {
                     *s = i as u32;
                 }
                 if neighbours(i, width, height, bsz).any(|j| !is_covered(j)) {
-                    frontier.push(i);
+                    push(&mut frontier, i as u32)?;
                 }
             }
         }
@@ -69,18 +92,18 @@ impl DilationMap {
         while d < limit && !frontier.is_empty() {
             let mut next = Vec::new();
             for &i in &frontier {
-                let from = src.get(i).copied().unwrap_or(NONE);
-                for j in neighbours(i, width, height, bsz) {
+                let from = src.get(i as usize).copied().unwrap_or(NONE);
+                for j in neighbours(i as usize, width, height, bsz) {
                     if let Some(s) = src.get_mut(j).filter(|s| **s == NONE) {
                         *s = from;
-                        next.push(j);
+                        push(&mut next, j as u32)?;
                     }
                 }
             }
             frontier = next;
             d += 1;
         }
-        DilationMap { width, height, src }
+        Ok(DilationMap { width, height, src })
     }
 
     /// Copy padded values in place: `data` holds `comps` components per texel. Texels with no
@@ -109,6 +132,19 @@ impl DilationMap {
         let s = *self.src.get((y * self.width + x) as usize)?;
         (s != NONE).then(|| (s % self.width, s / self.width))
     }
+}
+
+/// Add `texel` to a padding queue that grows without limit
+fn push_texel(queue: &mut Vec<u32>, texel: u32) -> Result<(), Infallible> {
+    queue.push(texel);
+    Ok(())
+}
+
+/// Add `texel` to a padding queue, reporting memory the allocator refuses
+fn try_push_texel(queue: &mut Vec<u32>, texel: u32) -> Result<(), DilationError> {
+    queue.try_reserve(1).map_err(DilationError::OutOfMemory)?;
+    queue.push(texel);
+    Ok(())
 }
 
 /// The 8-neighbours of texel `i` of a `w × h` image inside the image and inside its `bsz`
@@ -240,6 +276,9 @@ mod rectangular_test {
         }
         let fallible = DilationMap::try_in_rectangular_blocks(&covered, 8, 6, None, (4, 3)).unwrap();
         assert_eq!(fallible, padding);
-        assert!(DilationMap::try_in_rectangular_blocks(&[], u32::MAX, u32::MAX, None, (0, 0)).is_err(), "a map too large for memory is an error, not an abort");
+
+        // One texel past what a u32 source index can address is refused before anything is allocated
+        let unaddressable = DilationMap::try_in_rectangular_blocks(&[], 65536, 65537, None, (0, 0));
+        assert!(matches!(unaddressable, Err(DilationError::TooManyTexels { width: 65536, height: 65537 })), "{unaddressable:?}");
     }
 }

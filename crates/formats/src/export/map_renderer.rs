@@ -190,7 +190,13 @@ impl<'a> MapRenderer<'a> {
 fn encoding_bytes(format: FileFormat, bit_depth: u8, component_count: u64, texels: u64, resized_bytes: u64) -> u64 {
     let sample_bytes = u64::from(bit_depth.div_ceil(8)).max(1);
     let samples = |components: u64| texels.saturating_mul(components).saturating_mul(sample_bytes);
-    let mut peak = resized_bytes.saturating_add(samples(component_count).saturating_mul(2));
+
+    // EXR keeps the codec image's bytes, the typed samples copied out of it and the planar
+    // channels copied from those at once, so it holds a copy more than the other formats
+    const EXR_SAMPLE_COPIES: u64 = 3;
+    const OTHER_SAMPLE_COPIES: u64 = 2;
+    let sample_copies = if format == FileFormat::Exr { EXR_SAMPLE_COPIES } else { OTHER_SAMPLE_COPIES };
+    let mut peak = resized_bytes.saturating_add(samples(component_count).saturating_mul(sample_copies));
 
     // Float gray widens to RGB (or RGBA): the widened floats, then their bytes beside them
     let widened = match (format, component_count) {
@@ -216,4 +222,26 @@ fn encoding_bytes(format: FileFormat, bit_depth: u8, component_count: u64, texel
     }
 
     peak
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exr_estimate_holds_the_floats_beside_the_codec_image_typed_and_planar_copies() {
+        let texels = 1024 * 1024;
+        let float_bytes = size_of::<f32>() as u64;
+        let half_bytes = size_of::<u16>() as u64;
+        let resized_bytes = texels * float_bytes;
+
+        // 32-bit: the floats and three more buffers of four bytes per texel
+        assert!(encoding_bytes(FileFormat::Exr, 32, 1, texels, resized_bytes) >= resized_bytes + 3 * texels * float_bytes);
+
+        // 16-bit: the floats and three more buffers of two bytes per texel
+        assert!(encoding_bytes(FileFormat::Exr, 16, 1, texels, resized_bytes) >= resized_bytes + 3 * texels * half_bytes);
+
+        // An integer format keeps its smaller estimate
+        assert!(encoding_bytes(FileFormat::Png, 8, 1, texels, resized_bytes) < resized_bytes + 3 * texels);
+    }
 }

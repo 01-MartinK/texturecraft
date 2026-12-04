@@ -88,6 +88,13 @@ impl Session {
         self.edit("Import resource", |session| session.add_image_resource_prefixed(prefix, file_name, bytes, u64::MAX))
     }
 
+    /// [`Self::import_resource_bytes`] while the bytes and the decoded pixels fit in `budget` bytes
+    /// (Max RAM for file work), checked from the image header before any pixel is decoded
+    pub fn import_resource_bytes_within(&mut self, file_name: &str, bytes: Vec<u8>, budget: u64) -> Result<String> {
+        let max_texels = budget.saturating_sub(bytes.len() as u64) / DECODED_TEXEL_BYTES;
+        self.edit("Import resource", |session| session.add_image_resource_prefixed("", file_name, bytes, max_texels))
+    }
+
     /// Add an image within a decoded texel budget, inside the caller's edit
     pub(crate) fn add_image_resource(&mut self, file_name: &str, bytes: Vec<u8>, max_texels: u64) -> Result<String> {
         self.add_image_resource_prefixed("", file_name, bytes, max_texels)
@@ -518,6 +525,19 @@ mod tests {
 
         std::fs::remove_file(&path).unwrap();
         assert!(refused.is_err() && session.images.len() == before + 1, "16 texels do not fit in one byte less: {refused:?}");
+        assert!(session.images.contains_key(&imported.unwrap()));
+    }
+
+    #[test]
+    fn imported_bytes_decode_within_max_ram_for_file_work() {
+        let mut session = crate::sample_session(128, 32).unwrap();
+        let png = texturecraft_formats::gray16_png(4, 4, [0.5; 16].into_iter()).unwrap();
+        let fits = png.len() as u64 + 16 * DECODED_TEXEL_BYTES;
+
+        let refused = session.import_resource_bytes_within("within.png", png.clone(), fits - 1);
+        let imported = session.import_resource_bytes_within("within.png", png, fits);
+
+        assert!(refused.is_err(), "16 texels do not fit in one byte less");
         assert!(session.images.contains_key(&imported.unwrap()));
     }
 

@@ -86,6 +86,11 @@ impl LedgerShare {
         }
     }
 
+    /// The cache's entry in the ledger (None while it has none or once evicted)
+    pub fn entry(&self) -> Option<u64> {
+        self.entry.as_ref().filter(|_| !self.evicted()).map(|(ticket, _)| ticket.id)
+    }
+
     /// Mark the cache as the most recently used
     pub fn touch(&self) {
         if let Some((ticket, _)) = &self.entry {

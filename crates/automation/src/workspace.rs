@@ -102,7 +102,9 @@ impl AuthorizedWorkspace {
             Err(_) => return MeshReference::Missing,
         };
         match file.metadata() {
-            Ok(meta) if meta.is_file() => read_file(file, meta.len(), &rel.display().to_string()).map_or(MeshReference::Missing, MeshReference::Read),
+            Ok(meta) if meta.is_file() => {
+                read_file(file, meta.len(), &rel.display().to_string()).map_or_else(|error| MeshReference::Failed(error.to_string()), MeshReference::Read)
+            }
             _ => MeshReference::Missing,
         }
     }

@@ -8,6 +8,8 @@ pub(in crate::pbr_cmds) struct Found {
     pub(in crate::pbr_cmds) files: FileList,
     /// A name for the material (folder, archive or shared file-name prefix).
     pub(in crate::pbr_cmds) name: Option<String>,
+    /// Bytes the source keeps in memory for the whole import (a read archive), out of its budget
+    pub(in crate::pbr_cmds) held_bytes: u64,
 }
 
 impl Found {
@@ -36,8 +38,6 @@ impl Found {
 }
 
 pub(super) fn read_regular(path: &Path, max_bytes: u64) -> std::result::Result<Vec<u8>, String> {
-    use std::io::Read as _;
-
     // Reject links and special files before opening; check the opened handle again below
     let metadata = std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if !metadata.is_file() {
@@ -76,14 +76,8 @@ pub(super) fn read_regular(path: &Path, max_bytes: u64) -> std::result::Result<V
         return Err(format!("the file exceeds the limit of {max_bytes} bytes"));
     }
 
-    // The file can grow after metadata was read, so bound actual bytes too
-    let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
-    if bytes.len() as u64 > max_bytes {
-        return Err(format!("the file exceeds the limit of {max_bytes} bytes"));
-    }
-
-    Ok(bytes)
+    // The whole file is reserved up front, and one that grows or shrinks during the read is an error
+    texturecraft_formats::read_whole(file, metadata.len(), path).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

@@ -710,8 +710,9 @@ pub enum Source {
         normal_format: crate::NormalFormat,
     },
     /// One image resource per UV tile of a UV-tiled texture set, by UDIM number (a MaterialX
-    /// `<UDIM>` file): a texel reads the image of its own tile. A tile without an image reads
-    /// none, and a set without UV tiles reads the lowest tile. `normal_format` is as for `Image`.
+    /// `<UDIM>` file): a texel reads the image of its own tile. A tile without an image covers
+    /// nothing, so its texels keep the layers below in that channel, and a set without UV tiles
+    /// reads the lowest tile. `normal_format` is as for `Image`.
     ImageTiles {
         tiles: BTreeMap<u32, String>,
         #[serde(default)]

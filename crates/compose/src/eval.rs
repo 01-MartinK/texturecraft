@@ -3526,6 +3526,14 @@ impl<'a, 'b> Texel<'a, 'b> {
     fn fill_texel(&mut self, place: FillPlace, source: Option<&Source>, ch: Channel) -> ([f32; 3], f32) {
         let FillPlace { fill, projection, depth, covers_all } = place;
         let sampling = fill.sampling;
+
+        // A UV tile without its image leaves this channel to the layers below
+        if let Some(Source::ImageTiles { tiles, .. }) = source
+            && self.tile_image(tiles).is_empty()
+        {
+            return (ch.default_value(), 0.0);
+        }
+
         let cover = if covers_all { 1.0 } else { self.cover(fill.sources.values(), projection, sampling, depth) };
         if let Some((name, normal_format)) = source.and_then(|source| self.image_read(source))
             && sampling.alpha_coverage

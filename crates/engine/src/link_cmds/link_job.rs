@@ -104,9 +104,21 @@ struct RunningCook;
 
 #[cfg(not(target_arch = "wasm32"))]
 impl RunningCook {
-    fn start() -> RunningCook {
-        *RUNNING_COOKS.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
-        RunningCook
+    /// Count a cook as running, or refuse it once the app is closing
+    fn start() -> Result<RunningCook> {
+        Self::start_unless(&APP_CLOSING)
+    }
+
+    /// [`Self::start`] with the closing flag given: checked under the count's lock, so a cook that
+    /// starts while [`stop_running_cooks`] waits is counted, and one that starts after is refused
+    fn start_unless(closing: &AtomicBool) -> Result<RunningCook> {
+        let mut running = RUNNING_COOKS.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if closing.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(io(COOK_CANCELED));
+        }
+
+        *running += 1;
+        Ok(RunningCook)
     }
 }
 
@@ -120,13 +132,23 @@ impl Drop for RunningCook {
     }
 }
 
+/// The error of a cook stopped by its caller or by the app closing
+#[cfg(not(target_arch = "wasm32"))]
+const COOK_CANCELED: &str = "MaterialCraft cook canceled";
+
+/// Whether the cook's caller canceled it or the app is closing
+#[cfg(not(target_arch = "wasm32"))]
+fn cook_canceled(canceled: &AtomicBool) -> bool {
+    use std::sync::atomic::Ordering;
+
+    canceled.load(Ordering::Relaxed) || APP_CLOSING.load(Ordering::Relaxed)
+}
+
 /// Why a running cook must stop now, if it must
 #[cfg(not(target_arch = "wasm32"))]
 fn stop_reason(canceled: &AtomicBool, started: std::time::Instant, deadline: std::time::Duration) -> Option<String> {
-    use std::sync::atomic::Ordering;
-
-    if canceled.load(Ordering::Relaxed) || APP_CLOSING.load(Ordering::Relaxed) {
-        Some("MaterialCraft cook canceled".into())
+    if cook_canceled(canceled) {
+        Some(COOK_CANCELED.into())
     } else if started.elapsed() >= deadline {
         Some(format!("MaterialCraft cook did not finish within {deadline:?}, so it was stopped"))
     } else {
@@ -140,12 +162,10 @@ mod windows_cook;
 
 #[cfg(not(target_arch = "wasm32"))]
 fn invoke(command: std::process::Command, dir: &Path, budget: LinkMemoryBudget, canceled: &AtomicBool, deadline: std::time::Duration) -> Result<Vec<u8>> {
-    use std::sync::atomic::Ordering;
-
     const MAX_DIAGNOSTIC_BYTES: u64 = 1 << 20;
     const MAX_REPORT_BYTES: u64 = 8 << 20;
-    if canceled.load(Ordering::Relaxed) {
-        return Err(io("MaterialCraft cook canceled"));
+    if cook_canceled(canceled) {
+        return Err(io(COOK_CANCELED));
     }
 
     let stdout = dir.join("reply.json");
@@ -176,7 +196,7 @@ fn run_bounded(
     deadline: std::time::Duration,
 ) -> Result<(bool, String)> {
     let mut command = bounded_cook_command(command, remaining_bytes)?;
-    let _running = RunningCook::start();
+    let _running = RunningCook::start()?;
     let started = std::time::Instant::now();
     let mut child = command
         .stdout(std::fs::File::create(stdout).map_err(io)?)
@@ -247,13 +267,13 @@ fn channel_for_usage(usage: &str) -> Option<Channel> {
 #[cfg(not(target_arch = "wasm32"))]
 impl LinkJob {
     pub(super) fn run_reserved(&self, reservation: CookReservation) -> Result<CookedMaterial> {
-        use std::sync::atomic::Ordering;
-
         let mut budget = self.budget;
         let pixels = u64::from(self.size) * u64::from(self.size);
         budget.check(CookedMap::decoded_bytes(pixels))?;
 
         let cli = materialcraft_tool("materialcraft-cli", "MATERIALCRAFT_CLI");
+        // Declared before the work folder, so it drops after it: closing waits until the folder is removed
+        let _running = RunningCook::start()?;
         // Cooked maps can take gigabytes: they go to the cache folder, not the system's temporary folder
         let temp = tempfile::Builder::new().prefix("texturecraft-material-").tempdir_in(crate::work_folder::work_folder()).map_err(io)?;
         let dir = temp.path();
@@ -300,8 +320,8 @@ impl LinkJob {
                 let temporary_bytes = texturecraft_formats::mcmat::mesh_map_png_working_bytes(bakes.resolution, bakes.height(map), map.components());
                 budget.check(temporary_bytes)?;
                 budget.check_available(temporary_bytes)?;
-                if self.canceled.load(Ordering::Relaxed) {
-                    return Err(io("MaterialCraft cook canceled"));
+                if cook_canceled(&self.canceled) {
+                    return Err(io(COOK_CANCELED));
                 }
 
                 let file = dir.join(format!("input{index}.png"));
@@ -316,8 +336,8 @@ impl LinkJob {
         let mut size = 0;
         let has_base_color = reply.maps.iter().any(|map| map.usage == Channel::BaseColor.id());
         for map in reply.maps.into_iter().rev() {
-            if self.canceled.load(Ordering::Relaxed) {
-                return Err(io("MaterialCraft cook canceled"));
+            if cook_canceled(&self.canceled) {
+                return Err(io(COOK_CANCELED));
             }
 
             let Some(channel) = channel_for_usage(&map.usage) else { continue };
@@ -386,6 +406,15 @@ mod tests {
     fn assert_reaped(pid: &Path) {
         let pid = std::fs::read_to_string(pid).unwrap();
         assert!(!Path::new("/proc").join(pid.trim()).exists(), "the cook process {} is still there", pid.trim());
+    }
+
+    #[test]
+    fn a_cook_that_starts_once_the_app_is_closing_is_refused_before_it_runs() {
+        let closing = AtomicBool::new(true);
+
+        let error = RunningCook::start_unless(&closing).err().map(|error| error.to_string()).unwrap_or_default();
+
+        assert!(error.contains("canceled"), "a refused cook says so: {error}");
     }
 
     /// One test for both stops, in this order: once the app closes, every later cook stops as well

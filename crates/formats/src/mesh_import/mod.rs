@@ -480,6 +480,9 @@ fn geometry(raw: RawMesh) -> Result<(Mesh, Vec<String>, Option<Vec<Vec2>>)> {
     for (material, name, tris) in groups {
         let start = u32::try_from(mesh.indices.len()).map_err(|_| FormatError::TooLarge("index count".into()))?;
         let count = u32::try_from(tris.len() / 3 * 3).map_err(|_| FormatError::TooLarge("index count".into()))?;
+
+        // The renderer adds the two as u32, so the end of the range has to fit as well
+        start.checked_add(count).ok_or_else(|| FormatError::TooLarge("index count".into()))?;
         mesh.indices.extend_from_slice(tris.get(..count as usize).unwrap_or_default());
         mesh.submeshes.push(SubMesh { name, material, start, count });
     }

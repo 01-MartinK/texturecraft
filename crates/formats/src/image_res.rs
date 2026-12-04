@@ -240,12 +240,18 @@ fn gray16_image(width: u32, height: u32, values: impl Iterator<Item = f32>) -> R
     // Build the shared image's native-endian buffer directly to avoid a second copy of the samples.
     let mut data = Vec::new();
     data.try_reserve_exact(expected.saturating_mul(2)).map_err(|error| FormatError::TooLarge(error.to_string()))?;
-    data.extend(values.take(expected + 1).flat_map(|value| {
+    let mut values = values;
+    data.extend(values.by_ref().take(expected).flat_map(|value| {
         let sample = if value.is_finite() { (value.clamp(0.0, 1.0) * f32::from(u16::MAX)).round() as u16 } else { 0 };
         sample.to_ne_bytes()
     }));
-    Image::from_raw(width, height, ChannelLayout::Gray, SampleType::U16, data)
-        .map_err(|_| FormatError::Invalid(format!("pixel count does not match {width}x{height}")))
+
+    // One more pixel is a count mismatch; it is detected without appending it to the buffer
+    let count_mismatch = || FormatError::Invalid(format!("pixel count does not match {width}x{height}"));
+    if data.len() == expected.saturating_mul(2) && values.next().is_some() {
+        return Err(count_mismatch());
+    }
+    Image::from_raw(width, height, ChannelLayout::Gray, SampleType::U16, data).map_err(|_| count_mismatch())
 }
 
 #[cfg(test)]
