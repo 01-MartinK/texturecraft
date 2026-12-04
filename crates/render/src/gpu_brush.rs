@@ -9,7 +9,7 @@ use texturecraft_geom::{
     Bvh, Mesh, UvGBuffer,
     glam::{Mat4, Vec2},
 };
-use texturecraft_paint::{BrushAlpha, BrushSettings, EyeDepth, Stamp, UvStamp};
+use texturecraft_paint::{BrushAlpha, BrushSettings, CloneSource, EyeDepth, Stamp, UvStamp};
 use texturecraft_texel::{TILE, TileImage};
 use wgpu::util::DeviceExt;
 
@@ -171,6 +171,7 @@ mod tests {
                 alpha_image: None,
                 stencil: Some(stencil.clone()),
                 limit: None,
+                clone: None,
             };
             let mut stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).unwrap();
             let dab = UvStamp { center: Vec2::splat(0.5), radius: 0.41, angle: 0.0, flow: 0.8, hardness: 0.7, seed: 5, source: None };
@@ -227,6 +228,7 @@ mod tests {
                 alpha_image: None,
                 stencil: None,
                 limit: None,
+                clone: None,
             };
             assert!(gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).is_err());
         }
@@ -246,6 +248,7 @@ mod tests {
             alpha_image: None,
             stencil: None,
             limit: None,
+            clone: None,
         };
         let stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).unwrap();
 
@@ -274,6 +277,7 @@ mod tests {
             alpha_image: None,
             stencil: None,
             limit: None,
+            clone: None,
         };
         let dab = |center: Vec2| UvStamp { center, radius: 0.1, angle: 0.0, flow: 0.9, hardness: 0.8, seed: 0, source: None };
         let mut first = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input()).unwrap();
@@ -321,6 +325,7 @@ mod tests {
                     alpha_image: None,
                     stencil: None,
                     limit: None,
+                    clone: None,
                 };
 
                 let uv_dab = UvStamp { center: Vec2::splat(0.48), radius: 0.29, angle: 35.0, flow: 0.8, hardness: 0.6, seed, source: None };
@@ -413,7 +418,7 @@ mod tests {
         let mut cpu = StrokeCanvas::new(size, size);
         rasterize(&mut cpu, &context, dabs);
 
-        let input = BrushInput { mesh, bvh, uv, material: 0, depth, settings, alpha_image, stencil: None, limit: None };
+        let input = BrushInput { mesh, bvh, uv, material: 0, depth, settings, alpha_image, stencil: None, limit: None, clone: None };
         let mut stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).unwrap();
         let tiles = stroke.append_world(dabs).unwrap();
         (cpu.alpha, stroke.read_alpha(&tiles).unwrap())
@@ -573,6 +578,7 @@ mod tests {
             alpha_image: None,
             stencil: None,
             limit: None,
+            clone: None,
         };
 
         // A failed start keeps no tip its error may have left invalid: the retry generates it
@@ -701,6 +707,7 @@ mod tests {
                 alpha_image: None,
                 stencil: None,
                 limit: None,
+                clone: None,
             };
             let mut stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).unwrap();
             let tiles = stroke.append_world(&[dab]).unwrap();

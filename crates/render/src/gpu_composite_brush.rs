@@ -185,7 +185,14 @@ mod tests {
                 }
                 PaintTarget::Mask(effect) => LiveBrushTarget::Mask { effect, value: 1.0, image: None },
             };
-            let live = LiveBrush { target: live_target, opacity: preview.opacity, erase: true, alpha: alpha.create_view(&Default::default()), stencil: None };
+            let live = LiveBrush {
+                target: live_target,
+                opacity: preview.opacity,
+                erase: true,
+                alpha: alpha.create_view(&Default::default()),
+                stencil: None,
+                carried: Default::default(),
+            };
             let mut program = CompositeProgram::try_compile_with_brush(&project, &pixels, 0, None, Some(live)).unwrap();
             program.set_surface_inputs(&mesh, &gbuf, None).unwrap();
             program.set_tile_images(&images);
@@ -293,7 +300,14 @@ mod tests {
         composite_tiles(&inputs, &mut cpu, &[(0, 0)]);
 
         let target = LiveBrushTarget::Mask { effect: mask_id, value: 0.0, image: Some(name) };
-        let live = LiveBrush { target, opacity: preview.opacity, erase: false, alpha: alpha.create_view(&Default::default()), stencil: None };
+        let live = LiveBrush {
+            target,
+            opacity: preview.opacity,
+            erase: false,
+            alpha: alpha.create_view(&Default::default()),
+            stencil: None,
+            carried: Default::default(),
+        };
         let mut program = CompositeProgram::try_compile_with_brush(&project, &pixels, 0, None, Some(live)).unwrap();
         program.set_surface_inputs(&mesh, &gbuf, None).unwrap();
         program.set_tile_images(&images);

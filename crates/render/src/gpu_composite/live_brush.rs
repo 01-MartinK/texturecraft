@@ -1,4 +1,4 @@
-use super::{Channel, GpuStencil, LayerId, LiveBrushTarget};
+use super::{BTreeMap, Channel, GpuStencil, LayerId, LiveBrushTarget, TileImage};
 
 /// The active stroke's GPU alpha, sampled in the corresponding paint layer or mask effect.
 #[derive(Clone)]
@@ -11,6 +11,9 @@ pub struct LiveBrush {
     pub alpha: wgpu::TextureView,
     /// Supplies opacity modulation and Base Color for a projection stroke.
     pub stencil: Option<GpuStencil>,
+    /// A clone stroke paints these straight values (a component of full coverage where its
+    /// source is read) instead of the target's values or gray; a mask's under `MASK_CHANNEL`.
+    pub carried: BTreeMap<Channel, TileImage>,
 }
 
 impl LiveBrush {
@@ -24,6 +27,11 @@ impl LiveBrush {
             LiveBrushTarget::Layer { values, .. } => values.values().flatten().all(|v| v.is_finite()),
             LiveBrushTarget::Mask { value, .. } => value.is_finite(),
         };
+        let carried_fits = self.carried.iter().all(|(channel, image)| (image.width(), image.height()) == size && image.comps() == channel.components() + 1);
+        if !carried_fits {
+            return Err("The live clone values do not match the texture set.");
+        }
+
         if !valid || !self.opacity.is_finite() {
             return Err("The live brush has invalid paint values.");
         }

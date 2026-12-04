@@ -11,6 +11,10 @@ struct Params {
     alpha_rotation: vec4<f32>, // sine and cosine of the alpha angle
     flags: vec4<u32>, // UV mode, culling, invert brush tip, quick-mask mode
     stamp_blending: u32,
+    // Scalars keep the Rust layout (a vec2 would align to 8 bytes)
+    clone_x: i32,
+    clone_y: i32,
+    clone_mode: u32,
 }
 struct Vertex {
     position: vec4<f32>,
@@ -37,6 +41,9 @@ override shared_surfaces: bool = false;
 const BLEND_LIGHTEN: u32 = 1u;
 const BLEND_ADD: u32 = 2u;
 const LIBRARY_ALPHA_KIND: u32 = 7u;
+// Params.clone_mode: a clone reads covered source texels, and with coverage weighs them by it
+const CLONE_SOURCE: u32 = 1u;
+const CLONE_COVERAGE: u32 = 2u;
 const IMAGE_ALPHA_KIND: u32 = 8u;
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(3) var uv_surface: texture_2d<u32>;
@@ -274,6 +281,20 @@ fn copy_visible(dab: Dab, point: vec3<f32>, view: BrushView) -> bool {
     return test.y && ray_visible(allowed, view.geometric, view.direction);
 }
 
+// What a clone's source lets through at `pixel`, as Pickup::stamp weighs each dab: nothing beyond
+// the set or off the UV islands, else the cloned layer's coverage there (offset: the packed tile)
+fn clone_factor(pixel: vec2<u32>, offset: u32) -> f32 {
+    if params.clone_mode == 0u { return 1.0; }
+    let source = vec2<i32>(pixel) + vec2(params.clone_x, params.clone_y);
+    if any(source < vec2(0)) || any(source >= vec2<i32>(textureDimensions(uv_surface))) { return 0.0; }
+    if textureLoad(uv_surface, source, 0).x == NONE { return 0.0; }
+    if params.clone_mode != CLONE_COVERAGE { return 1.0; }
+    if offset == 0u { return 0.0; }
+    let local = pixel % 64u;
+    let index = local.y * 64u + local.x;
+    return f32((tiles[offset + index / 2u] >> (index % 2u * 16u)) & 65535u) / 65535.0;
+}
+
 fn quick_limit(pixel: vec2<u32>, offset: u32) -> f32 {
     if params.flags.w == 0u { return 1.0; }
     var coverage = 0.0;
@@ -385,9 +406,9 @@ fn cover_opacity(dab: Dab, first: u32, limit: f32) -> f32 {
     return strongest;
 }
 
-fn stroke_alpha(pixel: vec2<u32>, first: u32, count: u32, mask: u32) -> u32 {
+fn stroke_alpha(pixel: vec2<u32>, first: u32, count: u32, mask: u32, source: u32) -> u32 {
     var coverage = textureLoad(alpha_in, vec2<i32>(pixel), 0).x;
-    let limit = quick_limit(pixel, mask);
+    let limit = quick_limit(pixel, mask) * clone_factor(pixel, source);
     if limit == 0.0 { return coverage; }
     let hit = textureLoad(uv_surface, vec2<i32>(pixel), 0).xy;
     if hit.x == NONE { return coverage; }
@@ -459,12 +480,13 @@ fn stroke_alpha(pixel: vec2<u32>, first: u32, count: u32, mask: u32) -> u32 {
 
 @compute @workgroup_size(8, 8)
 fn brush(@builtin(global_invocation_id) id: vec3<u32>) {
-    let header = id.z * 5u;
+    let header = id.z * 6u;
     let origin = vec2(tiles[header], tiles[header + 1u]) + vec2(id.x * 2u, id.y);
     let first = tiles[header + 2u];
     let count = tiles[header + 3u];
     let mask = tiles[header + 4u];
-    let a = stroke_alpha(origin, first, count, mask);
-    let b = stroke_alpha(origin + vec2(1u, 0u), first, count, mask);
+    let source = tiles[header + 5u];
+    let a = stroke_alpha(origin, first, count, mask, source);
+    let b = stroke_alpha(origin + vec2(1u, 0u), first, count, mask, source);
     alpha_out[id.z * 4096u + id.y * 64u + id.x] = a | (b << 16u);
 }

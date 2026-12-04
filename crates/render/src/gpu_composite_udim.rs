@@ -973,7 +973,14 @@ mod tests {
         let tiles: Vec<(u32, u32)> = (0..SIDE / TILE).flat_map(|ty| (0..SIDE / TILE).map(move |tx| (tx, ty))).collect();
         let mut cpu = Composite { block_scales: set.block_scales(), ..Composite::new(&channels, SIDE) };
         composite_tiles(&inputs, &mut cpu, &tiles);
-        let live = LiveBrush { target: live_target, opacity: 0.85, erase: false, alpha: alpha.create_view(&Default::default()), stencil: None };
+        let live = LiveBrush {
+            target: live_target,
+            opacity: 0.85,
+            erase: false,
+            alpha: alpha.create_view(&Default::default()),
+            stencil: None,
+            carried: Default::default(),
+        };
 
         gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[(size, 0)], 1);
         let mut program = CompositeProgram::try_compile_with_brush(project, pixels, 0, None, Some(live)).unwrap();

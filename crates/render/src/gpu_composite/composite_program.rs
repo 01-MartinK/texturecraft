@@ -572,7 +572,8 @@ impl CompositeProgram {
 
                 non_default[slot as usize] = true;
                 let mut op = if fill.is_none() {
-                    content_paint(layer.id, channel, painted, brush_value, stencil_pigment, &mut paint)
+                    let carried = brush.as_ref().filter(|_| brush_value.is_some()).and_then(|brush| brush.carried.get(&channel));
+                    content_paint(layer.id, channel, painted, brush_value, stencil_pigment, carried, &mut paint)
                 } else {
                     fill.and_then(|fill| source_operation(source, &placed(around, &fill.projection), fill.sampling, default, channel.kind(), &mut procedural))
                         .ok_or("A fill source or projection uses CPU compositing.")?

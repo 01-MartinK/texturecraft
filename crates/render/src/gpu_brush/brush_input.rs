@@ -1,5 +1,5 @@
 use super::ImageRes;
-use super::{Arc, BrushSettings, Bvh, EyeDepth, Mesh, Stencil, TileImage, UvGBuffer};
+use super::{Arc, BrushSettings, Bvh, CloneSource, EyeDepth, Mesh, Stencil, TileImage, UvGBuffer};
 
 pub struct BrushInput {
     pub mesh: Arc<Mesh>,
@@ -11,4 +11,6 @@ pub struct BrushInput {
     pub alpha_image: Option<Arc<ImageRes>>,
     pub stencil: Option<Stencil>,
     pub limit: Option<(TileImage, bool)>,
+    /// A clone stroke paints only where its source is read, weighed by the source's coverage
+    pub clone: Option<CloneSource>,
 }

@@ -363,6 +363,7 @@ fn a_live_brush_declines_gpu_micro_height_anchor_captures() {
         erase: false,
         alpha: alpha.create_view(&Default::default()),
         stencil: None,
+        carried: Default::default(),
     };
 
     let material = super::CompositeProgram::try_compile_with_brush(&project, &pixels, 0, None, Some(brush.clone()));

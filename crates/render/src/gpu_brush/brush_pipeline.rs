@@ -286,6 +286,11 @@ impl BrushPipeline {
             return Err("The quick mask does not match the GPU brush texture size.".into());
         }
 
+        let clone_coverage = input.clone.as_ref().and_then(|clone| clone.coverage.as_ref());
+        if clone_coverage.is_some_and(|coverage| [coverage.width(), coverage.height()] != size || coverage.comps() != 1) {
+            return Err("The clone source does not match the GPU brush texture size.".into());
+        }
+
         let visibility = self.visibility(device, queue, &input)?;
         let spare = self.spare_alpha.lock().ok().and_then(|mut spare| spare.take());
         let alpha = match spare {
@@ -334,7 +339,8 @@ impl BrushPipeline {
                 input.limit.as_ref().map_or(0, |(_, invert)| 1 + u32::from(*invert)),
             ],
             stamp_blending: settings.stamp_blending as u32,
-            padding: [0; 3],
+            clone_offset: input.clone.as_ref().map_or([0; 2], |clone| clone_offset(clone.offset, size)),
+            clone_mode: input.clone.as_ref().map_or(0, |clone| if clone.coverage.is_some() { 2 } else { 1 }),
         };
         if let Some(depth) = &input.depth {
             params.camera = depth.view_proj.to_cols_array_2d();
@@ -363,6 +369,14 @@ impl BrushPipeline {
             spare_alpha: self.spare_alpha.clone(),
         })
     }
+}
+
+/// A clone offset in texels as the shader adds it: one beyond the set reads nothing either way
+fn clone_offset(offset: [i64; 2], size: [u32; 2]) -> [i32; 2] {
+    std::array::from_fn(|axis| {
+        let side = i64::from(size[axis]);
+        i32::try_from(offset[axis].clamp(-side, side)).unwrap_or(0)
+    })
 }
 
 /// The side of a library tip for a brush of `size` (radius as a fraction of the mesh diagonal) on

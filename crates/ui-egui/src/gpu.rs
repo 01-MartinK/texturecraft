@@ -4156,6 +4156,125 @@ pub(crate) mod tests {
         check_gpu_projection_stroke(128, gpu, true, "tool.projection");
     }
 
+    /// A plane with soft paint (or, in the mask view, a soft mask blob) at screen x 144 to clone
+    /// from, and the layer the clone paints on.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn clone_session(size: u32, mask_view: bool, from_layer: bool) -> (Session, LayerId) {
+        let mut session = Session::new_project("GPU clone", primitives::plane(1.0, 1), "builtin:plane", None, size).unwrap();
+        session.camera.set_angles(0.0, 1.45);
+        session.camera.ortho = true;
+        session.camera.distance = 1.8;
+        session.viewport = Vec2::splat(400.0);
+        if mask_view {
+            execute(&mut session, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+            execute(&mut session, "mask.add.black", &json!({})).unwrap();
+        } else {
+            execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+        }
+        execute(&mut session, "tool.paint", &json!({})).unwrap();
+        execute(&mut session, "tool.material", &json!({"channel": "baseColor", "solo": true, "color": [0.9, 0.3, 0.1], "maskValue": 0.8})).unwrap();
+        execute(&mut session, "tool.brush", &json!({"size": 10, "hardness": 30, "opacity": 90, "spacing": 20})).unwrap();
+        assert!(session.begin_stroke(Vec2::new(144.0, 200.0), session.viewport, 1.0).unwrap());
+        session.end_stroke().unwrap();
+        if !mask_view && !from_layer {
+            execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+        }
+        let layer = session.selected_layer().unwrap();
+        if mask_view {
+            session.view = ViewMode::Mask(layer);
+        }
+        execute(&mut session, "tool.clone", &json!({})).unwrap();
+        let from = if from_layer { "layer" } else { "composite" };
+        execute(&mut session, "tool.brush", &json!({"size": 8, "hardness": 60, "opacity": 85, "spacing": 20, "cloneSource": from})).unwrap();
+        execute(&mut session, "tool.cloneSource", &json!({"x": 140.0, "y": 200.0})).unwrap();
+        (session, layer)
+    }
+
+    /// Clone strokes paint their alpha on the GPU brush and show the source's values live and
+    /// committed as the CPU clone does: from the composite, from one layer (its soft coverage
+    /// weighs every dab) and on a mask.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn gpu_clone_strokes_match_the_cpu() {
+        use texturecraft_engine::texel::TILE;
+
+        let Ok(gpu) = Headless::for_tests() else { return };
+        let brush = Arc::new(HeadlessBrush(Mutex::new(gpu)));
+        let size = 128;
+        let screen = [250.0, 256.0, 262.0].map(|x| Vec2::new(x, 200.0));
+        let probes: Vec<Vec2> = (0..15).map(|i| Vec2::new(240.0 + i as f32 * 3.0, 200.0)).collect();
+        for (mask_view, from_layer) in [(false, false), (false, true), (true, false)] {
+            let case = format!("mask view {mask_view}, from layer {from_layer}");
+            let stroke = |session: &mut Session| {
+                assert!(session.begin_stroke(screen[0], session.viewport, 1.0).unwrap());
+                for point in &screen[1..] {
+                    session.continue_stroke(*point, 1.0);
+                }
+            };
+            let (mut session, layer) = clone_session(size, mask_view, from_layer);
+            let texels: Vec<(u32, u32)> = probes
+                .iter()
+                .map(|point| {
+                    let pixel = (session.pick(*point, session.viewport).unwrap().uv * size as f32).as_uvec2();
+                    (pixel.x.min(size - 1), pixel.y.min(size - 1))
+                })
+                .collect();
+            let aux = mask_view.then_some(AuxView::Mask(layer));
+            let mut link = link();
+            link.gpu_composite_enabled = true;
+            link.brush_device = Some(brush.clone());
+            let display = |link: &mut GpuLink, session: &mut Session| -> Vec<[u8; 4]> {
+                let scene = link.sync(session, aux, None, 0, 0.0);
+                let gpu = &mut *brush.0.lock().unwrap();
+                if let Some((mesh, id)) = &scene.mesh {
+                    gpu.renderer.set_mesh(&gpu.device, &gpu.queue, mesh, *id);
+                }
+                let (_, errors, _) = scene.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
+                assert!(errors.is_empty(), "{case}: {errors:?}");
+                let texture = if mask_view { gpu.renderer.aux_texture(0).unwrap() } else { gpu.renderer.display_textures()[0][0] };
+                texels.iter().map(|&(x, y)| read_pixel(gpu, texture, x, y)).collect()
+            };
+            let baseline = display(&mut link, &mut session);
+            session.brush_device = link.brush_device(&session);
+            stroke(&mut session);
+            assert!(session.device_stroke().is_some(), "{case}: the clone runs on the GPU brush");
+            let live = display(&mut link, &mut session);
+            session.end_stroke().unwrap();
+            let committed = display(&mut link, &mut session);
+            assert_ne!(live, baseline, "{case}: the clone shows live");
+
+            let (mut cpu, layer) = clone_session(size, mask_view, from_layer);
+            stroke(&mut cpu);
+            assert!(cpu.device_stroke().is_none());
+            cpu.end_stroke().unwrap();
+            cpu.update();
+            let expected: Vec<[u8; 4]> = if mask_view {
+                let rgba = cpu.mask_view_rgba(layer, (size, size)).unwrap();
+                texels.iter().map(|&(x, y)| rgba[((y * size + x) * 4) as usize..][..4].try_into().unwrap()).collect()
+            } else {
+                texels
+                    .iter()
+                    .map(|&(x, y)| {
+                        let tile = display_tile_bytes(
+                            &cpu.caches[0].composite,
+                            &Default::default(),
+                            AoMixing::Multiply,
+                            DisplayKind::BaseColor,
+                            x / TILE,
+                            y / TILE,
+                            0,
+                        );
+                        tile[((y % TILE * TILE + x % TILE) * 4) as usize..][..4].try_into().unwrap()
+                    })
+                    .collect()
+            };
+            for (index, ((live, committed), expected)) in live.iter().zip(&committed).zip(&expected).enumerate() {
+                let near = |actual: &[u8; 4]| actual.iter().zip(expected).all(|(a, b)| a.abs_diff(*b) <= 2);
+                assert!(near(live) && near(committed), "{case}, probe {index}: live {live:?}, committed {committed:?}, CPU {expected:?}");
+            }
+        }
+    }
+
     /// Any other brush tool paints through the stencil's gray on the GPU brush, as on the CPU.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

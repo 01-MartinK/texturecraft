@@ -400,7 +400,19 @@ fn painted(layer: Operation, pixel: vec2<u32>, projected: ProjectedBrush) -> vec
             stored = live_brush_paint(layer, stored, m, projected, pixel, uv);
         } else if m > 0.0 {
             // Match the paint commit's premultiplied over and 16-bit channel encoding
-            let value = select(layer.uv.xxx, layer.uv.xyz, layer.ids.w == 4u);
+            var value = select(layer.uv.xxx, layer.uv.xyz, layer.ids.w == 4u);
+
+            // A clone carries the source's values (gpu_composite.rs content_paint, ext[3])
+            if layer.ext.w != 0u {
+                var carried_layer = layer;
+                carried_layer.ids.z = layer.ext.w - 1u;
+                let carried = stored_paint(carried_layer, pixel);
+                if carried.a <= 0.0 {
+                    m = 0.0;
+                } else {
+                    value = carried.rgb / carried.a;
+                }
+            }
             let pigment = select(value, projected.rgba.rgb, layer.projection.w == 2.0);
             let remaining = 1.0 - m;
             let premul = pigment * m + stored.rgb * remaining;

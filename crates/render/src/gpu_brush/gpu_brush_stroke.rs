@@ -139,8 +139,8 @@ impl GpuBrushStroke {
             let scratch = self.scratch.as_ref().ok_or("brush scratch buffer missing")?;
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_brush") });
             for chunk in coordinates.chunks(CHUNK) {
-                // Origins, dab offsets/counts and optional quick-mask offsets
-                let mut cells = vec![0; chunk.len() * 5];
+                // Origins, dab offsets/counts, optional quick-mask and clone-coverage offsets
+                let mut cells = vec![0; chunk.len() * 6];
                 for (tile, (&(x, y), indices)) in chunk.iter().copied().enumerate() {
                     let first = cells.len() as u32;
                     cells.extend(indices);
@@ -150,7 +150,14 @@ impl GpuBrushStroke {
                         cells.extend(mask.as_chunks::<2>().0.iter().map(|&[lo, hi]| u32::from(lo) | (u32::from(hi) << 16)));
                         offset
                     });
-                    cells[tile * 5..tile * 5 + 5].copy_from_slice(&[x * TILE, y * TILE, first, indices.len() as u32, limit]);
+                    let source = self.input.clone.as_ref().and_then(|clone| Some((clone.offset, clone.coverage.as_ref()?))).map_or(0, |(offset, coverage)| {
+                        let offset_words = cells.len() as u32;
+                        cells.extend(
+                            shifted_coverage(coverage, (x, y), offset).as_chunks::<2>().0.iter().map(|&[lo, hi]| u32::from(lo) | (u32::from(hi) << 16)),
+                        );
+                        offset_words
+                    });
+                    cells[tile * 6..tile * 6 + 6].copy_from_slice(&[x * TILE, y * TILE, first, indices.len() as u32, limit, source]);
                 }
                 let cells = storage(device, "tc_brush_tiles", &cells);
                 let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -314,4 +321,19 @@ impl GpuBrushStroke {
         }
         Ok(samples)
     }
+}
+
+/// A clone source's coverage under the destination tile `(tile_x, tile_y)`: the coverage
+/// `offset` texels away, 0 beyond the set
+fn shifted_coverage(coverage: &TileImage, (tile_x, tile_y): (u32, u32), offset: [i64; 2]) -> Vec<u16> {
+    (0..TILE * TILE)
+        .map(|index| {
+            let x = i64::from(tile_x * TILE + index % TILE).saturating_add(offset[0]);
+            let y = i64::from(tile_y * TILE + index / TILE).saturating_add(offset[1]);
+            match (u32::try_from(x), u32::try_from(y)) {
+                (Ok(x), Ok(y)) => coverage.get(x, y)[0],
+                _ => 0,
+            }
+        })
+        .collect()
 }

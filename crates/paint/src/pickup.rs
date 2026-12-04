@@ -31,6 +31,14 @@ pub enum PickupMode {
     Smudge { strength: f32 },
 }
 
+/// Where a clone stroke reads, for a GPU brush that weighs each dab by it: the texel offset and,
+/// when the stroke clones one layer, that layer's coverage (None reads every covered texel fully).
+#[derive(Clone, Debug)]
+pub struct CloneSource {
+    pub offset: [i64; 2],
+    pub coverage: Option<TileImage>,
+}
+
 /// The values a clone or smudge stroke carries.
 #[derive(Clone, Debug)]
 pub struct Pickup {
@@ -55,6 +63,9 @@ pub struct Pickup {
     /// Per-stamp scratch: texels that receive values, and the values read for them.
     reads: Vec<(u32, u32, f32)>,
     read_values: Vec<[f32; 3]>,
+    /// A GPU clone stroke's carried values as paint (values plus full coverage where the source
+    /// is read), for the live compositor; see [`Pickup::fill_clone`].
+    carried_paint: BTreeMap<Channel, TileImage>,
 }
 
 fn get(img: &TileImage, c: Channel, x: u32, y: u32) -> [f32; 3] {
@@ -84,6 +95,7 @@ impl Pickup {
             lanes: Vec::new(),
             reads: Vec::new(),
             read_values: Vec::new(),
+            carried_paint: BTreeMap::new(),
         }
     }
 
@@ -269,6 +281,65 @@ impl Pickup {
         deposit(alpha, &mut self.values, &self.reads, &self.read_values, blending);
         let painted = !self.reads.is_empty();
         self.put_back(lane, painted)
+    }
+
+    /// A clone stroke's source for a GPU brush (None for smudge).
+    pub fn clone_source(&self) -> Option<CloneSource> {
+        let PickupMode::Clone { offset } = self.mode else { return None };
+        Some(CloneSource { offset, coverage: self.coverage.clone() })
+    }
+
+    /// Clone on a GPU brush: the device paints the stroke alpha (weighed by [`Pickup::clone_source`]),
+    /// and the carried values of the destination `tiles` are the source's values at the offset,
+    /// what [`Pickup::stamp`] deposits wherever it reads. The same values go to
+    /// [`Pickup::carried_paint`] for the live compositor. Smudge carries nothing here.
+    pub fn fill_clone(&mut self, tiles: impl IntoIterator<Item = (u32, u32)>) {
+        let PickupMode::Clone { offset } = self.mode else { return };
+        let (w, h) = (i64::from(self.source.resolution), i64::from(self.source.height));
+        let mut texels = Vec::with_capacity(TILE_AREA);
+        for (tile_x, tile_y) in tiles {
+            if self.carried_paint.values().next().is_some_and(|paint| paint.is_allocated(tile_x, tile_y)) {
+                continue;
+            }
+
+            texels.clear();
+            texels.extend((0..TILE_AREA as u32).map(|index| (tile_x * TILE + index % TILE, tile_y * TILE + index / TILE, 1.0)));
+            self.load_tiles(&texels, offset);
+            for &(x, y, _) in &texels {
+                let (sx, sy) = (i64::from(x).saturating_add(offset[0]), i64::from(y).saturating_add(offset[1]));
+                if !((0..w).contains(&sx) && (0..h).contains(&sy) && covered(&self.gbuf, sx as u32, sy as u32)) {
+                    continue;
+                }
+
+                let (sx, sy) = (sx as u32, sy as u32);
+                if self.coverage.as_ref().is_some_and(|coverage| coverage.get(sx, sy)[0] == 0) {
+                    continue;
+                }
+
+                for (channel, image) in &mut self.values {
+                    let value = self.source.value(*channel, sx, sy);
+                    put(image, *channel, x, y, value);
+                    let paint = self.carried_paint.entry(*channel).or_insert_with(|| TileImage::new(image.width(), image.height(), channel.components() + 1));
+                    let mut texel = [0u16; 4];
+                    let stored = image.get(x, y);
+                    texel[..channel.components()].copy_from_slice(&stored[..channel.components()]);
+                    texel[channel.components()] = u16::MAX;
+                    paint.set(x, y, &texel[..=channel.components()]);
+                }
+            }
+
+            // A tile whose source has nothing to read is still done
+            for (channel, image) in &self.values {
+                let paint = self.carried_paint.entry(*channel).or_insert_with(|| TileImage::new(image.width(), image.height(), channel.components() + 1));
+                paint.tile_mut(tile_x, tile_y, &[]);
+            }
+        }
+    }
+
+    /// The values [`Pickup::fill_clone`] carried, as paint images (straight values, then a full
+    /// coverage component where the source is read).
+    pub fn carried_paint(&self) -> &BTreeMap<Channel, TileImage> {
+        &self.carried_paint
     }
 
     /// Actual deposits of the last successful stamp, in footprint order.

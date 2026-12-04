@@ -409,6 +409,7 @@ fn content_paint(
     image: Option<&TileImage>,
     brush_value: Option<([f32; 3], f32, bool)>,
     stencil_pigment: bool,
+    carried: Option<&TileImage>,
     paint: &mut PaintInputs,
 ) -> Operation {
     let image_index = image.map_or(NO_PAINT_IMAGE, |image| paint.register(id, Some(channel), image));
@@ -417,6 +418,9 @@ fn content_paint(
         op.projection[3] = if stencil_pigment && channel == Channel::BaseColor { 2.0 } else { 1.0 };
         op.uv = [r, g, b, opacity];
         op.ext[2] = brush::live_paint_bits(erase, false);
+        if let Some(carried) = carried {
+            op.ext[3] = paint.register_carried(channel, carried) + 1;
+        }
     }
     op
 }
@@ -509,7 +513,8 @@ fn content_deposit(
             return Ok(None);
         }
 
-        content_paint(effect.id, channel, image, value, brush.is_some_and(|brush| brush.stencil.as_ref().is_some_and(|stencil| stencil.colors)), paint)
+        let stencil_pigment = brush.is_some_and(|brush| brush.stencil.as_ref().is_some_and(|stencil| stencil.colors));
+        content_paint(effect.id, channel, image, value, stencil_pigment, brush.and_then(|brush| brush.carried.get(&channel)), paint)
     };
     op.low[3] = blend.opacity.min(1.0);
     op.balance[2] = blend_code(blend.mode) as f32;
@@ -558,6 +563,9 @@ fn compile_mask(
                 if let Some((value, opacity, erase, mask_image)) = live {
                     op.projection[3] = 1.0;
                     op.uv = [value, value, value, opacity];
+                    if let Some(carried) = brush.and_then(|brush| brush.carried.get(&texturecraft_compose::MASK_CHANNEL)) {
+                        op.ext[3] = paint.register_carried(texturecraft_compose::MASK_CHANNEL, carried) + 1;
+                    }
                     let mask_image = mask_image.filter(|_| !erase);
                     op.ext[2] = brush::live_paint_bits(erase, mask_image.is_some());
                     if let Some(name) = mask_image {
@@ -1657,6 +1665,7 @@ mod procedural_tests {
                 erase: false,
                 alpha: alpha.create_view(&Default::default()),
                 stencil: None,
+                carried: Default::default(),
             });
             let mut program = CompositeProgram::try_compile_with_brush(&project, &pixels, 0, None, live_brush).unwrap();
             assert_eq!(program.filters.stages.len(), channels.len());

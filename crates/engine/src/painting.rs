@@ -374,13 +374,16 @@ impl Session {
         };
 
         // Paths rasterize their outlines through the brush backend
-        let gpu_tool = matches!(tool, Tool::Paint | Tool::Eraser | Tool::Projection | Tool::Path);
+        let gpu_tool = matches!(tool, Tool::Paint | Tool::Eraser | Tool::Projection | Tool::Path | Tool::Clone);
+
+        // A clone's carried values are the source's at a fixed offset: the device paints its alpha
+        let clone = canvas.pickup.as_ref().filter(|_| tool == Tool::Clone).and_then(Pickup::clone_source);
 
         // On shared UVs the world shader paints every surface of a texel, but a stencil is
         // sampled at the owner only (the CPU keeps the strongest surface's sample)
         let device = if allow_device
             && gpu_tool
-            && canvas.pickup.is_none()
+            && (canvas.pickup.is_none() || clone.is_some())
             && let Some(backend) = &self.brush_device
             && let Some(cache) = self.caches.get(ts)
             && (uv_mode || !cache.gbuf.shared_surfaces || stencil.is_none())
@@ -396,6 +399,7 @@ impl Session {
                 alpha_image: image_alpha.clone(),
                 stencil: stencil.clone(),
                 limit: canvas.limit.clone(),
+                clone,
             };
             match backend.device.start(surface) {
                 Ok(device) => Some(device),
@@ -565,6 +569,9 @@ impl Session {
             if let Some(device) = &mut active.device {
                 match device.append_uv(batch) {
                     Ok(tiles) => {
+                        if let Some(pickup) = &mut active.canvas.pickup {
+                            pickup.fill_clone(tiles.iter().copied());
+                        }
                         active.display_tiles.extend(&tiles);
                         active.canvas.dirty.extend(tiles);
                     }
@@ -618,6 +625,9 @@ impl Session {
         if let Some(device) = &mut active.device {
             match device.append_world(&stamps) {
                 Ok(tiles) => {
+                    if let Some(pickup) = &mut active.canvas.pickup {
+                        pickup.fill_clone(tiles.iter().copied());
+                    }
                     active.display_tiles.extend(&tiles);
                     active.canvas.dirty.extend(tiles);
                     if active.target.is_none() {
@@ -700,6 +710,7 @@ impl Session {
             mask_image: stroke.mask_gray.image_name(),
             opacity: stroke.stroke.settings.opacity,
             erase: stroke.erase,
+            carried: stroke.canvas.pickup.as_ref().map(Pickup::carried_paint),
             stroke: stroke.device.as_deref()?,
         })
     }

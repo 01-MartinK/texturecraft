@@ -1,4 +1,4 @@
-use super::{BTreeMap, Channel, DeviceStroke, PaintTarget};
+use super::{BTreeMap, Channel, DeviceStroke, PaintTarget, TileImage};
 
 pub struct DeviceStrokePreview<'a> {
     pub ts: usize,
@@ -10,5 +10,8 @@ pub struct DeviceStrokePreview<'a> {
     pub opacity: f32,
     /// The Eraser: the stroke scales the target's paint and coverage down instead of painting.
     pub erase: bool,
+    /// A clone stroke paints these values (straight, then full coverage where read) in place of
+    /// `values` or the mask gray; a mask's are under `MASK_CHANNEL`.
+    pub carried: Option<&'a BTreeMap<Channel, TileImage>>,
     pub stroke: &'a dyn DeviceStroke,
 }
