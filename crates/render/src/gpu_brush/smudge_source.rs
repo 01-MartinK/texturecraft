@@ -3,6 +3,7 @@
 
 use texturecraft_compose::PaintTarget;
 use texturecraft_core::Channel;
+use texturecraft_paint::SMUDGE_SOURCE_REFUSED;
 
 use super::smudge::{SourceMaps, source_layout, source_maps};
 use super::{BrushInput, extent, texture};
@@ -10,14 +11,32 @@ use crate::gpu_composite::{CompositeProgram, GpuCompositor};
 
 /// The source maps of `input`'s smudge when the GPU composites it (the document's composite or a
 /// mask's values, [`texturecraft_paint::SmudgeSource::composited`]): one pass per color channel
-/// and per four scalar channels. None for a source the CPU supplies.
+/// and per four scalar channels. None for a source the CPU supplies. A material the compositor
+/// refuses is refused with [`SMUDGE_SOURCE_REFUSED`] first (the CPU then composites the source);
+/// adapter limits the smudge itself needs are refused before compositing anything.
 pub(crate) fn composite_smudge_source(
     compositor: &mut GpuCompositor,
-    (device, queue): (&wgpu::Device, &wgpu::Queue),
+    gpu: (&wgpu::Device, &wgpu::Queue),
     input: &BrushInput,
 ) -> Result<Option<SourceMaps>, String> {
     let Some(source) = &input.smudge else { return Ok(None) };
-    let Some(snapshot) = &source.composited else { return Ok(None) };
+    if source.composited.is_none() {
+        return Ok(None);
+    }
+    super::smudge::check_limits(gpu.0)?;
+    source_layout(gpu.0, [input.uv.width, input.uv.height], source)?;
+    compose_source(compositor, gpu, input).map(Some).map_err(|error| {
+        if crate::gpu_memory::is_device_error(&error) || crate::gpu_memory::is_out_of_memory(&error) {
+            error
+        } else {
+            format!("{SMUDGE_SOURCE_REFUSED}{error}")
+        }
+    })
+}
+
+fn compose_source(compositor: &mut GpuCompositor, (device, queue): (&wgpu::Device, &wgpu::Queue), input: &BrushInput) -> Result<SourceMaps, String> {
+    let source = input.smudge.as_ref().ok_or("The stroke has no smudge source.")?;
+    let snapshot = source.composited.as_ref().ok_or("The smudge source is not composited on the GPU.")?;
     let size = [input.uv.width, input.uv.height];
     let layout = source_layout(device, size, source)?;
     let maps = source_maps(device, size, &layout);
@@ -33,6 +52,7 @@ pub(crate) fn composite_smudge_source(
         let first = *channels.first().ok_or("A smudge source pass has no channel.")?;
         let mut program = match snapshot.target {
             None => CompositeProgram::try_compile_thumbnail(&snapshot.project, &snapshot.pixels, snapshot.ts, first, false),
+            // Ready for the mask smudge, which stays a CPU stroke until its GPU trail matches
             Some(PaintTarget::Mask(owner)) => CompositeProgram::try_compile_mask_preview(&snapshot.project, &snapshot.pixels, snapshot.ts, owner, None, None),
             Some(PaintTarget::Layer(_)) => Err("A layer pickup is not a smudge source."),
         }?;
@@ -51,7 +71,8 @@ pub(crate) fn composite_smudge_source(
         );
         queue.submit([encoder.finish()]);
     }
-    Ok(Some(maps))
+    compositor.make_room(snapshot.ts);
+    Ok(maps)
 }
 
 #[cfg(test)]

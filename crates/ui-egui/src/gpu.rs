@@ -4338,6 +4338,8 @@ pub(crate) mod tests {
             session.brush_device = link.brush_device(&session);
             stroke(&mut session);
             assert_eq!(session.device_stroke().is_some(), !switch, "{case}: the smudge runs on the GPU brush");
+            let cpu_source = session.log.entries().iter().any(|entry| entry.message.starts_with("GPU smudge source composited on the CPU"));
+            assert!(!cpu_source, "{case}: the GPU compositor writes the source");
             let live = display(&mut link, &mut session);
             session.end_stroke().unwrap();
             let committed = display(&mut link, &mut session);

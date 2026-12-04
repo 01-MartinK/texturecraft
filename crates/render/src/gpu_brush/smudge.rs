@@ -122,6 +122,14 @@ fn rows(buffer: &wgpu::Buffer, offset: u64, bytes_per_row: u32) -> wgpu::TexelCo
     wgpu::TexelCopyBufferInfo { buffer, layout: wgpu::TexelCopyBufferLayout { offset, bytes_per_row: Some(bytes_per_row), rows_per_image: None } }
 }
 
+/// Whether the adapter can run the smudge passes (one storage buffer more than the brush)
+pub(crate) fn check_limits(device: &wgpu::Device) -> Result<(), String> {
+    if device.limits().max_storage_buffers_per_shader_stage < 8 {
+        return Err("adapter limits do not support the GPU smudge".into());
+    }
+    Ok(())
+}
+
 /// A smudge's source values: scalar channels four per RGBA16 layer, channels of three
 /// components one per RGBA16 layer
 pub(crate) type SourceMaps = (wgpu::Texture, wgpu::Texture);
@@ -203,10 +211,7 @@ impl GpuSmudge {
         source: &SmudgeSource,
         maps: Option<SourceMaps>,
     ) -> Result<GpuSmudge, String> {
-        if device.limits().max_storage_buffers_per_shader_stage < 8 {
-            return Err("adapter limits do not support the GPU smudge".into());
-        }
-
+        check_limits(device)?;
         let channels = source_layout(device, size, source)?;
         let scalars = channels.iter().filter(|(_, color, _)| !*color).count() as u32;
         let colors = channels.len() as u32 - scalars;
@@ -630,13 +635,19 @@ mod tests {
 
     const SIZE: u32 = 128;
 
-    /// Roughness and base color with an edge at x 48 to drag across
+    /// Five scalar channels (two source layers, a signed one among them) and base color with an
+    /// edge at x 48 to drag across
+    const CHANNELS: [Channel; 6] = [Channel::Roughness, Channel::Metallic, Channel::Height, Channel::Opacity, Channel::AmbientOcclusion, Channel::BaseColor];
+
     fn source() -> Composite {
-        let mut composite = Composite::with_size(&[Channel::Roughness, Channel::BaseColor], SIZE, SIZE);
+        let mut composite = Composite::with_size(&CHANNELS, SIZE, SIZE);
         for y in 0..SIZE {
             for x in 0..SIZE {
                 let left = x < 48;
-                composite.channels.get_mut(&Channel::Roughness).unwrap().set(x, y, &[to_u16(if left { 0.9 } else { 0.1 })]);
+                for (index, channel) in CHANNELS[..5].iter().enumerate() {
+                    let value = if left { 0.9 - 0.1 * index as f32 } else { 0.1 + 0.05 * index as f32 };
+                    composite.channels.get_mut(channel).unwrap().set(x, y, &[to_u16(value)]);
+                }
                 let color = if left { [0.8, 0.2, 0.1] } else { [0.1, 0.3, 0.7] };
                 composite.channels.get_mut(&Channel::BaseColor).unwrap().set(x, y, &color.map(to_u16));
             }
@@ -690,7 +701,7 @@ mod tests {
                 })
                 .collect();
             let pickup = || {
-                let mut pickup = Pickup::new(PickupMode::Smudge { strength: 0.8 }, source(), uv.clone(), [Channel::Roughness, Channel::BaseColor]);
+                let mut pickup = Pickup::new(PickupMode::Smudge { strength: 0.8 }, source(), uv.clone(), CHANNELS);
                 if isolated {
                     pickup.isolate_copies();
                 }
@@ -765,7 +776,7 @@ mod tests {
             let (alpha_differ, covered) = differing(&cpu.alpha, &alpha, &cpu.alpha, 64);
             assert!(covered > 500, "{case}: the stroke deposits ({covered} texels)");
             assert!(alpha_differ * 200 <= covered, "{case}: {alpha_differ}/{covered} alpha texels differ");
-            for channel in [Channel::Roughness, Channel::BaseColor] {
+            for channel in CHANNELS {
                 let (differ, _) = differing(&carried[&channel], &values[&channel], &cpu.alpha, 64);
                 assert!(differ * 200 <= covered, "{case}: {differ}/{covered} {channel:?} texels differ");
             }

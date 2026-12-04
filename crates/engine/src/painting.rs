@@ -412,14 +412,16 @@ impl Session {
             let composited = surface.smudge.as_ref().is_some_and(|source| source.composited.is_some());
             let mut started = brush.start(surface.clone());
 
-            // A material the GPU compositor refuses: the CPU evaluates the smudge source, the GPU
-            // brush still drags it
+            // A material the GPU compositor refuses: the CPU composite is the smudge's source,
+            // the GPU brush still drags it
             if composited
                 && let Err(crate::gpu_failure::GpuFailure::Refused(reason)) = &started
-                && let Some(source) = canvas.pickup.as_mut().and_then(Pickup::smudge_source_on_cpu)
+                && reason.starts_with(texturecraft_paint::SMUDGE_SOURCE_REFUSED)
+                && let Some(pickup) = canvas.pickup.as_mut()
             {
                 self.log.performance(format!("GPU smudge source composited on the CPU: {reason}"));
-                started = brush.start(crate::brush_device::BrushSurface { smudge: Some(source), ..surface });
+                self.read_whole_smudge_source(ts, pickup)?;
+                started = brush.start(crate::brush_device::BrushSurface { smudge: pickup.smudge_source(), ..surface });
             }
             match started {
                 Ok(device) => Some(device),
@@ -437,6 +439,13 @@ impl Session {
         } else {
             None
         };
+        // A CPU smudge reads the document's composite whole (the cache's, when it is current)
+        if device.is_none()
+            && let Some(pickup) = canvas.pickup.as_mut()
+        {
+            self.read_whole_smudge_source(ts, pickup)?;
+        }
+
         // The device generates library tips itself: only a CPU stroke renders the CPU image
         let library_alpha = if device.is_none() && image_alpha.is_none() { settings.library_alpha_image() } else { None };
         if device.is_some() {
@@ -469,6 +478,16 @@ impl Session {
             device_error: None,
             replay,
         });
+        Ok(())
+    }
+
+    /// A smudge evaluating the document's composite lazily reads it whole instead
+    fn read_whole_smudge_source(&self, ts: usize, pickup: &mut Pickup) -> Result<()> {
+        if pickup.composites_lazily() {
+            let cache = self.caches.get(ts).ok_or_else(|| EngineError::Other("texture set not ready".into()))?;
+            let whole = self.document_composite(ts, &cache.covered_tiles).ok_or_else(|| EngineError::Other("texture set not ready".into()))?;
+            pickup.read_whole(whole.into_owned());
+        }
         Ok(())
     }
 
@@ -1320,7 +1339,7 @@ mod tests {
             let composited = surface.smudge.as_ref().is_some_and(|source| source.composited.is_some());
             self.composited.lock().unwrap().push(composited);
             if composited && self.refuse {
-                return Err(crate::gpu_failure::GpuFailure::Refused("a test material".into()));
+                return Err(crate::gpu_failure::GpuFailure::Refused(format!("{}a test material", texturecraft_paint::SMUDGE_SOURCE_REFUSED)));
             }
             Ok(Box::new(IdleStroke))
         }

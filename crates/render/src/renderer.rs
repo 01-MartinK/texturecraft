@@ -1666,6 +1666,7 @@ impl Renderer {
 
         let compile = (self.asynchronous_compile, self.shared_test_pipelines);
         let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
+        compositor.memory_budget = self.memory_budget.bytes();
         let mut brush = self.brush.take().unwrap_or_else(|| crate::gpu_brush::BrushPipeline::new(device));
         let stroke = crate::gpu_trace::scoped(device, "GPU brush startup", || {
             let surface = compositor.uv_surface(device, queue, &input.mesh, &input.uv)?;

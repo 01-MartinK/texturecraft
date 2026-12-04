@@ -1502,7 +1502,6 @@ impl GpuCompositor {
         self.pipelines().prewarm(device, &self.pipeline_layout, program);
     }
 
-    /// Compile new pipelines on worker threads (the app's viewport) or in place (tests, wasm).
     /// [`Self::compose`] whole, compiling new pipelines in place even when they otherwise compile
     /// on worker threads: for work that cannot wait for them (a brush's pickup source)
     pub(crate) fn compose_now(
@@ -1518,6 +1517,7 @@ impl GpuCompositor {
         result
     }
 
+    /// Compile new pipelines on worker threads (the app's viewport) or in place (tests, wasm).
     pub(crate) fn set_asynchronous_compile(&mut self, asynchronous: bool) {
         self.asynchronous = asynchronous && !cfg!(target_arch = "wasm32");
     }

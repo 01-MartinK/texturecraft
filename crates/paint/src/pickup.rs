@@ -19,6 +19,9 @@ mod pickup_snapshot;
 
 pub use pickup_snapshot::PickupSnapshot;
 
+/// How a refusal to composite a smudge source on the GPU starts (the CPU then evaluates it)
+pub const SMUDGE_SOURCE_REFUSED: &str = "The GPU compositor cannot write the smudge source: ";
+
 use lane::Lane;
 
 /// How a pickup stroke finds the values it deposits.
@@ -386,25 +389,19 @@ impl Pickup {
         Some(SmudgeSource { strength: strength.clamp(0.0, 1.0), isolated: self.isolated, channels, composited: Some(snapshot.clone()) })
     }
 
-    /// A smudge stroke's source with its values evaluated on the CPU, for a GPU brush whose
-    /// compositor refuses the material: a lazy source evaluates every covered tile first.
-    pub fn smudge_source_on_cpu(&mut self) -> Option<SmudgeSource> {
-        let PickupMode::Smudge { strength } = self.mode else { return None };
-        if self.snapshot.as_ref().is_some_and(|snapshot| matches!(snapshot.target, Some(PaintTarget::Layer(_)))) {
-            return None;
-        }
+    /// Whether the pickup evaluates the document's composite lazily from its snapshot
+    pub fn composites_lazily(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(|snapshot| snapshot.target.is_none())
+    }
 
-        // One covered texel per tile loads the tile
-        let mut first = BTreeMap::new();
-        for (texel, triangle) in self.gbuf.tri.iter().enumerate() {
-            if *triangle != NO_TRI {
-                let (x, y) = (texel as u32 % self.gbuf.width, texel as u32 / self.gbuf.width);
-                first.entry((x / TILE, y / TILE)).or_insert((x, y, 1.0));
-            }
+    /// A pickup evaluating the document's composite lazily reads `whole` (the composite of every
+    /// covered tile) instead: a smudge whose source the GPU compositor does not write.
+    pub fn read_whole(&mut self, whole: Composite) {
+        if self.composites_lazily() {
+            self.source = whole;
+            self.snapshot = None;
+            self.loaded.clear();
         }
-        let texels: Vec<(u32, u32, f32)> = first.into_values().collect();
-        self.load_tiles(&texels, [0; 2]);
-        self.loaded_smudge_source(strength)
     }
 
     /// The smudge source from the values loaded so far, every tile with covered texels present
