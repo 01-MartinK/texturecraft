@@ -16,6 +16,24 @@ use super::{
 /// Bytes per texel a flatten capture writes: four f32 ([`super::FlattenCapture`])
 const CAPTURE_BYTES_PER_TEXEL: u32 = 16;
 
+/// Keep a rejected allocation fallible so the caller can collect its GPU error scopes.
+pub(super) fn upload_composite_buffer(device: &wgpu::Device, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> Result<wgpu::Buffer, String> {
+    let mapped_at_creation = !contents.is_empty();
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: (contents.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT),
+        usage,
+        mapped_at_creation,
+    });
+    if mapped_at_creation {
+        let mut view = buffer.get_mapped_range_mut(..).map_err(|error| crate::gpu_memory::device_error(label, &error.to_string()))?;
+        view.slice(..contents.len()).copy_from_slice(contents);
+        drop(view);
+        buffer.unmap();
+    }
+    Ok(buffer)
+}
+
 pub(crate) struct GpuCompositor {
     pub(super) pipelines: Arc<std::sync::Mutex<CompositePipelines>>,
     /// The renderer's compile progress and disk cache
@@ -337,12 +355,7 @@ impl GpuCompositor {
         // Pack two tangents per element to preserve the shared brush and stencil vertex stride
         let tangent = |index: Option<&u32>| index.and_then(|&index| mesh.tangents.get(index as usize)).copied().unwrap_or_default().to_array();
         vertex_data.extend(mesh.indices.chunks(2).map(|pair| [tangent(pair.first()), tangent(pair.get(1))]));
-        let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tc_composite_surface_vertices"),
-            contents: bytemuck::cast_slice(&vertex_data),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        Ok(vertices)
+        upload_composite_buffer(device, "tc_composite_surface_vertices", bytemuck::cast_slice(&vertex_data), wgpu::BufferUsages::STORAGE)
     }
 
     /// Tests: whether the baked inputs cached under `ts` include `map`
@@ -708,11 +721,7 @@ impl GpuCompositor {
                 })
                 .collect()
         };
-        let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tc_composite_coverage"),
-            contents: bytemuck::cast_slice(&words),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        let buffer = upload_composite_buffer(device, "tc_composite_coverage", bytemuck::cast_slice(&words), wgpu::BufferUsages::STORAGE)?;
         self.coverage.push((key, buffer.clone()));
         Ok(buffer)
     }
@@ -865,11 +874,8 @@ impl GpuCompositor {
 
                 let key = Arc::downgrade(material);
                 if self.underlays.get(&ts).is_none_or(|(old, _)| !old.ptr_eq(&key)) {
-                    let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("tc_cpu_material_underlay"),
-                        contents: bytemuck::cast_slice(&material.words),
-                        usage: wgpu::BufferUsages::STORAGE,
-                    });
+                    let buffer =
+                        upload_composite_buffer(device, "tc_cpu_material_underlay", bytemuck::cast_slice(&material.words), wgpu::BufferUsages::STORAGE)?;
                     self.underlays.insert(ts, (key, buffer));
                 }
                 self.underlays.get(&ts).map(|(_, buffer)| buffer.clone())
@@ -1095,11 +1101,7 @@ impl GpuCompositor {
                         op.uv[0] = *decals.get(op.uv[0] as usize).ok_or("A decal has no frame.")? as f32;
                     }
                 }
-                let lookup = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("tc_composite_tile_patterns"),
-                    contents: bytemuck::cast_slice(&words),
-                    usage: wgpu::BufferUsages::STORAGE,
-                });
+                let lookup = upload_composite_buffer(device, "tc_composite_tile_patterns", bytemuck::cast_slice(&words), wgpu::BufferUsages::STORAGE)?;
                 (Cow::Owned(operations), lookup)
             };
         let tile_images = tile_images.as_ref().unwrap_or(&self.default_tile_images);
@@ -1111,11 +1113,8 @@ impl GpuCompositor {
             return Err("The layer program exceeds the adapter's storage-buffer limit".into());
         }
 
-        let ops = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("tc_composite_operations"),
-            contents: if operations.is_empty() { bytemuck::bytes_of(&empty_operation) } else { bytemuck::cast_slice(operations.as_ref()) },
-            usage: wgpu::BufferUsages::STORAGE,
-        });
+        let operation_bytes = if operations.is_empty() { bytemuck::bytes_of(&empty_operation) } else { bytemuck::cast_slice(operations.as_ref()) };
+        let ops = upload_composite_buffer(device, "tc_composite_operations", operation_bytes, wgpu::BufferUsages::STORAGE)?;
 
         // The memory retry's halved window; a texel whose paint it cannot hold takes what the device binds
         let device_words = max_paint_words(&limits);
@@ -1196,15 +1195,11 @@ impl GpuCompositor {
                 packages::write_band_uniform(program, &mut values);
                 values
             };
-        let make_bindings = |values: &[u32], paint: &wgpu::Buffer, band: Option<&BandInputs>| {
+        let make_bindings = |values: &[u32], paint: &wgpu::Buffer, band: Option<&BandInputs>| -> Result<wgpu::BindGroup, String> {
             let coverage = band.and_then(|band| band.coverage.as_ref()).unwrap_or(&coverage);
             let surface = band.and_then(|band| band.surface.as_ref()).unwrap_or(&surface);
             let baked = band.and_then(|band| band.baked.as_ref()).unwrap_or(&baked);
-            let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("tc_composite_band"),
-                contents: bytemuck::cast_slice(values),
-                usage: wgpu::BufferUsages::UNIFORM,
-            });
+            let params = upload_composite_buffer(device, "tc_composite_band", bytemuck::cast_slice(values), wgpu::BufferUsages::UNIFORM)?;
             let mut entries = [
                 wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: ops.as_entire_binding() },
@@ -1251,7 +1246,7 @@ impl GpuCompositor {
                 program.brush_carried.as_ref().map_or((&self.default_carried, &self.default_carried), |carried| (&carried.scalars, &carried.colors));
             entries.push(wgpu::BindGroupEntry { binding: 20, resource: wgpu::BindingResource::TextureView(carried_scalars) });
             entries.push(wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(carried_colors) });
-            device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("tc_composite_band"), layout: &self.bindings, entries: &entries })
+            Ok(device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("tc_composite_band"), layout: &self.bindings, entries: &entries }))
         };
         let mut packed = Vec::new();
         let mut pending_bytes = 0;
@@ -1378,7 +1373,7 @@ impl GpuCompositor {
                             let mut source = stage_values(paint_params);
                             source[28..32].copy_from_slice(&chunk);
                             let paint = self.paint_upload.as_ref().ok_or("paint upload buffer is missing")?;
-                            let source_bindings = make_bindings(&source, paint, None);
+                            let source_bindings = make_bindings(&source, paint, None)?;
                             let mut compute =
                                 encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tc_whole_set_source"), timestamp_writes: None });
                             compute.set_pipeline(prepare);
@@ -1553,7 +1548,7 @@ impl GpuCompositor {
                                     work = 0;
                                 }
                                 source[28..32].copy_from_slice(&[x, y, columns, rows]);
-                                let source_bindings = bindings(&source);
+                                let source_bindings = bindings(&source)?;
                                 let mut pass =
                                     encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tc_spatial_source"), timestamp_writes: None });
                                 pass.set_pipeline(prepare);
@@ -1593,7 +1588,7 @@ impl GpuCompositor {
                         }
                     }
                 }
-                let bindings = bindings(&values);
+                let bindings = bindings(&values)?;
                 {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tc_composite"), timestamp_writes: None });
                     pass.set_pipeline(&pipeline);
@@ -1715,10 +1710,23 @@ impl GpuCompositor {
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
+    use super::upload_composite_buffer;
     use crate::gpu_composite::*;
     use crate::headless::Headless;
     use texturecraft_core::TextureSet;
     use texturecraft_geom::primitives;
+
+    #[test]
+    fn a_rejected_composite_upload_reports_the_allocation_error() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let error = crate::gpu_trace::scoped(&gpu.device, "compositing", || {
+            upload_composite_buffer(&gpu.device, "tc_composite_band", &[0; 4], wgpu::BufferUsages::empty())
+                .expect_err("a rejected allocation must not return a usable buffer")
+        })
+        .expect_err("the validation scope must collect the allocation error");
+        assert!(crate::gpu_memory::is_device_error(&error), "{error}");
+        assert!(error.contains("tc_composite_band") && error.contains("Invalid usage flags"), "{error}");
+    }
 
     #[test]
     fn shared_pipelines_release_each_compositors_compile_state() {
