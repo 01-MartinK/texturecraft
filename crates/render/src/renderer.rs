@@ -4241,6 +4241,17 @@ mod tests {
     }
 
     #[test]
+    fn growing_a_uniform_map_preserves_its_encoded_texel_on_the_gpu() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        for kind in DisplayKind::ALL {
+            let pixel = kind.default_texel();
+            let texture = neutral_tex(&gpu.device, &gpu.queue, (64, 32), display_format(kind), 1, &pixel);
+            let (_, _, bytes) = crate::readback::Readback::blocking(&gpu.device, &gpu.queue, &texture.texture).unwrap();
+            assert!(bytes.chunks_exact(pixel.len()).all(|value| value == pixel), "{kind:?}");
+        }
+    }
+
+    #[test]
     fn a_regional_gpu_update_populates_the_whole_texture_when_replacing_an_overview() {
         use crate::gpu_composite::CompositeRegion;
         use crate::readback::Readback;
