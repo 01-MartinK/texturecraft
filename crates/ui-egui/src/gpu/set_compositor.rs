@@ -1,5 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::{GpuBrushStroke, LiveBrush, LiveBrushTarget, PaintTarget};
+#[cfg(not(target_arch = "wasm32"))]
+use texturecraft_engine::compose::StackKey;
 
 use super::{
     Arc, AtomicBool, CompositeKey, CompositeProgram, CompositeRegion, CompositeSubmission, GPU_COMPOSITE_REFUSED, LayerId, LitEnvironment, NO_COVERED_TEXELS,
@@ -10,6 +12,8 @@ use super::{
 pub(super) struct SetCompositor {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) underlay: Option<super::underlay::Underlay>,
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_below: Option<GpuBelow>,
     pub(super) current: Option<CompositeKey>,
     pub(super) stroke: Option<u64>,
     pub(super) rejected: Option<(CompositeKey, &'static str)>,
@@ -31,6 +35,16 @@ pub(super) struct SetCompositor {
     pub(super) underlay_drawn: Option<Arc<AtomicBool>>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+struct GpuBelow {
+    layer: LayerId,
+    view: CompositeKey,
+    stroke: Option<u64>,
+    environment: LitEnvironment,
+    stack: StackKey,
+    identity: Arc<()>,
+}
+
 impl SetCompositor {
     pub(super) fn submission(&self, ts: usize, program: CompositeProgram) -> CompositeSubmission {
         CompositeSubmission {
@@ -48,12 +62,59 @@ impl SetCompositor {
         self.current.is_some() && !self.failed.load(Ordering::Acquire)
     }
 
-    /// Stop preparing the CPU material under a paint layer: this set does not composite on the GPU, so nothing reads it
+    /// Stop keeping material under the paint layer when GPU compositing is refused.
     fn drop_underlay(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.underlay = None;
+            self.gpu_below = None;
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn keep_lower_material(
+        &mut self,
+        session: &Session,
+        ts: usize,
+        view: CompositeKey,
+        region: Option<CompositeRegion>,
+        stroke: Option<u64>,
+        program: &mut CompositeProgram,
+    ) -> Option<()> {
+        let region = region?;
+        let project = &session.doc.project;
+        let layer = session.selected_layer()?;
+        let owner = project.content_layer(layer)?;
+        if !matches!(owner.kind, texturecraft_engine::core::LayerKind::Paint) {
+            return None;
+        }
+        if session.stroke_active() && session.stroke_paint_owner() != Some(owner.id) {
+            return None;
+        }
+
+        let same_view = |cache: &GpuBelow| cache.layer == layer && cache.view.mesh == view.mesh && cache.view.size == view.size;
+        let finishing_same_stroke = self.gpu_below.as_ref().is_some_and(|cache| same_view(cache) && cache.stroke.is_some() && cache.stroke == self.stroke);
+        let dirty = (stroke.is_some() || finishing_same_stroke).then_some(region);
+        if let Some(cache) =
+            self.gpu_below.as_mut().filter(|cache| same_view(cache) && cache.view.revision == view.revision && cache.environment.matches(session))
+        {
+            program.cache_material_below(layer, cache.identity.clone(), view.shift, dirty);
+            cache.stroke = stroke;
+            return Some(());
+        }
+
+        let stack = &project.texture_sets.get(ts)?.stack;
+        let first = stack.iter().position(|&id| id == layer)?;
+        let lower = &stack[..first];
+        if lower.is_empty() || project.render_tree(lower).contains(&owner.id) {
+            return None;
+        }
+        let stack = super::underlay::stack_key(session, ts, lower)?;
+        let identity =
+            self.gpu_below.as_ref().filter(|cache| same_view(cache) && cache.stack == stack).map_or_else(Arc::default, |cache| cache.identity.clone());
+        program.cache_material_below(layer, identity.clone(), view.shift, dirty);
+        self.gpu_below = Some(GpuBelow { layer, view, stroke, environment: LitEnvironment::of(session), stack, identity });
+        Some(())
     }
 
     pub(super) fn uses_underlay(&self) -> bool {
@@ -79,6 +140,14 @@ impl SetCompositor {
     ) -> Result<Option<CompositeProgram>, &'static str> {
         let cache = session.caches.get(ts).ok_or(n_("The texture set is missing."))?;
         let key = CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift };
+        #[cfg(not(target_arch = "wasm32"))]
+        if self
+            .gpu_below
+            .as_ref()
+            .is_some_and(|below| ts != session.ts() || mask.is_some() || session.solo.is_some() || session.selected_layer() != Some(below.layer))
+        {
+            self.gpu_below = None;
+        }
         if self.failed.load(Ordering::Acquire) {
             self.failed_key = self.current;
             self.failed = Arc::default();
@@ -222,7 +291,15 @@ impl SetCompositor {
             let bounds = if session.device_stroke().is_none() && (anchors || texturecraft_engine::compose::stack_reads_neighbours(project, ts)) {
                 None
             } else {
-                region.map(|r| r.expanded(texturecraft_engine::texel::TILE).bounds())
+                region.map(|r| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let r = if mask.is_none() && ts == session.ts() && session.solo.is_none() {
+                        CompositeProgram::material_cache_region(r, shift).unwrap_or(r)
+                    } else {
+                        r
+                    };
+                    r.expanded(texturecraft_engine::texel::TILE).bounds()
+                })
             };
             session.display_stroke_pixels(ts, bounds)
         });
@@ -267,11 +344,23 @@ impl SetCompositor {
             Ok(program) => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
+                    let mut program = program;
                     self.underlay = None;
+                    if mask.is_none() && ts == session.ts() && session.solo.is_none() {
+                        let _ = self.keep_lower_material(session, ts, key, region, stroke_id, &mut program);
+                    } else {
+                        self.gpu_below = None;
+                    }
+                    program
                 }
+                #[cfg(target_arch = "wasm32")]
                 program
             }
             Err(reason) => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.gpu_below = None;
+                }
                 if stroke_id.is_none() {
                     self.rejected = Some((key, reason));
                 }

@@ -107,6 +107,7 @@ mod anchor_inputs;
 mod bake_cache;
 mod baked_inputs;
 mod banded_inputs;
+mod below_cache;
 mod composite_program;
 mod composite_region;
 mod curvature_cache;
@@ -3221,6 +3222,7 @@ mod paint_window_tests {
     fn program_of(paint: TileImage) -> CompositeProgram {
         CompositeProgram {
             underlay: None,
+            below_cache: None,
             filters: FilterPlan::default(),
             groups: GroupPlan::default(),
             geometry: GeometryMasks::default(),

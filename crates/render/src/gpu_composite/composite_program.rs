@@ -19,6 +19,7 @@ const MAX_PADDING_SEARCH_RADIUS: u32 = 15;
 #[derive(Debug)]
 pub struct CompositeProgram {
     pub(super) underlay: Option<Arc<MaterialUnderlay>>,
+    pub(super) below_cache: Option<super::below_cache::BelowPlan>,
     pub(super) operations: Vec<Operation>,
     pub(super) layer_count: u32,
     pub(super) filters: FilterPlan,
@@ -72,6 +73,37 @@ impl CompositeProgram {
     /// The part of the set the program composites; None for the whole set
     pub fn region(&self) -> Option<CompositeRegion> {
         self.region
+    }
+
+    /// Cache the linear material at a root-layer boundary. The caller retains the identity
+    /// while that lower stack and its inputs are unchanged.
+    pub fn cache_material_below(&mut self, paint_layer: LayerId, identity: Arc<()>, shift: u32, dirty: Option<CompositeRegion>) {
+        let Some(cut) = self.draw_start(paint_layer).filter(|&cut| cut > 0) else { return };
+        if self.mask_preview || self.is_capture() || self.underlay.is_some() {
+            return;
+        }
+
+        // The raw material snapshot still applies when an upper effect reads a lower
+        // anchor or the live stack in a prepare pass. Keep those prepare passes intact.
+        let skip_fields = self.filters.anchor_slots.is_empty() && !self.filters.stages.iter().any(|stage| stage.layer >= cut && stage.anchor.is_some());
+        // Effects below the edited layer still need their input halo on a cache miss, but
+        // their reach cannot expand the dirty output when all live draws are pointwise.
+        let output = if skip_fields && self.filters.stages.iter().all(|stage| stage.layer < cut) { dirty.or(self.region) } else { self.region };
+        let Some(region) = output.and_then(|region| Self::material_cache_region(region, shift)) else { return };
+        self.region = Some(region);
+        self.below_cache = Some(super::below_cache::BelowPlan { identity, cut, skip_fields });
+    }
+
+    /// Round small updates to GPU cache pages. A live stroke must supply paint pixels for
+    /// the entire aligned region, including earlier dabs in any of those pages.
+    pub fn material_cache_region(mut region: CompositeRegion, shift: u32) -> Option<CompositeRegion> {
+        let page = super::below_cache::PAGE << shift;
+        if (0..2).any(|axis| region.max[axis] - region.min[axis] > page * 4) {
+            return None;
+        }
+        region.min = region.min.map(|texel| texel / page * page);
+        region.max = region.max.map(|texel| texel.div_ceil(page).saturating_mul(page));
+        Some(region)
     }
 
     /// Maximum size of a resident linear material underlay for this device.
@@ -402,7 +434,7 @@ impl CompositeProgram {
         while let Some((work, around)) = layers.pop() {
             let (id, depth, inherited_geometry) = match work {
                 StackWork::Layer(id, depth, geometry) => {
-                    if flatten.is_some() {
+                    if flatten.is_some() || depth == 0 {
                         draws.push((id, operations.len() as u32));
                     }
                     (id, depth, geometry)
@@ -763,6 +795,7 @@ impl CompositeProgram {
 
         Ok(Self {
             underlay: None,
+            below_cache: None,
             operations,
             layer_count,
             filters,
@@ -863,6 +896,7 @@ impl CompositeProgram {
 
         Ok(Self {
             underlay: None,
+            below_cache: None,
             operations,
             layer_count: 1,
             filters,

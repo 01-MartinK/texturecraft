@@ -8,6 +8,13 @@ use texturecraft_render::material_underlay::MaterialUnderlay;
 
 use super::{CompositeKey, LitEnvironment};
 
+/// Identity of the inputs and pixels the material below a root paint layer reads.
+pub(super) fn stack_key(session: &Session, ts: usize, below: &[LayerId]) -> Option<StackKey> {
+    let empty = BakedMaps::default();
+    let baked = session.doc.baked.get(&ts).unwrap_or(&empty);
+    StackKey::new(&session.doc.project, &session.doc.pixels, baked, &session.images, ts, below)
+}
+
 pub(super) struct Underlay {
     layer: LayerId,
     mesh: u64,
@@ -54,7 +61,7 @@ impl Underlay {
             let empty = BakedMaps::default();
             let baked = session.doc.baked.get(&ts).unwrap_or(&empty);
             let below = set.stack.get(..first)?;
-            let stack_key = StackKey::new(project, &session.doc.pixels, baked, &session.images, ts, below)?;
+            let stack_key = stack_key(session, ts, below)?;
             if let Some(previous) = state.as_mut().filter(|state| same_selection && state.key == stack_key) {
                 previous.revision = key.revision;
                 previous.environment = LitEnvironment::of(session);

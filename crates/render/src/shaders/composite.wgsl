@@ -57,6 +57,9 @@ struct Params {
 
     // Band origins locate surface, coverage and bake rows, with zero bake rows denoting a whole bake
     inputs: vec4<u32>,
+
+    // The below-layer snapshot's scratch offset, draw cut, and whether it is warm.
+    below_cache: vec4<u32>,
 }
 
 // A set texel's place in the UV surface input, which may hold only a band's rows
@@ -987,6 +990,48 @@ fn pickup_texel(values: MaterialValues) -> vec2<u32> {
     return vec2(pickup_component(values, 0u) | (pickup_component(values, 1u) << 16u), pickup_component(values, 2u) | (pickup_component(values, 3u) << 16u));
 }
 
+fn below_word(word: u32, index: u32) -> u32 {
+    return params.below_cache.x + word * (params.band.x * params.band.y) + index;
+}
+
+fn write_below(index: u32, state: MaterialValues) {
+    for (var k = 0u; k < 3u; k++) {
+        output[below_word(k, index)] = bitcast<u32>(state.base[k]);
+        output[below_word(3u + k, index)] = bitcast<u32>(state.normal[k]);
+    }
+    for (var k = 0u; k < 6u; k++) {
+        output[below_word(6u + k, index)] = bitcast<u32>(state.scalars[k]);
+    }
+    for (var k = 0u; k < 4u; k++) {
+        for (var c = 0u; c < 3u; c++) {
+            output[below_word(12u + 3u * k + c, index)] = bitcast<u32>(state.lobe_colors[k][c]);
+        }
+    }
+    for (var k = 0u; k < 9u; k++) {
+        output[below_word(24u + k, index)] = bitcast<u32>(state.lobe_values[k]);
+    }
+}
+
+fn read_below(index: u32) -> MaterialValues {
+    var state: MaterialValues;
+    for (var k = 0u; k < 3u; k++) {
+        state.base[k] = bitcast<f32>(output[below_word(k, index)]);
+        state.normal[k] = bitcast<f32>(output[below_word(3u + k, index)]);
+    }
+    for (var k = 0u; k < 6u; k++) {
+        state.scalars[k] = bitcast<f32>(output[below_word(6u + k, index)]);
+    }
+    for (var k = 0u; k < 4u; k++) {
+        for (var c = 0u; c < 3u; c++) {
+            state.lobe_colors[k][c] = bitcast<f32>(output[below_word(12u + 3u * k + c, index)]);
+        }
+    }
+    for (var k = 0u; k < 9u; k++) {
+        state.lobe_values[k] = bitcast<f32>(output[below_word(24u + k, index)]);
+    }
+    return state;
+}
+
 @compute @workgroup_size(8, 8)
 fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= params.band.x || id.y >= params.band.y {
@@ -1094,11 +1139,26 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     // Share the mask call site to avoid inlining a separate copy for each mask
     var first = 0u;
     var end = params.program.x;
+    let below_index = id.y * params.band.x + id.x;
+    let below_cut = params.below_cache.y;
+    let warm_below = covered && below_cut != 0u && params.below_cache.z != 0u;
+    if warm_below {
+        let cached = read_below(below_index);
+        base = cached.base;
+        normal = cached.normal;
+        scalars = cached.scalars;
+        lobe_colors = cached.lobe_colors;
+        lobe_values = cached.lobe_values;
+        first = below_cut;
+    }
     if composite_mask_preview {
         first = params.anchor.w;
         end = first + 1u;
     }
     for (var i = first; covered && i < end; i++) {
+        if below_cut != 0u && i == below_cut && !warm_below {
+            write_below(below_index, MaterialValues(base, normal, scalars, lobe_colors, lobe_values));
+        }
         // A folder flatten over the stack below starts every slot again where the folder draws
         if capture.z >= 2u && i + 2u == capture.z {
             let start = bitcast<f32>(capture.w);
