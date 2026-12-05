@@ -73,6 +73,13 @@ For a hot-path change, compare base and branch in `--release` on the same
 workload and hardware. Match the cache state (cold or warm) and confirm
 the outputs agree.
 
+When a feature would force an accelerated operation back to the CPU, or
+profiling shows a CPU bottleneck with work that can run in parallel,
+prototype a GPU path. Compare the full operation with the CPU path,
+including uploads, dispatch, synchronization and readback. Keep the GPU
+path when it reduces end-to-end time on representative inputs and matches
+the CPU reference. Exercise the CPU fallback with acceleration unavailable.
+
 For CPU work, use a profile or stage timings to find the expensive step.
 Keep the thread count fixed when comparing parallel workloads. For work
 repeated on each update, trace what happens when distinct inputs resolve to
@@ -90,9 +97,11 @@ CPU reference and exercise any fallback the change relies on.
 
 The [GPU parity script](../.github/scripts/gpu-parity.sh) checks that its named
 cases actually exercise GPU assertions. Run `bash .github/scripts/gpu-parity.sh`
-on Linux with Mesa's Lavapipe installed. On Windows, pass `--dx12-fxc` to run
-the folder parity case on the Microsoft Basic Render Driver. For a GPU speed
-claim, measure on physical hardware and record the adapter and backend.
+on Linux with Mesa's Lavapipe installed. The Linux run exits before testing
+unless exactly one manifest matches `/usr/share/vulkan/icd.d/lvp_icd*.json`.
+On Windows, pass `--dx12-fxc` to run the folder parity case on the Microsoft
+Basic Render Driver. For a GPU speed claim, measure on physical hardware and
+record the adapter and backend.
 
 For changes to rendering, record relevant work such as tiles recomposited
 or bytes uploaded when those counts are available. This filter benchmark
