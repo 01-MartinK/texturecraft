@@ -1050,7 +1050,7 @@ impl GpuCompositor {
             let base = textures.first().ok_or("The GPU output textures are missing.")?;
             (base.width(), base.height())
         };
-        let below = program.below_cache.as_ref().filter(|_| region.is_some() && (!skip_below || cache_target.is_some()));
+        let below = program.below_cache.as_ref().filter(|_| !skip_below || cache_target.is_some());
         if cache_target.is_none()
             && let Some(below) = below
         {
@@ -1061,7 +1061,10 @@ impl GpuCompositor {
         }
         let target = (ts, source_size, shift, region);
         let region = region.map(|r| r.viewport(shift, extent)).unwrap_or(CompositeRegion { min: [0; 2], max: [extent.0, extent.1] });
-        let can_use_pages = below.is_some() && cache_target.is_none();
+        // Growing a one-texel uniform fill into editable display maps requests a full redraw.
+        // Its first mask stroke can still use a completely resident lower material.
+        let can_use_pages =
+            below.is_some() && cache_target.is_none() && (target.3.is_some() || self.below_cache.covers_surface(region, program.coverage.is_some()));
         if can_use_pages
             && let Some(suffix) = program.cached_suffix.as_deref()
             && suffix.coverage.as_ref().map_or(0, |(_, radius)| *radius) == program.coverage.as_ref().map_or(0, |(_, radius)| *radius)
