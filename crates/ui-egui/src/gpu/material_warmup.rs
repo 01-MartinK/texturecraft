@@ -423,9 +423,13 @@ fn prepare_on_worker(session: &Session, selection: WarmSelection<'_>) -> Option<
     let WarmSelection { ts, layer, identity, shift, .. } = selection;
     let cache = session.caches.get(ts)?;
     let mut project = session.doc.project.clone();
+    let boundary = super::set_compositor::LowerBoundary::for_layer(&project, ts, layer)?;
+    let layer = boundary.layer;
     let stack = &mut project.texture_sets.get_mut(ts)?.stack;
-    let boundary = stack.iter().position(|&id| id == layer)?;
-    stack.truncate(boundary + 1);
+    if let Some(expanded) = boundary.expanded {
+        *stack = expanded;
+    }
+    stack.truncate(boundary.first + 1);
     // Keep an empty draw at the selected root boundary. Its live paint and every higher
     // effect belong to the foreground program only.
     project.layers.get_mut(&layer)?.visible = false;

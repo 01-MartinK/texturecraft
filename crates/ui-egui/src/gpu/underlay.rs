@@ -49,7 +49,7 @@ impl Underlay {
         state: &mut Option<Self>,
         session: &Session,
         ts: usize,
-        (layer, first): (LayerId, usize),
+        (layer, below): (LayerId, &[LayerId]),
         key: CompositeKey,
         budget: u64,
     ) -> Option<Arc<MaterialUnderlay>> {
@@ -60,14 +60,13 @@ impl Underlay {
         if !same_selection || state.as_ref().is_some_and(|state| state.revision != key.revision || !state.matches_environment(session)) {
             let empty = BakedMaps::default();
             let baked = session.doc.baked.get(&ts).unwrap_or(&empty);
-            let below = set.stack.get(..first)?;
             let stack_key = stack_key(session, ts, below)?;
             if let Some(previous) = state.as_mut().filter(|state| same_selection && state.key == stack_key) {
                 previous.revision = key.revision;
                 previous.environment = LitEnvironment::of(session);
             } else {
                 let mut lower = project.clone();
-                lower.texture_set_mut(ts).ok()?.stack.truncate(first);
+                lower.texture_set_mut(ts).ok()?.stack = below.to_vec();
                 let mesh = session.mesh.clone();
                 let gbuf = cache.gbuf.clone();
                 let tiles = cache.covered_tiles.clone();
@@ -160,7 +159,7 @@ mod tests {
         let mut session = Session::new_project("Resized underlay", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
         execute(&mut session, "layer.add.paint", &json!({})).unwrap();
         let layer = session.selected_layer().unwrap();
-        let first = (layer, 0);
+        let first = (layer, &[][..]);
         let budget = 16 << 20;
         let old_key = CompositeKey { mesh: session.mesh_id, revision: session.caches[0].material_revision, size: session.caches[0].size, shift: 0 };
         let mut state = None;

@@ -203,7 +203,7 @@ impl SceneSync {
             reset.push(ts);
         }
         for &ts in &self.cpu_texture_sets {
-            renderer.release_composite_inputs(ts);
+            renderer.release_composite_draw_inputs(ts);
         }
         for program in &self.prewarm {
             renderer.prewarm_composite(device, program);
@@ -609,12 +609,12 @@ impl GpuLink {
 
         let project = &session.doc.project;
         let ts = session.ts();
-        let Some((set, layer)) = project.texture_sets.get(ts).zip(session.selected_layer()) else { return false };
-        if !set.stack.iter().skip(1).any(|&id| id == layer) {
+        let Some(layer) = session.selected_layer() else { return false };
+        let identity = self.compositors.get(ts).and_then(SetCompositor::gpu_below).filter(|(selected, _)| *selected == layer).map(|(_, token)| token);
+        if identity.is_none() && set_compositor::LowerBoundary::for_layer(project, ts, layer).is_none() {
             return false;
         }
 
-        let identity = self.compositors.get(ts).and_then(SetCompositor::gpu_below).filter(|(selected, _)| *selected == layer).map(|(_, token)| token);
         self.material_warmup.wants_priority(identity, self.memory_budget_mb)
     }
 
@@ -1007,6 +1007,9 @@ impl GpuLink {
         };
         self.preview_memory_budget_mb.store(self.memory_budget_mb, Ordering::Relaxed);
         if self.lost.swap(false, Ordering::AcqRel) {
+            if texturecraft_engine::log::gpu_diagnostics_enabled() {
+                session.log.performance("GPU trace viewport: resending a dropped scene update");
+            }
             self.mesh_id = 0;
             self.sets.clear();
             self.env = Default::default();
@@ -1029,7 +1032,7 @@ impl GpuLink {
             self.pending_overviews.retain(|&ts| ts < sets.len());
             for (ts, layout) in sets.iter().enumerate() {
                 if resend || out.mesh.is_some() || self.shift != shift || self.sets.get(ts) != Some(layout) {
-                    self.compositors[ts] = SetCompositor::default();
+                    self.compositors[ts].reset_display();
                     let Some(cache) = session.caches.get_mut(ts) else { continue };
 
                     // Replaced textures can receive dirty tiles only after recomposition
@@ -1116,7 +1119,8 @@ impl GpuLink {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let ts = session.ts();
-            let paused = gpu_mask || interactive || gpu_quick_mask;
+            let paused =
+                gpu_mask || interactive || gpu_quick_mask || self.compositors.get(ts).is_some_and(|state| !state.reason.is_empty() || state.uses_underlay());
             let selection = (self.gpu_composite_enabled && self.prefer_gpu_layers && session.solo.is_none())
                 .then(|| self.compositors.get(ts).filter(|state| paused || (state.uses_gpu() && state.reason.is_empty())).and_then(SetCompositor::gpu_below))
                 .flatten()
@@ -2538,7 +2542,7 @@ pub(crate) mod tests {
         let cache = &session.caches[1];
         let key = CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift: 0 };
         let mut state = SetCompositor::default();
-        underlay::Underlay::material(&mut state.underlay, &session, 1, (layer, 0), key, 1 << 20);
+        underlay::Underlay::material(&mut state.underlay, &session, 1, (layer, &[]), key, 1 << 20);
         assert!(state.underlay.is_some(), "the test needs a prepared underlay");
 
         let rejected = state.plan(&session, 1, 0, CompositeAvailability::default(), None, 1 << 20);
@@ -2562,7 +2566,7 @@ pub(crate) mod tests {
         let worker = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
 
         worker.install(|| {
-            underlay::Underlay::material(&mut link.compositors[0].underlay, &session, 0, (layer, 0), key, 1 << 20);
+            underlay::Underlay::material(&mut link.compositors[0].underlay, &session, 0, (layer, &[]), key, 1 << 20);
             assert!(link.display_pending(&session), "the material underlay is pending");
 
             let mask = link.sync(&mut session, Some(AuxView::Mask(layer)), None, 0, 0.0);
@@ -2593,7 +2597,7 @@ pub(crate) mod tests {
         let cache = &session.caches[0];
         let key = CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift: 0 };
         let mut state = SetCompositor::default();
-        underlay::Underlay::material(&mut state.underlay, &session, 0, (paint, 1), key, 1 << 20);
+        underlay::Underlay::material(&mut state.underlay, &session, 0, (paint, &session.doc.project.texture_sets[0].stack[..1]), key, 1 << 20);
         assert!(state.underlay.is_some());
 
         let planned = state.plan(&session, 0, 0, CompositeAvailability::default(), None, 1 << 20);

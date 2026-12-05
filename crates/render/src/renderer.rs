@@ -1756,6 +1756,13 @@ impl Renderer {
         stroke?
     }
 
+    /// Release draw inputs while a temporary CPU or uniform foreground covers a still-live cache.
+    pub fn release_composite_draw_inputs(&mut self, ts: usize) {
+        if let Some(compositor) = &mut self.compositor {
+            compositor.release_draw_inputs(ts);
+        }
+    }
+
     /// Drop the inputs a texture set no longer needs for GPU compositing.
     pub fn release_composite_inputs(&mut self, ts: usize) {
         if let Some(compositor) = &mut self.compositor {
@@ -1925,7 +1932,9 @@ impl Renderer {
 
         let set = self.sets.get(ts).ok_or("texture set does not exist")?;
         if program.is_neutral() {
-            self.release_composite_inputs(ts);
+            // A uniform foreground needs no draw inputs. A mask or effect added to it
+            // can still reveal the same resident lower material on the next frame.
+            self.release_composite_draw_inputs(ts);
             let textures = crate::gpu_trace::scoped(device, "empty GPU material", || {
                 let textures = DisplayKind::ALL
                     .iter()

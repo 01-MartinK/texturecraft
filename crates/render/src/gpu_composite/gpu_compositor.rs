@@ -606,6 +606,13 @@ impl GpuCompositor {
         }
     }
 
+    pub(crate) fn release_draw_inputs(&mut self, ts: usize) {
+        self.release_input_key(ts);
+        if self.below_cache.release_if(|_| false) {
+            self.release_warm_inputs();
+        }
+    }
+
     fn release_input_key(&mut self, ts: usize) {
         self.baked.remove(&ts);
         self.id_bakes.remove(&ts);
@@ -1061,10 +1068,8 @@ impl GpuCompositor {
         }
         let target = (ts, source_size, shift, region);
         let region = region.map(|r| r.viewport(shift, extent)).unwrap_or(CompositeRegion { min: [0; 2], max: [extent.0, extent.1] });
-        // Growing a one-texel uniform fill into editable display maps requests a full redraw.
-        // Its first mask stroke can still use a completely resident lower material.
-        let can_use_pages =
-            below.is_some() && cache_target.is_none() && (target.3.is_some() || self.below_cache.covers_surface(region, program.coverage.is_some()));
+        // A whole-material edit can reuse ready pages while the rest are warming.
+        let can_use_pages = below.is_some() && cache_target.is_none();
         if can_use_pages
             && let Some(suffix) = program.cached_suffix.as_deref()
             && suffix.coverage.as_ref().map_or(0, |(_, radius)| *radius) == program.coverage.as_ref().map_or(0, |(_, radius)| *radius)
@@ -2079,6 +2084,17 @@ mod tests {
         let mut prime = CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
         prime.cache_material_below(upper, identity.clone(), 0, None);
         assert!(prime.below_cache.as_ref().is_some_and(|plan| plan.cut == prime.layer_count), "the new paint layer is still empty");
+        let page = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [128, 128]));
+        compositor.prepare_material_below((device, queue), &prime, (0, size, 0), &page).unwrap();
+        compositor.release_draw_inputs(0);
+        compositor.compose((device, queue), &prime, (0, size, 0, None), &[&output], &mut None).unwrap();
+        assert!(compositor.below_cache.hits > 0, "a whole-material edit reuses ready pages even before the full cache is warm");
+        let partial = Readback::blocking(device, queue, &output).unwrap().2;
+        let reference = CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
+        compositor.compose((device, queue), &reference, (0, size, 0, None), &[&output], &mut None).unwrap();
+        let reference = Readback::blocking(device, queue, &output).unwrap().2;
+        assert!(partial.iter().zip(reference).all(|(&cached, reference)| cached.abs_diff(reference) <= 1));
+        compositor.below_cache.hits = 0;
         let job = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [size.0, size.1]));
         compositor.prepare_material_below((device, queue), &prime, (0, size, 0), &job).unwrap();
         assert_eq!(job.state(), MaterialCacheState::Ready, "the submitted cache can serve subsequent draws on the same queue without a CPU readback");
@@ -2114,6 +2130,22 @@ mod tests {
         assert_eq!(compositor.below_cache.bytes(0), 0);
         assert_eq!(job.state(), MaterialCacheState::Retry);
         assert_eq!(edited, draw(&mut compositor, &pixels, None));
+
+        compositor.prepare_material_below((device, queue), &prime, (0, size, 0), &job).unwrap();
+        // Restore the lower pixels used to prime this generation, then filter the active paint.
+        pixels.layer_mut(lower, color, size).set(56, 78, &[45000, 0, 0, u16::MAX]);
+        let filter = Effect::new(project.alloc_id(), EffectKind::Filter(Filter::Blur { radius: 4.0, wrap: false }));
+        project.layer_mut(upper).unwrap().content_effects.push(filter);
+        let reference = CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
+        compositor.compose((device, queue), &reference, (0, size, 0, None), &[&output], &mut None).unwrap();
+        let original = Readback::blocking(device, queue, &output).unwrap().2;
+        let mut cached = reference;
+        cached.cache_material_below(upper, identity, 0, None);
+        cached.set_cached_suffix(CompositeProgram::try_compile_above(&project, &pixels, 0, 1, None, None).unwrap());
+        compositor.compose((device, queue), &cached, (0, size, 0, None), &[&output], &mut None).unwrap();
+        assert!(matches!(compositor.cache_use, MaterialCacheUse::Suffix));
+        let result = Readback::blocking(device, queue, &output).unwrap().2;
+        assert!(result.iter().zip(original).all(|(&cached, reference)| cached.abs_diff(reference) <= 1));
     }
 
     #[test]

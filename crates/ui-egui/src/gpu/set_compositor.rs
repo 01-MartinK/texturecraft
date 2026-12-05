@@ -44,10 +44,64 @@ pub(super) struct SetCompositor {
     pub(super) underlay_drawn: Option<Arc<AtomicBool>>,
 }
 
+/// The same draw order is used for warming, foreground draws and a hybrid underlay.
+/// Plain folders pass their children straight through. A masked or transformed
+/// folder stays in the foreground as a unit so its compositing state is preserved.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct LowerBoundary {
+    pub(super) layer: LayerId,
+    pub(super) first: usize,
+    pub(super) expanded: Option<Vec<LayerId>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LowerBoundary {
+    pub(super) fn for_layer(project: &texturecraft_engine::core::Project, ts: usize, selected: LayerId) -> Option<Self> {
+        use texturecraft_engine::core::{BlendMode, LayerKind};
+        let set = project.texture_sets.get(ts)?;
+        if let Some(first) = set.stack.iter().position(|&id| id == selected) {
+            return (first > 0).then_some(Self { layer: selected, first, expanded: None });
+        }
+        let mut path = vec![selected];
+        let mut at = selected;
+        while !set.stack.contains(&at) {
+            if path.len() > texturecraft_engine::core::project::MAX_DEPTH {
+                return None;
+            }
+            let (owner, parent, _) = project.locate(at)?;
+            if owner != ts {
+                return None;
+            }
+            at = parent?;
+            path.push(at);
+        }
+        let mut expanded = None;
+        for &id in path.iter().rev() {
+            let stack = expanded.as_deref().unwrap_or(&set.stack[..]);
+            let first = stack.iter().position(|&layer| layer == id)?;
+            let layer = project.layers.get(&id)?;
+            if id != selected
+                && let LayerKind::Group { children, contents, .. } = &layer.kind
+                && layer.visible
+                && contents.is_none()
+                && layer.mask.is_none()
+                && layer.geometry_mask.is_none()
+                && layer.content_effects.is_empty()
+                && set.channels.iter().all(|(channel, _)| layer.blend(*channel).is_some_and(|blend| blend.mode != BlendMode::Disable && blend.opacity == 1.0))
+            {
+                expanded.get_or_insert_with(|| set.stack.clone()).splice(first..=first, children.iter().copied());
+            } else {
+                return (first > 0).then_some(Self { layer: id, first, expanded });
+            }
+        }
+        None
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct GpuBelow {
     layer: LayerId,
-    first: usize,
+    boundary: LowerBoundary,
     view: CompositeKey,
     stroke: Option<u64>,
     environment: LitEnvironment,
@@ -68,15 +122,15 @@ impl GpuBelow {
             return previous;
         }
 
-        let stack = &project.texture_sets.get(ts)?.stack;
-        let first = stack.iter().position(|&id| id == layer)?;
-        let lower = &stack[..first];
+        let boundary = LowerBoundary::for_layer(project, ts, layer)?;
+        let roots = boundary.expanded.as_deref().unwrap_or(&project.texture_sets[ts].stack);
+        let lower = &roots[..boundary.first];
         let dependencies = project.render_tree(lower);
-        if lower.is_empty() || dependencies.contains(&owner.id) || dependencies.contains(&project.mask_owner(layer)) {
+        if dependencies.contains(&owner.id) || dependencies.contains(&project.mask_owner(layer)) {
             return None;
         }
         let stack = super::underlay::stack_key(session, ts, lower)?;
-        let mut current = Self { layer, first, view, stroke: None, environment: LitEnvironment::of(session), stack, identity: Arc::default() };
+        let mut current = Self { layer, boundary, view, stroke: None, environment: LitEnvironment::of(session), stack, identity: Arc::default() };
         if let Some(previous) = previous.filter(|cache| cache.stack == current.stack) {
             current.identity = previous.identity;
             current.stroke = previous.stroke;
@@ -106,6 +160,18 @@ fn covering_fill(project: &texturecraft_engine::core::Project, ts: usize) -> Opt
 }
 
 impl SetCompositor {
+    /// Resubmit the display after a dropped callback. The device may still hold the
+    /// lower material; the next plan checks its mesh, resolution and inputs as usual.
+    pub(super) fn reset_display(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let below = self.gpu_below.take();
+        *self = Self::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.gpu_below = below;
+        }
+    }
+
     pub(super) fn submission(&self, ts: usize, program: CompositeProgram) -> CompositeSubmission {
         CompositeSubmission {
             ts,
@@ -149,7 +215,7 @@ impl SetCompositor {
         }
         let finishing_same_stroke = cache.stroke.is_some() && cache.stroke == self.stroke;
         let dirty = if stroke.is_some() || finishing_same_stroke { region } else { None };
-        program.cache_material_below(cache.layer, cache.identity.clone(), cache.view.shift, dirty);
+        program.cache_material_below(cache.boundary.layer, cache.identity.clone(), cache.view.shift, dirty);
         cache.stroke = stroke;
         dirty
     }
@@ -249,19 +315,12 @@ impl SetCompositor {
             && underlay_budget > 0
             && (self.current != Some(key) || self.underlay.is_some())
         {
-            session.selected_layer().and_then(|id| {
-                let project = &session.doc.project;
-                let stack = &project.texture_sets.get(ts)?.stack;
-                let index = stack.iter().position(|layer| *layer == id)?;
-                let layer = project.content_layer(id)?;
-                if index == 0 {
-                    return None;
-                }
-
-                let lower = project.render_tree(&stack[..index]);
-                let owner = session.stroke_paint_owner().unwrap_or(layer.id);
-                (!lower.contains(&owner)).then_some((id, index))
-            })
+            self.gpu_below
+                .as_ref()
+                .filter(|below| {
+                    session.stroke_paint_owner().is_none_or(|owner| session.doc.project.content_layer(below.layer).is_some_and(|layer| owner == layer.id))
+                })
+                .map(|below| (below.layer, below.boundary.first))
         } else {
             None
         };
@@ -382,6 +441,10 @@ impl SetCompositor {
         #[cfg(target_arch = "wasm32")]
         let brush = None;
         let mut project = view_project(session, mask.is_some());
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(roots) = self.gpu_below.as_ref().and_then(|below| below.boundary.expanded.as_ref()) {
+            project.to_mut().texture_sets[ts].stack.clone_from(roots);
+        }
         if mask.is_none()
             && stroke.is_none()
             && let Some(layer) = covering_fill(&project, ts)
@@ -416,21 +479,18 @@ impl SetCompositor {
                 program
             }
             Err(reason) => {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    self.gpu_below = None;
-                }
                 if stroke_id.is_none() {
                     self.rejected = Some((key, reason));
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some((layer, first)) = underlay_layer {
                     let Ok(mut suffix) = CompositeProgram::try_compile_above(&project, pixels, ts, first, region, brush.clone()) else {
-                        self.drop_underlay();
+                        self.underlay = None;
                         return Err(reason);
                     };
 
-                    let material = super::underlay::Underlay::material(&mut self.underlay, session, ts, (layer, first), key, underlay_budget).ok_or(reason)?;
+                    let lower = project.texture_sets[ts].stack.get(..first).ok_or(reason)?;
+                    let material = super::underlay::Underlay::material(&mut self.underlay, session, ts, (layer, lower), key, underlay_budget).ok_or(reason)?;
                     suffix.set_material_underlay(material)?;
                     suffix
                 } else {
@@ -455,7 +515,7 @@ impl SetCompositor {
         #[cfg(not(target_arch = "wasm32"))]
         if program.has_material_below()
             && let Some(cache_below) = &self.gpu_below
-            && let Ok(mut suffix) = CompositeProgram::try_compile_above(&project, pixels, ts, cache_below.first, below_dirty, brush)
+            && let Ok(mut suffix) = CompositeProgram::try_compile_above(&project, pixels, ts, cache_below.boundary.first, below_dirty, brush)
         {
             if let Some(padding) = padding {
                 suffix.set_coverage(padding, texturecraft_engine::session::DISPLAY_PADDING);
@@ -488,13 +548,47 @@ mod tests {
     use texturecraft_engine::{execute, geom::primitives};
 
     #[test]
+    fn filter_and_generator_edits_keep_the_same_lower_material_inside_a_folder() {
+        let mut session = Session::new_project("Nested material", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"color":[0.3,0.2,0.7]})).unwrap();
+        let lower = session.selected_layer().unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"color":[0.8,0.4,0.1]})).unwrap();
+        let upper = session.selected_layer().unwrap();
+        execute(&mut session, "layer.group", &json!({"layers":[lower.0,upper.0]})).unwrap();
+        let folder = session.selected_layer().unwrap();
+        execute(&mut session, "layer.select", &json!({"layer":upper.0})).unwrap();
+        let mut compositor = SetCompositor::default();
+        let mut plan = |s: &Session| {
+            let program = compositor.plan(s, 0, 0, CompositeAvailability::default(), None, 0).unwrap();
+            let below = compositor.gpu_below.as_ref().unwrap();
+            (below.identity.clone(), below.boundary.layer, program.is_some_and(|p| p.has_material_below()))
+        };
+        let (original, cut, _) = plan(&session);
+        assert_eq!(cut, upper);
+        for (command, args) in [
+            ("effect.add.filter", json!({"target":"content","filter":"blur","intensity":0.3})),
+            ("mask.add.black", json!({})),
+            ("effect.add.generator", json!({"generator":"position"})),
+        ] {
+            execute(&mut session, command, &args).unwrap();
+            let (after, cut, attached) = plan(&session);
+            assert!(Arc::ptr_eq(&original, &after) && cut == upper && attached, "{command}");
+        }
+        execute(&mut session, "effect.add.filter", &json!({"layer":lower.0,"target":"content","filter":"blur","intensity":0.4})).unwrap();
+        assert!(!Arc::ptr_eq(&original, &plan(&session).0), "editing a lower sibling must invalidate its cached pixels");
+        execute(&mut session, "mask.add.black", &json!({"layer":folder.0})).unwrap();
+        let cut = LowerBoundary::for_layer(&session.doc.project, 0, upper).unwrap();
+        assert_eq!(cut.layer, folder, "a masked folder needs its own complete blend");
+    }
+
+    #[test]
     fn selecting_empty_paint_prepares_material_even_when_the_display_is_current() {
         let mut session = Session::new_project("Preparing lower material", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        let bottom = session.doc.project.texture_sets[0].stack[0];
         execute(&mut session, "layer.add.fill", &json!({"color":[0.3,0.2,0.7]})).unwrap();
-        let fill = session.selected_layer().unwrap();
         execute(&mut session, "layer.add.paint", &json!({})).unwrap();
         let paint = session.selected_layer().unwrap();
-        execute(&mut session, "layer.select", &json!({"layer":fill.0})).unwrap();
+        execute(&mut session, "layer.select", &json!({"layer":bottom.0})).unwrap();
         let mut compositor = SetCompositor::default();
         assert!(compositor.plan(&session, 0, 0, CompositeAvailability::default(), None, 0).unwrap().is_some());
         assert!(compositor.gpu_below().is_none());
@@ -505,6 +599,9 @@ mod tests {
 
         let (_, before) = compositor.gpu_below().unwrap();
         let before = before.clone();
+        compositor.reset_display();
+        assert!(compositor.plan(&session, 0, 0, CompositeAvailability::default(), None, 0).unwrap().is_some());
+        assert!(Arc::ptr_eq(&before, compositor.gpu_below().unwrap().1));
         let auxiliary = CompositeAvailability { reason: "Auxiliary view", temporarily_hidden: true };
         assert!(compositor.plan(&session, 0, 0, auxiliary, None, 0).is_err());
         let (_, after) = compositor.gpu_below().unwrap();
