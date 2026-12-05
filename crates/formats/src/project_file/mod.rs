@@ -684,10 +684,9 @@ fn load_archive_on<R: Read + Seek, O: Read + Seek>(
     };
 
     // Entries decode on several threads when the machine has them, and always apply in order
-    let mut decoded =
-        load_threads::decode_all(&zip, open, workers, budget.remaining(), |zip, index| decode_entry(zip, index, &project_file.project, version, &budget));
+    let mut decoded = load_threads::decode_all(&zip, open, workers, |zip, index| decode_entry(zip, index, &project_file.project, version, &budget));
     for index in 0..zip.len() {
-        // Entries the workers left (past the open limit) are read here, as in a one-thread load
+        // Entries the workers skipped after an error are read here, as in a one-thread load
         let entry = match decoded.as_mut().and_then(|decoded| decoded.get_mut(index)).and_then(Option::take) {
             Some(entry) => entry,
             None => decode_entry(&mut zip, index, &project_file.project, version, &budget),
