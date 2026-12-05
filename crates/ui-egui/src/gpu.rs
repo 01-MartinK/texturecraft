@@ -3247,7 +3247,7 @@ pub(crate) mod tests {
         let (reads_below, white_mask) = draw(&mut link, &mut session, &mut gpu);
         assert_eq!(white_mask, green);
         assert!(reads_below, "painting a fill mask can use the lower material cache");
-        execute(&mut session, "mask.add.black", &json!({})).unwrap();
+        execute(&mut session, "mask.invertBackground", &json!({})).unwrap();
         let (_, black_mask) = draw(&mut link, &mut session, &mut gpu);
         assert_eq!(black_mask, red);
     }
