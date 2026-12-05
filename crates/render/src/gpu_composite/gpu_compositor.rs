@@ -1625,10 +1625,11 @@ impl GpuCompositor {
     }
 
     /// Whether `program`'s pipelines are compiled; starts compiling them otherwise (on worker
-    /// threads when [`Self::set_asynchronous_compile`] is on). An error when their compile failed.
-    pub(crate) fn pipelines_ready(&mut self, device: &wgpu::Device, program: &CompositeProgram) -> Result<bool, String> {
+    /// threads when [`Self::set_asynchronous_compile`] is on). Also reports whether a failed
+    /// compile released the cached inputs, even when the retry is pending or fails.
+    pub(crate) fn pipelines_ready(&mut self, device: &wgpu::Device, program: &CompositeProgram) -> (Result<bool, String>, bool) {
         if program.underlay.is_some() && !self.underlay_binding {
-            return Err("The GPU cannot bind a CPU material underlay.".into());
+            return (Err("The GPU cannot bind a CPU material underlay.".into()), false);
         }
 
         let poll = |compositor: &Self| {
@@ -1639,14 +1640,14 @@ impl GpuCompositor {
         };
         let result = poll(self);
         if !self.pipelines().retry_viewport_compile(program, &result) {
-            return result;
+            return (result, false);
         }
 
         log::warn!("GPU viewport pipeline compilation ran out of memory, freeing cached GPU inputs and retrying");
         self.release_all_inputs();
         let retry = poll(self);
         self.pipelines().retry_viewport_compile(program, &retry);
-        retry
+        (retry, true)
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]

@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait};
 use egui::emath::GuiRounding as _;
 use egui::{Color32, PointerButton, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::json;
@@ -10,7 +11,7 @@ use texturecraft_engine::camera_cmds::DEFAULT_CAMERA;
 use texturecraft_engine::core::BakedMap;
 use texturecraft_engine::geom::glam::{Vec2, Vec3};
 use texturecraft_engine::{Session, Tool, ViewMode};
-use texturecraft_render::{Frame, SetHighlight, Shade, ViewKind};
+use texturecraft_render::{Frame, SetHighlight, Shade, ViewKind, wgpu};
 
 use crate::TextureCraftApp;
 use crate::decal_drop::DecalDrop;
@@ -109,12 +110,16 @@ pub fn central(app: &mut TextureCraftApp, ui: &mut Ui) {
             crate::render_mode::stop(app);
         }
 
-        // The closed project's last frames must not stay readable (`viewport.screenshot`)
+        // Forget the previous project's views even if this UI pass is never painted
         if let Some(render_state) = app.render_state.as_ref()
             && let Some(gpu) = render_state.renderer.write().callback_resources.get_mut::<crate::gpu::GpuState>()
         {
             gpu.renderer.drop_view(VIEW_3D);
             gpu.renderer.drop_view(VIEW_2D);
+        }
+        if app.gpu.is_some() {
+            let rect = ui.available_rect_before_wrap();
+            ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, ClosedViewportCallback));
         }
         empty_views(app, ui);
         return;
@@ -194,6 +199,26 @@ pub fn central(app: &mut TextureCraftApp, ui: &mut Ui) {
     if app.session.stroke_active() || accumulating {
         ui.ctx().request_repaint();
     }
+}
+
+/// Let a deferred cache sample finish without a scene to draw.
+struct ClosedViewportCallback;
+
+impl CallbackTrait for ClosedViewportCallback {
+    fn finish_prepare(
+        &self,
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        _encoder: &mut wgpu::CommandEncoder,
+        resources: &mut CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if let Some(gpu) = resources.get_mut::<crate::gpu::GpuState>() {
+            gpu.report_cache_usage();
+        }
+        Vec::new()
+    }
+
+    fn paint(&self, _info: egui::PaintCallbackInfo, _pass: &mut wgpu::RenderPass<'static>, _resources: &CallbackResources) {}
 }
 
 /// The views while no project is open: no mesh, no texture, each with its view-mode picker

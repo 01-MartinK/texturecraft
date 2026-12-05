@@ -1708,6 +1708,62 @@ pub(crate) mod tests {
         link
     }
 
+    pub(crate) fn set_gpu_composite_pending(gpu: &GpuLink, pending: bool) {
+        gpu.gpu_composite_in_flight.store(usize::from(pending), Ordering::Release);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn project_close_completes_a_deferred_viewport_cache_sample() {
+        const SIZE: u32 = 128;
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let mesh = texturecraft_engine::geom::primitives::plane(2.0, 1);
+        let mut session = Session::new_project("Cache", mesh, "builtin:plane", None, SIZE).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"color": [0.6, 0.3, 0.2]})).unwrap();
+        session.update();
+        let mut program = CompositeProgram::try_compile_region(&session.doc.project, &session.doc.pixels, 0, None).unwrap();
+        program.set_coverage(session.caches[0].gbuf.clone(), 0);
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((SIZE, SIZE), 0)], 1);
+        gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1600.0, 960.0))
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|context| crate::TextureCraftApp::new(context, session));
+        let link = link();
+        let mut state = GpuState {
+            renderer: gpu.renderer,
+            recreated: link.recreated.clone(),
+            reports: link.reports.clone(),
+            viewport_cache_bytes: link.viewport_cache_bytes.clone(),
+            next_cache_sample: 0.0,
+            ctx: harness.ctx.clone(),
+        };
+        state.report_cache_usage();
+        let bytes = link.viewport_cache_bytes().unwrap();
+        assert!(bytes > 0);
+        let deadline = state.next_cache_sample;
+        state.renderer.release_all_composite_inputs();
+
+        let mut renderer = egui_wgpu::Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm, Default::default());
+        renderer.callback_resources.insert(state);
+        harness.state_mut().gpu = Some(link);
+        assert!(harness.state_mut().run("file.close", serde_json::Value::Null).is_some());
+        let mut paint_closed_view = |time| {
+            harness.input_mut().time = Some(time);
+            harness.step();
+            let output = harness.output();
+            let jobs = harness.ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+            let screen = ScreenDescriptor { size_in_pixels: [1600, 960], pixels_per_point: output.pixels_per_point };
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let _ = renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, &jobs, &screen);
+            harness.state().gpu.as_ref().unwrap().viewport_cache_bytes()
+        };
+
+        assert_eq!(paint_closed_view(deadline - 0.1), Some(bytes), "closing preserves the reporting interval");
+        assert_eq!(paint_closed_view(deadline + 0.1), Some(0), "the empty viewport publishes the deferred cache sample");
+    }
+
     pub(crate) fn link() -> GpuLink {
         GpuLink {
             reset: Arc::default(),

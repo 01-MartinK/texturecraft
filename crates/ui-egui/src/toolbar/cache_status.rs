@@ -132,11 +132,22 @@ mod tests {
         let status = harness.get_by_label_contains("GPU cache: 1.5 GiB | Version:");
         assert!(status.accesskit_node().description().is_some_and(|text| text.contains(&format!("1.50 GiB / Auto ({used} B)"))));
 
+        harness.state_mut().session.log.info("test", "Compositing finished");
+        crate::gpu::tests::set_gpu_composite_pending(harness.state().gpu.as_ref().unwrap(), true);
+        harness.run_steps(2);
+        assert!(harness.query_by_label("GPU compositing").is_some());
         assert!(harness.query_by_label_contains("Viewport GPU input cache:").is_none());
-        status.focus();
+        harness.get_by_label_contains("GPU cache: 1.5 GiB | Version:").focus();
         harness.run_steps(2);
 
         assert!(harness.get_by_label_contains("GPU cache: 1.5 GiB | Version:").is_focused());
         assert!(harness.get_by_label_contains("Viewport GPU input cache:").accesskit_node().value().is_some_and(|text| text.contains("1.50 GiB / Auto")));
+
+        crate::gpu::tests::set_gpu_composite_pending(harness.state().gpu.as_ref().unwrap(), false);
+        harness.run_steps(2);
+
+        assert!(harness.query_by_label("GPU compositing").is_none());
+        assert!(harness.get_by_label_contains("GPU cache: 1.5 GiB | Version:").is_focused());
+        assert!(harness.query_by_label_contains("Viewport GPU input cache:").is_some());
     }
 }

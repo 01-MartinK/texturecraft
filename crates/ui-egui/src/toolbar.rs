@@ -634,7 +634,9 @@ pub fn status_bar(app: &mut TextureCraftApp, ui: &mut egui::Ui) {
                 } else if let Some(msg) = app.session.log.last() {
                     ui.label(RichText::new(&msg.message).size(11.0).color(tk.text_dim));
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let id = ui.make_persistent_id("cache_status");
+                let layout = egui::Layout::right_to_left(egui::Align::Center);
+                ui.scope_builder(egui::UiBuilder::new().scope_id(id).layout(layout), |ui| {
                     cache_status::show(app, ui, tk.text_dim);
                 });
             });

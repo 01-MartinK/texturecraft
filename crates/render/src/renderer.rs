@@ -1810,7 +1810,9 @@ impl Renderer {
         }
 
         let compile = (true, self.shared_test_pipelines, &self.compiles);
-        self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile)).pipelines_ready(device, program)
+        let (ready, released_inputs) = self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile)).pipelines_ready(device, program);
+        self.composite_inputs_changed |= released_inputs;
+        ready
     }
 
     /// How much GPU memory the compositor's cached inputs may hold: the setting, or automatic
@@ -3705,16 +3707,26 @@ mod tests {
         let mut layer = Layer::new(id, "Fill", LayerKind::Fill(fill), &[Channel::BaseColor]);
         layer.mask = Some(Mask::new(MaskBackground::White));
         project.insert_layer(0, layer, None, false).unwrap();
-        let material = CompositeProgram::try_compile_region(&project, &Default::default(), 0, None).unwrap();
-        let mask = CompositeProgram::try_compile_mask_preview(&project, &Default::default(), 0, id, None, None).unwrap();
+        let mut material = CompositeProgram::try_compile_region(&project, &Default::default(), 0, None).unwrap();
+        let mut mask = CompositeProgram::try_compile_mask_preview(&project, &Default::default(), 0, id, None, None).unwrap();
+        let mesh = texturecraft_geom::primitives::plane(2.0, 1);
+        let coverage = Arc::new(texturecraft_geom::UvGBuffer::new(&mesh, 0, 64, 64));
+        material.set_coverage(coverage.clone(), 0);
+        mask.set_coverage(coverage, 0);
         gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((64, 64), 0), ((64, 64), 0)], 1);
 
         for program in [&material, &mask] {
             gpu.renderer.set_asynchronous_compile(false);
             gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 1, program).unwrap();
             assert!(gpu.renderer.compositor.as_ref().unwrap().last_use.contains_key(&1));
+            assert!(gpu.renderer.sample_composite_input_bytes() > 0);
             gpu.renderer.set_asynchronous_compile(true);
+            assert!(gpu.renderer.composite_pipelines_ready(&gpu.device, program).unwrap());
+            assert!(!gpu.renderer.composite_inputs_changed(), "a readiness check with no release keeps the sample current");
             gpu.renderer.compositor.as_mut().unwrap().simulate_viewport_compile_oom(program).unwrap();
+            gpu.renderer.composite_pipelines_ready(&gpu.device, program).unwrap();
+            assert!(gpu.renderer.composite_inputs_changed(), "a readiness retry updates the sample even before compositing");
+            assert_eq!(gpu.renderer.sample_composite_input_bytes(), 0);
 
             let started = Instant::now();
             let result = loop {
