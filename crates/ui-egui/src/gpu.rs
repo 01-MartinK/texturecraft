@@ -3870,6 +3870,53 @@ pub(crate) mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn released_gpu_paint_survives_the_next_stroke_undo_and_save() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let mut s = Session::new_project("Released paint", primitives::plane(1.0, 1), "builtin:plane", None, 256).unwrap();
+        let layer = s.selected_layer().unwrap();
+        let brush = Arc::new(HeadlessBrush(Mutex::new(gpu)));
+        s.brush_device = Some(brush_device::BrushBackend { device: brush, surface: Arc::downgrade(&s.caches[0].gbuf) });
+        let mut reference = Vec::new();
+        for asynchronous in [false, true] {
+            for (index, x) in [0.45, 0.53].into_iter().enumerate() {
+                s.begin_stroke_uv(Vec2::new(x, 0.5), 1.0).unwrap();
+                s.continue_stroke_uv(Vec2::new(x + 0.04, 0.5), 1.0);
+                if asynchronous {
+                    let task = s.prepare_paint_release().unwrap();
+                    assert!(s.device_stroke().is_some(), "the device preview remains drawable");
+                    let result = std::thread::spawn(move || task.run()).join().unwrap().unwrap();
+                    s.finish_paint_release(result).unwrap();
+                } else {
+                    s.end_stroke().unwrap();
+                }
+                let image = s.doc.pixels.layer(layer, Channel::BaseColor).unwrap().clone();
+                if asynchronous {
+                    assert_eq!(&image, &reference[index]);
+                } else {
+                    reference.push(image);
+                }
+            }
+            if !asynchronous {
+                s.undo().unwrap();
+                s.undo().unwrap();
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("released.tcraft");
+        execute(&mut s, "file.saveCopy", &json!({"path":path})).unwrap();
+        s.undo().unwrap();
+        assert_eq!(s.doc.pixels.layer(layer, Channel::BaseColor), Some(&reference[0]));
+        s.undo().unwrap();
+        assert!(s.doc.pixels.layer(layer, Channel::BaseColor).is_none());
+        s.redo().unwrap();
+        s.redo().unwrap();
+        assert_eq!(s.doc.pixels.layer(layer, Channel::BaseColor), Some(&reference[1]));
+        execute(&mut s, "file.open", &json!({"path":path})).unwrap();
+        assert_eq!(s.doc.pixels.layer(layer, Channel::BaseColor), Some(&reference[1]));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn gpu_brush_previews_empty_layer_and_survives_switch_to_cpu() {
         use texturecraft_render::readback::Readback;
 

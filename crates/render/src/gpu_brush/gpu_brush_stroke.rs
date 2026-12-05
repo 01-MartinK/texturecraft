@@ -275,6 +275,11 @@ impl GpuBrushStroke {
     }
 
     pub fn read_alpha(&self, tiles: &Tiles) -> Result<TileImage, String> {
+        self.read_alpha_batches(tiles, |_, _| {})
+    }
+
+    /// Hand each copied block to the document worker before reusing its transfer buffer.
+    pub fn read_alpha_batches(&self, tiles: &Tiles, mut copied: impl FnMut(&TileImage, &[(u32, u32)])) -> Result<TileImage, String> {
         self.validate_readback_tiles(tiles)?;
         let mut alpha = TileImage::new(self.input.uv.width, self.input.uv.height, 1);
         if tiles.is_empty() {
@@ -314,6 +319,7 @@ impl GpuBrushStroke {
                 }
             }
             read.unmap();
+            copied(&alpha, chunk);
         }
         Ok(alpha)
     }

@@ -23,6 +23,9 @@ use crate::uv_stroke_state::UvStrokeState;
 use crate::uv_symmetry::UvMirror;
 use crate::{EngineError, Result};
 
+mod released_paint;
+pub use released_paint::{PreparePaint, PreparedPaint};
+
 /// The brush size (as in `BrushSettings::size`) at which a brush material's pattern has its natural size; a smaller brush makes the pattern smaller in proportion
 pub const BRUSH_PATTERN_SIZE: f32 = 0.1;
 
@@ -482,6 +485,7 @@ impl Session {
             clone_source.offset.get_or_insert(offset);
         }
         self.stroke = Some(ActiveStroke {
+            releasing: false,
             display_id: next_mesh_id(),
             display_tiles: BTreeSet::new(),
             ts,
@@ -624,7 +628,7 @@ impl Session {
 
     /// Add a 2D view sample (texture coordinates). Brush size is relative to the UV square.
     pub fn continue_stroke_uv(&mut self, uv: Vec2, pressure: f32) {
-        let Some(active) = self.stroke.as_mut() else { return };
+        let Some(active) = self.stroke.as_mut().filter(|s| !s.releasing) else { return };
         let Some(progress) = active.uv.as_mut() else { return };
         let Some(cache) = self.caches.get_mut(active.ts) else { return };
         if active.device_error.is_some() {
@@ -678,7 +682,7 @@ impl Session {
 
     /// Generate a batch with the same view policy, then rasterize it.
     fn continue_stroke_with(&mut self, use_view: bool, add: impl FnOnce(&mut Stroke, &PickCtx) -> Vec<Stamp>) -> bool {
-        let Some(active) = self.stroke.as_mut() else { return false };
+        let Some(active) = self.stroke.as_mut().filter(|s| !s.releasing) else { return false };
         let Some(cache) = self.caches.get_mut(active.ts) else { return false };
         let material = self.doc.project.texture_sets.get(active.ts).map(|set| set.material).unwrap_or(0);
         let pick_context = PickCtx { mesh: &self.mesh, bvh: &active.bvh, camera: &active.camera, viewport: active.viewport };
@@ -798,6 +802,9 @@ impl Session {
 
     /// Finish the GPU coverage when committing or switching to a CPU-only preview.
     pub fn materialize_device_stroke(&mut self, preview_fallback: Option<&str>) {
+        if self.releasing_stroke().is_some() {
+            return;
+        }
         let _ = self.take_device_stroke(preview_fallback);
     }
 
@@ -941,6 +948,9 @@ impl Session {
 
     /// Commit the active stroke (one undo step).
     pub fn end_stroke(&mut self) -> Result<()> {
+        if self.releasing_stroke().is_some() {
+            return Err(EngineError::Other("The released paint stroke is still being recorded.".into()));
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let timing = (crate::log::gpu_diagnostics_enabled() && self.stroke_active())
             .then(|| (std::time::Instant::now(), self.stroke_tiles(), self.device_stroke().is_some()));

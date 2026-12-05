@@ -310,7 +310,10 @@ pub struct Toast {
     announce: bool,
 }
 
+mod paint_release;
+
 pub struct TextureCraftApp {
+    paint_release: paint_release::PaintRelease,
     pub session: Session,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) session_log_file: Option<session_log_file::SessionLogFile>,
@@ -526,6 +529,7 @@ impl TextureCraftApp {
 
         let project_id = session.project_id;
         let mut app = TextureCraftApp {
+            paint_release: Default::default(),
             camera_glide: None,
             orbit_snap: None,
             uv_rotation_snap: None,
@@ -1296,7 +1300,7 @@ impl TextureCraftApp {
     /// and written on a worker thread; the project data is shared copy-on-write).
     #[cfg(not(target_arch = "wasm32"))]
     fn autosave(&mut self, ctx: &egui::Context, now: f64) {
-        if self.save_job.is_some() {
+        if self.paint_release.pending() || self.save_job.is_some() {
             return;
         }
 
@@ -1394,6 +1398,8 @@ impl TextureCraftApp {
 impl eframe::App for TextureCraftApp {
     /// A drag that holds the pointer reads the pointer's moves as moves of a pointer no screen edge stops
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.poll_paint_release();
+        self.paint_release.order_input(raw_input, ctx);
         self.before_input(ctx);
         pointer_lock::rewrite(ctx, raw_input);
     }
@@ -1449,10 +1455,14 @@ impl eframe::App for TextureCraftApp {
             // Flattening runs on the GPU unless the GPU is turned off or composites nothing
             self.session.flatten_device = if self.ui.prefs.gpu_compositing { self.gpu.as_ref().and_then(gpu::GpuLink::flatten_device) } else { None };
         }
-        control::poll(self, ctx);
+        if !self.paint_release.pending() {
+            control::poll(self, ctx);
+        }
         shelf_updates::tick(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
-        self.run_file_dialog_answers();
+        if !self.paint_release.pending() {
+            self.run_file_dialog_answers();
+        }
         web_files::poll(self);
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
 

@@ -29,12 +29,20 @@ pub trait BrushDevice: Send + Sync {
     fn start(&self, surface: BrushSurface) -> std::result::Result<Box<dyn DeviceStroke>, crate::gpu_failure::GpuFailure>;
 }
 
+/// Nonempty and empty tile coordinates copied in this batch, with the cumulative sparse coverage.
+pub type AlphaBatch<'a> = dyn FnMut(&TileImage, &[(u32, u32)]) + 'a;
+/// An immutable stroke reader that owns the GPU resources through the last batch.
+pub type AlphaReader = Box<dyn FnOnce(&BrushTiles, &mut AlphaBatch<'_>) -> std::result::Result<TileImage, String> + Send>;
+
 pub trait DeviceStroke: Send + Sync {
     /// World dabs; without `use_view` they skip the camera's visibility test and backface
     /// culling (a 3D path's surface samples, as the CPU paints them)
     fn append_world(&mut self, stamps: &[Stamp], use_view: bool) -> std::result::Result<BrushTiles, String>;
     fn append_uv(&mut self, stamps: &[UvStamp]) -> std::result::Result<BrushTiles, String>;
     fn read_alpha(&self, tiles: &BrushTiles) -> std::result::Result<TileImage, String>;
+    fn release_reader(&self) -> Option<AlphaReader> {
+        None
+    }
     fn read_projection(&self, tiles: &BrushTiles) -> std::result::Result<ProjectedTiles, String>;
     /// A clone's or smudge's stroke alpha and carried values (straight, encoded) of `tiles`
     fn read_carried(&self, _tiles: &BrushTiles) -> std::result::Result<(TileImage, BTreeMap<Channel, TileImage>), String> {

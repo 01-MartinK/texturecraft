@@ -28,6 +28,13 @@ impl TextureCraftApp {
             return false;
         }
 
+        if let Some(queued) = self.paint_release.defer_save(path, adopt, for_prompt, remember) {
+            if !queued {
+                self.toast(tr("A project save is already running"), true);
+            }
+            return queued;
+        }
+
         if let Err(error) = self.session.end_stroke() {
             self.toast(error.to_string(), true);
             return false;

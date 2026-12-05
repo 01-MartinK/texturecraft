@@ -126,7 +126,7 @@ pub fn drive(app: &mut TextureCraftApp, ctx: &egui::Context) {
     } else if i < frames {
         s.continue_stroke(p, 1.0);
     } else {
-        if let Err(e) = s.end_stroke() {
+        if let Err(e) = app.release_paint(ctx) {
             log::warn!("paint test: {e}");
         }
         app.profiler.paint = None;
