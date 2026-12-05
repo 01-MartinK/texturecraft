@@ -57,7 +57,8 @@ then trace its callers. A GUI may cancel work that an engine or automation
 caller can still deliver. Classify a defect already present on the base
 when the proposed feature depends on it.
 
-Before ranking findings, work through each applicable ownership check below.
+Before ranking findings, check the cost of hot paths and the lifetime of
+resources the changed operation owns, where applicable.
 Give priority to writes into the wrong document, loss of a working resource
 and overlapping document-sized allocations. For a regression test, run
 each distinct input path independently against the old behavior and the
@@ -66,7 +67,21 @@ Check the actual platform and entry point behind each claim. Review changed
 code against the repository style guide. In the PR, identify the workload,
 path exercised, observed result and remaining gaps.
 
-### GPU routing and hot paths
+### CPU and GPU performance
+
+For a hot-path change, compare base and branch in `--release` on the same
+workload and hardware. Match the cache state (cold or warm) and confirm
+the outputs agree.
+
+For CPU work, use a profile or stage timings to find the expensive step.
+Keep the thread count fixed when comparing parallel workloads. For work
+repeated on each update, trace what happens when distinct inputs resolve to
+the same work. Count costly calls and copies. The [CPU paint benchmark](../crates/paint/src/raster.rs)
+checks brush coverage and reports median rasterization time.
+
+```sh
+cargo test --locked -p texturecraft-paint --release --lib -- --ignored --exact raster::tests::benchmark_silhouette_stamps --nocapture
+```
 
 For a viewport compositor change, trace live preview and commit through GPU
 eligibility and CPU fallback. The viewport compositor status shows the active
@@ -79,11 +94,10 @@ on Linux with Mesa's Lavapipe installed. On Windows, pass `--dx12-fxc` to run
 the folder parity case on the Microsoft Basic Render Driver. For a GPU speed
 claim, measure on physical hardware and record the adapter and backend.
 
-For a hot-path change, compare base and branch in `--release` on the same
-scene, resolution and device. Compare like-for-like cold or warm runs and
-include relevant work such as tiles recomposited or bytes uploaded when those
-counts are available. This filter benchmark prints GPU and CPU times at 2K
-and 4K. Look for its `BENCH` output to confirm the measurements were collected.
+For changes to rendering, record relevant work such as tiles recomposited
+or bytes uploaded when those counts are available. This filter benchmark
+prints GPU and CPU times at 2K and 4K. Look for its `BENCH` output to
+confirm the measurements were collected.
 
 ```sh
 cargo test -p texturecraft-render --release --lib bench_gather_filters -- --ignored --nocapture --test-threads=1
@@ -92,10 +106,24 @@ cargo test -p texturecraft-render --release --lib bench_gather_filters -- --igno
 The [headless benchmarks](../crates/automation/tests/perf.rs) cover bake and
 composite stages used by the CLI and MCP.
 
-### Resource lifetime
+### Memory optimization and leak detection
 
-Follow ownership separately from timing. For each changed path that installs,
-caches or replaces a result, check the boundaries it crosses.
+When a change allocates on a hot path, handles large buffers or changes
+resource ownership, compare the same workload on base and branch. Measure
+peak live memory during the operation and what stays live after cleanup.
+For repeated work, count allocations per update. Check the ordinary success
+path even for a small edit inside a larger operation. Follow each large
+intermediate to its last use and check whether it can be released before
+the next stage allocates. Verify that the optimized path produces the same
+result.
+
+To check for leaks, repeat the operation and its cleanup. Use a weak
+reference, drop probe or live allocation counter to verify that resources
+are released when their owner is done with them. For GPU resources, wait
+for submitted work to finish before checking device allocations.
+
+For each changed path that installs, caches or replaces a result, check
+the boundaries it crosses.
 
 - **Fallible replacement.** Start with a working resource. Find a normal
   input that the replacement must reject, such as an unsupported size or
@@ -123,19 +151,11 @@ caches or replaces a result, check the boundaries it crosses.
   the first attempt. Follow their actual release points. In Rust, the
   returned expression runs before still-owned arguments and locals drop.
   Exercise a stale result and observe live allocations or use a drop probe
-  at the next build. Separately check what survives cleanup, waiting for
-  submitted GPU work on GPU paths.
+  at the next build.
 
-Check ordinary success paths too, even for a small edit inside a larger
-operation. Follow each large intermediate from its last use to its release.
-When the next stage allocates, which older inputs or outputs still occupy
-memory, and who still needs them? For work repeated on each update, trace
-what happens when distinct inputs resolve to the same work. Count costly
-calls and copies. Compare equivalent inputs and confirm the output agrees.
-
-The Linux preview soak checks that canceled previews release their tile
-buffers and leave undo history intact. It also logs sampled process resident
-memory throughout the run.
+The Linux preview soak tracks tile buffers with weak references and checks
+undo history after each cancellation. It also logs process resident memory.
+Allocators can retain pages after buffers are freed.
 
 ```sh
 cargo test -p texturecraft-engine --release --test it -- --ignored --exact path_perf::path_preview_memory_soak --nocapture
