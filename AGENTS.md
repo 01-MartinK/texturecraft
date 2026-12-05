@@ -67,8 +67,6 @@ TextureCraft is an open-source, native 3D texture painter in Rust: a native egui
 
 TextureCraft's [Rust style guide](CODE_STYLE.md) describes conventions for changed code. The [pre-PR verification guide](docs/testing-ci.md#targeted-verification) covers failure, ownership and resource checks for changed operations, with GPU and benchmark commands.
 
-Layers use sparse copy-on-write 64x64 tiles. The CPU compositor is the reference. The native viewport can composite on the GPU, use the GPU over cached CPU material, or fall back to the CPU.
-
 ### Layout
 ```text
 crates/ core texel geom (L0) | compose bake (L1) | paint formats (L2) | engine render (L3) | automation (L4) | ui-egui (L5)
