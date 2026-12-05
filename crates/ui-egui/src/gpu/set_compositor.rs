@@ -86,14 +86,14 @@ impl GpuBelow {
 /// A solid top fill replaces every enabled channel. Draw it alone while the original
 /// lower stack warms for the first mask stroke. Partial coverage must keep the stack.
 fn covering_fill(project: &texturecraft_engine::core::Project, ts: usize) -> Option<LayerId> {
-    use texturecraft_engine::core::{ChannelBlend, LayerKind, Source};
+    use texturecraft_engine::core::{ChannelBlend, LayerKind, MaskBackground, Source};
     let set = project.texture_sets.get(ts)?;
     let (&id, lower) = set.stack.split_last()?;
     let layer = project.layers.get(&id)?;
     let LayerKind::Fill(fill) = &layer.kind else { return None };
     (!lower.is_empty()
         && layer.visible
-        && layer.mask.is_none()
+        && layer.mask.as_ref().is_none_or(|mask| !mask.enabled || (mask.background == MaskBackground::White && mask.effects.is_empty()))
         && layer.geometry_mask.is_none()
         && layer.content_effects.is_empty()
         && fill.projection == Default::default()
