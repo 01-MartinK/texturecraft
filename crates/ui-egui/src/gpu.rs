@@ -820,8 +820,16 @@ impl GpuLink {
         #[cfg(target_arch = "wasm32")]
         let overview_device = false;
         for (ts, state) in self.compositors.iter_mut().enumerate() {
+            let release = state.stroke.is_some() && !session.stroke_active();
             let reason = match state.plan(session, ts, shift, availability, None, self.underlay_budget) {
                 Ok(program) => {
+                    if release && texturecraft_engine::log::gpu_diagnostics_enabled() {
+                        session.log.performance(format!(
+                            "GPU trace released display: set={ts} redraw={} bounds={:?}",
+                            program.is_some(),
+                            program.as_ref().and_then(|p| p.region()).map(|r| r.bounds())
+                        ));
+                    }
                     // Ignore an overview arriving after the first accepted full composite
                     let first_composite = overview_device && program.as_ref().is_some_and(|program| !program.is_neutral());
                     if let Some(program) = program {

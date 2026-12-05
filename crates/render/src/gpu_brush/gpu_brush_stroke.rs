@@ -296,14 +296,9 @@ impl GpuBrushStroke {
             for (i, &(x, y)) in chunk.iter().enumerate() {
                 encoder.copy_texture_to_buffer(tile_copy(&self.alpha, x * TILE, y * TILE), buffer_copy(&read, i), extent(TILE, TILE));
             }
-            let index = queue.submit([encoder.finish()]);
+            queue.submit([encoder.finish()]);
             let slice = read.slice(..chunk.len() as u64 * TILE_BYTES);
-            let (send, receive) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |result| {
-                let _ = send.send(result);
-            });
-            device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None }).map_err(|e| e.to_string())?;
-            receive.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            crate::readback::map_read(device, &slice)?;
             {
                 let mapped = slice.get_mapped_range().map_err(|e| e.to_string())?;
                 for (bytes, &(x, y)) in mapped.as_chunks::<{ TILE_BYTES as usize }>().0.iter().zip(chunk) {

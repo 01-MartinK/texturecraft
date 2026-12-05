@@ -374,6 +374,12 @@ impl ThumbService {
         self.wanted = std::mem::take(&mut self.late);
         self.polled = false;
         let texture_set = session.ts();
+        // A live stroke changes the viewport. The panel pictures represent committed
+        // pixels, so let consecutive dabs and strokes finish before refreshing them.
+        if session.stroke_active() && self.snapshot.as_ref().is_some_and(|snapshot| snapshot.ts == texture_set && snapshot.mesh_id == session.mesh_id) {
+            self.last_check = now;
+            return;
+        }
         if self.seen == Some(session.revision)
             && self.snapshot.as_ref().is_some_and(|snapshot| snapshot.ts == texture_set && snapshot.mesh_id == session.mesh_id)
         {
@@ -455,7 +461,9 @@ impl ThumbService {
         self.polled = true;
         let changed = self.collect();
         self.queue.retain(|target| self.wanted.contains(target));
-        self.dispatch();
+        if !session.stroke_active() && self.checked(session) {
+            self.dispatch();
+        }
         self.trim();
 
         changed || !self.queue.is_empty() || !self.in_flight.is_empty() || !self.checked(session)
@@ -652,6 +660,32 @@ mod tests {
 
         service.set_composite_device(None);
         assert!(job.snapshot.render(target).is_err(), "the old device's job stops");
+    }
+
+    #[test]
+    fn panel_pictures_wait_for_consecutive_paint_strokes_to_finish() {
+        let mut session = test_session().unwrap();
+        let target = ThumbTarget::Content { layer: session.selected_layer().unwrap(), channel: Channel::BaseColor };
+        let (mut service, jobs, _results) = held_worker();
+        service.begin_frame(&session, 0.0);
+        for (i, u) in [0.4, 0.6].into_iter().enumerate() {
+            let time = (i + 1) as f64;
+            session.begin_stroke_uv([u, 0.5].into(), 1.0).unwrap();
+            service.begin_frame(&session, time);
+            service.get(&session, target);
+            service.poll(&session);
+            assert!(jobs.try_recv().is_err(), "paint has priority over background pictures");
+            session.end_stroke().unwrap();
+            service.begin_frame(&session, time + DEBOUNCE / 2.0);
+            service.get(&session, target);
+            service.poll(&session);
+            // A request queued before painting may now exist but must not be sent for the stale snapshot.
+            assert!(jobs.try_recv().is_err());
+        }
+        service.begin_frame(&session, 3.0);
+        service.get(&session, target);
+        service.poll(&session);
+        assert!(jobs.try_recv().is_ok(), "refresh once the final stroke is committed");
     }
 
     #[test]
