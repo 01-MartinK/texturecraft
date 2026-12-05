@@ -1066,12 +1066,18 @@ impl GpuCompositor {
             && let Some(suffix) = program.cached_suffix.as_deref()
             && suffix.coverage.as_ref().map_or(0, |(_, radius)| *radius) == program.coverage.as_ref().map_or(0, |(_, radius)| *radius)
             && self.below_cache.covers_surface(region, suffix.coverage.is_some())
-            && self.pipelines_ready(device, suffix).unwrap_or(false)
-            && self.below_cache.covers_surface(region, suffix.coverage.is_some())
         {
-            let result = self.compose_frame(gpu, suffix, target, (textures, None), submitted);
-            self.cache_use = MaterialCacheUse::Suffix;
-            return result;
+            match self.pipelines_ready(device, suffix) {
+                // Keep displaying the last frame while compiling the mask or brush variant.
+                // Re-running the full lower filter stack here can occupy the queue for seconds.
+                Ok(false) => return Err(GPU_PIPELINES_PENDING.into()),
+                Ok(true) if self.below_cache.covers_surface(region, suffix.coverage.is_some()) => {
+                    let result = self.compose_frame(gpu, suffix, target, (textures, None), submitted);
+                    self.cache_use = MaterialCacheUse::Suffix;
+                    return result;
+                }
+                _ => {}
+            }
         }
         // A pipeline compile can free cached inputs on memory pressure.
         let use_pages = can_use_pages && self.below_cache.intersects(region);

@@ -450,8 +450,7 @@ impl SetCompositor {
         #[cfg(not(target_arch = "wasm32"))]
         if program.has_material_below()
             && let Some(cache_below) = &self.gpu_below
-            && let Some(dirty) = below_dirty
-            && let Ok(mut suffix) = CompositeProgram::try_compile_above(&project, pixels, ts, cache_below.first, Some(dirty), brush)
+            && let Ok(mut suffix) = CompositeProgram::try_compile_above(&project, pixels, ts, cache_below.first, below_dirty, brush)
         {
             if let Some(padding) = padding {
                 suffix.set_coverage(padding, texturecraft_engine::session::DISPLAY_PADDING);
