@@ -5,6 +5,8 @@
 //! decodes whole entries, largest first; the caller then applies the results in archive order, so
 //! the project, its warnings and the error it reports are the same as with one thread. A worker
 //! that hits an error makes the others skip entries after it, as a one-pass read stops there.
+//! Once the decoded entries use up the project open limit, workers start no more entries; the
+//! caller reads any entry left over itself, so a load never holds much more than the limit.
 
 use std::io::{Read, Seek};
 
@@ -38,11 +40,12 @@ pub(super) fn decode_all<R: Read + Seek, O: Read + Seek>(
     zip: &ZipArchive<R>,
     open: &Open<O>,
     workers: usize,
+    limit_bytes: u64,
     decode: impl Fn(&mut ZipArchive<craft_zip::MetadataReader<O>>, usize) -> Charged<Payload> + Sync,
 ) -> Option<Vec<Option<Charged<Payload>>>> {
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     let workers = workers.min(zip.len());
     if workers <= 1 {
@@ -56,10 +59,16 @@ pub(super) fn decode_all<R: Read + Seek, O: Read + Seek>(
     let next = AtomicUsize::new(0);
     // Lowest index of an entry that failed: later entries are never applied
     let first_error = AtomicUsize::new(usize::MAX);
+    // Bytes the decoded entries charge; past the limit, the in-order pass reads what is left
+    let charged = AtomicU64::new(0);
+    let over_limit = AtomicBool::new(false);
     let results: Vec<Mutex<Option<Charged<Payload>>>> = (0..zip.len()).map(|_| Mutex::new(None)).collect();
     let store = |index: usize, result: Charged<Payload>| {
         if result.1.is_err() {
             first_error.fetch_min(index, Ordering::Relaxed);
+        }
+        if charged.fetch_add(result.0, Ordering::Relaxed).saturating_add(result.0) > limit_bytes {
+            over_limit.store(true, Ordering::Relaxed);
         }
         if let Some(slot) = results.get(index) {
             *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
@@ -71,6 +80,9 @@ pub(super) fn decode_all<R: Read + Seek, O: Read + Seek>(
             scope.spawn(|| {
                 let mut archive = None;
                 while let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if over_limit.load(Ordering::Relaxed) {
+                        return;
+                    }
                     if index > first_error.load(Ordering::Relaxed) {
                         continue;
                     }
@@ -102,6 +114,7 @@ pub(super) fn decode_all<R: Read + Seek, O: Read + Seek>(
     _zip: &ZipArchive<R>,
     _open: &Open<O>,
     _workers: usize,
+    _limit_bytes: u64,
     _decode: impl Fn(&mut ZipArchive<craft_zip::MetadataReader<O>>, usize) -> Charged<Payload> + Sync,
 ) -> Option<Vec<Option<Charged<Payload>>>> {
     None

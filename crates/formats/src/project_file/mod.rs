@@ -645,7 +645,12 @@ fn load_archive<R: Read + Seek, O: Read + Seek>(zip: ZipArchive<R>, budget: Load
 }
 
 /// Load on `workers` threads; `open` gives each worker its own view of the archive.
-fn load_archive_on<R: Read + Seek, O: Read + Seek>(mut zip: ZipArchive<R>, mut budget: LoadBudget, open: &load_threads::Open<O>, workers: usize) -> Result<ProjectFile> {
+fn load_archive_on<R: Read + Seek, O: Read + Seek>(
+    mut zip: ZipArchive<R>,
+    mut budget: LoadBudget,
+    open: &load_threads::Open<O>,
+    workers: usize,
+) -> Result<ProjectFile> {
     check_archive(&mut zip, budget.remaining())?;
 
     let json = read_all(&mut zip.by_name("project.json").map_err(zip_err)?, u64::MAX, &budget, "project.json");
@@ -679,17 +684,19 @@ fn load_archive_on<R: Read + Seek, O: Read + Seek>(mut zip: ZipArchive<R>, mut b
     };
 
     // Entries decode on several threads when the machine has them, and always apply in order
-    let mut decoded = load_threads::decode_all(&zip, open, workers, |zip, index| decode_entry(zip, index, &project_file.project, version, &budget));
+    let mut decoded =
+        load_threads::decode_all(&zip, open, workers, budget.remaining(), |zip, index| decode_entry(zip, index, &project_file.project, version, &budget));
     for index in 0..zip.len() {
-        let entry = match decoded.as_mut() {
-            Some(decoded) => decoded.get_mut(index).and_then(Option::take).unwrap_or_else(|| (0, Err(malformed(KIND, "project entry missing")))),
+        // Entries the workers left (past the open limit) are read here, as in a one-thread load
+        let entry = match decoded.as_mut().and_then(|decoded| decoded.get_mut(index)).and_then(Option::take) {
+            Some(entry) => entry,
             None => decode_entry(&mut zip, index, &project_file.project, version, &budget),
         };
         let payload = charge(&mut budget, entry)?;
         apply(&mut project_file, payload, &mut recovered)?;
     }
 
-// Rerunning the unwrapper could lay the saved paint over a different layout
+    // Rerunning the unwrapper could lay the saved paint over a different layout
     project_file.validate_mesh_uvs()?;
 
     if version < TANGENT_BENT_NORMAL_VERSION {
