@@ -121,6 +121,8 @@ pub struct SceneSync {
     composites: Vec<CompositeSubmission>,
     #[cfg(not(target_arch = "wasm32"))]
     warm_material: Option<WarmSubmission>,
+    #[cfg(not(target_arch = "wasm32"))]
+    reclaim_warm_storage: bool,
     /// Programs whose pipelines the GPU starts compiling ahead (the project's sets at load)
     prewarm: Vec<CompositeProgram>,
     /// The set whose live clone or smudge pipelines the GPU starts compiling ahead (the tool is
@@ -302,12 +304,6 @@ impl SceneSync {
         }
         for dab in &self.released_dabs {
             dab.acknowledge_upload();
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(warmup) = &self.warm_material
-            && warmup.begin()
-        {
-            renderer.warm_material_below(device, queue, warmup.ts, &warmup.program, &warmup.job);
         }
         (reset, errors, waiting)
     }
@@ -1134,6 +1130,7 @@ impl GpuLink {
                 frame_has_time: time_left_ms(queued) >= MIN_SLICE_MS,
                 paused,
             };
+            out.reclaim_warm_storage = demand.foreground_idle && !paused && !session.stroke_active();
             out.warm_material = self.material_warmup.plan(session, selection, demand);
         }
         if out.composites.iter().any(|submission| !submission.program.is_neutral()) {
@@ -1573,6 +1570,17 @@ impl CallbackTrait for ViewCallback {
             #[cfg(target_arch = "wasm32")]
             let counts = None;
             let (reset, errors, waiting) = sync.apply_display_diagnosed(&mut gpu.renderer, device, queue, counts);
+            #[cfg(not(target_arch = "wasm32"))]
+            if sync.reclaim_warm_storage {
+                gpu.renderer.reclaim_material_cache_capacity(device, queue);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(warmup) = &sync.warm_material
+                && warmup.begin()
+            {
+                gpu.renderer.warm_material_below(device, queue, warmup.ts, &warmup.program, &warmup.job);
+                warmup.submitted(queue, Some(&gpu.ctx));
+            }
             #[cfg(not(target_arch = "wasm32"))]
             if let Some((diagnostics, started)) = gpu.diagnostics.as_ref().zip(apply_started) {
                 diagnostics.lock().unwrap_or_else(PoisonError::into_inner).record_apply(layer_counts, crate::now_ms() - started);

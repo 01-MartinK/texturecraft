@@ -95,7 +95,7 @@ impl Diagnostics {
         let [content, view, taa, unchanged, reused, unavailable] = s.draws;
         let [ineligible, cold, partial, covered, suffix] = s.layers;
         let [changed, display, layer, bake, warm, camera] = s.wake;
-        let cache = warmup.diagnostics(wake.camera_pending);
+        let cache = warmup.diagnostics();
         Some(format!(
             concat!(
                 "GPU trace window: wall_ms={:.0} frames={} painting_frames={} paint_max_gap_ms={:.1} ",

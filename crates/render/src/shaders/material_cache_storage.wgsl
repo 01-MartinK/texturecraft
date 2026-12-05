@@ -2,7 +2,8 @@ struct PageParams {
     // Classification and packing use batch extent, page columns and page side. Restore uses
     // the cached page's extent and header word.
     page: vec4<u32>,
-    // Page-local copy origin and extent, used by restore.
+    // Classification layout uses the two 8-bit plane masks and a word offset to the payload.
+    // Restore uses this for the page-local copy origin and extent.
     rect: vec4<u32>,
     // Destination word offset, row pitch, and words per plane in compositor scratch.
     scratch: vec4<u32>,
@@ -14,9 +15,9 @@ struct PageParams {
 @group(0) @binding(3) var<storage, read_write> packed: array<u32>;
 @group(0) @binding(4) var<storage, read> cached: array<u32>;
 @group(0) @binding(5) var<storage, read_write> scratch: array<u32>;
+@group(0) @binding(6) var<storage, read_write> payload_cursor: atomic<u32>;
 
 // Each plane's two header words hold the encoding followed by a constant value or a data offset.
-// The encodings agree with page_storage.rs.
 const CONSTANT: u32 = 0u;
 const UNORM8: u32 = 1u;
 const UNORM16: u32 = 2u;
@@ -35,9 +36,13 @@ fn raw_value(texel: u32, plane: u32, rect: vec4<u32>) -> u32 {
 }
 
 // An unsigned sort key whose ordering follows the float, including distinct signed zeroes
-// and non-finite bit patterns. The host can detect a constant by comparing the extrema.
+// and non-finite bit patterns. Equal extrema identify a bit-exact constant.
 fn sort_key(bits: u32) -> u32 {
     return select(bits ^ 0x80000000u, ~bits, (bits & 0x80000000u) != 0u);
+}
+
+fn unsort_key(key: u32) -> u32 {
+    return select(~key, key ^ 0x80000000u, (key & 0x80000000u) != 0u);
 }
 
 var<workgroup> lows: array<u32, 64>;
@@ -73,6 +78,47 @@ fn classify_page(
         let plane = group.z * groups.y + group.y;
         bounds[plane * groups.x + group.x] = vec2<u32>(lows[0], highs[0]);
     }
+}
+
+// Choose each plane's format and reserve only its encoded words. Dispatch after the range
+// reduction below, before packing, so neither the extrema nor offsets need to leave the GPU.
+@compute @workgroup_size(64)
+fn layout_pages(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
+    let rows = (params.page.y + params.page.w - 1u) / params.page.w;
+    if id.x >= params.page.z * rows { return; }
+    let plane = id.x * groups.y + id.y;
+    let header = plane * 2u;
+    let first = plane * 4u;
+    var low_key = 0xffffffffu;
+    var high_key = 0u;
+    for (var range = 0u; range < 4u; range++) {
+        low_key = min(low_key, bounds[first + range].x);
+        high_key = max(high_key, bounds[first + range].y);
+    }
+
+    let low_bits = unsort_key(low_key);
+    if low_key == high_key {
+        packed[header] = CONSTANT;
+        packed[header + 1u] = low_bits;
+        return;
+    }
+
+    let low = bitcast<f32>(low_bits);
+    let high = bitcast<f32>(unsort_key(high_key));
+    var encoding = BFLOAT16;
+    if low >= 0.0 && high <= 1.0 {
+        let allow_8_bits = (params.rect[id.y / 32u] & (1u << (id.y % 32u))) != 0u;
+        encoding = select(UNORM16, UNORM8, allow_8_bits);
+    } else if low >= -1.0 && high <= 1.0 {
+        encoding = SNORM16;
+    } else if low >= -65504.0 && high <= 65504.0 {
+        encoding = HALF;
+    }
+    let rect = page_rect(id.x);
+    let samples_per_word = select(2u, 4u, encoding == UNORM8);
+    let count = (rect.z * rect.w + samples_per_word - 1u) / samples_per_word;
+    packed[header] = encoding;
+    packed[header + 1u] = params.rect.z + atomicAdd(&payload_cursor, count);
 }
 
 fn encode_bfloat(bits: u32) -> u32 {

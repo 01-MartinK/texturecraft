@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -8,6 +8,7 @@ use texturecraft_engine::geom::glam::Vec2;
 use texturecraft_engine::session::DISPLAY_PADDING;
 use texturecraft_engine::texel::TILE;
 use texturecraft_render::gpu_composite::{CompositeProgram, CompositeRegion, MATERIAL_CACHE_BATCH, MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState};
+use texturecraft_render::wgpu;
 
 use crate::viewport::MaterialPriority;
 
@@ -31,6 +32,11 @@ struct PageBlock {
 impl PageBlock {
     fn new((x, y): Page) -> Self {
         Self { first: [x, y], last: [x, y] }
+    }
+
+    fn aligned((x, y): Page, limits: [u32; 2]) -> Self {
+        let first = [x / limits[0] * limits[0], y / limits[1] * limits[1]];
+        Self { first, last: [first[0] + limits[0] - 1, first[1] + limits[1] - 1] }
     }
 
     fn contains(self, (x, y): Page) -> bool {
@@ -64,6 +70,7 @@ impl PageBlock {
 pub(super) struct MaterialWarmup {
     preparation: Option<Preparation>,
     flight: Option<InFlight>,
+    gpu_busy: Arc<AtomicBool>,
     paused: bool,
     idle_deadline: Option<Instant>,
     generation: u64,
@@ -123,6 +130,7 @@ pub(super) struct WarmSubmission {
     pub(super) program: Arc<CompositeProgram>,
     pub(super) job: MaterialCacheJob,
     dispatch: Arc<AtomicU8>,
+    gpu_busy: Arc<AtomicBool>,
 }
 
 const QUEUED: u8 = 0;
@@ -130,8 +138,8 @@ const SUBMITTED: u8 = 1;
 const RETIRED: u8 = 2;
 
 impl InFlight {
-    fn submission(&self) -> WarmSubmission {
-        WarmSubmission { ts: self.scope.ts, program: self.program.clone(), job: self.job.clone(), dispatch: self.dispatch.clone() }
+    fn submission(&self, gpu_busy: &Arc<AtomicBool>) -> WarmSubmission {
+        WarmSubmission { ts: self.scope.ts, program: self.program.clone(), job: self.job.clone(), dispatch: self.dispatch.clone(), gpu_busy: gpu_busy.clone() }
     }
 
     fn retire(&self) {
@@ -140,8 +148,32 @@ impl InFlight {
 }
 
 impl WarmSubmission {
+    /// Reserve the slot before the renderer can publish a ready job. The slot is shared
+    /// across material selections because retiring a job cannot cancel queued GPU work.
     pub(super) fn begin(&self) -> bool {
-        self.dispatch.compare_exchange(QUEUED, SUBMITTED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        if self.gpu_busy.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let current = self.dispatch.compare_exchange(QUEUED, SUBMITTED, Ordering::AcqRel, Ordering::Acquire).is_ok();
+        if !current {
+            self.gpu_busy.store(false, Ordering::Release);
+        }
+        current
+    }
+
+    /// Let the next cache block wait for the queue without blocking foreground painting.
+    pub(super) fn submitted(&self, queue: &wgpu::Queue, ctx: Option<&egui::Context>) {
+        if !matches!(self.job.state(), MaterialCacheState::Pending) {
+            let (busy, ctx) = (self.gpu_busy.clone(), ctx.cloned());
+            queue.on_submitted_work_done(move || {
+                busy.store(false, Ordering::Release);
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
+            });
+        } else {
+            self.gpu_busy.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -175,7 +207,7 @@ impl Prepared {
 }
 
 impl MaterialWarmup {
-    pub(super) fn diagnostics(&mut self, camera_pending: bool) -> String {
+    pub(super) fn diagnostics(&mut self) -> String {
         let max_block_ms = std::mem::take(&mut self.max_block_ms);
         let Some(preparation) = &self.preparation else { return "cache=inactive".into() };
         let (phase, ready, queued) = match &preparation.program {
@@ -193,8 +225,6 @@ impl MaterialWarmup {
                     "ready"
                 } else if preparation.retry.remaining(Instant::now()) > Duration::ZERO {
                     "retry"
-                } else if camera_pending {
-                    "camera"
                 } else {
                     "queued"
                 };
@@ -257,7 +287,7 @@ impl MaterialWarmup {
         let Some(flight) = &self.flight else { return };
         let state = flight.job.state();
         let dropped = flight.dispatch.load(Ordering::Acquire) == QUEUED && Arc::strong_count(&flight.dispatch) == 1;
-        if matches!(state, MaterialCacheState::Pending) && !dropped {
+        if self.gpu_busy.load(Ordering::Acquire) || matches!(state, MaterialCacheState::Pending) && !dropped {
             return;
         }
         let Some(flight) = self.flight.take() else { return };
@@ -323,7 +353,7 @@ impl MaterialWarmup {
             });
         }
 
-        if !demand.foreground_idle {
+        if !demand.foreground_idle || self.gpu_busy.load(Ordering::Acquire) {
             return None;
         }
         if let Some(flight) = &mut self.flight {
@@ -331,7 +361,7 @@ impl MaterialWarmup {
                 return None;
             }
             flight.dispatch = Arc::default();
-            return Some(flight.submission());
+            return Some(flight.submission(&self.gpu_busy));
         }
         let preparation = self.preparation.as_mut()?;
         if preparation.memory_budget_mb != selection.memory_budget_mb {
@@ -368,7 +398,7 @@ impl MaterialWarmup {
         self.idle_deadline = None;
         let job = MaterialCacheJob::new(block.region(prepared.extent, prepared.shift)).with_occupied_pages(prepared.occupied.clone());
         let flight = self.flight.insert(InFlight { scope, block, program: prepared.program.clone(), job, dispatch: Arc::default(), started: now });
-        Some(flight.submission())
+        Some(flight.submission(&self.gpu_busy))
     }
 }
 
@@ -450,21 +480,21 @@ fn occupied_pages(tiles: &[Page], source: Extent, extent: Extent, shift: u32, pa
     pages
 }
 
-fn collect_block(pages: &mut BTreeSet<Page>, seed: Page, limits: [u32; 2], eligible: impl Fn(Page) -> bool) -> PageBlock {
+fn collect_block(pages: &mut BTreeSet<Page>, seed: Page, limits: [u32; 2], bounds: PageBlock) -> PageBlock {
     let mut block = PageBlock::new(seed);
     for (axis, limit) in limits.into_iter().enumerate() {
         for _ in 1..limit {
             let mut edge = block;
             edge.first[axis] = block.last[axis] + 1;
             edge.last[axis] = edge.first[axis];
-            if edge.pages().all(|page| eligible(page) && pages.contains(&page)) {
+            if edge.pages().all(|page| bounds.contains(page) && pages.contains(&page)) {
                 block.last[axis] = edge.last[axis];
                 continue;
             }
             let Some(before) = block.first[axis].checked_sub(1) else { break };
             edge.first[axis] = before;
             edge.last[axis] = before;
-            if !edge.pages().all(|page| eligible(page) && pages.contains(&page)) {
+            if !edge.pages().all(|page| bounds.contains(page) && pages.contains(&page)) {
                 break;
             }
             block.first[axis] = before;
@@ -488,28 +518,26 @@ fn take_block(pages: &mut BTreeSet<Page>, extent: Extent, priority: &MaterialPri
         let seed = if pages.contains(&(x, y)) { Some((x, y)) } else { nearby.pages().find(|page| pages.contains(page)) };
         if let Some(seed) = seed {
             let hover_limits = [limits[0].min(HOVER_BATCH[0]), limits[1].min(HOVER_BATCH[1])];
-            return Some(collect_block(pages, seed, hover_limits, |page| nearby.contains(page)));
+            return Some(collect_block(pages, seed, hover_limits, nearby));
         }
     }
     if let Some(page) = priority.camera_tiles.iter().find(|tile| pages.contains(*tile)).copied() {
-        return Some(collect_block(pages, page, limits, |page| priority.camera_tiles.contains(&page)));
+        return Some(collect_block(pages, page, limits, PageBlock::aligned(page, limits)));
     }
     let visible_uv = visible_uv.filter(|[low, high]| low.is_finite() && high.is_finite()).map(|[low, high]| [low.max(Vec2::ZERO), high.min(Vec2::ONE)]);
     if let Some([low, high]) = visible_uv.filter(|[low, high]| low.cmplt(*high).all()) {
         let (min_x, min_y) = page_at(low);
         let (max_x, max_y) = page_at(high);
-        let visible = PageBlock { first: [min_x, min_y], last: [max_x, max_y] };
         for x in min_x..=max_x {
             if let Some(&page) = pages.range((x, min_y)..=(x, max_y)).next() {
-                return Some(collect_block(pages, page, limits, |page| visible.contains(page)));
+                return Some(collect_block(pages, page, limits, PageBlock::aligned(page, limits)));
             }
         }
     }
-    if priority.camera_pending {
-        return None;
-    }
+    // The next camera result can reprioritize the following block. The current view's
+    // unfinished sampling need not leave the cache idle.
     let page = pages.first().copied()?;
-    Some(collect_block(pages, page, limits, |_| true))
+    Some(collect_block(pages, page, limits, PageBlock::aligned(page, limits)))
 }
 
 #[cfg(test)]
@@ -530,20 +558,22 @@ mod tests {
     }
 
     #[test]
-    fn warmup_coalesces_visible_rectangles_without_crossing_a_gap() {
-        let near = PageBlock { first: [0, 0], last: [7, 3] };
-        let far = PageBlock { first: [10, 0], last: [17, 3] };
+    fn warmup_expands_sparse_camera_samples_without_crossing_a_gap() {
+        let [columns, rows] = BACKGROUND_BATCH;
+        let near = PageBlock { first: [0, 0], last: [columns - 3, rows - 1] };
+        let far = PageBlock { first: [columns, 0], last: [2 * columns - 1, rows - 1] };
         let mut pages: BTreeSet<_> = near.pages().chain(far.pages()).collect();
-        let extent = (21 * MATERIAL_CACHE_PAGE, 4 * MATERIAL_CACHE_PAGE);
-        let first_view = MaterialPriority { camera_tiles: Arc::new(far.pages().collect()), ..Default::default() };
+        let remainder = (2 * columns, 0);
+        pages.insert(remainder);
+        let extent = ((remainder.0 + 1) * MATERIAL_CACHE_PAGE, rows * MATERIAL_CACHE_PAGE);
+        let far_sample = (columns + columns / 2, rows / 2);
+        let first_view = MaterialPriority { camera_tiles: Arc::new(BTreeSet::from([far_sample])), ..Default::default() };
         let first = take_block(&mut pages, extent, &first_view, None, BACKGROUND_BATCH).unwrap();
         assert_eq!(first, far);
-        assert_eq!(first.pages().count(), 32);
 
-        pages.insert((20, 0));
-        let turned = MaterialPriority { camera_tiles: Arc::new(near.pages().collect()), ..Default::default() };
-        assert_eq!(take_block(&mut pages, extent, &turned, None, BACKGROUND_BATCH), Some(near));
-        assert_eq!(pages, BTreeSet::from([(20, 0)]), "the job leaves unrelated areas queued");
+        let turning = MaterialPriority { camera_pending: true, ..Default::default() };
+        assert_eq!(take_block(&mut pages, extent, &turning, None, BACKGROUND_BATCH), Some(near));
+        assert_eq!(pages, BTreeSet::from([remainder]), "the job leaves unrelated areas queued");
     }
 
     #[test]
@@ -595,6 +625,9 @@ mod tests {
 
         assert!(warmup.plan(&session, Some(selection), demand(true)).is_none());
         warmup.idle_deadline = Some(Instant::now());
+        warmup.gpu_busy.store(true, Ordering::Release);
+        assert!(warmup.plan(&session, Some(selection), demand(true)).is_none(), "earlier GPU work already occupies the background slot");
+        warmup.gpu_busy.store(false, Ordering::Release);
         let queued = warmup.plan(&session, Some(selection), demand(true)).expect("an idle frame must eventually admit a batch");
         assert_eq!(warmup.flight.as_ref().unwrap().block.pages().count(), original_pages.len());
         assert!(warmup.idle_deadline.is_none());
@@ -631,7 +664,8 @@ mod tests {
                 dispatch: Arc::default(),
                 started: Instant::now(),
             };
-            let queued = flight.submission();
+            let gpu_busy = Arc::default();
+            let queued = flight.submission(&gpu_busy);
             let mut warmup = MaterialWarmup {
                 preparation: Some(Preparation {
                     scope: WarmScope::of(selection),
@@ -642,6 +676,7 @@ mod tests {
                     batch_limits: BACKGROUND_BATCH,
                 }),
                 flight: Some(flight),
+                gpu_busy,
                 ..Default::default()
             };
             assert!(warmup.plan(&session, Some(selection), paused()).is_none());

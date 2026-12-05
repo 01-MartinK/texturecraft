@@ -5,12 +5,13 @@ use std::sync::{Arc, Weak};
 use super::CompositeRegion;
 
 mod page_storage;
-pub(super) use page_storage::{PageCodec, PendingPage, RestoreRegion, StoredPage};
+use page_storage::PendingPackedSize;
+pub(super) use page_storage::{PageCodec, RestoreRegion, StoredPage};
 
 /// The size of one cache page in viewport pixels.
 pub const MATERIAL_CACHE_PAGE: u32 = 128;
 /// Maximum width and height of a background capture in pages.
-pub const MATERIAL_CACHE_BATCH: [u32; 2] = [8, 4];
+pub const MATERIAL_CACHE_BATCH: [u32; 2] = [32, 8];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -53,10 +54,6 @@ impl MaterialCacheJob {
     pub(crate) fn set(&self, state: MaterialCacheState) {
         self.state.store(state as u8, Ordering::Release);
     }
-
-    pub(super) fn same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.state, &other.state)
-    }
 }
 
 #[derive(Debug)]
@@ -76,12 +73,6 @@ pub(super) struct CacheLayout {
     pub(super) channels: u32,
 }
 
-pub(super) struct PreparingPage {
-    pub(super) region: CompositeRegion,
-    pub(super) pixels: PendingPage,
-    pub(super) job: MaterialCacheJob,
-}
-
 struct ReadyPage {
     pixels: StoredPage,
     job: MaterialCacheJob,
@@ -92,7 +83,8 @@ pub(super) struct BelowCache {
     owner: Option<(usize, Weak<()>, CacheLayout)>,
     pages: BTreeMap<[u32; 2], ReadyPage>,
     pub(super) occupied: Option<Arc<BTreeSet<(u32, u32)>>>,
-    pub(super) preparing: Option<PreparingPage>,
+    allocations: BTreeMap<wgpu::Buffer, BTreeSet<[u32; 2]>>,
+    reclaim: Vec<PendingPackedSize>,
     bytes: u64,
     #[cfg(test)]
     pub(super) hits: usize,
@@ -163,18 +155,80 @@ impl BelowCache {
         page_coordinates(region).any(|at| self.pages.contains_key(&at))
     }
 
-    pub(super) fn insert(&mut self, region: CompositeRegion, pages: Vec<StoredPage>, job: MaterialCacheJob) -> Result<(), String> {
+    pub(super) fn insert(
+        &mut self,
+        region: CompositeRegion,
+        (pages, pending): (Vec<StoredPage>, PendingPackedSize),
+        job: MaterialCacheJob,
+    ) -> Result<(), String> {
         if page_coordinates(region).count() != pages.len() {
             return Err("The GPU material cache returned an incomplete batch.".into());
         }
         for (at, pixels) in page_coordinates(region).zip(pages) {
-            self.bytes += pixels.bytes();
+            let allocation = pixels.allocation();
+            self.allocations
+                .entry(allocation.clone())
+                .or_insert_with(|| {
+                    self.bytes += allocation.size();
+                    BTreeSet::new()
+                })
+                .insert(at);
             if let Some(old) = self.pages.insert(at, ReadyPage { pixels, job: job.clone() }) {
-                self.bytes -= old.pixels.bytes();
+                let allocation = old.pixels.allocation();
+                if let Some(pages) = self.allocations.get_mut(allocation) {
+                    pages.remove(&at);
+                    if pages.is_empty() {
+                        self.allocations.remove(allocation);
+                        self.bytes -= allocation.size();
+                    }
+                }
             }
         }
+        self.reclaim.push(pending);
         job.set(MaterialCacheState::Ready);
         Ok(())
+    }
+
+    /// Trim completed allocations on the same queue as the pack and restore passes.
+    /// While a counter is pending, the foreground may read the original allocation.
+    pub(super) fn reclaim_unused_capacity(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mut available: u64) {
+        for mut pending in std::mem::take(&mut self.reclaim) {
+            if !self.allocations.contains_key(&pending.allocation) {
+                continue;
+            }
+            let Some(size) = pending.take() else {
+                self.reclaim.push(pending);
+                continue;
+            };
+            let Ok(size) = size else { continue };
+            let old = pending.allocation;
+            if size >= old.size() || size > available {
+                continue;
+            }
+            let new = crate::gpu_trace::scoped(device, "compacting GPU material cache storage", || {
+                let new = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("tc_material_cache_compact_batch"),
+                    size,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_material_cache_trim") });
+                encoder.copy_buffer_to_buffer(&old, 0, &new, 0, size);
+                queue.submit([encoder.finish()]);
+                new
+            });
+            let Ok(new) = new else { continue };
+            let Some(pages) = self.allocations.remove(&old) else { continue };
+            for at in &pages {
+                if let Some(page) = self.pages.get_mut(at) {
+                    page.pixels.use_allocation(new.clone());
+                }
+            }
+            self.allocations.insert(new, pages);
+            self.bytes -= old.size() - size;
+            // Until the copies finish both buffers still occupy memory.
+            available -= size;
+        }
     }
 }
 
@@ -187,9 +241,6 @@ fn page_coordinates(region: CompositeRegion) -> impl Iterator<Item = [u32; 2]> {
 impl Drop for BelowCache {
     fn drop(&mut self) {
         for page in self.pages.values() {
-            page.job.set(MaterialCacheState::Retry);
-        }
-        if let Some(page) = &self.preparing {
             page.job.set(MaterialCacheState::Retry);
         }
     }

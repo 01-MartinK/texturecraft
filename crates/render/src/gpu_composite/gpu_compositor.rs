@@ -1,8 +1,6 @@
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use super::PRE_PASS_CHUNK_WINDOWS;
-use super::below_cache::{
-    BelowCache, CacheLayout, MATERIAL_CACHE_BATCH, MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState, PageCodec, PreparingPage, RestoreRegion,
-};
+use super::below_cache::{BelowCache, CacheLayout, MATERIAL_CACHE_BATCH, MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState, PageCodec, RestoreRegion};
 use super::{FIRST_GENERATOR, MaterialCacheUse, MaterialUnderlay, generator_p2, generator_p3a, p3b};
 use std::sync::{Mutex, PoisonError, mpsc};
 
@@ -924,6 +922,11 @@ impl GpuCompositor {
         (self.below_cache.stored_bytes(), self.cache_use)
     }
 
+    pub(crate) fn reclaim_material_cache_capacity(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let available = self.memory_budget.saturating_sub(self.held_bytes());
+        self.below_cache.reclaim_unused_capacity(device, queue, available);
+    }
+
     pub(crate) fn prepare_material_below(
         &mut self,
         gpu: (&wgpu::Device, &wgpu::Queue),
@@ -955,23 +958,19 @@ impl GpuCompositor {
             return Ok(());
         }
 
-        if let Some(mut pending) = self.below_cache.preparing.take() {
-            if pending.job.same(job) {
-                let available = self.memory_budget.saturating_sub(self.held_bytes() + pending.pixels.bytes());
-                let Some(codec) = &self.below_codec else { return Err("The material cache encoder is missing.".into()) };
-                match codec.finish(device, queue, &mut pending.pixels, available) {
-                    Some(result) => self.below_cache.insert(pending.region, result?, pending.job)?,
-                    None => self.below_cache.preparing = Some(pending),
-                }
-                return Ok(());
-            }
-            pending.job.set(MaterialCacheState::Retry);
-        }
-
         if !self.pipelines_ready(device, program)? {
             return Err(GPU_PIPELINES_PENDING.into());
         }
         self.prepare_page_codec(device)?;
+        let packed = PageCodec::packed_capacity(pixels, plan.words);
+        let raw_bytes = u64::from(pixels[0]) * u64::from(pixels[1]) * u64::from(plan.words) * 4;
+        if packed > scratch_limit(&device.limits()) {
+            return Err("The packed material cache batch exceeds the adapter's storage buffer limit.".into());
+        }
+        let available = self.memory_budget.saturating_sub(self.held_bytes());
+        if raw_bytes + packed > available {
+            return Err("The GPU cache budget has no room for this batch of material pages.".into());
+        }
         let raw = crate::gpu_trace::scoped(device, "material cache working page", || {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("tc_material_cache_working_page"),
@@ -992,9 +991,12 @@ impl GpuCompositor {
         std::mem::swap(&mut self.scratch, &mut self.warm_scratch);
         std::mem::swap(&mut self.paint_upload, &mut self.warm_paint_upload);
         captured?;
+        if raw_bytes + packed > self.memory_budget.saturating_sub(self.held_bytes()) {
+            return Err("The GPU cache budget has no room for this batch of material pages.".into());
+        }
         let Some(codec) = &self.below_codec else { return Err("The material cache encoder is missing.".into()) };
-        let pixels = codec.begin(device, queue, raw, pixels, plan.channels)?;
-        self.below_cache.preparing = Some(PreparingPage { region: view, pixels, job: job.clone() });
+        let pages = codec.store(device, queue, &raw, pixels, plan.channels)?;
+        self.below_cache.insert(view, pages, job.clone())?;
         Ok(())
     }
 
@@ -2070,9 +2072,7 @@ mod tests {
         assert!(prime.below_cache.as_ref().is_some_and(|plan| plan.cut == prime.layer_count), "the new paint layer is still empty");
         let job = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [size.0, size.1]));
         compositor.prepare_material_below((device, queue), &prime, (0, size, 0), &job).unwrap();
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        compositor.prepare_material_below((device, queue), &prime, (0, size, 0), &job).unwrap();
-        assert_eq!(job.state(), MaterialCacheState::Ready);
+        assert_eq!(job.state(), MaterialCacheState::Ready, "the submitted cache can serve subsequent draws on the same queue without a CPU readback");
         let cached_bytes = compositor.below_cache.bytes(0);
         assert!(cached_bytes > 0);
         assert_eq!(compositor.below_cache.hits, 0);

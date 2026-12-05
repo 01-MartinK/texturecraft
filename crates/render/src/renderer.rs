@@ -1728,7 +1728,7 @@ impl Renderer {
         }
     }
 
-    /// Prepare one page of committed lower material without modifying the display textures.
+    /// Prepare a batch of committed lower material without modifying the display textures.
     pub fn warm_material_below(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ts: usize, program: &CompositeProgram, job: &MaterialCacheJob) {
         let Some(set) = self.sets.get(ts) else {
             job.set(MaterialCacheState::Retry);
@@ -1763,6 +1763,13 @@ impl Renderer {
     /// Allocated lower-layer cache storage and the cache path of the last material update.
     pub fn material_cache_diagnostics(&self) -> (u64, crate::gpu_composite::MaterialCacheUse) {
         self.compositor.as_ref().map_or((0, crate::gpu_composite::MaterialCacheUse::Ineligible), GpuCompositor::material_cache_diagnostics)
+    }
+
+    /// Reclaim unused reservation bytes on the GPU during an idle viewport update.
+    pub fn reclaim_material_cache_capacity(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if let Some(compositor) = &mut self.compositor {
+            compositor.reclaim_material_cache_capacity(device, queue);
+        }
     }
 
     /// Bytes of the GPU compositor's last update: its working buffer and its paint upload buffer.
