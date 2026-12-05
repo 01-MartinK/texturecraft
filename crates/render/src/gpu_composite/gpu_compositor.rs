@@ -1,6 +1,8 @@
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use super::PRE_PASS_CHUNK_WINDOWS;
-use super::below_cache::{BelowCache, CacheLayout, MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState, PageCodec, PreparingPage, RestoreRegion};
+use super::below_cache::{
+    BelowCache, CacheLayout, MATERIAL_CACHE_BATCH, MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState, PageCodec, PreparingPage, RestoreRegion,
+};
 use super::{FIRST_GENERATOR, MaterialUnderlay, generator_p2, generator_p3a, p3b};
 use std::sync::{Mutex, PoisonError, mpsc};
 
@@ -19,6 +21,7 @@ use super::{
 const CAPTURE_BYTES_PER_TEXEL: u32 = 16;
 // Keep the prefix's input atlases and maps separate from the live stack and its anchor captures.
 const WARM_SET: usize = 1 << (usize::BITS - 2);
+const SUFFIX_SET: usize = 1 << (usize::BITS - 3);
 
 type PendingCodec = Mutex<mpsc::Receiver<Result<PageCodec, String>>>;
 
@@ -115,6 +118,8 @@ pub(crate) struct GpuCompositor {
     skip_below_once: bool,
     /// The working buffer of the last update, reused while the next one fits it
     pub(super) scratch: Option<wgpu::Buffer>,
+    warm_scratch: Option<wgpu::Buffer>,
+    warm_paint_upload: Option<wgpu::Buffer>,
     /// Bytes of the last update's working space and paint upload (tests report them)
     pub(super) update_bytes: [u64; 2],
 }
@@ -269,6 +274,8 @@ impl GpuCompositor {
             pending_below_codec: None,
             skip_below_once: false,
             scratch: None,
+            warm_scratch: None,
+            warm_paint_upload: None,
             update_bytes: [0; 2],
         }
     }
@@ -402,8 +409,17 @@ impl GpuCompositor {
             let underlay = self.underlays.get(&key).map_or(0, |(_, buffer)| buffer.size());
             baked + id_bake + atlas + micro + underlay + self.below_cache.bytes(key)
         };
-        let warm = if self.below_cache.owned_by(ts) { key_bytes(WARM_SET) + key_bytes(usize::MAX - WARM_SET) } else { 0 };
-        key_bytes(ts) + key_bytes(usize::MAX - ts) + warm
+        let below = if self.below_cache.owned_by(ts) {
+            key_bytes(WARM_SET)
+                + key_bytes(usize::MAX - WARM_SET)
+                + key_bytes(SUFFIX_SET)
+                + key_bytes(usize::MAX - SUFFIX_SET)
+                + self.warm_scratch.as_ref().map_or(0, wgpu::Buffer::size)
+                + self.warm_paint_upload.as_ref().map_or(0, wgpu::Buffer::size)
+        } else {
+            0
+        };
+        key_bytes(ts) + key_bytes(usize::MAX - ts) + below
     }
 
     /// Bytes the UV surfaces (their vertices included) and coverage buffers of the tracked grids
@@ -482,6 +498,8 @@ impl GpuCompositor {
         self.orphan_grids.clear();
         self.scratch = None;
         self.paint_upload = None;
+        self.warm_scratch = None;
+        self.warm_paint_upload = None;
         self.last_use.clear();
     }
 
@@ -607,7 +625,9 @@ impl GpuCompositor {
     }
 
     fn release_warm_inputs(&mut self) {
-        for key in [WARM_SET, usize::MAX - WARM_SET] {
+        self.warm_scratch = None;
+        self.warm_paint_upload = None;
+        for key in [WARM_SET, usize::MAX - WARM_SET, SUFFIX_SET, usize::MAX - SUFFIX_SET] {
             self.release_input_key(key);
             let grids = self.grids.remove(&key).unwrap_or_default();
             self.release_unread_grids(&grids);
@@ -912,16 +932,19 @@ impl GpuCompositor {
         let extent = ((size.0 >> shift).max(1), (size.1 >> shift).max(1));
         let view = job.region.viewport(shift, extent);
         let pixels = [view.max[0].saturating_sub(view.min[0]), view.max[1].saturating_sub(view.min[1])];
-        let expected = [view.min[0].saturating_add(MATERIAL_CACHE_PAGE).min(extent.0), view.min[1].saturating_add(MATERIAL_CACHE_PAGE).min(extent.1)];
-        if pixels.contains(&0) || view.max != expected || view.min.iter().any(|p| p % MATERIAL_CACHE_PAGE != 0) {
-            return Err("The material cache job does not cover an aligned viewport page.".into());
+        let aligned_end = view.max.into_iter().zip([extent.0, extent.1]).all(|(end, limit)| end == limit || end % MATERIAL_CACHE_PAGE == 0);
+        let bounded = pixels.into_iter().zip(MATERIAL_CACHE_BATCH).all(|(side, pages)| side <= pages * MATERIAL_CACHE_PAGE);
+        if pixels.contains(&0) || !bounded || !aligned_end || view.min.iter().any(|p| p % MATERIAL_CACHE_PAGE != 0) {
+            return Err("The material cache job does not cover a rectangle of aligned viewport pages.".into());
         }
         let padding = program.coverage.as_ref().map_or(0, |(_, radius)| *radius);
         if self.below_cache.select(ts, &plan.identity, CacheLayout { extent, shift, padding, channels: plan.channels }) {
             self.release_warm_inputs();
         }
-        let at = view.min.map(|p| p / MATERIAL_CACHE_PAGE);
-        if self.below_cache.reuse(at, job) {
+        if self.below_cache.occupied.is_none() {
+            self.below_cache.occupied = job.occupied.clone();
+        }
+        if self.below_cache.reuse(view, job) {
             return Ok(());
         }
 
@@ -930,7 +953,7 @@ impl GpuCompositor {
                 let available = self.memory_budget.saturating_sub(self.held_bytes() + pending.pixels.bytes());
                 let Some(codec) = &self.below_codec else { return Err("The material cache encoder is missing.".into()) };
                 match codec.finish(device, queue, &mut pending.pixels, available) {
-                    Some(result) => self.below_cache.insert(pending.at, result?, pending.job),
+                    Some(result) => self.below_cache.insert(pending.region, result?, pending.job)?,
                     None => self.below_cache.preparing = Some(pending),
                 }
                 return Ok(());
@@ -954,10 +977,17 @@ impl GpuCompositor {
                 view_formats: &[],
             })
         })?;
-        self.compose_frame(gpu, program, (WARM_SET, size, shift, Some(job.region)), (&[], Some((&raw, view.min))), &mut None)?;
+        // A wide background band and a small live dab use very different scratch sizes.
+        // Retain both so alternating between them does not churn GPU allocations.
+        std::mem::swap(&mut self.scratch, &mut self.warm_scratch);
+        std::mem::swap(&mut self.paint_upload, &mut self.warm_paint_upload);
+        let captured = self.compose_frame(gpu, program, (WARM_SET, size, shift, Some(job.region)), (&[], Some((&raw, view.min))), &mut None);
+        std::mem::swap(&mut self.scratch, &mut self.warm_scratch);
+        std::mem::swap(&mut self.paint_upload, &mut self.warm_paint_upload);
+        captured?;
         let Some(codec) = &self.below_codec else { return Err("The material cache encoder is missing.".into()) };
         let pixels = codec.begin(device, queue, raw, pixels, plan.channels)?;
-        self.below_cache.preparing = Some(PreparingPage { at, pixels, job: job.clone() });
+        self.below_cache.preparing = Some(PreparingPage { region: view, pixels, job: job.clone() });
         Ok(())
     }
 
@@ -1003,9 +1033,6 @@ impl GpuCompositor {
         let skip_below = std::mem::take(&mut self.skip_below_once);
         self.largest_paint_words = 0;
 
-        // P2: the anchor heights micro details read, composited by their capture programs first
-        let captures = if program.micro.captures_anchors() { generator_p2::compose_captures(self, gpu, (ts, source_size), program)? } else { Vec::new() };
-
         let extent = if cache_target.is_some() {
             ((source_size.0 >> shift).max(1), (source_size.1 >> shift).max(1))
         } else if program.is_capture() {
@@ -1023,12 +1050,27 @@ impl GpuCompositor {
                 self.release_warm_inputs();
             }
         }
+        let target = (ts, source_size, shift, region);
         let region = region.map(|r| r.viewport(shift, extent)).unwrap_or(CompositeRegion { min: [0; 2], max: [extent.0, extent.1] });
-        let use_pages = below.is_some() && cache_target.is_none() && self.below_cache.intersects(region);
-        let skip_all_fields = use_pages
-            && self.below_cache.covers(region)
-            && below.is_some_and(|below| below.skip_fields && program.filters.stages.iter().all(|stage| stage.layer < below.cut));
+        let can_use_pages = below.is_some() && cache_target.is_none();
+        if can_use_pages
+            && let Some(suffix) = program.cached_suffix.as_deref()
+            && suffix.coverage.as_ref().map_or(0, |(_, radius)| *radius) == program.coverage.as_ref().map_or(0, |(_, radius)| *radius)
+            && self.below_cache.covers_surface(region, suffix.coverage.is_some())
+            && self.pipelines_ready(device, suffix).unwrap_or(false)
+            && self.below_cache.covers_surface(region, suffix.coverage.is_some())
+        {
+            return self.compose_frame(gpu, suffix, target, (textures, None), submitted);
+        }
+        // A pipeline compile can free cached inputs on memory pressure.
+        let use_pages = can_use_pages && self.below_cache.intersects(region);
+        let fully_cached = use_pages && self.below_cache.covers_surface(region, program.coverage.is_some());
+        let skip_all_fields =
+            use_pages && fully_cached && below.is_some_and(|below| below.skip_fields && program.filters.stages.iter().all(|stage| stage.layer < below.cut));
         let below = below.filter(|_| use_pages || cache_target.is_some());
+        // A ready suffix needs a subset of the full program's images and maps. Retain
+        // both sets of inputs when a stroke crosses from a ready page into a cold one.
+        let ts = if program.below_cache.as_ref().is_some_and(|below| below.cut == 0) { SUFFIX_SET } else { ts };
 
         // Capture output starts at row zero even when its source band starts later
         let output_top = if program.is_capture() { region.min[1] } else { 0 };
@@ -1037,6 +1079,10 @@ impl GpuCompositor {
         if width == 0 || height == 0 {
             return Ok(());
         }
+
+        // P2: the anchor heights micro details read, composited by their capture programs first.
+        // A cached suffix leaves the lower captures and their input uploads out of this draw.
+        let captures = if program.micro.captures_anchors() { generator_p2::compose_captures(self, gpu, (ts, source_size), program)? } else { Vec::new() };
 
         let selection_work = if program.id_bake.is_some() {
             program.operations.iter().filter(|op| op.ids[1] == COLOR_SELECTION_OPCODE).map(|op| u64::from(op.procedural[2])).sum()
@@ -2004,13 +2050,11 @@ mod tests {
         let mut prime = CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
         prime.cache_material_below(upper, identity.clone(), 0, None);
         assert!(prime.below_cache.as_ref().is_some_and(|plan| plan.cut == prime.layer_count), "the new paint layer is still empty");
-        let jobs = [0, 128].map(|x| MaterialCacheJob::new(CompositeRegion::from_pixels([x, 0], [x + 128, 128])));
-        for job in &jobs {
-            compositor.prepare_material_below((device, queue), &prime, (0, size, 0), job).unwrap();
-            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            compositor.prepare_material_below((device, queue), &prime, (0, size, 0), job).unwrap();
-            assert_eq!(job.state(), MaterialCacheState::Ready);
-        }
+        let job = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [size.0, size.1]));
+        compositor.prepare_material_below((device, queue), &prime, (0, size, 0), &job).unwrap();
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        compositor.prepare_material_below((device, queue), &prime, (0, size, 0), &job).unwrap();
+        assert_eq!(job.state(), MaterialCacheState::Ready);
         let cached_bytes = compositor.below_cache.bytes(0);
         assert!(cached_bytes > 0);
         assert_eq!(compositor.below_cache.hits, 0);
@@ -2018,26 +2062,30 @@ mod tests {
         pixels.layer_mut(upper, color, size).set(175, 76, &[0, 0, 60000, u16::MAX]);
 
         // This dirty rectangle straddles the cache page boundary and uses different bands
-        // from the two preparation jobs.
+        // from the background capture.
         let dirty = CompositeRegion::from_pixels([32, 63], [192, 97]);
         let draw = |compositor: &mut GpuCompositor, pixels: &PixelStore, identity: Option<&Arc<()>>| {
             let mut program = CompositeProgram::try_compile_region(&project, pixels, 0, Some(dirty)).unwrap();
             if let Some(identity) = identity {
                 program.cache_material_below(upper, identity.clone(), 0, Some(dirty));
+                let suffix = CompositeProgram::try_compile_above(&project, pixels, 0, 1, Some(dirty), None).unwrap();
+                program.set_cached_suffix(suffix);
             }
             compositor.compose((device, queue), &program, (0, size, 0, Some(dirty)), &[&output], &mut None).unwrap();
             Readback::blocking(device, queue, &output).unwrap().2
         };
         let painted = draw(&mut compositor, &pixels, Some(&identity));
+        let cached_upload = compositor.largest_paint_words;
         assert_eq!(compositor.below_cache.bytes(0), cached_bytes, "foreground painting cannot build more cache pages");
         assert!(compositor.below_cache.hits >= 2, "the first stroke reuses both prepared pages");
         let uncached = draw(&mut compositor, &pixels, None);
+        assert!(cached_upload < compositor.largest_paint_words, "the cached draw uploads only paint from the suffix");
         assert!(painted.iter().zip(&uncached).all(|(&cached, &reference)| cached.abs_diff(reference) <= 1));
 
         pixels.layer_mut(lower, color, size).set(56, 78, &[0, 50000, 0, u16::MAX]);
         let edited = draw(&mut compositor, &pixels, Some(&Arc::new(())));
         assert_eq!(compositor.below_cache.bytes(0), 0);
-        assert!(jobs.iter().all(|job| job.state() == MaterialCacheState::Retry));
+        assert_eq!(job.state(), MaterialCacheState::Retry);
         assert_eq!(edited, draw(&mut compositor, &pixels, None));
     }
 

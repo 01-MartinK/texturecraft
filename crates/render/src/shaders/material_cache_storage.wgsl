@@ -1,5 +1,6 @@
 struct PageParams {
-    // Raw page width and height in display texels.
+    // Classification and packing use batch extent, page columns and page side. Restore uses
+    // the cached page's extent and header word.
     page: vec4<u32>,
     // Page-local copy origin and extent, used by restore.
     rect: vec4<u32>,
@@ -23,8 +24,13 @@ const SNORM16: u32 = 3u;
 const HALF: u32 = 4u;
 const BFLOAT16: u32 = 5u;
 
-fn raw_value(texel: u32, plane: u32) -> u32 {
-    let pixel = vec2<u32>(texel % params.page.x, texel / params.page.x);
+fn page_rect(index: u32) -> vec4<u32> {
+    let origin = vec2<u32>(index % params.page.z, index / params.page.z) * params.page.w;
+    return vec4<u32>(origin, min(params.page.xy - origin, vec2<u32>(params.page.w)));
+}
+
+fn raw_value(texel: u32, plane: u32, rect: vec4<u32>) -> u32 {
+    let pixel = rect.xy + vec2<u32>(texel % rect.z, texel / rect.z);
     return textureLoad(raw_page, vec2<i32>(pixel), i32(plane), 0).x;
 }
 
@@ -43,11 +49,12 @@ fn classify_page(
     @builtin(workgroup_id) group: vec3<u32>,
     @builtin(num_workgroups) groups: vec3<u32>,
 ) {
-    let area = params.page.x * params.page.y;
+    let rect = page_rect(group.z);
+    let area = rect.z * rect.w;
     var low = 0xffffffffu;
     var high = 0u;
     for (var texel = group.x * 64u + lane; texel < area; texel += groups.x * 64u) {
-        let value = sort_key(raw_value(texel, group.y));
+        let value = sort_key(raw_value(texel, group.y, rect));
         low = min(low, value);
         high = max(high, value);
     }
@@ -63,7 +70,8 @@ fn classify_page(
         workgroupBarrier();
     }
     if lane == 0u {
-        bounds[group.y * groups.x + group.x] = vec2<u32>(lows[0], highs[0]);
+        let plane = group.z * groups.y + group.y;
+        bounds[plane * groups.x + group.x] = vec2<u32>(lows[0], highs[0]);
     }
 }
 
@@ -97,27 +105,29 @@ fn pack_sample(bits: u32, encoding: u32) -> u32 {
 }
 
 @compute @workgroup_size(64)
-fn pack_page(@builtin(global_invocation_id) id: vec3<u32>) {
-    let header = id.y * 2u;
+fn pack_page(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
+    let header = (id.z * groups.y + id.y) * 2u;
     let encoding = packed[header];
     if encoding == CONSTANT { return; }
 
     let samples_per_word = select(2u, 4u, encoding == UNORM8);
     let bits_per_sample = 32u / samples_per_word;
     let start = id.x * samples_per_word;
-    let area = params.page.x * params.page.y;
+    let rect = page_rect(id.z);
+    let area = rect.z * rect.w;
     if start >= area { return; }
 
     var word = 0u;
     for (var sample = 0u; sample < samples_per_word && start + sample < area; sample++) {
-        word |= pack_sample(raw_value(start + sample, id.y), encoding) << (sample * bits_per_sample);
+        word |= pack_sample(raw_value(start + sample, id.y, rect), encoding) << (sample * bits_per_sample);
     }
     packed[packed[header + 1u] + id.x] = word;
 }
 
 fn unpack_sample(plane: u32, texel: u32) -> u32 {
-    let encoding = cached[plane * 2u];
-    let offset = cached[plane * 2u + 1u];
+    let header = params.page.z + plane * 2u;
+    let encoding = cached[header];
+    let offset = cached[header + 1u];
     if encoding == CONSTANT { return offset; }
 
     let samples_per_word = select(2u, 4u, encoding == UNORM8);

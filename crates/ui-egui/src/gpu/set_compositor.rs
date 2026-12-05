@@ -45,6 +45,7 @@ pub(super) struct SetCompositor {
 #[cfg(not(target_arch = "wasm32"))]
 struct GpuBelow {
     layer: LayerId,
+    first: usize,
     view: CompositeKey,
     stroke: Option<u64>,
     environment: LitEnvironment,
@@ -75,7 +76,7 @@ impl GpuBelow {
             return None;
         }
         let stack = super::underlay::stack_key(session, ts, lower)?;
-        let mut current = Self { layer, view, stroke: None, environment: LitEnvironment::of(session), stack, identity: Arc::default() };
+        let mut current = Self { layer, first, view, stroke: None, environment: LitEnvironment::of(session), stack, identity: Arc::default() };
         if let Some(previous) = previous.filter(|cache| cache.stack == current.stack) {
             current.identity = previous.identity;
             current.stroke = previous.stroke;
@@ -111,17 +112,24 @@ impl SetCompositor {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn keep_lower_material(&mut self, session: &Session, region: Option<CompositeRegion>, stroke: Option<u64>, program: &mut CompositeProgram) {
-        let Some(cache) = &mut self.gpu_below else { return };
+    fn keep_lower_material(
+        &mut self,
+        session: &Session,
+        region: Option<CompositeRegion>,
+        stroke: Option<u64>,
+        program: &mut CompositeProgram,
+    ) -> Option<CompositeRegion> {
+        let cache = self.gpu_below.as_mut()?;
         let owner = session.doc.project.content_layer(cache.layer).map(|layer| layer.id);
         if session.stroke_active() && session.stroke_paint_owner() != owner {
             cache.stroke = None;
-            return;
+            return None;
         }
         let finishing_same_stroke = cache.stroke.is_some() && cache.stroke == self.stroke;
         let dirty = if stroke.is_some() || finishing_same_stroke { region } else { None };
         program.cache_material_below(cache.layer, cache.identity.clone(), cache.view.shift, dirty);
         cache.stroke = stroke;
+        dirty
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -298,7 +306,7 @@ impl SetCompositor {
         };
         let region = changed_tiles
             .and_then(|tiles| CompositeRegion::from_tiles(tiles.iter().copied()))
-            .map(|r| if padding.is_some() { r.expanded(texturecraft_engine::texel::TILE) } else { r });
+            .map(|r| if padding.is_some() { r.expanded(texturecraft_engine::session::DISPLAY_PADDING) } else { r });
         if changed_tiles.is_some() && region.is_none() {
             self.current = Some(key);
             self.stroke = stroke_id;
@@ -356,6 +364,8 @@ impl SetCompositor {
                 None => CompositeProgram::try_compile_with_brush(&project, pixels, ts, region, brush.clone()),
             },
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut below_dirty = None;
         let mut program = match program {
             Ok(program) => {
                 #[cfg(not(target_arch = "wasm32"))]
@@ -363,7 +373,7 @@ impl SetCompositor {
                     let mut program = program;
                     self.underlay = None;
                     if mask.is_none() && ts == session.ts() && session.solo.is_none() {
-                        self.keep_lower_material(session, region, stroke_id, &mut program);
+                        below_dirty = self.keep_lower_material(session, region, stroke_id, &mut program);
                     } else {
                         self.gpu_below = None;
                     }
@@ -382,7 +392,7 @@ impl SetCompositor {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some((layer, first)) = underlay_layer {
-                    let Ok(mut suffix) = CompositeProgram::try_compile_above(&project, pixels, ts, first, region, brush) else {
+                    let Ok(mut suffix) = CompositeProgram::try_compile_above(&project, pixels, ts, first, region, brush.clone()) else {
                         self.drop_underlay();
                         return Err(reason);
                     };
@@ -398,8 +408,8 @@ impl SetCompositor {
                 return Err(reason);
             }
         };
-        if let Some(padding) = padding {
-            program.set_coverage(padding, texturecraft_engine::session::DISPLAY_PADDING);
+        if let Some(padding) = &padding {
+            program.set_coverage(padding.clone(), texturecraft_engine::session::DISPLAY_PADDING);
         }
         if let Err(reason) = program.set_surface_inputs(&session.mesh, &cache.gbuf, session.doc.baked.get(&ts)) {
             if stroke_id.is_none() {
@@ -409,6 +419,20 @@ impl SetCompositor {
         }
 
         program.set_tile_images(&session.images);
+        #[cfg(not(target_arch = "wasm32"))]
+        if program.has_material_below()
+            && let Some(cache_below) = &self.gpu_below
+            && let Some(dirty) = below_dirty
+            && let Ok(mut suffix) = CompositeProgram::try_compile_above(&project, pixels, ts, cache_below.first, Some(dirty), brush)
+        {
+            if let Some(padding) = padding {
+                suffix.set_coverage(padding, texturecraft_engine::session::DISPLAY_PADDING);
+            }
+            if suffix.set_surface_inputs(&session.mesh, &cache.gbuf, session.doc.baked.get(&ts)).is_ok() {
+                suffix.set_tile_images(&session.images);
+                program.set_cached_suffix(suffix);
+            }
+        }
         self.environment = program.environment().map(|_| LitEnvironment::of(session));
         self.neutral = program.is_neutral();
         if !current {

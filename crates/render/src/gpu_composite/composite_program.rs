@@ -20,6 +20,7 @@ const MAX_PADDING_SEARCH_RADIUS: u32 = 15;
 pub struct CompositeProgram {
     pub(super) underlay: Option<Arc<MaterialUnderlay>>,
     pub(super) below_cache: Option<super::below_cache::BelowPlan>,
+    pub(super) cached_suffix: Option<Box<Self>>,
     pub(super) operations: Vec<Operation>,
     pub(super) layer_count: u32,
     pub(super) filters: FilterPlan,
@@ -110,6 +111,21 @@ impl CompositeProgram {
     /// There is a nonempty lower stack to prepare on the device.
     pub fn has_material_below(&self) -> bool {
         self.below_cache.is_some()
+    }
+
+    /// Once the whole update is covered by the cache, this program can run with only
+    /// the draw and paint sources at and above the selected root.
+    pub fn set_cached_suffix(&mut self, mut suffix: Self) {
+        let Some(below) = &mut self.below_cache else { return };
+        if suffix.filters.stages.iter().any(|stage| stage.anchor.is_some()) {
+            return;
+        }
+        below.skip_fields = true;
+        suffix.below_cache =
+            Some(super::below_cache::BelowPlan { identity: below.identity.clone(), cut: 0, skip_fields: true, channels: below.channels, words: below.words });
+        suffix.display_outputs = self.display_outputs;
+        self.region = suffix.region;
+        self.cached_suffix = Some(Box::new(suffix));
     }
 
     /// Maximum size of a resident linear material underlay for this device.
@@ -802,6 +818,7 @@ impl CompositeProgram {
         Ok(Self {
             underlay: None,
             below_cache: None,
+            cached_suffix: None,
             operations,
             layer_count,
             filters,
@@ -903,6 +920,7 @@ impl CompositeProgram {
         Ok(Self {
             underlay: None,
             below_cache: None,
+            cached_suffix: None,
             operations,
             layer_count: 1,
             filters,

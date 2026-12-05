@@ -7,7 +7,7 @@ use texturecraft_engine::Session;
 use texturecraft_engine::geom::glam::Vec2;
 use texturecraft_engine::session::DISPLAY_PADDING;
 use texturecraft_engine::texel::TILE;
-use texturecraft_render::gpu_composite::{CompositeProgram, CompositeRegion, MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState};
+use texturecraft_render::gpu_composite::{CompositeProgram, CompositeRegion, MATERIAL_CACHE_BATCH, MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState};
 
 use crate::viewport::MaterialPriority;
 
@@ -16,12 +16,56 @@ use super::LayerId;
 type Page = (u32, u32);
 type Extent = (u32, u32);
 
-/// Keep one selected material's preparation and at most one submitted page.
+// Adjacent pages can share the expensive input halo. Keep the hover block smaller
+// so the brush's first page is ready sooner and general work still has room to batch.
+const HOVER_BATCH: [u32; 2] = [4, 4];
+const BACKGROUND_BATCH: [u32; 2] = MATERIAL_CACHE_BATCH;
+const IDLE_FRAME_GRACE: Duration = Duration::from_millis(75);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PageBlock {
+    first: [u32; 2],
+    last: [u32; 2],
+}
+
+impl PageBlock {
+    fn new((x, y): Page) -> Self {
+        Self { first: [x, y], last: [x, y] }
+    }
+
+    fn contains(self, (x, y): Page) -> bool {
+        (self.first[0]..=self.last[0]).contains(&x) && (self.first[1]..=self.last[1]).contains(&y)
+    }
+
+    fn pages(self) -> impl Iterator<Item = Page> {
+        (self.first[1]..=self.last[1]).flat_map(move |y| (self.first[0]..=self.last[0]).map(move |x| (x, y)))
+    }
+
+    fn smaller(self) -> Option<[u32; 2]> {
+        let mut size = [self.last[0] - self.first[0] + 1, self.last[1] - self.first[1] + 1];
+        let axis = usize::from(size[1] > size[0]);
+        if size[axis] == 1 {
+            return None;
+        }
+        size[axis] = size[axis].div_ceil(2);
+        Some(size)
+    }
+
+    fn region(self, (width, height): Extent, shift: u32) -> CompositeRegion {
+        CompositeRegion::from_pixels(
+            self.first.map(|page| (page * MATERIAL_CACHE_PAGE) << shift),
+            [(((self.last[0] + 1) * MATERIAL_CACHE_PAGE).min(width)) << shift, (((self.last[1] + 1) * MATERIAL_CACHE_PAGE).min(height)) << shift],
+        )
+    }
+}
+
+/// Keep one selected material's preparation and at most one submitted block.
 #[derive(Default)]
 pub(super) struct MaterialWarmup {
     preparation: Option<Preparation>,
     flight: Option<InFlight>,
     paused: bool,
+    idle_deadline: Option<Instant>,
 }
 
 struct Preparation {
@@ -30,6 +74,7 @@ struct Preparation {
     program: WarmProgram,
     refused: bool,
     retry: RetryBackoff,
+    batch_limits: [u32; 2],
 }
 
 enum WarmProgram {
@@ -40,6 +85,7 @@ enum WarmProgram {
 
 struct Prepared {
     program: Arc<CompositeProgram>,
+    occupied: Arc<BTreeSet<Page>>,
     pages: BTreeSet<Page>,
     completed: Vec<Page>,
     watch: Option<MaterialCacheJob>,
@@ -50,7 +96,7 @@ struct Prepared {
 struct InFlight {
     scope: WarmScope,
     program: Arc<CompositeProgram>,
-    page: Page,
+    block: PageBlock,
     job: MaterialCacheJob,
     dispatch: Arc<AtomicU8>,
 }
@@ -138,7 +184,11 @@ impl MaterialWarmup {
 
     pub(super) fn poll_after(&self) -> Option<Duration> {
         let preparation = self.preparation.as_ref()?;
-        self.pending().then(|| preparation.retry.remaining(Instant::now()).max(Duration::from_millis(16)))
+        self.pending().then(|| {
+            let now = Instant::now();
+            let deferred = self.idle_deadline.map_or(Duration::ZERO, |deadline| deadline.saturating_duration_since(now));
+            preparation.retry.remaining(now).max(deferred).max(Duration::from_millis(16))
+        })
     }
 
     pub(super) fn wants_priority(&self, identity: Option<&Arc<()>>, memory_budget_mb: u32) -> bool {
@@ -158,10 +208,11 @@ impl MaterialWarmup {
         }
         if self.preparation.as_ref().is_some_and(|preparation| scope.is_none_or(|scope| !preparation.scope.matches(scope))) {
             self.preparation = None;
+            self.idle_deadline = None;
         }
     }
 
-    fn finish_page(&mut self, now: Instant) {
+    fn finish_block(&mut self, now: Instant) {
         let Some(flight) = &self.flight else { return };
         let state = flight.job.state();
         let dropped = flight.dispatch.load(Ordering::Acquire) == QUEUED && Arc::strong_count(&flight.dispatch) == 1;
@@ -173,20 +224,31 @@ impl MaterialWarmup {
         let WarmProgram::Prepared(prepared) = &mut preparation.program else { return };
         match state {
             MaterialCacheState::Retry => {
-                prepared.pages.insert(flight.page);
+                prepared.pages.extend(flight.block.pages());
+                if let Some(limits) = flight.block.smaller() {
+                    preparation.batch_limits = limits;
+                }
                 preparation.retry.failed(now);
             }
             MaterialCacheState::Pending => {
-                prepared.pages.insert(flight.page);
+                prepared.pages.extend(flight.block.pages());
             }
             MaterialCacheState::Ready => {
-                prepared.completed.push(flight.page);
+                prepared.completed.extend(flight.block.pages());
                 prepared.watch.get_or_insert(flight.job);
                 preparation.retry = RetryBackoff::default();
+                if prepared.pages.is_empty() {
+                    log::info!("GPU paint cache prepared {} pages for texture set {}", prepared.completed.len(), flight.scope.ts + 1);
+                }
             }
             MaterialCacheState::Refused => {
-                prepared.pages.insert(flight.page);
-                preparation.refused = true;
+                prepared.pages.extend(flight.block.pages());
+                if let Some(limits) = flight.block.smaller() {
+                    preparation.batch_limits = limits;
+                    preparation.retry.failed(now);
+                } else {
+                    preparation.refused = true;
+                }
             }
         }
     }
@@ -195,8 +257,11 @@ impl MaterialWarmup {
         let now = Instant::now();
         let scope = selection.map(WarmScope::of);
         self.keep_scope(scope.as_ref());
-        self.finish_page(now);
+        self.finish_block(now);
         self.paused = session.stroke_active() || demand.paused || selection.is_none();
+        if self.paused || !demand.foreground_idle {
+            self.idle_deadline = None;
+        }
         let (selection, scope) = selection.zip(scope)?;
         if self.paused {
             return None;
@@ -209,10 +274,11 @@ impl MaterialWarmup {
                 program: prepare_on_worker(session, selection).map_or(WarmProgram::Unsupported, WarmProgram::Building),
                 refused: false,
                 retry: RetryBackoff::default(),
+                batch_limits: BACKGROUND_BATCH,
             });
         }
 
-        if !demand.can_submit {
+        if !demand.foreground_idle {
             return None;
         }
         if let Some(flight) = &mut self.flight {
@@ -227,6 +293,7 @@ impl MaterialWarmup {
             preparation.memory_budget_mb = selection.memory_budget_mb;
             preparation.refused = false;
             preparation.retry = RetryBackoff::default();
+            preparation.batch_limits = BACKGROUND_BATCH;
         }
         if preparation.refused || !preparation.retry.remaining(now).is_zero() {
             return None;
@@ -243,16 +310,18 @@ impl MaterialWarmup {
             prepared.pages.extend(prepared.completed.drain(..));
             prepared.watch = None;
         }
-        let page = take_page(&mut prepared.pages, prepared.extent, demand.priority, demand.visible_uv)?;
-        let (width, height) = prepared.extent;
-        let (left, top) = (page.0 * MATERIAL_CACHE_PAGE, page.1 * MATERIAL_CACHE_PAGE);
-        let shift = prepared.shift;
-        let region = CompositeRegion::from_pixels(
-            [left << shift, top << shift],
-            [(left + MATERIAL_CACHE_PAGE).min(width) << shift, (top + MATERIAL_CACHE_PAGE).min(height) << shift],
-        );
-        let job = MaterialCacheJob::new(region);
-        let flight = self.flight.insert(InFlight { scope, page, program: prepared.program.clone(), job, dispatch: Arc::default() });
+        if prepared.pages.is_empty() {
+            return None;
+        }
+        // A busy CPU frame can consume its budget on every repaint. Once the foreground
+        // has been idle for the grace period, let one bounded block make progress.
+        if !demand.frame_has_time && now < *self.idle_deadline.get_or_insert(now + IDLE_FRAME_GRACE) {
+            return None;
+        }
+        let block = take_block(&mut prepared.pages, prepared.extent, demand.priority, demand.visible_uv, preparation.batch_limits)?;
+        self.idle_deadline = None;
+        let job = MaterialCacheJob::new(block.region(prepared.extent, prepared.shift)).with_occupied_pages(prepared.occupied.clone());
+        let flight = self.flight.insert(InFlight { scope, block, program: prepared.program.clone(), job, dispatch: Arc::default() });
         Some(flight.submission())
     }
 }
@@ -269,7 +338,8 @@ pub(super) struct WarmSelection<'a> {
 pub(super) struct WarmDemand<'a> {
     pub(super) priority: &'a MaterialPriority,
     pub(super) visible_uv: Option<[Vec2; 2]>,
-    pub(super) can_submit: bool,
+    pub(super) foreground_idle: bool,
+    pub(super) frame_has_time: bool,
     pub(super) paused: bool,
 }
 
@@ -310,7 +380,7 @@ fn prepare_on_worker(session: &Session, selection: WarmSelection<'_>) -> Option<
             program.set_surface_inputs(&mesh, &gbuf, baked.as_ref()).ok()?;
             program.set_tile_images(&images);
             let pages = occupied_pages(&covered, source, extent, shift, margin);
-            Some(Prepared { program: Arc::new(program), pages, completed: Vec::new(), watch: None, extent, shift })
+            Some(Prepared { program: Arc::new(program), occupied: Arc::new(pages.clone()), pages, completed: Vec::new(), watch: None, extent, shift })
         };
         let _ = send.send(prepare());
     });
@@ -334,7 +404,33 @@ fn occupied_pages(tiles: &[Page], source: Extent, extent: Extent, shift: u32, pa
     pages
 }
 
-fn take_page(pages: &mut BTreeSet<Page>, extent: Extent, priority: &MaterialPriority, visible_uv: Option<[Vec2; 2]>) -> Option<Page> {
+fn collect_block(pages: &mut BTreeSet<Page>, seed: Page, limits: [u32; 2], eligible: impl Fn(Page) -> bool) -> PageBlock {
+    let mut block = PageBlock::new(seed);
+    for (axis, limit) in limits.into_iter().enumerate() {
+        for _ in 1..limit {
+            let mut edge = block;
+            edge.first[axis] = block.last[axis] + 1;
+            edge.last[axis] = edge.first[axis];
+            if edge.pages().all(|page| eligible(page) && pages.contains(&page)) {
+                block.last[axis] = edge.last[axis];
+                continue;
+            }
+            let Some(before) = block.first[axis].checked_sub(1) else { break };
+            edge.first[axis] = before;
+            edge.last[axis] = before;
+            if !edge.pages().all(|page| eligible(page) && pages.contains(&page)) {
+                break;
+            }
+            block.first[axis] = before;
+        }
+    }
+    for page in block.pages() {
+        pages.remove(&page);
+    }
+    block
+}
+
+fn take_block(pages: &mut BTreeSet<Page>, extent: Extent, priority: &MaterialPriority, visible_uv: Option<[Vec2; 2]>, limits: [u32; 2]) -> Option<PageBlock> {
     let page_at = |uv: Vec2| {
         let x = (uv.x * extent.0 as f32) as u32;
         let y = (uv.y * extent.1 as f32) as u32;
@@ -342,33 +438,32 @@ fn take_page(pages: &mut BTreeSet<Page>, extent: Extent, priority: &MaterialPrio
     };
     if let Some(hover) = priority.hover_uv.filter(|uv| uv.is_finite() && uv.cmpge(Vec2::ZERO).all() && uv.cmple(Vec2::ONE).all()) {
         let (x, y) = page_at(hover);
-        if pages.remove(&(x, y)) {
-            return Some((x, y));
-        }
-        for column in x.saturating_sub(1)..=x + 1 {
-            for row in y.saturating_sub(1)..=y + 1 {
-                if pages.remove(&(column, row)) {
-                    return Some((column, row));
-                }
-            }
+        let nearby = PageBlock { first: [x.saturating_sub(1), y.saturating_sub(1)], last: [x + 2, y + 2] };
+        let seed = if pages.contains(&(x, y)) { Some((x, y)) } else { nearby.pages().find(|page| pages.contains(page)) };
+        if let Some(seed) = seed {
+            let hover_limits = [limits[0].min(HOVER_BATCH[0]), limits[1].min(HOVER_BATCH[1])];
+            return Some(collect_block(pages, seed, hover_limits, |page| nearby.contains(page)));
         }
     }
     if let Some(page) = priority.camera_tiles.iter().find(|tile| pages.contains(*tile)).copied() {
-        pages.remove(&page);
-        return Some(page);
+        return Some(collect_block(pages, page, limits, |page| priority.camera_tiles.contains(&page)));
     }
     let visible_uv = visible_uv.filter(|[low, high]| low.is_finite() && high.is_finite()).map(|[low, high]| [low.max(Vec2::ZERO), high.min(Vec2::ONE)]);
     if let Some([low, high]) = visible_uv.filter(|[low, high]| low.cmplt(*high).all()) {
         let (min_x, min_y) = page_at(low);
         let (max_x, max_y) = page_at(high);
+        let visible = PageBlock { first: [min_x, min_y], last: [max_x, max_y] };
         for x in min_x..=max_x {
             if let Some(&page) = pages.range((x, min_y)..=(x, max_y)).next() {
-                pages.remove(&page);
-                return Some(page);
+                return Some(collect_block(pages, page, limits, |page| visible.contains(page)));
             }
         }
     }
-    if priority.camera_pending { None } else { pages.pop_first() }
+    if priority.camera_pending {
+        return None;
+    }
+    let page = pages.first().copied()?;
+    Some(collect_block(pages, page, limits, |_| true))
 }
 
 #[cfg(test)]
@@ -381,11 +476,88 @@ mod tests {
         let mut pages = BTreeSet::from([(0, 0), (3, 0), (6, 0), (9, 0)]);
         let extent = (10 * MATERIAL_CACHE_PAGE, MATERIAL_CACHE_PAGE);
         let first_view = MaterialPriority { hover_uv: Some(Vec2::new(0.65, 0.5)), camera_tiles: Arc::new(BTreeSet::from([(3, 0)])), camera_pending: false };
-        assert_eq!(take_page(&mut pages, extent, &first_view, None), Some((6, 0)));
+        assert_eq!(take_block(&mut pages, extent, &first_view, None, BACKGROUND_BATCH), Some(PageBlock::new((6, 0))));
         let turned = MaterialPriority { hover_uv: None, camera_tiles: Arc::new(BTreeSet::from([(6, 0), (9, 0)])), camera_pending: false };
-        assert_eq!(take_page(&mut pages, extent, &turned, None), Some((9, 0)));
-        assert_eq!(take_page(&mut pages, extent, &turned, Some([Vec2::new(0.3, 0.0), Vec2::new(0.39, 1.0)])), Some((3, 0)));
-        assert_eq!(take_page(&mut pages, extent, &turned, None), Some((0, 0)));
+        assert_eq!(take_block(&mut pages, extent, &turned, None, BACKGROUND_BATCH), Some(PageBlock::new((9, 0))));
+        assert_eq!(take_block(&mut pages, extent, &turned, Some([Vec2::new(0.3, 0.0), Vec2::new(0.39, 1.0)]), BACKGROUND_BATCH), Some(PageBlock::new((3, 0))));
+        assert_eq!(take_block(&mut pages, extent, &turned, None, BACKGROUND_BATCH), Some(PageBlock::new((0, 0))));
+    }
+
+    #[test]
+    fn warmup_coalesces_visible_rectangles_without_crossing_a_gap() {
+        let near = PageBlock { first: [0, 0], last: [7, 3] };
+        let far = PageBlock { first: [10, 0], last: [17, 3] };
+        let mut pages: BTreeSet<_> = near.pages().chain(far.pages()).collect();
+        let extent = (21 * MATERIAL_CACHE_PAGE, 4 * MATERIAL_CACHE_PAGE);
+        let first_view = MaterialPriority { camera_tiles: Arc::new(far.pages().collect()), ..Default::default() };
+        let first = take_block(&mut pages, extent, &first_view, None, BACKGROUND_BATCH).unwrap();
+        assert_eq!(first, far);
+        assert_eq!(first.pages().count(), 32);
+
+        pages.insert((20, 0));
+        let turned = MaterialPriority { camera_tiles: Arc::new(near.pages().collect()), ..Default::default() };
+        assert_eq!(take_block(&mut pages, extent, &turned, None, BACKGROUND_BATCH), Some(near));
+        assert_eq!(pages, BTreeSet::from([(20, 0)]), "the job leaves unrelated areas queued");
+    }
+
+    #[test]
+    fn warmup_hover_block_keeps_other_regions_and_prepared_pages_out_of_the_job() {
+        let all = PageBlock { first: [0, 0], last: [7, 7] };
+        let mut pages: BTreeSet<_> = all.pages().collect();
+        pages.remove(&(5, 1));
+        let extent = (8 * MATERIAL_CACHE_PAGE, 8 * MATERIAL_CACHE_PAGE);
+        let hover = MaterialPriority { hover_uv: Some(Vec2::new(3.5 / 8.0, 1.5 / 8.0)), ..Default::default() };
+        let first = take_block(&mut pages, extent, &hover, None, BACKGROUND_BATCH).unwrap();
+        assert!(first.contains((3, 1)) && !first.contains((5, 1)));
+        assert_eq!(first.pages().count(), 12, "one missing neighbor limits the rectangle without forcing a single page");
+        assert!(pages.contains(&(5, 0)) && pages.contains(&(7, 7)), "surrounding pages are still eligible for later work");
+    }
+
+    #[test]
+    fn warmup_admits_an_idle_block_when_host_frames_consistently_use_their_budget() {
+        let session = Session::new_project("Preparing lower material", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        let program = Arc::new(CompositeProgram::try_compile_region(&session.doc.project, &session.doc.pixels, 0, None).unwrap());
+        let selection = WarmSelection { ts: 0, layer: LayerId(0), identity: &Arc::new(()), shift: 0, memory_budget_mb: 0 };
+        let priority = MaterialPriority::default();
+        let demand = |foreground_idle| WarmDemand { priority: &priority, visible_uv: None, foreground_idle, frame_has_time: false, paused: false };
+        let original_pages = BTreeSet::from([(0, 0), (1, 0), (0, 1), (1, 1)]);
+        let mut warmup = MaterialWarmup {
+            preparation: Some(Preparation {
+                scope: WarmScope::of(selection),
+                memory_budget_mb: 0,
+                program: WarmProgram::Prepared(Prepared {
+                    program,
+                    occupied: Arc::new(original_pages.clone()),
+                    pages: original_pages.clone(),
+                    completed: Vec::new(),
+                    watch: None,
+                    extent: (2 * MATERIAL_CACHE_PAGE, 2 * MATERIAL_CACHE_PAGE),
+                    shift: 0,
+                }),
+                refused: false,
+                retry: RetryBackoff::default(),
+                batch_limits: BACKGROUND_BATCH,
+            }),
+            ..Default::default()
+        };
+        assert!(warmup.plan(&session, Some(selection), demand(true)).is_none());
+        assert!(warmup.idle_deadline.is_some());
+
+        warmup.idle_deadline = Some(Instant::now());
+        assert!(warmup.plan(&session, Some(selection), demand(false)).is_none(), "foreground work takes precedence over an expired deadline");
+        assert!(warmup.idle_deadline.is_none());
+
+        assert!(warmup.plan(&session, Some(selection), demand(true)).is_none());
+        warmup.idle_deadline = Some(Instant::now());
+        let queued = warmup.plan(&session, Some(selection), demand(true)).expect("an idle frame must eventually admit a batch");
+        assert_eq!(warmup.flight.as_ref().unwrap().block.pages().count(), original_pages.len());
+        assert!(warmup.idle_deadline.is_none());
+
+        drop(queued);
+        assert!(warmup.plan(&session, Some(selection), demand(false)).is_none());
+        let preparation = warmup.preparation.as_ref().unwrap();
+        let WarmProgram::Prepared(prepared) = &preparation.program else { panic!("preparation disappeared while the display was busy") };
+        assert_eq!(prepared.pages, original_pages, "a dropped callback requeues every page in its block");
     }
 
     #[test]
@@ -402,10 +574,10 @@ mod tests {
         let selection = WarmSelection { ts: 0, layer: LayerId(0), identity: &Arc::new(()), shift: 0, memory_budget_mb: 0 };
         let changed_identity = WarmSelection { identity: &Arc::new(()), ..selection };
         let priority = MaterialPriority::default();
-        let paused = || WarmDemand { priority: &priority, visible_uv: None, can_submit: true, paused: true };
+        let paused = || WarmDemand { priority: &priority, visible_uv: None, foreground_idle: true, frame_has_time: true, paused: true };
         for replacement in [WarmSelection { ts: 1, ..selection }, changed_identity] {
             let job = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [128, 128]));
-            let flight = InFlight { scope: WarmScope::of(selection), program: program.clone(), page: (0, 0), job, dispatch: Arc::default() };
+            let flight = InFlight { scope: WarmScope::of(selection), program: program.clone(), block: PageBlock::new((0, 0)), job, dispatch: Arc::default() };
             let queued = flight.submission();
             let mut warmup = MaterialWarmup {
                 preparation: Some(Preparation {
@@ -414,9 +586,11 @@ mod tests {
                     program: WarmProgram::Unsupported,
                     refused: false,
                     retry: RetryBackoff::default(),
+                    batch_limits: BACKGROUND_BATCH,
                 }),
                 flight: Some(flight),
                 paused: false,
+                idle_deadline: None,
             };
             assert!(warmup.plan(&session, Some(selection), paused()).is_none());
             assert!(warmup.preparation.is_some() && warmup.flight.is_some(), "a temporary view leaves the current generation intact");

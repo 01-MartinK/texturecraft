@@ -1068,7 +1068,8 @@ impl GpuLink {
             let demand = WarmDemand {
                 priority: material_priority,
                 visible_uv,
-                can_submit: out.composites.is_empty() && !self.gpu_composite_pending() && time_left_ms(queued) >= MIN_SLICE_MS,
+                foreground_idle: out.composites.is_empty() && !self.gpu_composite_pending(),
+                frame_has_time: time_left_ms(queued) >= MIN_SLICE_MS,
                 paused,
             };
             out.warm_material = self.material_warmup.plan(session, selection, demand);

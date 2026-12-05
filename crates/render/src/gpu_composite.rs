@@ -108,7 +108,7 @@ mod bake_cache;
 mod baked_inputs;
 mod banded_inputs;
 mod below_cache;
-pub use below_cache::{MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState};
+pub use below_cache::{MATERIAL_CACHE_BATCH, MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState};
 mod composite_program;
 mod composite_region;
 mod curvature_cache;
@@ -3224,6 +3224,7 @@ mod paint_window_tests {
         CompositeProgram {
             underlay: None,
             below_cache: None,
+            cached_suffix: None,
             filters: FilterPlan::default(),
             groups: GroupPlan::default(),
             geometry: GeometryMasks::default(),
