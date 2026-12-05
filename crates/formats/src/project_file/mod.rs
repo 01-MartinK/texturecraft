@@ -365,7 +365,7 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<ProjectFile> {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_project(path: &std::path::Path) -> Result<ProjectFile> {
     let file = load_threads::SharedFile::new(std::fs::File::open(path)?)?;
-    crate::guard(KIND, || load(std::io::BufReader::new(file.clone()), &|| open_archive(std::io::BufReader::new(file.clone()), MAX_ZIP_METADATA_BYTES)))
+    crate::guard(KIND, || load(std::io::BufReader::new(file.clone()), &|| file.open_worker_archive()))
 }
 
 /// Read a native smart material in place. MaterialCraft packages go to the bounded cook reader.
@@ -382,7 +382,7 @@ pub fn load_smart_material_project(file: std::fs::File) -> Result<Option<Project
         }
 
         let budget = LoadBudget::new(u64::from(project_open_limit_gib()) << 30);
-        load_archive(archive, budget, &|| open_archive(std::io::BufReader::new(file.clone()), MAX_ZIP_METADATA_BYTES)).map(Some)
+        load_archive(archive, budget, &|| file.open_worker_archive()).map(Some)
     })
 }
 
@@ -686,7 +686,7 @@ fn load_archive_on<R: Read + Seek, O: Read + Seek>(
     // Entries decode on several threads when the machine has them, and always apply in order
     let mut decoded = load_threads::decode_all(&zip, open, workers, |zip, index| decode_entry(zip, index, &project_file.project, version, &budget));
     for index in 0..zip.len() {
-        // Entries the workers skipped after an error are read here, as in a one-thread load
+        // Read entries with no worker result through the original archive view
         let entry = match decoded.as_mut().and_then(|decoded| decoded.get_mut(index)).and_then(Option::take) {
             Some(entry) => entry,
             None => decode_entry(&mut zip, index, &project_file.project, version, &budget),

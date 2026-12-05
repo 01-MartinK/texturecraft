@@ -821,14 +821,16 @@ fn project_open_limit_is_shared_across_the_whole_archive() {
 #[cfg(not(target_arch = "wasm32"))]
 fn several_threads_load_the_same_project_from_a_file_as_one() {
     let project = big_sample();
-    let path = std::env::temp_dir().join(format!("texturecraft-threaded-load-{}.tcraft", std::process::id()));
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("project.tcraft");
     save_project(&path, &project).unwrap();
     let file = load_threads::SharedFile::new(std::fs::File::open(&path).unwrap()).unwrap();
-    let open = || open_archive(std::io::BufReader::new(file.clone()), MAX_ZIP_METADATA_BYTES);
-    let load = |workers| load_archive_on(open().unwrap(), LoadBudget::new(u64::MAX), &open, workers).unwrap();
+    let load = |workers| {
+        let archive = open_archive(std::io::BufReader::new(file.clone()), MAX_ZIP_METADATA_BYTES).unwrap();
+        load_archive_on(archive, LoadBudget::new(u64::MAX), &|| file.open_worker_archive(), workers).unwrap()
+    };
 
     let (one, four) = (load(1), load(4));
-    std::fs::remove_file(&path).unwrap();
 
     assert_same(&project, &one);
     assert_same(&one, &four);
@@ -853,6 +855,32 @@ fn several_threads_report_the_first_error_in_archive_order() {
 
     assert!(one.contains("differ in size"), "{one}");
     assert_eq!(load(4), one);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn worker_view_failures_fall_back_to_the_original_archive() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let project = sample().pf;
+    let bytes = serial_bytes(&project);
+    let open = || open_archive(Cursor::new(&bytes[..]), MAX_ZIP_METADATA_BYTES);
+
+    for failed_opens in [1, usize::MAX] {
+        let attempts = AtomicUsize::new(0);
+        let open_worker = || {
+            if attempts.fetch_add(1, Ordering::Relaxed) < failed_opens {
+                return Err(std::io::Error::other("could not open a worker view").into());
+            }
+
+            open()
+        };
+        let loaded = load_archive_on(open().unwrap(), LoadBudget::new(u64::MAX), &open_worker, 4).unwrap();
+
+        assert!(attempts.load(Ordering::Relaxed) > 0);
+        assert_same(&project, &loaded);
+        assert!(loaded.warnings.is_empty());
+    }
 }
 
 #[test]

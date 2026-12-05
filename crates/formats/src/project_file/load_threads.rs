@@ -31,8 +31,8 @@ pub(super) fn workers(entries: usize) -> usize {
     }
 }
 
-/// Decode every entry of `zip` on `workers` threads, in archive order. `None` for one worker
-/// (and on the web): the caller then reads the entries itself.
+/// Decode entries of `zip` on up to `workers` threads and return the results in archive order.
+/// The caller reads entries without a result, including when no background worker can start.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn decode_all<R: Read + Seek, O: Read + Seek>(
     zip: &ZipArchive<R>,
@@ -66,9 +66,10 @@ pub(super) fn decode_all<R: Read + Seek, O: Read + Seek>(
         }
     };
 
-    std::thread::scope(|scope| {
+    let started = std::thread::scope(|scope| {
+        let mut started = false;
         for _ in 0..workers {
-            scope.spawn(|| {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, || {
                 let mut archive = None;
                 while let Some(&index) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
                     if index > first_error.load(Ordering::Relaxed) {
@@ -76,14 +77,11 @@ pub(super) fn decode_all<R: Read + Seek, O: Read + Seek>(
                     }
 
                     if archive.is_none() {
-                        match open() {
-                            Ok(opened) => archive = Some(opened),
-                            Err(error) => {
-                                store(index, (0, Err(error)));
-                                continue;
-                            }
-                        }
+                        // The caller can still read this entry from the original view
+                        let Ok(opened) = open() else { return };
+                        archive = Some(opened);
                     }
+
                     let Some(zip) = archive.as_mut() else { continue };
 
                     let result = catch_unwind(AssertUnwindSafe(|| decode(zip, index)))
@@ -91,10 +89,17 @@ pub(super) fn decode_all<R: Read + Seek, O: Read + Seek>(
                     store(index, result);
                 }
             });
+            if worker.is_err() {
+                break;
+            }
+
+            started = true;
         }
+
+        started
     });
 
-    Some(results.into_iter().map(|slot| slot.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)).collect())
+    started.then(|| results.into_iter().map(|slot| slot.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)).collect())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -107,8 +112,7 @@ pub(super) fn decode_all<R: Read + Seek, O: Read + Seek>(
     None
 }
 
-/// One open file that several readers share, each with its own position: reads go to an offset,
-/// so the workers of one load never move each other's position or see another file at the path.
+/// Each reader keeps its own logical position in the file originally opened by the caller.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub(super) struct SharedFile {
@@ -122,6 +126,21 @@ impl SharedFile {
     pub(super) fn new(file: std::fs::File) -> std::io::Result<Self> {
         let len = file.metadata()?.len();
         Ok(Self { file: std::sync::Arc::new(file), len, position: 0 })
+    }
+
+    #[cfg(windows)]
+    fn reopen_for_worker(&self) -> std::io::Result<Self> {
+        // Independent handles let Windows overlap reads while keeping the original file identity
+        let file = cap_primitives::fs::reopen(&self.file, cap_primitives::fs::OpenOptions::new().read(true))?;
+        Ok(Self { file: std::sync::Arc::new(file), len: self.len, position: 0 })
+    }
+
+    pub(super) fn open_worker_archive(&self) -> Result<ZipArchive<craft_zip::MetadataReader<std::io::BufReader<Self>>>> {
+        #[cfg(windows)]
+        let file = self.reopen_for_worker()?;
+        #[cfg(unix)]
+        let file = self.clone();
+        super::open_archive(std::io::BufReader::new(file), super::MAX_ZIP_METADATA_BYTES)
     }
 }
 
@@ -150,5 +169,30 @@ impl Seek for SharedFile {
         };
         self.position = position;
         Ok(position)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_worker_can_read_without_moving_the_original_windows_handle() {
+        use std::io::SeekFrom;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("archive");
+        std::fs::write(&path, b"archive").unwrap();
+        let original = SharedFile::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut original_handle = &*original.file;
+        original_handle.seek(SeekFrom::Start(1)).unwrap();
+
+        let mut worker = original.reopen_for_worker().unwrap();
+        worker.seek(SeekFrom::Start(2)).unwrap();
+        let mut sample = [0; 2];
+        worker.read_exact(&mut sample).unwrap();
+
+        assert_eq!(&sample, b"ch");
+        assert_eq!(original_handle.stream_position().unwrap(), 1);
     }
 }
