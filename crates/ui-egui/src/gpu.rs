@@ -610,9 +610,7 @@ impl GpuLink {
         let project = &session.doc.project;
         let ts = session.ts();
         let Some((set, layer)) = project.texture_sets.get(ts).zip(session.selected_layer()) else { return false };
-        if !project.content_layer(layer).is_some_and(|layer| matches!(layer.kind, texturecraft_engine::core::LayerKind::Paint))
-            || !set.stack.iter().skip(1).any(|&id| id == layer)
-        {
+        if !set.stack.iter().skip(1).any(|&id| id == layer) {
             return false;
         }
 
@@ -3221,6 +3219,37 @@ pub(crate) mod tests {
         assert!(link.display_pending(&s) || !cpu.tiles.is_empty());
         link.prefer_gpu_layers = true;
         assert!(!link.sync(&mut s, None, None, 0, 0.0).composites.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn solid_fill_hides_the_lower_material_until_its_mask_reveals_it() {
+        use texturecraft_render::readback::Readback;
+        let Ok(mut gpu) = Headless::for_tests() else { return };
+        let mut session = Session::new_project("Fill over blur", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"color": [0.85, 0.1, 0.2]})).unwrap();
+        execute(&mut session, "effect.add.filter", &json!({"target":"content", "filter":"blur", "intensity":0.3})).unwrap();
+        let mut link = link();
+        link.gpu_composite_enabled = true;
+        let draw = |link: &mut GpuLink, session: &mut Session, gpu: &mut Headless| {
+            let scene = link.sync(session, None, None, 0, 0.0);
+            let cached = scene.composites[0].program.has_material_below();
+            scene.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
+            let rgba = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][0]).unwrap().2;
+            (cached, rgba[..4].to_vec())
+        };
+        let (_, red) = draw(&mut link, &mut session, &mut gpu);
+        execute(&mut session, "layer.add.fill", &json!({"color":[0.05, 0.8, 0.25]})).unwrap();
+        let (reads_below, green) = draw(&mut link, &mut session, &mut gpu);
+        assert!(green[1] > green[0] && red[0] > red[1]);
+        assert!(!reads_below, "the solid fill draws independently");
+        execute(&mut session, "mask.add.white", &json!({})).unwrap();
+        let (reads_below, white_mask) = draw(&mut link, &mut session, &mut gpu);
+        assert_eq!(white_mask, green);
+        assert!(reads_below, "painting a fill mask can use the lower material cache");
+        execute(&mut session, "mask.add.black", &json!({})).unwrap();
+        let (_, black_mask) = draw(&mut link, &mut session, &mut gpu);
+        assert_eq!(black_mask, red);
     }
 
     /// A soloed layer composites on the GPU from the isolated copy the CPU draws: the stack with

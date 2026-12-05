@@ -32,7 +32,7 @@ pub enum ThumbTarget {
 impl ThumbTarget {
     /// Whether a pixel edit can reach the layer drawn by this picture. A picture
     /// drawing the surrounding stack also depends on its anchors and compare inputs.
-    pub fn reads_paint(self, project: &Project, changed: &BTreeSet<LayerId>) -> bool {
+    pub fn reads_paint(self, project: &Project, content: &BTreeSet<LayerId>, masks: &BTreeSet<LayerId>) -> bool {
         let root = match self {
             Self::Content { layer, .. } | Self::Mask { layer } => layer,
             Self::Stage { effect, .. } => {
@@ -41,7 +41,13 @@ impl ThumbTarget {
             }
         };
         let tree = project.render_tree(&[root]);
-        !tree.is_disjoint(changed) || reads_surrounding_stack(project, &tree)
+        if !tree.is_disjoint(content) || reads_surrounding_stack(project, &tree) {
+            return true;
+        }
+        // content_plan clears the root and source masks, but a folder still draws its children with theirs.
+        let content_only = matches!(self, Self::Content { .. });
+        let owner = project.content_layer(root).map(|layer| layer.id);
+        tree.intersection(masks).any(|&id| !(content_only && (id == root || Some(id) == owner)))
     }
 }
 

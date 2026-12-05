@@ -407,7 +407,7 @@ impl Thumbs {
 
     /// Sphere thumbnail of library filter `id` applied to a sample material
     pub fn filter(&mut self, ctx: &egui::Context, id: &'static str) -> Option<TextureHandle> {
-        self.shelf(ctx, ShelfPreview::Filter(id), SPHERE_PX)
+        self.worker_rendered(ctx, ShelfPreview::Filter(id), SPHERE_PX, false)
     }
 
     /// Grayscale swatch of procedural `kind`
@@ -636,6 +636,19 @@ mod tests {
     use crate::orb_shape::OrbShape;
 
     static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn opening_filters_returns_while_the_first_preview_is_pending() {
+        let ctx = egui::Context::default();
+        let (requests, jobs) = std::sync::mpsc::channel();
+        let (_sender, results) = std::sync::mpsc::channel();
+        let mut thumbs = Thumbs { worker: PreviewWorker::Running { requests, pending: Default::default(), results }, ..Thumbs::default() };
+        for _ in 0..2 {
+            assert!(thumbs.filter(&ctx, "blur").is_none());
+        }
+        assert_eq!(jobs.try_iter().count(), 1);
+    }
 
     #[test]
     fn the_pictures_of_a_removed_generator_go() {

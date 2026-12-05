@@ -58,6 +58,18 @@ pub struct ThumbSnapshot {
     cancel: Arc<AtomicBool>,
 }
 
+#[derive(Default)]
+struct PaintChanges {
+    content: BTreeSet<LayerId>,
+    masks: BTreeSet<LayerId>,
+}
+
+impl PaintChanges {
+    fn is_empty(&self) -> bool {
+        self.content.is_empty() && self.masks.is_empty()
+    }
+}
+
 impl ThumbSnapshot {
     /// Snapshot texture set `ts` of `s`, with the G-buffer from `gbufs` (built on a miss),
     /// rendering on `device` when given.
@@ -81,23 +93,24 @@ impl ThumbSnapshot {
     }
 
     /// Pixel owners that changed since this snapshot, if all other thumbnail inputs match.
-    fn paint_changes(&self, session: &Session, texture_set: usize) -> Option<BTreeSet<LayerId>> {
+    fn paint_changes(&self, session: &Session, texture_set: usize) -> Option<PaintChanges> {
         if !self.same_scene(session, texture_set) {
             return None;
         }
         let current = &session.doc.pixels;
-        let mut changed = BTreeSet::new();
+        let mut changed = PaintChanges::default();
+        let owner = |id| self.project.effect(id).map_or(id, |(layer, _)| layer);
         for key in self.pixels.layers.keys().chain(current.layers.keys()) {
             if self.pixels.layers.get(key).map(|p| p.table_id()) != current.layers.get(key).map(|p| p.table_id()) {
-                changed.insert(key.0);
+                changed.content.insert(owner(key.0));
             }
         }
         for key in self.pixels.masks.keys().chain(current.masks.keys()) {
             if self.pixels.masks.get(key).map(|p| p.table_id()) != current.masks.get(key).map(|p| p.table_id()) {
-                changed.insert(*key);
+                changed.masks.insert(owner(*key));
             }
         }
-        Some(changed.into_iter().map(|id| self.project.effect(id).map_or(id, |(layer, _)| layer)).collect())
+        Some(changed)
     }
 
     fn same_scene(&self, session: &Session, texture_set: usize) -> bool {
@@ -407,7 +420,7 @@ impl ThumbService {
 
         self.last_check = now;
         let changed_paint = self.snapshot.as_ref().and_then(|snapshot| snapshot.paint_changes(session, texture_set));
-        if changed_paint.as_ref().is_some_and(BTreeSet::is_empty) {
+        if changed_paint.as_ref().is_some_and(PaintChanges::is_empty) {
             self.seen = Some(session.revision);
             return;
         }
@@ -429,7 +442,9 @@ impl ThumbService {
 
         if let Some(snapshot) = &self.snapshot {
             self.cache.retain(|target, entry| {
-                if entry.generation == previous_generation && changed_paint.as_ref().is_some_and(|changed| !target.reads_paint(&snapshot.project, changed)) {
+                if entry.generation == previous_generation
+                    && changed_paint.as_ref().is_some_and(|changed| !target.reads_paint(&snapshot.project, &changed.content, &changed.masks))
+                {
                     entry.generation = self.generation;
                 }
                 snapshot.has(*target)
@@ -742,6 +757,23 @@ mod tests {
         }
         service.poll(&session);
         assert_eq!(jobs.try_iter().map(|job| job.target).collect::<Vec<_>>(), [upper]);
+    }
+
+    #[test]
+    fn painting_a_fill_mask_updates_its_mask_picture_without_rerendering_the_fill() {
+        let mut session = test_session().unwrap();
+        crate::execute(&mut session, "layer.add.fill", &serde_json::Value::Null).unwrap();
+        crate::execute(&mut session, "mask.add.white", &serde_json::Value::Null).unwrap();
+        crate::execute(&mut session, "effect.add.paint", &serde_json::json!({"target":"mask"})).unwrap();
+        crate::execute(&mut session, "tool.material", &serde_json::json!({"maskValue":0.0})).unwrap();
+        let layer = session.selected_layer().unwrap();
+        let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default(), None).unwrap();
+        session.begin_stroke_uv([0.5, 0.5].into(), 1.0).unwrap();
+        session.end_stroke().unwrap();
+        let changes = snapshot.paint_changes(&session, 0).unwrap();
+        let reads = |target: ThumbTarget| target.reads_paint(&session.doc.project, &changes.content, &changes.masks);
+        assert!(reads(ThumbTarget::Mask { layer }));
+        assert!(!reads(ThumbTarget::Content { layer, channel: Channel::BaseColor }));
     }
 
     #[test]

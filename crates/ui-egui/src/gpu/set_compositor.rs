@@ -59,9 +59,6 @@ impl GpuBelow {
         let project = &session.doc.project;
         let layer = session.selected_layer()?;
         let owner = project.content_layer(layer)?;
-        if !matches!(owner.kind, texturecraft_engine::core::LayerKind::Paint) {
-            return None;
-        }
 
         let same_view = |cache: &Self| cache.layer == layer && cache.view.mesh == view.mesh && cache.view.size == view.size && cache.view.shift == view.shift;
         let previous = previous.filter(same_view);
@@ -72,7 +69,8 @@ impl GpuBelow {
         let stack = &project.texture_sets.get(ts)?.stack;
         let first = stack.iter().position(|&id| id == layer)?;
         let lower = &stack[..first];
-        if lower.is_empty() || project.render_tree(lower).contains(&owner.id) {
+        let dependencies = project.render_tree(lower);
+        if lower.is_empty() || dependencies.contains(&owner.id) || dependencies.contains(&project.mask_owner(layer)) {
             return None;
         }
         let stack = super::underlay::stack_key(session, ts, lower)?;
@@ -83,6 +81,26 @@ impl GpuBelow {
         }
         Some(current)
     }
+}
+
+/// A solid top fill replaces every enabled channel. Draw it alone while the original
+/// lower stack warms for the first mask stroke. Partial coverage must keep the stack.
+fn covering_fill(project: &texturecraft_engine::core::Project, ts: usize) -> Option<LayerId> {
+    use texturecraft_engine::core::{ChannelBlend, LayerKind, Source};
+    let set = project.texture_sets.get(ts)?;
+    let (&id, lower) = set.stack.split_last()?;
+    let layer = project.layers.get(&id)?;
+    let LayerKind::Fill(fill) = &layer.kind else { return None };
+    (!lower.is_empty()
+        && layer.visible
+        && layer.mask.is_none()
+        && layer.geometry_mask.is_none()
+        && layer.content_effects.is_empty()
+        && fill.projection == Default::default()
+        && fill.sampling == Default::default()
+        && fill.sources.values().all(|source| matches!(source, Source::Uniform(_)))
+        && set.channels.iter().all(|(channel, _)| layer.blend(*channel) == Some(ChannelBlend::default())))
+    .then_some(id)
 }
 
 impl SetCompositor {
@@ -121,7 +139,9 @@ impl SetCompositor {
     ) -> Option<CompositeRegion> {
         let cache = self.gpu_below.as_mut()?;
         let owner = session.doc.project.content_layer(cache.layer).map(|layer| layer.id);
-        if session.stroke_active() && session.stroke_paint_owner() != owner {
+        if session.stroke_active()
+            && !(session.stroke_paint_owner() == owner || session.stroke_mask_owner() == Some(session.doc.project.mask_owner(cache.layer)))
+        {
             cache.stroke = None;
             return None;
         }
@@ -232,7 +252,7 @@ impl SetCompositor {
                 let stack = &project.texture_sets.get(ts)?.stack;
                 let index = stack.iter().position(|layer| *layer == id)?;
                 let layer = project.content_layer(id)?;
-                if index == 0 || !matches!(layer.kind, texturecraft_engine::core::LayerKind::Paint) {
+                if index == 0 {
                     return None;
                 }
 
@@ -356,7 +376,15 @@ impl SetCompositor {
         };
         #[cfg(target_arch = "wasm32")]
         let brush = None;
-        let project = view_project(session, mask.is_some());
+        let mut project = view_project(session, mask.is_some());
+        if mask.is_none()
+            && stroke.is_none()
+            && let Some(layer) = covering_fill(&project, ts)
+        {
+            let stack = &mut project.to_mut().texture_sets[ts].stack;
+            stack.clear();
+            stack.push(layer);
+        }
         let program = match mask {
             Some(owner) => CompositeProgram::try_compile_mask_preview(&project, pixels, ts, owner, region, brush.clone()),
             None => match rejected.filter(|_| stroke.is_none() || can_try_underlay) {
