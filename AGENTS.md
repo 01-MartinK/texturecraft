@@ -65,6 +65,8 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119
 
 TextureCraft is an open-source, native 3D texture painter in Rust: a native egui/eframe app on wgpu, a headless CLI and MCP server, and the same app in the browser (trunk, wasm-bindgen). The project extension is `.tcraft`. Crates are `texturecraft-*`; the product name is written TextureCraft. MaterialCraft's `.mcmat` portable materials are read here through the shared `craft-mcmat` format crate (craft-libs), with the app's own checks in `formats::mcmat`; each app keeps its own models and policy. Start with `docs/architecture.md`, `docs/control-protocol.md`, `ROADMAP.md` and `docs/parity.md`. `docs/parity.md` carries the [RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md) Headless column: `yes` only when the id is an engine command (`texturecraft_engine::find`), which `texturecraft-cli` and the MCP server reach. A `ui.*` id is live in the desktop app only and gets a `no`/`partial` mark with a `window`, `os` or `engine-gap` reach in `HEADLESS` (`crates/ui-egui/src/parity.rs`). Never write `yes` there. Regenerate with `TC_UPDATE_PARITY=1 cargo test -p texturecraft-ui-egui parity`.
 
+When writing or reviewing Rust code, read [CODE_STYLE.md](CODE_STYLE.md) and apply its conventions to the changed code. Use the [pre-PR verification guide](docs/testing-ci.md#targeted-verification) during planning and review to choose relevant checks for correctness, [CPU and GPU performance](docs/testing-ci.md#cpu-and-gpu-performance), and [memory optimization and leak detection](docs/testing-ci.md#memory-optimization-and-leak-detection).
+
 ### Layout
 ```text
 crates/ core texel geom (L0) | compose bake (L1) | paint formats (L2) | engine render (L3) | automation (L4) | ui-egui (L5)
@@ -79,7 +81,6 @@ xtask/  layers | wasm | ci | version | ico | icns | parity
 - `unsafe`: the workspace forbids it (`unsafe_code = "forbid"`). The one exception is `crates/render/src/pipeline_cache.rs`: wgpu's pipeline cache constructor is unsafe, so `texturecraft-render` sets `unsafe_code = "deny"` and only that module's one block allows it, with a `// SAFETY:` comment. Every production crate root carries the `#![deny(clippy::unwrap_used, ...)]` attribute.
 - Attribution file: `ATTRIBUTION.md`. Brand files in `docs/brand/` are under `docs/brand/LICENSE-brand.txt`. Fonts come from storytold/craft-fonts.
 - `plan/` and `log/` are gitignored local notebooks; the dev log is `log/devlog.md`. There is no committed progress-log directory.
-- Layers are sparse copy-on-write 64x64 tiles; compositing, painting and baking run on the CPU per dirty tile, and dirty tiles upload to wgpu textures for the viewport.
 - `project.inspect` / `session.inspect` list layers, masks, effects, fill sources and painted tile counts.
 
 ### Checks
