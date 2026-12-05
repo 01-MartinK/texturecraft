@@ -494,6 +494,9 @@ struct SetGpu {
     /// A composite or a display tile wrote the textures since the set was created: a late
     /// overview ([`Renderer::seed_display_unless_written`]) would only hide it
     written: bool,
+    /// The last complete material was the neutral one. A first local edit can grow
+    /// its one-texel maps by clearing them on the GPU and drawing just the dirty region.
+    neutral_material: bool,
 }
 
 /// A full-size texture waiting for WebGPU's verdict on its allocation.
@@ -506,6 +509,7 @@ struct PendingTex {
 
 /// Replace the material's textures while leaving its aux view in place.
 fn install_display_seed(set: &mut SetGpu, textures: Vec<Tex>, device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler) {
+    set.neutral_material = false;
     for (i, texture) in textures.into_iter().enumerate() {
         set.mips_dirty[i] = if texture.mips > 1 { MipsDirty::All } else { MipsDirty::Clean };
         set.tex[i] = texture;
@@ -799,8 +803,45 @@ pub(crate) fn display_format(k: DisplayKind) -> wgpu::TextureFormat {
 const AUX_NEUTRAL: [u8; 4] = [128, 128, 128, 255];
 
 /// A `w × h` texture filled with `texel`.
+/// Render-pass clears take linear values, whereas the stored texel is already encoded.
+fn neutral_clear_color(format: wgpu::TextureFormat, texel: &[u8]) -> Option<wgpu::Color> {
+    let [r, g, b, a] = match format {
+        wgpu::TextureFormat::Rgba16Float => {
+            let bytes: &[u8; 8] = texel.try_into().ok()?;
+            std::array::from_fn(|i| half::f16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]).to_f64())
+        }
+        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => {
+            let bytes: &[u8; 4] = texel.try_into().ok()?;
+            std::array::from_fn(|i| {
+                let v = f32::from(bytes[i]) / 255.0;
+                f64::from(if format.is_srgb() && i < 3 { texturecraft_texel::srgb_to_linear(v) } else { v })
+            })
+        }
+        _ => return None,
+    };
+    Some(wgpu::Color { r, g, b, a })
+}
+
 fn neutral_tex(device: &wgpu::Device, queue: &wgpu::Queue, (w, h): (u32, u32), format: wgpu::TextureFormat, mips: u32, texel: &[u8]) -> Tex {
     let t = Tex::new(device, "tc_set", w, h, format, mips);
+    if (w, h) != (1, 1)
+        && let Some(color) = neutral_clear_color(format, texel)
+    {
+        let view = t.texture.create_view(&wgpu::TextureViewDescriptor { mip_level_count: Some(1), ..Default::default() });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("tc_clear_uniform_display"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(color), store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        queue.submit([encoder.finish()]);
+        return t;
+    }
     let row = texel.repeat(w as usize);
     // Fill in bands of rows: an 8K texture's bytes at once would be hundreds of megabytes.
     let band = (NEUTRAL_BAND_BYTES / row.len().max(1)).clamp(1, h.max(1) as usize) as u32;
@@ -1470,6 +1511,7 @@ impl Renderer {
         for set in &mut self.sets {
             set.pending_seed = None;
             set.written = false;
+            set.neutral_material = false;
             set.pending.iter_mut().take(DisplayKind::ALL.len()).for_each(|slot| *slot = None);
         }
         if let Some(compositor) = &mut self.compositor {
@@ -1655,6 +1697,7 @@ impl Renderer {
                 pending: (0..n).map(|_| None).collect(),
                 pending_seed: None,
                 written: false,
+                neutral_material: false,
             };
             if i < self.sets.len() {
                 self.sets[i] = gpu;
@@ -1895,6 +1938,7 @@ impl Renderer {
             let set = &mut self.sets[ts];
             set.pending_seed = None;
             set.written = true;
+            set.neutral_material = true;
 
             // A replaced slot's earlier allocation failure no longer holds: later tiles may grow it
             for (i, texture) in textures.into_iter().enumerate() {
@@ -1916,7 +1960,7 @@ impl Renderer {
         // Recompose the whole set when a placeholder or overview texture needs replacement
         let resized =
             DisplayKind::ALL.iter().zip(&set.tex).any(|(&kind, old)| program.writes_display(kind) && (old.texture.width(), old.texture.height()) != size);
-        let region = if resized { None } else { program.region };
+        let region = if resized && !set.neutral_material { None } else { program.region };
         let mut submitted = None;
         let mut in_place = [false; DisplayKind::ALL.len()];
 
@@ -2017,6 +2061,7 @@ impl Renderer {
             set.failed.iter_mut().take(DisplayKind::ALL.len()).for_each(|failed| *failed = false);
             set.pending_seed = None;
             set.written = true;
+            set.neutral_material = false;
             set.bind_group = set_bind_group(device, &self.set_bgl, &self.sampler, &set.tex);
             self.content_rev += 1;
         }
@@ -2444,6 +2489,7 @@ impl Renderer {
         drop(out_of_memory_scope);
         self.content_rev += 1;
         set.written = true;
+        set.neutral_material = false;
         if let Some(d) = set.mips_dirty.get_mut(kind_index) {
             d.add(origin_x, origin_y, origin_x + w, origin_y + h);
         }
