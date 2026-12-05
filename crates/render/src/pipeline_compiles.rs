@@ -17,6 +17,8 @@ pub struct PipelineCompiles {
     round: Mutex<PipelineCompileProgress>,
     #[cfg(not(target_arch = "wasm32"))]
     disk: OnceLock<DiskPipelineCache>,
+    #[cfg(not(target_arch = "wasm32"))]
+    cache_size_changed: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl PipelineCompiles {
@@ -59,11 +61,32 @@ impl PipelineCompiles {
     /// and at exit). A failed write is logged: the next start compiles as without it.
     pub fn save(&self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(disk) = self.disk.get()
-            && let Err(error) = disk.save()
-        {
-            log::warn!("the GPU pipeline cache could not be saved: {error}");
+        if let Some(disk) = self.disk.get() {
+            match disk.save() {
+                Ok(true) => {
+                    if let Some(notify) = self.cache_size_changed.get() {
+                        notify();
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => log::warn!("the GPU pipeline cache could not be saved: {error}"),
+            }
         }
+    }
+
+    /// Register the wakeup for a changed pipeline-cache file size. Only the first registration is used.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn on_cache_size_changed(&self, notify: impl Fn() + Send + Sync + 'static) {
+        let _ = self.cache_size_changed.set(Box::new(notify));
+    }
+
+    /// Last known size of this adapter's pipeline cache file, without reading the file or driver.
+    pub fn persisted_cache_bytes(&self) -> Option<u64> {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.disk.get().and_then(DiskPipelineCache::persisted_bytes);
+
+        #[cfg(target_arch = "wasm32")]
+        None
     }
 
     /// The cache new pipelines compile with

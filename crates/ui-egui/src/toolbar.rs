@@ -8,11 +8,13 @@ use texturecraft_engine::Tool;
 use crate::TextureCraftApp;
 use crate::drawn_icon::DrawnIcon;
 use crate::frame_gizmo::warp_toolbar::{self, WarpTarget};
-use crate::i18n::{n_, tr, trf};
+use crate::i18n::{n_, tr};
 use crate::keymap::{shortcut_of, tip};
 use crate::state::{Mode, ViewLayout};
 use crate::theme::{GUTTER, Tokens, card};
 use crate::widgets::{bar_slider, drawn_icon_button, icon_button, icon_button_without_tooltip, icon_dropdown_button, icon_dropdown_button_width};
+
+mod cache_status;
 
 const BAR_SPACING: f32 = 10.0;
 const COMPACT_BAR_SPACING: f32 = 4.0;
@@ -633,12 +635,7 @@ pub fn status_bar(app: &mut TextureCraftApp, ui: &mut egui::Ui) {
                     ui.label(RichText::new(&msg.message).size(11.0).color(tk.text_dim));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let gpu = app.gpu.as_ref().map(|g| g.adapter.as_str()).unwrap_or(tr("no GPU"));
-                    ui.label(
-                        RichText::new(trf("Version: {version} ({gpu})", &[("version", &texturecraft_engine::VERSION), ("gpu", &gpu)]))
-                            .size(11.0)
-                            .color(tk.text_dim),
-                    );
+                    cache_status::show(app, ui, tk.text_dim);
                 });
             });
         });

@@ -385,7 +385,7 @@ impl GpuCompositor {
     }
 
     /// Bytes all texture sets' cached inputs hold
-    fn held_bytes(&self) -> u64 {
+    pub(crate) fn held_bytes(&self) -> u64 {
         self.last_use.keys().map(|&set| self.cached_bytes(set)).sum::<u64>() + self.grid_bytes()
     }
 

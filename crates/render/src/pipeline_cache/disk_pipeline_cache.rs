@@ -1,7 +1,7 @@
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use super::{create, file_name};
@@ -14,6 +14,7 @@ pub(crate) struct DiskPipelineCache {
     /// Pipelines compiled since the file was last written
     unsaved: AtomicBool,
     save_lock: Mutex<()>,
+    persisted_bytes: AtomicU64,
 }
 
 impl DiskPipelineCache {
@@ -37,7 +38,14 @@ impl DiskPipelineCache {
                 create(device, None)
             }
         };
-        Some(Self { cache, path, unsaved: AtomicBool::new(false), save_lock: Mutex::new(()) })
+        let persisted_bytes = AtomicU64::new(file.as_ref().map_or(0, |bytes| bytes.len() as u64));
+        Some(Self { cache, path, unsaved: AtomicBool::new(false), save_lock: Mutex::new(()), persisted_bytes })
+    }
+
+    /// The last file size read or successfully written, including the snapshot header.
+    pub(crate) fn persisted_bytes(&self) -> Option<u64> {
+        let size = self.persisted_bytes.load(Ordering::Relaxed);
+        (size != 0).then_some(size)
     }
 
     /// A pipeline compiled with the cache: the next save writes the file
@@ -46,25 +54,26 @@ impl DiskPipelineCache {
     }
 
     /// Write what the driver holds now, when pipelines compiled since the last write. The file is
-    /// replaced in one step (a new file renamed over it), so a reader never sees half of it.
-    pub(crate) fn save(&self) -> io::Result<()> {
+    /// replaced in one step. Returns whether the persisted file size changed.
+    pub(crate) fn save(&self) -> io::Result<bool> {
         // Keep publication ordered with snapshots when workers and shutdown save concurrently
         let _saving = self.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
         if !self.unsaved.swap(false, Ordering::AcqRel) {
-            return Ok(());
+            return Ok(false);
         }
 
         let Some(data) = self.cache.get_data() else {
             self.mark_changed();
-            return Ok(());
+            return Ok(false);
         };
 
-        let written = Self::write_snapshot(&self.path, &data);
-        if written.is_err() {
+        if let Err(error) = Self::write_snapshot(&self.path, &data) {
             self.mark_changed();
+            return Err(error);
         }
 
-        written
+        let bytes = (SNAPSHOT_MAGIC.len() + size_of::<u64>() + data.len()) as u64;
+        Ok(self.persisted_bytes.swap(bytes, Ordering::Relaxed) != bytes)
     }
 
     fn snapshot_checksum(payload: &[u8]) -> [u8; size_of::<u64>()] {
@@ -206,10 +215,13 @@ mod tests {
         let empty_data = empty.cache.get_data().unwrap();
         compile(&gpu.device, &empty);
         let compiled_data = empty.cache.get_data().unwrap();
-        empty.save().unwrap();
+        assert!(empty.save().unwrap(), "creating the file changes its reported size");
+        assert!(!empty.save().unwrap(), "saving without new pipelines does not change the report");
 
         assert!(DiskPipelineCache::snapshot_matches(&empty.path, &compiled_data), "the cache file contains the driver snapshot");
+        assert_eq!(empty.persisted_bytes(), Some(std::fs::metadata(&empty.path).unwrap().len()), "the snapshot size includes its integrity header");
         let reopened = DiskPipelineCache::open(&gpu.device, folder.path(), "test").unwrap();
+        assert_eq!(reopened.persisted_bytes(), empty.persisted_bytes(), "the readout survives restart");
         let reopened_data = reopened.cache.get_data().unwrap();
         if compiled_data.len() > empty_data.len() {
             assert!(reopened_data.len() > empty_data.len(), "the reopened cache holds the compiled pipeline");

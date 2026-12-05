@@ -694,6 +694,7 @@ pub struct Renderer {
     dof_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     compositor: Option<GpuCompositor>,
+    composite_inputs_changed: bool,
     /// How much GPU memory the compositor's cached inputs may hold (`set_memory_budget`)
     memory_budget: crate::gpu_memory::GpuMemoryBudget,
     /// Tests: this many next composite, mask preview, aux view or brush start attempts run out of GPU memory
@@ -1360,6 +1361,7 @@ impl Renderer {
             accum_pipeline,
             mip_pipelines: HashMap::new(),
             compositor: None,
+            composite_inputs_changed: true,
             memory_budget: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             failing_gpu_attempts: 0,
@@ -1464,6 +1466,7 @@ impl Renderer {
         if let Some(compositor) = &mut self.compositor {
             compositor.clear_baked_inputs();
             compositor.release_unused_surfaces();
+            self.composite_inputs_changed = true;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(brush) = &mut self.brush {
@@ -1618,6 +1621,7 @@ impl Renderer {
         }
         if let Some(compositor) = &mut self.compositor {
             compositor.retain_texture_sets(sets.len());
+            self.composite_inputs_changed = true;
         }
         let max = device.limits().max_texture_dimension_2d.max(1);
         for (i, &(size, material)) in sets.iter().enumerate() {
@@ -1675,6 +1679,7 @@ impl Renderer {
 
         let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles);
         let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
+        self.composite_inputs_changed = true;
         compositor.memory_budget = self.memory_budget.bytes();
         let mut brush = self.brush.take().unwrap_or_else(|| crate::gpu_brush::BrushPipeline::new(device));
         let stroke = crate::gpu_trace::scoped(device, "GPU brush startup", || {
@@ -1706,6 +1711,7 @@ impl Renderer {
     pub fn release_composite_inputs(&mut self, ts: usize) {
         if let Some(compositor) = &mut self.compositor {
             compositor.release_inputs(ts);
+            self.composite_inputs_changed = true;
         }
     }
 
@@ -1714,7 +1720,19 @@ impl Renderer {
     pub fn release_all_composite_inputs(&mut self) {
         if let Some(compositor) = &mut self.compositor {
             compositor.release_all_inputs();
+            self.composite_inputs_changed = true;
         }
+    }
+
+    /// Whether a viewport cache report is due. Callers can limit how often they count the inputs.
+    pub fn composite_inputs_changed(&self) -> bool {
+        self.composite_inputs_changed
+    }
+
+    /// Bytes counted by the compositor's input-cache eviction, excluding other GPU allocations.
+    pub fn sample_composite_input_bytes(&mut self) -> u64 {
+        self.composite_inputs_changed = false;
+        self.compositor.as_ref().map_or(0, GpuCompositor::held_bytes)
     }
 
     /// Bytes of the GPU compositor's last update: its working buffer and its paint upload buffer.
@@ -1807,6 +1825,8 @@ impl Renderer {
         if !program.is_neutral() && !self.composite_pipelines_ready(device, program)? {
             return Err(crate::gpu_composite::GPU_PIPELINES_PENDING.into());
         }
+
+        self.composite_inputs_changed = true;
 
         // A viewport program's variant is what a live clone or smudge stroke prewarms from
         if !program.is_neutral()
@@ -2010,6 +2030,7 @@ impl Renderer {
     ) -> Result<Vec<f32>, (String, bool)> {
         let compile = (false, self.shared_test_pipelines, &self.compiles);
         let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
+        self.composite_inputs_changed = true;
         compositor.set_asynchronous_compile(false);
         let band_height = rows.end - rows.start;
         let reused = self.capture_texture.take().filter(|texture| texture.width() == size.0 && texture.height() >= band_height);
