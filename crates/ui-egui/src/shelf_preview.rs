@@ -129,7 +129,13 @@ impl ShelfPreview {
             | ShelfPreview::Curvature { .. }
             | ShelfPreview::GeneratorSet { .. }
             | ShelfPreview::SmartMaterial(_) => None,
-            ShelfPreview::Filter(id) => Some(sphere_image(size, &preview::filter(id, size)?)),
+            ShelfPreview::Filter(id) => match preview::filter(id, size, crate::preview_device::current().as_deref()) {
+                Ok(samples) => Some(sphere_image(size, &samples?)),
+                Err(error) => {
+                    crate::preview_device::report_error(id, &error.to_string());
+                    None
+                }
+            },
             ShelfPreview::Procedural(kind) => Some(procedural_image(*kind, size)),
             ShelfPreview::Alpha(alpha) => Some(alpha_image(alpha, size)),
             ShelfPreview::Brush(preset) => Some(stroke_preview(&preset.applied(&BrushSettings::default()), size, None)),
@@ -258,7 +264,7 @@ mod tests {
             samples.iter().flatten().all(|sample| sample.base.into_iter().chain([sample.metallic, sample.roughness, sample.height]).all(f32::is_finite))
         };
         assert!(finite(preview::material(MATERIALS[0].id, BIG_PX).unwrap_or_default()));
-        assert!(finite(preview::filter(FILTERS[0].id, BIG_PX).unwrap_or_default()));
+        assert!(finite(preview::filter(FILTERS[0].id, BIG_PX, None).unwrap().unwrap_or_default()));
         assert!(ShelfPreview::SmartMask("edges_sharp").image(BIG_PX).is_none(), "smart masks need the baked orb");
         assert!(ShelfPreview::SmartMaterial("steel_painted_worn").image(BIG_PX).is_none(), "smart materials need the baked orb");
     }
