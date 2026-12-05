@@ -16,7 +16,7 @@ use super::{Charged, Payload};
 use crate::Result;
 
 /// Opens another view of the archive being loaded, for one worker.
-pub(super) type Open<O> = dyn Fn() -> Result<ZipArchive<craft_zip::MetadataReader<O>>> + Sync;
+pub(super) type Open<'a, O> = dyn Fn() -> Result<ZipArchive<craft_zip::MetadataReader<O>>> + Sync + 'a;
 
 /// Threads a load of `entries` entries uses: the cores file work may take (Settings › Resources ›
 /// Cores kept for the UI), at least one. The web reads on one thread.
@@ -38,7 +38,7 @@ pub(super) fn workers(entries: usize) -> usize {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn decode_all<R: Read + Seek, O: Read + Seek>(
     zip: &ZipArchive<R>,
-    open: &Open<O>,
+    open: &Open<'_, O>,
     workers: usize,
     limit_bytes: u64,
     decode: impl Fn(&mut ZipArchive<craft_zip::MetadataReader<O>>, usize) -> Charged<Payload> + Sync,
@@ -112,7 +112,7 @@ pub(super) fn decode_all<R: Read + Seek, O: Read + Seek>(
 #[cfg(target_arch = "wasm32")]
 pub(super) fn decode_all<R: Read + Seek, O: Read + Seek>(
     _zip: &ZipArchive<R>,
-    _open: &Open<O>,
+    _open: &Open<'_, O>,
     _workers: usize,
     _limit_bytes: u64,
     _decode: impl Fn(&mut ZipArchive<craft_zip::MetadataReader<O>>, usize) -> Charged<Payload> + Sync,

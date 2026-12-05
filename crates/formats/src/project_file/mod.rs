@@ -455,7 +455,7 @@ fn texture_set_of(project: &Project, id: LayerId) -> Option<usize> {
     project.locate(owner).map(|(ts, _, _)| ts)
 }
 
-fn load<R: Read + Seek, O: Read + Seek>(reader: R, open: &load_threads::Open<O>) -> Result<ProjectFile> {
+fn load<R: Read + Seek, O: Read + Seek>(reader: R, open: &load_threads::Open<'_, O>) -> Result<ProjectFile> {
     let limit_bytes = u64::from(project_open_limit_gib()) << 30;
     load_with_budget(reader, LoadBudget::new(limit_bytes), open)
 }
@@ -479,7 +479,7 @@ fn open_archive<R: Read + Seek>(reader: R, metadata_bytes: u64) -> Result<ZipArc
     Ok(archive)
 }
 
-fn load_with_budget<R: Read + Seek, O: Read + Seek>(reader: R, budget: LoadBudget, open: &load_threads::Open<O>) -> Result<ProjectFile> {
+fn load_with_budget<R: Read + Seek, O: Read + Seek>(reader: R, budget: LoadBudget, open: &load_threads::Open<'_, O>) -> Result<ProjectFile> {
     load_archive(open_archive(reader, MAX_ZIP_METADATA_BYTES)?, budget, open)
 }
 
@@ -639,7 +639,7 @@ fn apply(project_file: &mut ProjectFile, payload: Payload, recovered: &mut bool)
     Ok(())
 }
 
-fn load_archive<R: Read + Seek, O: Read + Seek>(zip: ZipArchive<R>, budget: LoadBudget, open: &load_threads::Open<O>) -> Result<ProjectFile> {
+fn load_archive<R: Read + Seek, O: Read + Seek>(zip: ZipArchive<R>, budget: LoadBudget, open: &load_threads::Open<'_, O>) -> Result<ProjectFile> {
     let workers = load_threads::workers(zip.len());
     load_archive_on(zip, budget, open, workers)
 }
@@ -648,7 +648,7 @@ fn load_archive<R: Read + Seek, O: Read + Seek>(zip: ZipArchive<R>, budget: Load
 fn load_archive_on<R: Read + Seek, O: Read + Seek>(
     mut zip: ZipArchive<R>,
     mut budget: LoadBudget,
-    open: &load_threads::Open<O>,
+    open: &load_threads::Open<'_, O>,
     workers: usize,
 ) -> Result<ProjectFile> {
     check_archive(&mut zip, budget.remaining())?;
