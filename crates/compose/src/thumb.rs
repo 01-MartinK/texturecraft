@@ -7,6 +7,8 @@
 //! same code the viewport uses (just on a small G-buffer), so a thumbnail always agrees with
 //! what the stack really computes. Nothing here mutates the caller's project.
 
+use std::collections::BTreeSet;
+
 use texturecraft_core::{BlendMode, Channel, ChannelBlend, ChannelKind, LayerId, Project};
 use texturecraft_texel::{TILE, from_u16, from_u16_signed, linear_to_srgb};
 
@@ -25,6 +27,26 @@ pub enum ThumbTarget {
     /// The result up to and including `effect`, in the layer's content (`channel`) or in its
     /// mask (the channel is ignored). An effect that is hidden shows the bypassed result.
     Stage { effect: LayerId, channel: Channel },
+}
+
+impl ThumbTarget {
+    /// Whether a pixel edit can reach the layer drawn by this picture. A picture
+    /// drawing the surrounding stack also depends on its anchors and compare inputs.
+    pub fn reads_paint(self, project: &Project, changed: &BTreeSet<LayerId>) -> bool {
+        let root = match self {
+            Self::Content { layer, .. } | Self::Mask { layer } => layer,
+            Self::Stage { effect, .. } => {
+                let Some((owner, _)) = project.effect(effect) else { return true };
+                owner
+            }
+        };
+        let tree = project.render_tree(&[root]);
+        !tree.is_disjoint(changed) || reads_surrounding_stack(project, &tree)
+    }
+}
+
+fn reads_surrounding_stack(project: &Project, tree: &BTreeSet<LayerId>) -> bool {
+    tree.iter().any(|id| crate::eval::reads_stack(project, *id))
 }
 
 /// An 8-bit RGBA thumbnail (straight alpha). Alpha is 0 where the mesh does not cover the
@@ -59,7 +81,7 @@ fn solo(project: &Project, texture_set: usize, id: LayerId, channel: Option<Chan
     let mut cut = project.clone();
 
     // Ordinary previews need no neighbouring layers or their filter allocations
-    if !project.render_tree(&[id]).iter().any(|layer| crate::eval::reads_stack(project, *layer)) {
+    if !reads_surrounding_stack(project, &project.render_tree(&[id])) {
         cut.texture_sets.get_mut(texture_set)?.stack = vec![id];
     }
 

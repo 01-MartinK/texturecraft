@@ -20,13 +20,13 @@
 //! * Only targets requested during the current frame are rendered: a row that scrolled away
 //!   before its turn is dropped from the queue.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use texturecraft_compose::cache_budget::LedgerShare;
 use texturecraft_compose::{BakedMaps, ImageStore, Inputs, PixelStore, THUMB_TEXELS, ThumbImage, ThumbOutput, ThumbPlan, ThumbTarget};
-use texturecraft_core::Project;
+use texturecraft_core::{LayerId, Project};
 use texturecraft_geom::glam::Vec3;
 use texturecraft_geom::{Mesh, UvGBuffer};
 
@@ -80,12 +80,27 @@ impl ThumbSnapshot {
         })
     }
 
-    /// Whether `session` would give the same thumbnails as this snapshot.
-    fn matches(&self, session: &Session, texture_set: usize) -> bool {
-        let same_pixels = self.pixels.layers.len() == session.doc.pixels.layers.len()
-            && self.pixels.masks.len() == session.doc.pixels.masks.len()
-            && self.pixels.layers.iter().all(|(key, pixels)| session.doc.pixels.layers.get(key) == Some(pixels))
-            && self.pixels.masks.iter().all(|(key, pixels)| session.doc.pixels.masks.get(key) == Some(pixels));
+    /// Pixel owners that changed since this snapshot, if all other thumbnail inputs match.
+    fn paint_changes(&self, session: &Session, texture_set: usize) -> Option<BTreeSet<LayerId>> {
+        if !self.same_scene(session, texture_set) {
+            return None;
+        }
+        let current = &session.doc.pixels;
+        let mut changed = BTreeSet::new();
+        for key in self.pixels.layers.keys().chain(current.layers.keys()) {
+            if self.pixels.layers.get(key).map(|p| p.table_id()) != current.layers.get(key).map(|p| p.table_id()) {
+                changed.insert(key.0);
+            }
+        }
+        for key in self.pixels.masks.keys().chain(current.masks.keys()) {
+            if self.pixels.masks.get(key).map(|p| p.table_id()) != current.masks.get(key).map(|p| p.table_id()) {
+                changed.insert(*key);
+            }
+        }
+        Some(changed.into_iter().map(|id| self.project.effect(id).map_or(id, |(layer, _)| layer)).collect())
+    }
+
+    fn same_scene(&self, session: &Session, texture_set: usize) -> bool {
         let empty = BakedMaps::default();
         let baked = session.doc.baked.get(&texture_set).unwrap_or(&empty);
 
@@ -97,7 +112,6 @@ impl ThumbSnapshot {
         self.ts == texture_set
             && self.mesh_id == session.mesh_id
             && self.project == session.doc.project
-            && same_pixels
             && same_baked
             && self.images.len() == session.images.len()
             && self.images.iter().all(|(key, image)| session.images.get(key).is_some_and(|current| Arc::ptr_eq(current, image)))
@@ -392,7 +406,8 @@ impl ThumbService {
         }
 
         self.last_check = now;
-        if self.snapshot.as_ref().is_some_and(|snapshot| snapshot.matches(session, texture_set)) {
+        let changed_paint = self.snapshot.as_ref().and_then(|snapshot| snapshot.paint_changes(session, texture_set));
+        if changed_paint.as_ref().is_some_and(BTreeSet::is_empty) {
             self.seen = Some(session.revision);
             return;
         }
@@ -403,6 +418,7 @@ impl ThumbService {
         }
         self.snapshot = ThumbSnapshot::new(session, texture_set, &mut self.gbufs, self.device.clone()).map(Arc::new);
         self.seen = Some(session.revision);
+        let previous_generation = self.generation;
         self.generation = self.generation.wrapping_add(1);
 
         // Keep dispatched jobs counted until they finish, even when their snapshot is stale
@@ -412,10 +428,20 @@ impl ThumbService {
         }
 
         if let Some(snapshot) = &self.snapshot {
-            self.cache.retain(|target, _| snapshot.has(*target));
+            self.cache.retain(|target, entry| {
+                if entry.generation == previous_generation && changed_paint.as_ref().is_some_and(|changed| !target.reads_paint(&snapshot.project, changed)) {
+                    entry.generation = self.generation;
+                }
+                snapshot.has(*target)
+            });
 
             // Late requests still need a picture from this generation
-            self.queue.extend(self.wanted.iter().copied().filter(|target| snapshot.has(*target)));
+            self.queue.extend(
+                self.wanted
+                    .iter()
+                    .copied()
+                    .filter(|target| snapshot.has(*target) && self.cache.get(target).is_none_or(|entry| entry.generation != self.generation)),
+            );
         } else {
             self.cache.clear();
         }
@@ -620,11 +646,11 @@ mod tests {
         baked.maps.insert(texturecraft_core::BakedMap::Height, Arc::new(vec![f32::NAN]));
         let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default(), None).unwrap();
 
-        assert!(snapshot.matches(&session, 0), "unchanged shared data must not invalidate every frame");
+        assert!(snapshot.paint_changes(&session, 0).is_some_and(|changes| changes.is_empty()), "unchanged shared data must not invalidate every frame");
 
         let map = session.doc.baked.get_mut(&0).unwrap().maps.get_mut(&texturecraft_core::BakedMap::Height).unwrap();
         Arc::make_mut(map)[0] = 0.5;
-        assert!(!snapshot.matches(&session, 0), "a copy-on-write edit must invalidate the snapshot");
+        assert!(!snapshot.paint_changes(&session, 0).is_some_and(|changes| changes.is_empty()), "a copy-on-write edit must invalidate the snapshot");
     }
 
     #[test]
@@ -639,7 +665,7 @@ mod tests {
         let start = std::time::Instant::now();
 
         for _ in 0..20 {
-            assert!(std::hint::black_box(&snapshot).matches(std::hint::black_box(&session), 0));
+            assert!(std::hint::black_box(&snapshot).paint_changes(std::hint::black_box(&session), 0).is_some_and(|changed| changed.is_empty()));
         }
 
         eprintln!("20 unchanged snapshot comparisons, 4K normal + AO (256 MiB): {:?}", start.elapsed());
@@ -686,6 +712,36 @@ mod tests {
         service.get(&session, target);
         service.poll(&session);
         assert!(jobs.try_recv().is_ok(), "refresh once the final stroke is committed");
+    }
+
+    #[test]
+    fn painting_the_upper_layer_keeps_the_lower_picture_current() {
+        let mut session = test_session().unwrap();
+        let lower = ThumbTarget::Content { layer: session.selected_layer().unwrap(), channel: Channel::BaseColor };
+        crate::execute(&mut session, "layer.add.paint", &serde_json::Value::Null).unwrap();
+        let upper = ThumbTarget::Content { layer: session.selected_layer().unwrap(), channel: Channel::BaseColor };
+        let (mut service, jobs, results) = held_worker();
+        service.begin_frame(&session, 0.0);
+        for target in [lower, upper] {
+            service.get(&session, target);
+        }
+        service.poll(&session);
+        for job in jobs.try_iter() {
+            results.send(Done { generation: job.generation, target: job.target, image: job.snapshot.render(job.target) }).unwrap();
+        }
+        service.poll(&session);
+        assert!(service.is_fresh(lower) && service.is_fresh(upper));
+
+        session.begin_stroke_uv([0.5, 0.5].into(), 1.0).unwrap();
+        session.end_stroke().unwrap();
+        service.begin_frame(&session, 1.0);
+        assert!(service.is_fresh(lower));
+        assert!(!service.is_fresh(upper));
+        for target in [lower, upper] {
+            service.get(&session, target);
+        }
+        service.poll(&session);
+        assert_eq!(jobs.try_iter().map(|job| job.target).collect::<Vec<_>>(), [upper]);
     }
 
     #[test]
