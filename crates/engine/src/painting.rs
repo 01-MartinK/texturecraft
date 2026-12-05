@@ -941,8 +941,24 @@ impl Session {
 
     /// Commit the active stroke (one undo step).
     pub fn end_stroke(&mut self) -> Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let timing = (crate::log::gpu_diagnostics_enabled() && self.stroke_active())
+            .then(|| (std::time::Instant::now(), self.stroke_tiles(), self.device_stroke().is_some()));
         let device = self.take_device_stroke(None);
-        self.end_stroke_with(device)
+        #[cfg(not(target_arch = "wasm32"))]
+        let readback = timing.map(|(start, _, _)| start.elapsed());
+        let result = self.end_stroke_with(device);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(((start, tiles, gpu), readback)) = timing.zip(readback) {
+            let total = start.elapsed();
+            self.log.performance(format!(
+                "GPU trace stroke end: gpu={gpu} tiles={tiles} readback_ms={:.1} commit_including_history_ms={:.1} ok={}",
+                readback.as_secs_f64() * 1000.0,
+                (total - readback).as_secs_f64() * 1000.0,
+                result.is_ok(),
+            ));
+        }
+        result
     }
 
     /// Commit the active stroke whose device coverage was read back (`device`: the GPU brush that

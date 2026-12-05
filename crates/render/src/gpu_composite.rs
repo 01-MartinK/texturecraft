@@ -67,6 +67,16 @@ use groups::{BEGIN_GROUP, END_GROUP, GroupPlan, StackWork};
 use pipelines::CompositePipelines;
 
 const LOOKUP_WORDS: u32 = 4096;
+
+/// Lower-layer reuse chosen for a foreground material update.
+#[derive(Clone, Copy)]
+pub enum MaterialCacheUse {
+    Ineligible,
+    Cold,
+    Partial,
+    Covered,
+    Suffix,
+}
 const NO_PAINT_IMAGE: u32 = u32::MAX;
 const BAKED_LIGHTING_OPCODE: u32 = 35;
 const NEIGHBOURHOOD_OPCODE: u32 = 36;

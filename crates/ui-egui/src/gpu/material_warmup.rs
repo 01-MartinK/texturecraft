@@ -66,6 +66,10 @@ pub(super) struct MaterialWarmup {
     flight: Option<InFlight>,
     paused: bool,
     idle_deadline: Option<Instant>,
+    generation: u64,
+    retries: u64,
+    evictions: u64,
+    max_block_ms: f64,
 }
 
 struct Preparation {
@@ -99,6 +103,7 @@ struct InFlight {
     block: PageBlock,
     job: MaterialCacheJob,
     dispatch: Arc<AtomicU8>,
+    started: Instant,
 }
 
 struct WarmScope {
@@ -170,6 +175,42 @@ impl Prepared {
 }
 
 impl MaterialWarmup {
+    pub(super) fn diagnostics(&mut self, camera_pending: bool) -> String {
+        let max_block_ms = std::mem::take(&mut self.max_block_ms);
+        let Some(preparation) = &self.preparation else { return "cache=inactive".into() };
+        let (phase, ready, queued) = match &preparation.program {
+            WarmProgram::Building(_) => ("planning", 0, 0),
+            WarmProgram::Unsupported => ("unsupported", 0, 0),
+            WarmProgram::Prepared(prepared) if prepared.evicted() => ("evicted", 0, prepared.pages.len() + prepared.completed.len()),
+            WarmProgram::Prepared(prepared) => {
+                let phase = if preparation.refused {
+                    "refused"
+                } else if self.paused {
+                    "paused"
+                } else if self.flight.is_some() {
+                    "in-flight"
+                } else if prepared.pages.is_empty() {
+                    "ready"
+                } else if preparation.retry.remaining(Instant::now()) > Duration::ZERO {
+                    "retry"
+                } else if camera_pending {
+                    "camera"
+                } else {
+                    "queued"
+                };
+                (phase, prepared.completed.len(), prepared.pages.len())
+            }
+        };
+        let flying = self.flight.as_ref().map_or(0, |flight| flight.block.pages().count());
+        format!(
+            "cache={phase} cache_set={} generation={} pages_ready={ready} pages_queued={queued} pages_in_flight={flying} retries={} evictions={} block_max_wall_ms={max_block_ms:.1}",
+            preparation.scope.ts + 1,
+            self.generation,
+            self.retries,
+            self.evictions,
+        )
+    }
+
     pub(super) fn pending(&self) -> bool {
         !self.paused
             && self.preparation.as_ref().is_some_and(|preparation| {
@@ -222,8 +263,10 @@ impl MaterialWarmup {
         let Some(flight) = self.flight.take() else { return };
         let Some(preparation) = self.preparation.as_mut().filter(|preparation| preparation.scope.matches(&flight.scope)) else { return };
         let WarmProgram::Prepared(prepared) = &mut preparation.program else { return };
+        self.max_block_ms = self.max_block_ms.max(now.saturating_duration_since(flight.started).as_secs_f64() * 1000.0);
         match state {
             MaterialCacheState::Retry => {
+                self.retries += 1;
                 prepared.pages.extend(flight.block.pages());
                 if let Some(limits) = flight.block.smaller() {
                     preparation.batch_limits = limits;
@@ -242,6 +285,7 @@ impl MaterialWarmup {
                 }
             }
             MaterialCacheState::Refused => {
+                self.retries += 1;
                 prepared.pages.extend(flight.block.pages());
                 if let Some(limits) = flight.block.smaller() {
                     preparation.batch_limits = limits;
@@ -268,6 +312,7 @@ impl MaterialWarmup {
         }
 
         if self.preparation.is_none() {
+            self.generation += 1;
             self.preparation = Some(Preparation {
                 scope: WarmScope::of(selection),
                 memory_budget_mb: selection.memory_budget_mb,
@@ -307,6 +352,7 @@ impl MaterialWarmup {
         }
         let WarmProgram::Prepared(prepared) = &mut preparation.program else { return None };
         if prepared.evicted() {
+            self.evictions += 1;
             prepared.pages.extend(prepared.completed.drain(..));
             prepared.watch = None;
         }
@@ -321,7 +367,7 @@ impl MaterialWarmup {
         let block = take_block(&mut prepared.pages, prepared.extent, demand.priority, demand.visible_uv, preparation.batch_limits)?;
         self.idle_deadline = None;
         let job = MaterialCacheJob::new(block.region(prepared.extent, prepared.shift)).with_occupied_pages(prepared.occupied.clone());
-        let flight = self.flight.insert(InFlight { scope, block, program: prepared.program.clone(), job, dispatch: Arc::default() });
+        let flight = self.flight.insert(InFlight { scope, block, program: prepared.program.clone(), job, dispatch: Arc::default(), started: now });
         Some(flight.submission())
     }
 }
@@ -577,7 +623,14 @@ mod tests {
         let paused = || WarmDemand { priority: &priority, visible_uv: None, foreground_idle: true, frame_has_time: true, paused: true };
         for replacement in [WarmSelection { ts: 1, ..selection }, changed_identity] {
             let job = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [128, 128]));
-            let flight = InFlight { scope: WarmScope::of(selection), program: program.clone(), block: PageBlock::new((0, 0)), job, dispatch: Arc::default() };
+            let flight = InFlight {
+                scope: WarmScope::of(selection),
+                program: program.clone(),
+                block: PageBlock::new((0, 0)),
+                job,
+                dispatch: Arc::default(),
+                started: Instant::now(),
+            };
             let queued = flight.submission();
             let mut warmup = MaterialWarmup {
                 preparation: Some(Preparation {
@@ -589,8 +642,7 @@ mod tests {
                     batch_limits: BACKGROUND_BATCH,
                 }),
                 flight: Some(flight),
-                paused: false,
-                idle_deadline: None,
+                ..Default::default()
             };
             assert!(warmup.plan(&session, Some(selection), paused()).is_none());
             assert!(warmup.preparation.is_some() && warmup.flight.is_some(), "a temporary view leaves the current generation intact");

@@ -430,8 +430,14 @@ fn main() {
     // An explicit eframe path keeps app.ron beside ui.json despite the app ID
     let persistence_path = no_prefs_path.clone().or_else(|| storage_dir().map(|dir| dir.join("app.ron")));
     let ui_file = no_prefs_path.as_ref().map(|path| path.with_extension("json")).or_else(|| storage_dir().map(|folder| folder.join("ui.json")));
-    if let Some(file) = &ui_file {
-        let log = if persistence_path.is_some() { file.with_extension("performance.log") } else { file.with_file_name("performance.log") };
+    let diagnostic_log = texturecraft_engine::log::gpu_diagnostics_enabled()
+        .then(|| std::env::var_os("TEXTURECRAFT_GPU_DIAGNOSTICS_LOG"))
+        .flatten()
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(log) = diagnostic_log.or_else(|| {
+        ui_file.as_ref().map(|file| if persistence_path.is_some() { file.with_extension("performance.log") } else { file.with_file_name("performance.log") })
+    }) {
         texturecraft_engine::log::set_performance_log_path(log);
     }
     if let Some(file) = &ui_file {

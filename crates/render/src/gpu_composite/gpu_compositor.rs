@@ -3,7 +3,7 @@ use super::PRE_PASS_CHUNK_WINDOWS;
 use super::below_cache::{
     BelowCache, CacheLayout, MATERIAL_CACHE_BATCH, MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState, PageCodec, PreparingPage, RestoreRegion,
 };
-use super::{FIRST_GENERATOR, MaterialUnderlay, generator_p2, generator_p3a, p3b};
+use super::{FIRST_GENERATOR, MaterialCacheUse, MaterialUnderlay, generator_p2, generator_p3a, p3b};
 use std::sync::{Mutex, PoisonError, mpsc};
 
 use super::{
@@ -113,6 +113,7 @@ pub(crate) struct GpuCompositor {
     pub(super) underlay_binding: bool,
     pub(super) underlays: BTreeMap<usize, (Weak<MaterialUnderlay>, wgpu::Buffer)>,
     below_cache: BelowCache,
+    cache_use: MaterialCacheUse,
     below_codec: Option<PageCodec>,
     pending_below_codec: Option<PendingCodec>,
     skip_below_once: bool,
@@ -270,6 +271,7 @@ impl GpuCompositor {
             underlay_binding,
             underlays: BTreeMap::new(),
             below_cache: BelowCache::default(),
+            cache_use: MaterialCacheUse::Ineligible,
             below_codec: None,
             pending_below_codec: None,
             skip_below_once: false,
@@ -914,7 +916,12 @@ impl GpuCompositor {
         textures: &[&wgpu::Texture],
         submitted: &mut Option<CompositeRegion>,
     ) -> Result<(), String> {
+        self.cache_use = MaterialCacheUse::Ineligible;
         self.compose_frame(gpu, program, target, (textures, None), submitted)
+    }
+
+    pub(crate) fn material_cache_diagnostics(&self) -> (u64, MaterialCacheUse) {
+        (self.below_cache.stored_bytes(), self.cache_use)
     }
 
     pub(crate) fn prepare_material_below(
@@ -1060,7 +1067,9 @@ impl GpuCompositor {
             && self.pipelines_ready(device, suffix).unwrap_or(false)
             && self.below_cache.covers_surface(region, suffix.coverage.is_some())
         {
-            return self.compose_frame(gpu, suffix, target, (textures, None), submitted);
+            let result = self.compose_frame(gpu, suffix, target, (textures, None), submitted);
+            self.cache_use = MaterialCacheUse::Suffix;
+            return result;
         }
         // A pipeline compile can free cached inputs on memory pressure.
         let use_pages = can_use_pages && self.below_cache.intersects(region);
@@ -1908,6 +1917,15 @@ impl GpuCompositor {
             pending_bytes += bytes;
         }
         self.update_bytes[1] = self.paint_upload.as_ref().map_or(0, wgpu::Buffer::size);
+        if can_use_pages {
+            self.cache_use = if fully_cached {
+                MaterialCacheUse::Covered
+            } else if use_pages {
+                MaterialCacheUse::Partial
+            } else {
+                MaterialCacheUse::Cold
+            };
+        }
         Ok(())
     }
 

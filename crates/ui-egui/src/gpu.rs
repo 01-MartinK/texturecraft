@@ -37,11 +37,15 @@ use crate::viewport::MaterialPriority;
 
 mod composite_submission;
 #[cfg(not(target_arch = "wasm32"))]
+mod diagnostics;
+#[cfg(not(target_arch = "wasm32"))]
 mod material_warmup;
 #[cfg(not(target_arch = "wasm32"))]
 mod underlay;
 
 use composite_submission::CompositeSubmission;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use diagnostics::ViewportWake;
 #[cfg(not(target_arch = "wasm32"))]
 use material_warmup::{MaterialWarmup, WarmDemand, WarmSelection, WarmSubmission};
 
@@ -173,8 +177,19 @@ impl SceneSync {
             || self.tiles.iter().any(|(set, kind, ..)| *set == ts && *kind == DisplayKind::BaseColor)
     }
 
-    /// The sets recreated, the errors, and whether a composite waits for its pipelines.
+    #[cfg(test)]
     fn apply_display(&self, renderer: &mut Renderer, device: &wgpu::Device, queue: &wgpu::Queue) -> (Vec<usize>, Vec<(usize, String)>, bool) {
+        self.apply_display_diagnosed(renderer, device, queue, None)
+    }
+
+    /// The sets recreated, the errors, and whether a composite waits for its pipelines.
+    fn apply_display_diagnosed(
+        &self,
+        renderer: &mut Renderer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut layer_counts: Option<&mut [usize; 5]>,
+    ) -> (Vec<usize>, Vec<(usize, String)>, bool) {
         let mut reset = Vec::new();
         renderer.set_memory_budget(self.memory_budget);
         if let Some((sets, material_count, shift)) = &self.sets {
@@ -217,6 +232,22 @@ impl SceneSync {
                     errors.push((*ts, error));
                 }
                 Ok(()) => {
+                    if let Some(counts) = layer_counts.as_deref_mut() {
+                        use texturecraft_render::gpu_composite::MaterialCacheUse;
+                        let usage = if program.is_neutral() || program.is_thumbnail() || program.is_mask_preview() {
+                            MaterialCacheUse::Ineligible
+                        } else {
+                            renderer.material_cache_diagnostics().1
+                        };
+                        let index = match usage {
+                            MaterialCacheUse::Ineligible => 0,
+                            MaterialCacheUse::Cold => 1,
+                            MaterialCacheUse::Partial => 2,
+                            MaterialCacheUse::Covered => 3,
+                            MaterialCacheUse::Suffix => 4,
+                        };
+                        counts[index] += 1;
+                    }
                     written.store(true, Ordering::Release);
                     if let Some(drawn) = underlay_drawn {
                         drawn.store(true, Ordering::Release);
@@ -290,6 +321,8 @@ pub struct GpuState {
     pub reports: Arc<Mutex<GpuReports>>,
     /// Wakes the UI when the GPU side has something to report.
     pub ctx: egui::Context,
+    #[cfg(not(target_arch = "wasm32"))]
+    diagnostics: Option<Arc<Mutex<diagnostics::Diagnostics>>>,
 }
 
 /// Problems the GPU side hands to the UI, which shows them as toasts.
@@ -392,6 +425,8 @@ pub struct GpuLink {
     compositors: Vec<SetCompositor>,
     #[cfg(not(target_arch = "wasm32"))]
     material_warmup: MaterialWarmup,
+    #[cfg(not(target_arch = "wasm32"))]
+    diagnostics: Option<Arc<Mutex<diagnostics::Diagnostics>>>,
     underlay_budget: u64,
     mask_preview: Option<MaskPreview>,
     quick_mask_failed: Arc<AtomicBool>,
@@ -475,7 +510,16 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
     // New composite pipelines compile on worker threads; the viewport keeps its last result
     renderer.set_asynchronous_compile(!cfg!(test));
     let compiles = renderer.pipeline_compiles();
-    rs.renderer.write().callback_resources.insert(GpuState { renderer, recreated: recreated.clone(), reports: reports.clone(), ctx: ctx.clone() });
+    #[cfg(not(target_arch = "wasm32"))]
+    let diagnostics = texturecraft_engine::log::gpu_diagnostics_enabled().then(Arc::default);
+    rs.renderer.write().callback_resources.insert(GpuState {
+        renderer,
+        recreated: recreated.clone(),
+        reports: reports.clone(),
+        ctx: ctx.clone(),
+        #[cfg(not(target_arch = "wasm32"))]
+        diagnostics: diagnostics.clone(),
+    });
     let info = rs.adapter.get_info();
     let dx12_override = dx12_composite_allowed(std::env::var(DX12_OVERRIDE_ENV).ok().as_deref(), std::env::var(DX12_COMPILER_ENV).ok().as_deref());
     let composite_refusal = gpu_composite_refusal(info.backend, info.device_type, dx12_override);
@@ -528,6 +572,8 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         compositors: Vec::new(),
         #[cfg(not(target_arch = "wasm32"))]
         material_warmup: MaterialWarmup::default(),
+        #[cfg(not(target_arch = "wasm32"))]
+        diagnostics,
         underlay_budget: CompositeProgram::material_underlay_limit(&rs.device.limits()),
         mask_preview: None,
         quick_mask_failed: Arc::default(),
@@ -676,6 +722,22 @@ impl GpuLink {
     /// What the GPU side reported since the last call (see [`GpuReports`]).
     pub fn take_reports(&self) -> GpuReports {
         std::mem::take(&mut *self.reports.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn record_diagnostics(&mut self, session: &mut Session, ctx: &egui::Context, wake: ViewportWake, sync_cpu_ms: f64) {
+        let Some(diagnostics) = &self.diagnostics else { return };
+        let line = diagnostics.lock().unwrap_or_else(PoisonError::into_inner).record_frame(session, &mut self.material_warmup, wake, sync_cpu_ms);
+        if let Some(mut line) = line {
+            use std::fmt::Write as _;
+            let causes = ctx.repaint_causes();
+            line.push_str(" prev_repaint_sites=");
+            for cause in causes.iter().take(8) {
+                let file = cause.file.rsplit(['/', '\\']).next().unwrap_or(cause.file);
+                let _ = write!(line, "{file}:{},", cause.line);
+            }
+            session.log.performance(line);
+        }
     }
 
     /// Whether bake mode's visualization is still being worked out off the UI thread
@@ -1502,7 +1564,19 @@ impl CallbackTrait for ViewCallback {
             if let Some((mesh, id)) = &sync.mesh {
                 gpu.renderer.set_mesh(device, queue, mesh, *id);
             }
-            let (reset, errors, waiting) = sync.apply_display(&mut gpu.renderer, device, queue);
+            #[cfg(not(target_arch = "wasm32"))]
+            let apply_started = gpu.diagnostics.as_ref().map(|_| crate::now_ms());
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut layer_counts = [0; 5];
+            #[cfg(not(target_arch = "wasm32"))]
+            let counts = apply_started.map(|_| &mut layer_counts);
+            #[cfg(target_arch = "wasm32")]
+            let counts = None;
+            let (reset, errors, waiting) = sync.apply_display_diagnosed(&mut gpu.renderer, device, queue, counts);
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some((diagnostics, started)) = gpu.diagnostics.as_ref().zip(apply_started) {
+                diagnostics.lock().unwrap_or_else(PoisonError::into_inner).record_apply(layer_counts, crate::now_ms() - started);
+            }
             if waiting {
                 gpu.ctx.request_repaint_after(PIPELINE_POLL);
             }
@@ -1523,8 +1597,14 @@ impl CallbackTrait for ViewCallback {
             }
             if submitted && let Some(work) = sync.composite_work.take() {
                 let trace = work.started.map(|started| (started, crate::now_ms() - started, gpu.reports.clone()));
+                #[cfg(not(target_arch = "wasm32"))]
+                let diagnostics = gpu.diagnostics.clone().map(|diagnostics| (diagnostics, crate::now_ms()));
                 let (mesh, ctx) = (sync.mesh_id, gpu.ctx.clone());
                 queue.on_submitted_work_done(move || {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some((diagnostics, submitted)) = diagnostics {
+                        diagnostics.lock().unwrap_or_else(PoisonError::into_inner).record_layer_queue(crate::now_ms() - submitted);
+                    }
                     if let Some((started, cpu_ms, reports)) = trace {
                         let elapsed = crate::now_ms() - started;
                         reports.lock().unwrap_or_else(PoisonError::into_inner).performance.push((
@@ -1577,6 +1657,16 @@ impl CallbackTrait for ViewCallback {
         }
 
         // Also installs (or rejects) full-size textures WebGPU answered for since last frame
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(diagnostics) = &gpu.diagnostics {
+            let started = crate::now_ms();
+            let draw = gpu.renderer.prepare_diagnosed(device, queue, encoder, &self.frame, true);
+            let (bytes, _) = gpu.renderer.material_cache_diagnostics();
+            diagnostics.lock().unwrap_or_else(PoisonError::into_inner).record_draw(draw, crate::now_ms() - started, bytes);
+        } else {
+            gpu.renderer.prepare(device, queue, encoder, &self.frame);
+        }
+        #[cfg(target_arch = "wasm32")]
         gpu.renderer.prepare(device, queue, encoder, &self.frame);
         let failed = gpu.renderer.take_memory_failures();
         if !failed.is_empty() {
@@ -1785,6 +1875,8 @@ pub(crate) mod tests {
             compositors: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             material_warmup: MaterialWarmup::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            diagnostics: None,
             underlay_budget: 0,
             mask_preview: None,
             quick_mask_failed: Arc::default(),

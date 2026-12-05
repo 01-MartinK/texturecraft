@@ -121,6 +121,10 @@ impl BelowCache {
         if self.owned_by(ts) { self.bytes } else { 0 }
     }
 
+    pub(super) fn stored_bytes(&self) -> u64 {
+        self.bytes
+    }
+
     pub(super) fn release_if(&mut self, predicate: impl FnOnce(usize) -> bool) -> bool {
         if self.owner.as_ref().is_some_and(|(set, identity, _)| identity.strong_count() == 0 || predicate(*set)) {
             *self = Self::default();

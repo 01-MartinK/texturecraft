@@ -518,7 +518,7 @@ impl PendingSync {
         gpu.material_start_preview = app.ui.prefs.material_start_preview;
         let shift = u32::from(app.ui.prefs.viewport_texture.min(2));
         #[cfg(not(target_arch = "wasm32"))]
-        let scene = {
+        let (scene, camera_pending) = {
             let mut priority = MaterialPriority { hover_uv: self.hover_uv, ..Default::default() };
             if let Some(viewport) = self.scene_size
                 && let Some(cache) = app.session.caches.get(app.session.ts())
@@ -528,26 +528,47 @@ impl PendingSync {
                 let shift = gpu.effective_material_shift(cache.size, shift);
                 (priority.camera_tiles, priority.camera_pending) = material_priority::camera_tiles(ui.ctx(), &app.session, viewport, shift);
             }
-            gpu.sync_view_with_material_priority(
+            let scene = gpu.sync_view_with_material_priority(
                 &mut app.session,
                 aux,
                 callback.frame.shade.bake,
                 shift,
                 f64::from(app.profiler.logic_ms),
                 (visible_uv, &priority),
-            )
+            );
+            (scene, priority.camera_pending)
         };
         #[cfg(target_arch = "wasm32")]
         let scene = gpu.sync_view(&mut app.session, aux, callback.frame.shade.bake, shift, f64::from(app.profiler.logic_ms), visible_uv);
         let reports = gpu.take_reports();
-        if scene.compositor_changed || gpu.display_pending(&app.session) || gpu.gpu_composite_pending() || gpu.bake_busy() {
+        let display_pending = gpu.display_pending(&app.session);
+        let composite_pending = gpu.gpu_composite_pending();
+        let bake_busy = gpu.bake_busy();
+        if scene.compositor_changed || display_pending || composite_pending || bake_busy {
             ui.ctx().request_repaint();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(delay) = gpu.material_cache_poll_after() {
+        let cache_poll = gpu.material_cache_poll_after();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(delay) = cache_poll {
             ui.ctx().request_repaint_after(delay);
         }
-        app.profiler.sync_ms += (crate::now_ms() - start) as f32;
+        let sync_cpu_ms = crate::now_ms() - start;
+        #[cfg(not(target_arch = "wasm32"))]
+        gpu.record_diagnostics(
+            &mut app.session,
+            ui.ctx(),
+            crate::gpu::ViewportWake {
+                composite_changed: scene.compositor_changed,
+                display_pending,
+                composite_pending,
+                bake_busy,
+                warmup_pending: cache_poll.is_some(),
+                camera_pending,
+            },
+            sync_cpu_ms,
+        );
+        app.profiler.sync_ms += sync_cpu_ms as f32;
         gpu_report_toasts(app, reports);
         callback.sync = Mutex::new(Some(scene));
         painter.set(slot, eframe::egui_wgpu::Callback::new_paint_callback(callback.rect, callback));

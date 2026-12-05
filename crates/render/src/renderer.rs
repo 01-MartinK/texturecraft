@@ -358,6 +358,17 @@ pub enum ViewKind {
     Uv { ts: usize, zoom: f32, pan: [f32; 2], rotation: f32 },
 }
 
+/// Work encoded by a viewport preparation, for performance diagnostics.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ViewDraw {
+    ChangedContent,
+    ChangedView,
+    Accumulating,
+    Unchanged,
+    Reused,
+    Unavailable,
+}
+
 /// One view to render this frame.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Frame {
@@ -1749,6 +1760,11 @@ impl Renderer {
         }
     }
 
+    /// Allocated lower-layer cache storage and the cache path of the last material update.
+    pub fn material_cache_diagnostics(&self) -> (u64, crate::gpu_composite::MaterialCacheUse) {
+        self.compositor.as_ref().map_or((0, crate::gpu_composite::MaterialCacheUse::Ineligible), GpuCompositor::material_cache_diagnostics)
+    }
+
     /// Bytes of the GPU compositor's last update: its working buffer and its paint upload buffer.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn composite_update_bytes(&self) -> [u64; 2] {
@@ -3081,15 +3097,37 @@ impl Renderer {
     /// `shade.taa` that repeats the previous one adds a jittered sample to the average instead,
     /// and renders nothing once [`TAA_SAMPLES`] are in.
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, frame: &Frame) {
+        self.prepare_diagnosed(device, queue, encoder, frame, false);
+    }
+
+    /// Encode the view and optionally distinguish unchanged draws from content or view changes.
+    pub fn prepare_diagnosed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &Frame,
+        diagnose: bool,
+    ) -> ViewDraw {
         self.resolve_pending(device, queue);
         self.generate_mips(device, encoder);
         let rev = self.content_rev;
-        let sample = match self.views.get(&frame.view_id) {
-            Some(v) if frame.shade.taa && frame.kind == ViewKind::Scene && v.history.as_ref().is_some_and(|(f, r)| *r == rev && f == frame) => v.samples + 1,
-            _ => 0,
-        };
+        let taa = frame.shade.taa && frame.kind == ViewKind::Scene;
+        let previous = self.views.get(&frame.view_id);
+        let draw = previous.and_then(|v| v.history.as_ref()).map_or(ViewDraw::ChangedContent, |(last, last_rev)| {
+            if *last_rev != rev || !(taa || diagnose) {
+                ViewDraw::ChangedContent
+            } else if last != frame {
+                ViewDraw::ChangedView
+            } else if taa {
+                ViewDraw::Accumulating
+            } else {
+                ViewDraw::Unchanged
+            }
+        });
+        let sample = if draw == ViewDraw::Accumulating { previous.map_or(0, |v| v.samples + 1) } else { 0 };
         if sample >= TAA_SAMPLES {
-            return;
+            return ViewDraw::Reused;
         }
 
         let aspect = frame.size[0].max(1) as f32 / frame.size[1].max(1) as f32;
@@ -3203,7 +3241,7 @@ impl Renderer {
             back_top: [s.background[0][0], s.background[0][1], s.background[0][2], 0.0],
             back_bottom: [s.background[1][0], s.background[1][1], s.background[1][2], 0.0],
         };
-        let Some(v) = self.targets(device, frame.view_id, frame.size, bloom, fx_on, refraction) else { return };
+        let Some(v) = self.targets(device, frame.view_id, frame.size, bloom, fx_on, refraction) else { return ViewDraw::Unavailable };
 
         queue.write_buffer(&v.globals, 0, bytemuck::bytes_of(&raw));
         queue.write_buffer(&v.post_buf, 0, bytemuck::bytes_of(&post));
@@ -3211,8 +3249,8 @@ impl Renderer {
         v.ready = true;
         v.history = Some((frame.clone(), rev));
         v.samples = sample;
-        let Some(v) = self.views.get(&frame.view_id) else { return };
-        let Some(globals_bg) = v.globals_bg.as_ref() else { return };
+        let Some(v) = self.views.get(&frame.view_id) else { return ViewDraw::Unavailable };
+        let Some(globals_bg) = v.globals_bg.as_ref() else { return ViewDraw::Unavailable };
         if refraction && let Some(b) = &v.behind {
             self.behind_pass(encoder, v, b, globals_bg, frame);
         }
@@ -3251,6 +3289,7 @@ impl Renderer {
             }
         }
         fullscreen(encoder, "tc_post", &v.resolve_view, CLEAR, &self.post_pipeline, &v.post_bg);
+        draw
     }
 
     /// The scene effects' G-buffer: the mesh again, single-sampled, into `f.gbuf`.
