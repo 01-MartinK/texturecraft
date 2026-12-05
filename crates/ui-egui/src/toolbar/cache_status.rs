@@ -107,7 +107,9 @@ mod tests {
     #[test]
     fn the_status_uses_the_configured_gpu_cap_and_switches_to_size_on_auto() {
         let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let session = texturecraft_engine::sample_session(256, 64).unwrap();
+
+        // Keep viewport work from competing with the GPU status driven by this fixture
+        let session = texturecraft_engine::Session::closed().unwrap();
         let mut harness = egui_kittest::Harness::builder()
             .with_size(egui::vec2(1600.0, 960.0))
             .with_context_setup(crate::framework::install_headless)
