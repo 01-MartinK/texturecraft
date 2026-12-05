@@ -71,6 +71,19 @@ pub struct CompositeProgram {
 }
 
 impl CompositeProgram {
+    /// Whether a full display edit can publish in strips with independent output regions.
+    pub fn supports_material_strips(&self) -> bool {
+        self.region.is_none()
+            && !self.is_neutral()
+            && !self.is_capture()
+            && !self.mask_preview
+            && !self.is_thumbnail()
+            && self.brush_alpha.is_none()
+            && (!self.filters.stages.is_empty() || self.needs_surface)
+            && self.filters.stages.iter().all(|stage| !stage.whole)
+            && !self.micro.captures_anchors()
+    }
+
     /// The part of the set the program composites; None for the whole set
     pub fn region(&self) -> Option<CompositeRegion> {
         self.region

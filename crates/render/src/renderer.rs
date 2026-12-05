@@ -392,6 +392,19 @@ struct Tex {
     mips: u32,
 }
 
+/// A full redraw has more GPU work scheduled before its maps can be displayed.
+pub const MATERIAL_REDRAW_PENDING: &str = "The GPU material update is still in progress.";
+
+/// Destination maps for an interactive full redraw. The previous material remains
+/// visible until every strip of this revision is ready. Dropping the job cancels it.
+#[derive(Default)]
+pub struct MaterialRedraw {
+    maps: Vec<Tex>,
+    next_row: u32,
+    rows: u32,
+    busy: Arc<std::sync::atomic::AtomicBool>,
+}
+
 fn mip_count(size: u32) -> u32 {
     32 - size.max(1).leading_zeros()
 }
@@ -1911,6 +1924,24 @@ impl Renderer {
     /// Composite a supported layer stack or standalone mask into the viewport's textures.
     /// Scratch holds one band. The final maps stay on the adapter for shading and mip generation.
     pub fn composite_on_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ts: usize, program: &CompositeProgram) -> Result<(), String> {
+        self.composite_step(device, queue, ts, program, None, || {})
+    }
+
+    /// Submit at most one strip per call. Reuse the same job only for the same
+    /// immutable program and set. A pending result requests another viewport frame.
+    pub fn composite_step(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        ts: usize,
+        program: &CompositeProgram,
+        mut redraw: Option<&mut MaterialRedraw>,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        if redraw.as_ref().is_some_and(|job| job.busy.load(Ordering::Acquire)) {
+            return Err(MATERIAL_REDRAW_PENDING.into());
+        }
         // New pipelines compile on worker threads: the set keeps its textures meanwhile
         if !program.is_neutral() && !self.composite_pipelines_ready(device, program)? {
             return Err(crate::gpu_composite::GPU_PIPELINES_PENDING.into());
@@ -1970,6 +2001,14 @@ impl Renderer {
         let resized =
             DisplayKind::ALL.iter().zip(&set.tex).any(|(&kind, old)| program.writes_display(kind) && (old.texture.width(), old.texture.height()) != size);
         let region = if resized && !set.neutral_material { None } else { program.region };
+        let strip = redraw.as_ref().map(|job| {
+            // Bound the command encoding and queued GPU work between two UI frames.
+            let rows = if job.rows == 0 { (1024 * 1024 / size.0.max(1)).max(1) } else { job.rows };
+            let end = (job.next_row + rows).min(size.1);
+            (CompositeRegion::from_pixels([0, job.next_row << set.shift], [set.size.0, end << set.shift]), end)
+        });
+        let mut region = strip.map(|(region, _)| region).or(region);
+        let started = redraw.is_some().then(std::time::Instant::now);
         let mut submitted = None;
         let mut in_place = [false; DisplayKind::ALL.len()];
 
@@ -1988,17 +2027,21 @@ impl Renderer {
             }
             compositor.make_room(ts);
             let result = crate::gpu_trace::scoped(device, "viewport GPU composite", || {
+                let staged = redraw.as_ref().filter(|job| !job.maps.is_empty());
+                let prior = staged.map_or(&set.tex, |job| &job.maps);
                 let mut maps: Vec<_> = DisplayKind::ALL
                     .iter()
                     .zip(&self.default_texels)
-                    .zip(&set.tex)
+                    .zip(prior)
                     .map(|((&kind, neutral), old)| {
                         let composed = program.writes_display(kind);
                         let extent = if composed { size } else { (1, 1) };
 
                         // A 1×1 inactive map can still hold a painted texel
-                        if extent == (old.texture.width(), old.texture.height()) && (composed || size != (1, 1)) {
-                            in_place[kind as usize] = composed;
+                        if composed && redraw.is_some() && staged.is_none() {
+                            Tex::new(device, "tc_material_update", extent.0, extent.1, display_format(kind), mip_count(extent.0.max(extent.1)))
+                        } else if extent == (old.texture.width(), old.texture.height()) && (composed || size != (1, 1)) {
+                            in_place[kind as usize] = composed && redraw.is_none();
                             old.clone()
                         } else if composed && region.is_none() {
                             Tex::new(device, "tc_composite", extent.0, extent.1, display_format(kind), mip_count(extent.0.max(extent.1)))
@@ -2032,6 +2075,12 @@ impl Renderer {
 
             // Keep compiled pipelines while retrying with half the paint window
             if out_of_memory_now && !retried {
+                // A second set of display maps may exceed VRAM. Release it and use
+                // the existing display in place for the ordinary full-draw retry.
+                if let Some(job) = redraw.take() {
+                    job.maps.clear();
+                    region = None;
+                }
                 out_of_memory = first_error(&result);
                 let slots = in_place.into_iter().enumerate().filter_map(|(slot, reused)| reused.then_some(slot));
                 self.invalidate_gpu_writes(ts, submitted.take(), slots);
@@ -2052,6 +2101,27 @@ impl Renderer {
                 }
             }
         };
+        if let Some((job, (_, end))) = redraw.as_mut().zip(strip)
+            && end < size.1
+        {
+            let rows = end - job.next_row;
+            let ceiling = (8 * 1024 * 1024 / size.0.max(1)).max(1);
+            let elapsed = started.map_or(0, |time| time.elapsed().as_millis());
+            job.rows = match elapsed {
+                0..=4 => rows.saturating_mul(2).min(ceiling),
+                16.. => rows.div_ceil(2),
+                _ => rows,
+            };
+            job.maps = textures;
+            job.next_row = end;
+            job.busy.store(true, Ordering::Release);
+            let busy = job.busy.clone();
+            queue.on_submitted_work_done(move || {
+                busy.store(false, Ordering::Release);
+                wake();
+            });
+            return Err(MATERIAL_REDRAW_PENDING.into());
+        }
         if let Some(set) = self.sets.get_mut(ts) {
             let region = region.map(|r| r.viewport(set.shift, size));
             for ((mips, old), new) in set.mips_dirty.iter_mut().zip(&set.tex).zip(&textures).take(DisplayKind::ALL.len()) {
@@ -4258,6 +4328,50 @@ mod tests {
             let (_, _, bytes) = crate::readback::Readback::blocking(&gpu.device, &gpu.queue, &texture.texture).unwrap();
             assert!(bytes.chunks_exact(pixel.len()).all(|value| value == pixel), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn cancelled_material_strips_leave_the_last_display_intact_and_completed_strips_match_a_full_draw() {
+        use texturecraft_core::{Channel, Effect, EffectKind, Filter, Layer, LayerKind, Project, TextureSet};
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let size = 256;
+        let mut project = Project::new("Strip boundaries", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, size));
+        let id = project.alloc_id();
+        let mut layer = Layer::new(id, "Paint", LayerKind::Paint, &[Channel::BaseColor]);
+        layer.content_effects.push(Effect::new(project.alloc_id(), EffectKind::Filter(Filter::Blur { radius: 32.0, wrap: false })));
+        project.insert_layer(0, layer, None, false).unwrap();
+        let mut pixels = texturecraft_compose::PixelStore::default();
+        for y in 27..201 {
+            for x in 41..193 {
+                pixels.layer_mut(id, Channel::BaseColor, (size, size)).set(x, y, &[40000, 0, 18000, u16::MAX]);
+            }
+        }
+        let program = CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((size, size), 0)], 1);
+        let blank = gpu.renderer.display_textures()[0][0].clone();
+        for cancel in [true, false] {
+            let mut job = MaterialRedraw { rows: 31, ..Default::default() };
+            loop {
+                let result = gpu.renderer.composite_step(&gpu.device, &gpu.queue, 0, &program, Some(&mut job), || {});
+                if result.is_ok() {
+                    assert!(!cancel);
+                    break;
+                }
+                assert_eq!(result.unwrap_err(), MATERIAL_REDRAW_PENDING);
+                assert_eq!(&blank, gpu.renderer.display_textures()[0][0]);
+                gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+                if cancel {
+                    break;
+                }
+            }
+        }
+        let read = |gpu: &Headless| crate::readback::Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][0]).unwrap().2;
+        let sliced = read(&gpu);
+        gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+        let reference = read(&gpu);
+        assert!(reference.as_chunks::<4>().0.iter().any(|p| p[0] > 64));
+        assert!(sliced.iter().zip(reference).all(|(&a, b)| a.abs_diff(b) <= 1));
     }
 
     #[test]

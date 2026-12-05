@@ -15,8 +15,15 @@ pub(super) struct CompositeAvailability {
     pub(super) temporarily_hidden: bool,
 }
 
+struct FullRedraw {
+    selection: Option<LayerId>,
+    program: Arc<CompositeProgram>,
+    job: Arc<std::sync::Mutex<texturecraft_render::renderer::MaterialRedraw>>,
+}
+
 #[derive(Default)]
 pub(super) struct SetCompositor {
+    redraw: Option<FullRedraw>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) underlay: Option<super::underlay::Underlay>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -172,10 +179,11 @@ impl SetCompositor {
         }
     }
 
-    pub(super) fn submission(&self, ts: usize, program: CompositeProgram) -> CompositeSubmission {
+    pub(super) fn submission(&self, ts: usize, program: Arc<CompositeProgram>) -> CompositeSubmission {
         CompositeSubmission {
             ts,
             program,
+            redraw: self.redraw.as_ref().map(|update| update.job.clone()),
             failed: self.failed.clone(),
             pending: self.pending.clone(),
             missed: self.missed.clone(),
@@ -245,7 +253,7 @@ impl SetCompositor {
         availability: CompositeAvailability,
         mask: Option<LayerId>,
         underlay_budget: u64,
-    ) -> Result<Option<CompositeProgram>, &'static str> {
+    ) -> Result<Option<Arc<CompositeProgram>>, &'static str> {
         let cache = session.caches.get(ts).ok_or(n_("The texture set is missing."))?;
         let key = CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift };
         #[cfg(not(target_arch = "wasm32"))]
@@ -271,6 +279,7 @@ impl SetCompositor {
             }
             #[cfg(target_arch = "wasm32")]
             let _ = availability.temporarily_hidden;
+            self.redraw = None;
             return Err(availability.reason);
         }
 
@@ -348,12 +357,23 @@ impl SetCompositor {
         let same_material = self.current == Some(key) && !dropped && same_underlay && self.environment.as_ref().is_none_or(|lit| lit.matches(session));
         let current = same_material && !waited;
         let unchanged_stroke = self.stroke == stroke_id;
+        if same_material
+            && waited
+            && unchanged_stroke
+            && stroke.is_none()
+            && !self.missed.load(Ordering::Acquire)
+            && let Some(redraw) = &self.redraw
+            && redraw.selection == session.selected_layer()
+        {
+            return Ok(Some(redraw.program.clone()));
+        }
+        let interrupted = self.redraw.take().is_some() && waited;
         if current && unchanged_stroke && stroke.is_none_or(|(_, tiles)| tiles.is_empty()) {
             return Ok(None);
         }
 
         // A composite that failed on the device left its tiles off the display texture
-        let missed = self.missed.swap(false, Ordering::AcqRel);
+        let missed = self.missed.swap(false, Ordering::AcqRel) || interrupted;
         let rejected = self.rejected.filter(|(rejected, _)| *rejected == key).map(|(_, reason)| reason);
         #[cfg(not(target_arch = "wasm32"))]
         let can_try_underlay = underlay_layer.is_some();
@@ -534,6 +554,18 @@ impl SetCompositor {
             {
                 self.underlay_drawn = self.underlay.as_ref().map(|_| Arc::default());
             }
+        }
+        let program = Arc::new(program);
+        let display_texels = u64::from((key.size.0 >> shift).max(1)) * u64::from((key.size.1 >> shift).max(1));
+        if !cfg!(target_arch = "wasm32")
+            && display_texels >= 4096 * 4096
+            && mask.is_none()
+            && self.stroke.is_none()
+            && stroke.is_none()
+            && self.underlay_drawn.is_none()
+            && program.supports_material_strips()
+        {
+            self.redraw = Some(FullRedraw { selection: session.selected_layer(), program: program.clone(), job: Arc::default() });
         }
         self.current = Some(key);
         self.stroke = stroke_id;

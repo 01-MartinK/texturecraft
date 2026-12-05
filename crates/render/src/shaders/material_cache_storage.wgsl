@@ -170,8 +170,7 @@ fn pack_page(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgrou
     packed[packed[header + 1u] + id.x] = word;
 }
 
-fn unpack_sample(plane: u32, texel: u32) -> u32 {
-    let header = params.page.z + plane * 2u;
+fn unpack_sample(header: u32, texel: u32) -> u32 {
     let encoding = cached[header];
     let offset = cached[header + 1u];
     if encoding == CONSTANT { return offset; }
@@ -193,7 +192,8 @@ fn unpack_sample(plane: u32, texel: u32) -> u32 {
 fn restore_page(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.rect.zw) { return; }
     let source = params.rect.xy + id.xy;
-    let texel = source.y * params.page.x + source.x;
+    let header = params.page.z + (source.x / params.page.x) * params.page.w + id.z * 2u;
+    let texel = source.y * params.page.x + source.x % params.page.x;
     let word = params.scratch.x + id.z * params.scratch.z + id.y * params.scratch.y + id.x;
-    scratch[word] = unpack_sample(id.z, texel);
+    scratch[word] = unpack_sample(header, texel);
 }

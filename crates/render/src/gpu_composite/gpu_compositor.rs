@@ -1158,10 +1158,10 @@ impl GpuCompositor {
             let shared = self.shared_test_kernels;
             self.filter_gpu.get_or_insert_with(|| NeighbourhoodGpu::for_device(device, shared));
         }
-        if use_pages {
-            band_width = band_width.min(MATERIAL_CACHE_PAGE);
-            band_rows = band_rows.min(MATERIAL_CACHE_PAGE);
-        }
+        // Only regions with mixed cache coverage need to split at hit/miss boundaries. When
+        // every page is present, restore the lower material into one wider band
+        // and evaluate the upper filter and its input halo once for the band.
+        let split_pages = use_pages && !self.below_cache.covers(region);
         let (pipeline, prepare) =
             self.pipelines().get(device, &self.pipeline_layout, program, self.asynchronous, &self.compiles)?.ok_or(GPU_PIPELINES_PENDING)?;
         let coverage =
@@ -1741,10 +1741,18 @@ impl GpuCompositor {
             let mut encoder = make_encoder();
             let mut work = 0u64;
             let mut bounds: Option<CompositeRegion> = None;
-            let columns = band_axis(chunk.min[0], chunk.max[0], band_width, use_pages);
-            let bands = band_axis(chunk.min[1], chunk.max[1], band_rows, use_pages)
-                .flat_map(|(top, rows)| columns.clone().map(move |(left, width)| (left, top, width, rows)));
-            for (left, top, width, rows) in bands {
+            let mut bands = band_axis(chunk.min[1], chunk.max[1], band_rows, split_pages);
+            let mut row = bands.next();
+            let mut next = chunk.min[0];
+            while let Some((top, rows)) = row {
+                let left = next;
+                let limit = left.saturating_add(band_width).min(chunk.max[0]);
+                next = if split_pages { self.below_cache.run_end(left, limit, top) } else { limit };
+                let width = next - left;
+                if next == chunk.max[0] {
+                    next = chunk.min[0];
+                    row = bands.next();
+                }
                 let source_work = u64::from(width).saturating_mul(u64::from(rows)).saturating_mul(tile_work);
                 let band_work = source_work.saturating_add(field_area(width, rows).saturating_mul(filter_work));
                 if let Some(written) = bounds.take_if(|_| work.saturating_add(band_work) > submit_budget) {
@@ -1769,23 +1777,12 @@ impl GpuCompositor {
                     whole.write_uniform(&mut values, whole_base);
                 }
                 let bindings = |values: &[u32]| make_bindings(values, paint, band_inputs.as_ref());
-                let mut cached_below = false;
-                let page = [left / MATERIAL_CACHE_PAGE, top / MATERIAL_CACHE_PAGE];
-                if use_pages && let (Some(codec), Some(cache)) = (&self.below_codec, self.below_cache.get(page)) {
-                    let target = RestoreRegion {
-                        origin: [left % MATERIAL_CACHE_PAGE, top % MATERIAL_CACHE_PAGE],
-                        size: [width, rows],
-                        word: below_base as u32,
-                        pitch,
-                        plane_words: area,
-                    };
-                    codec.restore(device, &mut encoder, cache, &scratch, target)?;
-                    cached_below = true;
-                    #[cfg(test)]
-                    {
-                        self.below_cache.hits += 1;
-                    }
-                }
+                let cached_below = if use_pages && let Some(codec) = &self.below_codec {
+                    let target = RestoreRegion { origin: [left, top], size: [width, rows], word: below_base as u32, pitch, plane_words: area };
+                    self.below_cache.restore_band(device, &mut encoder, codec, &scratch, target)?
+                } else {
+                    false
+                };
                 if filtered && let (Some(prepare), Some(kernels)) = (&prepare, &self.filter_gpu) {
                     let fields = program.filters.stages.len() as u32;
                     let field_words = field_rect[2] * field_rect[3] * texel_words;

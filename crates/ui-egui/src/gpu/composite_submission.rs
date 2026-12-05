@@ -8,7 +8,8 @@ use texturecraft_render::gpu_composite::CompositeProgram;
 /// A queued texture-set composite and its feedback to the UI planner.
 pub(super) struct CompositeSubmission {
     pub(super) ts: usize,
-    pub(super) program: CompositeProgram,
+    pub(super) program: Arc<CompositeProgram>,
+    pub(super) redraw: Option<Arc<std::sync::Mutex<texturecraft_render::renderer::MaterialRedraw>>>,
     pub(super) failed: Arc<AtomicBool>,
     pub(super) pending: Arc<AtomicBool>,
     /// Set when the GPU reported a device error for this composite: its region never reached the display texture

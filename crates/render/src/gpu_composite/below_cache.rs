@@ -129,6 +129,64 @@ impl BelowCache {
         self.pages.get(&at).map(|page| &page.pixels)
     }
 
+    /// The end of a horizontal run of resident pages or of missing pages.
+    pub(super) fn run_end(&self, left: u32, limit: u32, top: u32) -> u32 {
+        let row = top / MATERIAL_CACHE_PAGE;
+        let first = left / MATERIAL_CACHE_PAGE;
+        let resident = self.pages.contains_key(&[first, row]);
+        let mut next = first + 1;
+        while next * MATERIAL_CACHE_PAGE < limit && self.pages.contains_key(&[next, row]) == resident {
+            next += 1;
+        }
+        (next * MATERIAL_CACHE_PAGE).min(limit)
+    }
+
+    pub(super) fn restore_band(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        codec: &PageCodec,
+        scratch: &wgpu::Buffer,
+        target: RestoreRegion,
+    ) -> Result<bool, String> {
+        let [left, top] = target.origin;
+        let [width, height] = target.size;
+        // A partially resident region is split at page boundaries by the caller.
+        if self.get([left / MATERIAL_CACHE_PAGE, top / MATERIAL_CACHE_PAGE]).is_none() {
+            return Ok(false);
+        }
+        let mut y = top;
+        while y < top + height {
+            let py = y / MATERIAL_CACHE_PAGE;
+            let bottom = ((py + 1) * MATERIAL_CACHE_PAGE).min(top + height);
+            let mut x = left;
+            while x < left + width {
+                let px = x / MATERIAL_CACHE_PAGE;
+                let page = self.get([px, py]).ok_or("Missing page in a resident material band.")?;
+                let mut next = px + 1;
+                while next * MATERIAL_CACHE_PAGE < left + width && self.get([next, py]).is_some_and(|other| page.can_restore_together(other, next - px)) {
+                    next += 1;
+                }
+                let right = (next * MATERIAL_CACHE_PAGE).min(left + width);
+                let part = RestoreRegion {
+                    origin: [x % MATERIAL_CACHE_PAGE, y % MATERIAL_CACHE_PAGE],
+                    size: [right - x, bottom - y],
+                    word: target.word + (y - top) * target.pitch + (x - left),
+                    pitch: target.pitch,
+                    plane_words: target.plane_words,
+                };
+                codec.restore(device, encoder, page, scratch, part)?;
+                #[cfg(test)]
+                {
+                    self.hits += (next - px) as usize;
+                }
+                x = right;
+            }
+            y = bottom;
+        }
+        Ok(true)
+    }
+
     pub(super) fn reuse(&mut self, region: CompositeRegion, job: &MaterialCacheJob) -> bool {
         if !self.covers(region) {
             return false;

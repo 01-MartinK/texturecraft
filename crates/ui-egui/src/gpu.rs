@@ -181,7 +181,7 @@ impl SceneSync {
 
     #[cfg(test)]
     fn apply_display(&self, renderer: &mut Renderer, device: &wgpu::Device, queue: &wgpu::Queue) -> (Vec<usize>, Vec<(usize, String)>, bool) {
-        self.apply_display_diagnosed(renderer, device, queue, None)
+        self.apply_display_diagnosed(renderer, device, queue, None, None)
     }
 
     /// The sets recreated, the errors, and whether a composite waits for its pipelines.
@@ -191,6 +191,7 @@ impl SceneSync {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         mut layer_counts: Option<&mut [usize; 5]>,
+        ctx: Option<&egui::Context>,
     ) -> (Vec<usize>, Vec<(usize, String)>, bool) {
         let mut reset = Vec::new();
         renderer.set_memory_budget(self.memory_budget);
@@ -213,10 +214,16 @@ impl SceneSync {
         }
         let mut errors = Vec::new();
         let mut waiting = false;
-        for CompositeSubmission { ts, program, failed, pending, missed, underlay_drawn, written } in &self.composites {
-            match renderer.composite_on_gpu(device, queue, *ts, program) {
+        for CompositeSubmission { ts, program, redraw, failed, pending, missed, underlay_drawn, written } in &self.composites {
+            let mut job = redraw.as_ref().map(|job| job.lock().unwrap_or_else(PoisonError::into_inner));
+            let wake = ctx.filter(|_| job.is_some()).cloned();
+            match renderer.composite_step(device, queue, *ts, program, job.as_deref_mut(), move || {
+                if let Some(ctx) = wake {
+                    ctx.request_repaint();
+                }
+            }) {
                 // Its pipelines still compile: the set keeps its last result, and plans again
-                Err(error) if error == GPU_PIPELINES_PENDING => {
+                Err(error) if error == GPU_PIPELINES_PENDING || error == texturecraft_render::renderer::MATERIAL_REDRAW_PENDING => {
                     pending.store(true, Ordering::Release);
                     waiting = true;
                 }
@@ -1579,7 +1586,7 @@ impl CallbackTrait for ViewCallback {
             let counts = apply_started.map(|_| &mut layer_counts);
             #[cfg(target_arch = "wasm32")]
             let counts = None;
-            let (reset, errors, waiting) = sync.apply_display_diagnosed(&mut gpu.renderer, device, queue, counts);
+            let (reset, errors, waiting) = sync.apply_display_diagnosed(&mut gpu.renderer, device, queue, counts, Some(&gpu.ctx));
             #[cfg(not(target_arch = "wasm32"))]
             if sync.reclaim_warm_storage {
                 gpu.renderer.reclaim_material_cache_capacity(device, queue);

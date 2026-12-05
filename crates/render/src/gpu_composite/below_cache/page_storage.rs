@@ -49,6 +49,10 @@ struct PageLayout {
 }
 
 impl StoredPage {
+    pub(super) fn can_restore_together(&self, next: &Self, distance: u32) -> bool {
+        self.packed == next.packed && self.layout.size == next.layout.size && next.layout.header == self.layout.header + distance * self.planes * 2
+    }
+
     pub(in super::super) fn allocation(&self) -> &wgpu::Buffer {
         &self.packed
     }
@@ -190,7 +194,7 @@ impl PageCodec {
         target: RestoreRegion,
     ) -> Result<(), String> {
         let [width, height] = page.layout.size;
-        let mut params = PageParams { page: [width, height, page.layout.header, 0], ..PageParams::zeroed() };
+        let mut params = PageParams { page: [width, height, page.layout.header, page.planes * 2], ..PageParams::zeroed() };
         params.rect = [target.origin[0], target.origin[1], target.size[0], target.size[1]];
         params.scratch = [target.word, target.pitch, target.plane_words, 0];
         let params = params.upload(device)?;
