@@ -764,7 +764,8 @@ mod tests {
         let mut session = test_session().unwrap();
         crate::execute(&mut session, "layer.add.fill", &serde_json::Value::Null).unwrap();
         crate::execute(&mut session, "mask.add.white", &serde_json::Value::Null).unwrap();
-        crate::execute(&mut session, "effect.add.paint", &serde_json::json!({"target":"mask"})).unwrap();
+        session.begin_stroke_uv([0.25, 0.25].into(), 1.0).unwrap();
+        session.end_stroke().unwrap();
         crate::execute(&mut session, "tool.material", &serde_json::json!({"maskValue":0.0})).unwrap();
         let layer = session.selected_layer().unwrap();
         let snapshot = ThumbSnapshot::new(&session, 0, &mut GbufCache::default(), None).unwrap();

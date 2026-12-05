@@ -97,13 +97,12 @@ impl Session {
                 None => Err(EngineError::Other("the selected effect is not a paint effect".into())),
             },
             StackTarget::Mask => {
-                let eid = self.doc.project.alloc_id();
-                let layer = self.doc.project.layer_mut(id)?;
-                let mask = layer.mask.get_or_insert_with(|| Mask::new(MaskBackground::Black));
-                if let Some(top) = mask.effects.last().filter(|e| matches!(e.kind, EffectKind::Paint)) {
+                let project = &mut self.doc.project;
+                if let Some(top) = project.layer(id)?.mask.as_ref().and_then(|mask| mask.effects.last()).filter(|e| matches!(e.kind, EffectKind::Paint)) {
                     return Ok(PaintTarget::Mask(top.id));
                 }
-
+                let eid = project.alloc_id();
+                let mask = project.layer_mut(id)?.mask.get_or_insert_with(|| Mask::new(MaskBackground::Black));
                 mask.effects.push(Effect::new(eid, EffectKind::Paint));
                 Ok(PaintTarget::Mask(eid))
             }
