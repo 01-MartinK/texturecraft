@@ -367,6 +367,11 @@ fn big_sample() -> ProjectFile {
     s.pf
 }
 
+/// Load `bytes` with a project open limit of `limit_bytes`.
+fn load_capped(bytes: &[u8], limit_bytes: u64) -> Result<ProjectFile> {
+    load_with_budget(Cursor::new(bytes), LoadBudget::new(limit_bytes), &|| open_archive(Cursor::new(bytes), MAX_ZIP_METADATA_BYTES))
+}
+
 fn serial_bytes(pf: &ProjectFile) -> Vec<u8> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     entries::write_serial(&mut zip, entries(pf).unwrap()).unwrap();
@@ -788,9 +793,9 @@ fn project_open_limit_counts_every_loaded_entry_kind() {
         let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
         let total_bytes: u64 = (0..archive.len()).map(|index| archive.by_index(index).unwrap().size()).sum();
 
-        let accepted = load_with_budget(Cursor::new(&bytes), LoadBudget::new(total_bytes)).unwrap();
-        let error = load_with_budget(Cursor::new(&bytes), LoadBudget::new(total_bytes - 1)).unwrap_err();
-        let raised_limit = load_with_budget(Cursor::new(&bytes), LoadBudget::new(total_bytes + 1)).unwrap();
+        let accepted = load_capped(&bytes, total_bytes).unwrap();
+        let error = load_capped(&bytes, total_bytes - 1).unwrap_err();
+        let raised_limit = load_capped(&bytes, total_bytes + 1).unwrap();
 
         assert!(matches!(error, FormatError::TooLarge(_)), "{name}: {error}");
         assert!(error.to_string().contains(&format!("{} bytes", total_bytes - 1)), "{name}: {error}");
@@ -805,11 +810,49 @@ fn project_open_limit_is_shared_across_the_whole_archive() {
     let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
     let total_bytes: u64 = (0..archive.len()).map(|index| archive.by_index(index).unwrap().size()).sum();
 
-    let accepted = load_with_budget(Cursor::new(&bytes), LoadBudget::new(total_bytes)).unwrap();
-    let error = load_with_budget(Cursor::new(&bytes), LoadBudget::new(total_bytes - 1)).unwrap_err();
+    let accepted = load_capped(&bytes, total_bytes).unwrap();
+    let error = load_capped(&bytes, total_bytes - 1).unwrap_err();
 
     assert_same(&project, &accepted);
     assert!(matches!(error, FormatError::TooLarge(_)), "{error}");
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn several_threads_load_the_same_project_from_a_file_as_one() {
+    let project = big_sample();
+    let path = std::env::temp_dir().join(format!("texturecraft-threaded-load-{}.tcraft", std::process::id()));
+    save_project(&path, &project).unwrap();
+    let file = load_threads::SharedFile::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let open = || open_archive(std::io::BufReader::new(file.clone()), MAX_ZIP_METADATA_BYTES);
+    let load = |workers| load_archive_on(open().unwrap(), LoadBudget::new(u64::MAX), &open, workers).unwrap();
+
+    let (one, four) = (load(1), load(4));
+    std::fs::remove_file(&path).unwrap();
+
+    assert_same(&project, &one);
+    assert_same(&one, &four);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn several_threads_report_the_first_error_in_archive_order() {
+    let layer = format!("pixels/layer_{}_baseColor.bin", sample().paint.0);
+    let bytes = zip_with(&[
+        ("baked/0_ambientOcclusion.bin", [header(16, 16, 1, 0), vec![0; 16 * 16 * 4]].concat()),
+        (&layer, tile_bin(128, 4, &[(0, 0)])),
+        // Differs in size from the first map: an error only when applied after it
+        ("baked/0_curvature.bin", [header(32, 32, 1, 0), vec![0; 32 * 32 * 4]].concat()),
+        // Fails while reading, on whichever thread gets it first
+        ("pixels/layer_x_baseColor.bin", Vec::new()),
+    ]);
+    let open = || open_archive(Cursor::new(&bytes[..]), MAX_ZIP_METADATA_BYTES);
+    let load = |workers| load_archive_on(open().unwrap(), LoadBudget::new(u64::MAX), &open, workers).unwrap_err().to_string();
+
+    let one = load(1);
+
+    assert!(one.contains("differ in size"), "{one}");
+    assert_eq!(load(4), one);
 }
 
 #[test]
@@ -818,7 +861,8 @@ fn entry_reads_stop_at_the_smaller_of_the_entry_and_project_limits() {
         let mut reader = Cursor::new(vec![1; 1000]);
         let mut budget = LoadBudget::new(project_limit);
 
-        let error = read_all(&mut reader, entry_limit, &mut budget, "resource").unwrap_err();
+        let read = read_all(&mut reader, entry_limit, &budget, "resource");
+        let error = charge(&mut budget, read).unwrap_err();
 
         assert!(matches!(error, FormatError::TooLarge(_)), "{error}");
         assert_eq!(reader.position(), expected_read);
@@ -830,7 +874,8 @@ fn oversized_baked_data_is_rejected_before_reading_its_payload() {
     let mut reader = Cursor::new(header(16, 16, 1, 0));
     let mut budget = LoadBudget::new(BIN_HEADER_BYTES as u64 + 16 * 16 * 4 - 1);
 
-    let error = read_baked(&mut reader, BIN_HEADER_BYTES as u64 + 16 * 16 * 4, 1, &mut budget, "baked map").unwrap_err();
+    let read = read_baked(&mut reader, BIN_HEADER_BYTES as u64 + 16 * 16 * 4, 1, &budget, "baked map");
+    let error = charge(&mut budget, read).unwrap_err();
 
     assert!(matches!(error, FormatError::TooLarge(_)), "the size guard must run before the truncated read: {error}");
     assert_eq!(reader.position(), BIN_HEADER_BYTES as u64);
@@ -882,7 +927,8 @@ fn actual_decompression_is_bounded_even_when_the_declared_size_is_small() {
     let mut entry = archive.by_index(0).unwrap();
     let mut budget = LoadBudget::new(1024);
 
-    let error = read_all(&mut entry, u64::MAX, &mut budget, "resource").unwrap_err();
+    let read = read_all(&mut entry, u64::MAX, &budget, "resource");
+    let error = charge(&mut budget, read).unwrap_err();
 
     assert!(
         matches!(error, FormatError::TooLarge(_)) || error.to_string().contains("larger than its declared uncompressed size"),
@@ -895,7 +941,8 @@ fn baked_dimensions_must_match_the_entry_before_reserving_payload_bytes() {
     let mut reader = Cursor::new(header(1024, 1024, 3, 0));
     let mut budget = LoadBudget::new(16 << 20);
 
-    let error = read_baked(&mut reader, BIN_HEADER_BYTES as u64, 3, &mut budget, "baked map").unwrap_err();
+    let read = read_baked(&mut reader, BIN_HEADER_BYTES as u64, 3, &budget, "baked map");
+    let error = charge(&mut budget, read).unwrap_err();
 
     assert!(error.to_string().contains("24 bytes for a 1024×1024×3 map"), "{error}");
     assert_eq!(budget.remaining(), (16 << 20) - BIN_HEADER_BYTES as u64);
@@ -911,7 +958,8 @@ fn streamed_float_chunks_preserve_bits_across_the_chunk_boundary() {
     let mut reader = Cursor::new(bytes);
     let mut budget = LoadBudget::new(declared);
 
-    let (_, _, decoded) = read_baked(&mut reader, declared, 1, &mut budget, "baked map").unwrap();
+    let read = read_baked(&mut reader, declared, 1, &budget, "baked map");
+    let (_, _, decoded) = charge(&mut budget, read).unwrap();
 
     assert_eq!(decoded.into_iter().map(f32::to_bits).collect::<Vec<_>>(), values);
     assert_eq!(reader.position(), declared);

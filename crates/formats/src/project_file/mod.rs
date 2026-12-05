@@ -39,6 +39,7 @@ use crate::{FormatError, MAX_IMAGE_SIZE, Result, malformed};
 
 mod entries;
 mod load_budget;
+mod load_threads;
 mod project_open_limit;
 mod ram_operation;
 mod ram_reservation;
@@ -358,20 +359,21 @@ fn write_project<W: Write + Seek>(out: W, pf: &ProjectFile<impl Borrow<Vec<u8>>,
 // Load.
 
 pub fn load_project_bytes(bytes: &[u8]) -> Result<ProjectFile> {
-    crate::guard(KIND, || load(Cursor::new(bytes)))
+    crate::guard(KIND, || load(Cursor::new(bytes), &|| open_archive(Cursor::new(bytes), MAX_ZIP_METADATA_BYTES)))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_project(path: &std::path::Path) -> Result<ProjectFile> {
-    let file = std::fs::File::open(path)?;
-    crate::guard(KIND, || load(std::io::BufReader::new(file)))
+    let file = load_threads::SharedFile::new(std::fs::File::open(path)?)?;
+    crate::guard(KIND, || load(std::io::BufReader::new(file.clone()), &|| open_archive(std::io::BufReader::new(file.clone()), MAX_ZIP_METADATA_BYTES)))
 }
 
 /// Read a native smart material in place. MaterialCraft packages go to the bounded cook reader.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_smart_material_project(file: std::fs::File) -> Result<Option<ProjectFile>> {
+    let file = load_threads::SharedFile::new(file)?;
     crate::guard(KIND, || {
-        let archive = open_archive(std::io::BufReader::new(file), MAX_ZIP_METADATA_BYTES)?;
+        let archive = open_archive(std::io::BufReader::new(file.clone()), MAX_ZIP_METADATA_BYTES)?;
         if archive.index_for_name(craft_mcmat::MANIFEST_ENTRY).is_some()
             || archive.index_for_name("package.json").is_some()
             || archive.file_names().any(|name| name.is_ok_and(|name| crate::mcmat::is_root_sbs(&name)))
@@ -380,42 +382,53 @@ pub fn load_smart_material_project(file: std::fs::File) -> Result<Option<Project
         }
 
         let budget = LoadBudget::new(u64::from(project_open_limit_gib()) << 30);
-        load_archive(archive, budget).map(Some)
+        load_archive(archive, budget, &|| open_archive(std::io::BufReader::new(file.clone()), MAX_ZIP_METADATA_BYTES)).map(Some)
     })
 }
 
-fn read_all(reader: &mut impl Read, cap: u64, budget: &mut LoadBudget, what: &str) -> Result<Vec<u8>> {
+/// Bytes an entry charges to the load budget, then what reading it gave. The charge applies
+/// before the result, so a budget overrun wins over a damaged entry as in a one-pass read.
+type Charged<T> = (u64, Result<T>);
+
+fn charge<T>(budget: &mut LoadBudget, (bytes, result): Charged<T>) -> Result<T> {
+    budget.take(bytes).map_err(FormatError::TooLarge)?;
+    result
+}
+
+fn read_all(reader: &mut impl Read, cap: u64, budget: &LoadBudget, what: &str) -> Charged<Vec<u8>> {
     let mut out = Vec::new();
 
     // Read at most one byte beyond either limit to detect overflow without a full entry allocation
     let read_limit = cap.min(budget.remaining()).saturating_add(1);
     let read_result = reader.take(read_limit).read_to_end(&mut out);
     if out.len() as u64 > cap {
-        return Err(FormatError::TooLarge(format!("{what} is larger than {cap} bytes")));
+        return (0, Err(FormatError::TooLarge(format!("{what} is larger than {cap} bytes"))));
     }
 
     // Charge partial reads before a caller can recover from a damaged optional entry
-    budget.take(out.len() as u64).map_err(FormatError::TooLarge)?;
-    read_result.map_err(|e| malformed(KIND, format!("{what}: {e}")))?;
+    let bytes = out.len() as u64;
+    if let Err(e) = read_result {
+        return (bytes, Err(malformed(KIND, format!("{what}: {e}"))));
+    }
 
     // Spare capacity otherwise accumulates across the entries kept in the project
     out.shrink_to_fit();
 
-    Ok(out)
+    (bytes, Ok(out))
 }
 
-/// Transfer the bytes charged by the shared codec to this project's one load budget.
-fn codec_result<T>(result: std::result::Result<T, craft_tcraft::Error>, shared: &craft_zip::Budget, budget: &mut LoadBudget, what: &str) -> Result<T> {
-    budget.take(shared.used()).map_err(FormatError::TooLarge)?;
-    result.map_err(|error| match error {
+/// The bytes charged by the shared codec, for this project's one load budget.
+fn codec_result<T>(result: std::result::Result<T, craft_tcraft::Error>, shared: &craft_zip::Budget, budget: &LoadBudget, what: &str) -> Charged<T> {
+    let result = result.map_err(|error| match error {
         craft_tcraft::Error::Budget(_) => FormatError::TooLarge(budget.exceeded_message()),
         craft_tcraft::Error::Limit(message) => FormatError::TooLarge(format!("{what}: {message}")),
         craft_tcraft::Error::NewerVersion(found) => FormatError::NewerVersion { found, supported: craft_tcraft::VERSION },
         other => malformed(KIND, format!("{what}: {other}")),
-    })
+    });
+    (shared.used(), result)
 }
 
-fn read_tiles(reader: &mut impl Read, size: (u32, u32), components: usize, budget: &mut LoadBudget, what: &str) -> Result<TileImage> {
+fn read_tiles(reader: &mut impl Read, size: (u32, u32), components: usize, budget: &LoadBudget, what: &str) -> Charged<TileImage> {
     let layout = craft_tcraft::Layout { width: size.0, height: size.1, components };
     let mut shared = craft_zip::Budget::new("project", budget.remaining());
     let mut image = None;
@@ -423,17 +436,17 @@ fn read_tiles(reader: &mut impl Read, size: (u32, u32), components: usize, budge
         image.get_or_insert_with(|| TileImage::new(size.0, size.1, components)).set_tile(x, y, Some(Arc::new(values)));
         Ok(())
     });
-    codec_result(result, &shared, budget, what)?;
+    let (bytes, result) = codec_result(result, &shared, budget, what);
 
-    Ok(image.unwrap_or_else(|| TileImage::new(size.0, size.1, components)))
+    (bytes, result.map(|()| image.unwrap_or_else(|| TileImage::new(size.0, size.1, components))))
 }
 
-fn read_baked(reader: &mut impl Read, declared_bytes: u64, components: usize, budget: &mut LoadBudget, what: &str) -> Result<(u32, u32, Vec<f32>)> {
+fn read_baked(reader: &mut impl Read, declared_bytes: u64, components: usize, budget: &LoadBudget, what: &str) -> Charged<(u32, u32, Vec<f32>)> {
     let mut shared = craft_zip::Budget::new("project", budget.remaining());
     let result = craft_tcraft::read_baked(reader, declared_bytes, components, u64::MAX, &mut shared);
-    let (layout, values) = codec_result(result, &shared, budget, what)?;
+    let (bytes, result) = codec_result(result, &shared, budget, what);
 
-    Ok((layout.width, layout.height, values))
+    (bytes, result.map(|(layout, values)| (layout.width, layout.height, values)))
 }
 
 /// Texture set holding a paint layer, a content effect or a mask effect id.
@@ -442,9 +455,9 @@ fn texture_set_of(project: &Project, id: LayerId) -> Option<usize> {
     project.locate(owner).map(|(ts, _, _)| ts)
 }
 
-fn load<R: Read + Seek>(reader: R) -> Result<ProjectFile> {
+fn load<R: Read + Seek, O: Read + Seek>(reader: R, open: &load_threads::Open<O>) -> Result<ProjectFile> {
     let limit_bytes = u64::from(project_open_limit_gib()) << 30;
-    load_with_budget(reader, LoadBudget::new(limit_bytes))
+    load_with_budget(reader, LoadBudget::new(limit_bytes), open)
 }
 
 fn check_archive<R: Read + Seek>(zip: &mut ZipArchive<R>, limit_bytes: u64) -> Result<()> {
@@ -466,14 +479,177 @@ fn open_archive<R: Read + Seek>(reader: R, metadata_bytes: u64) -> Result<ZipArc
     Ok(archive)
 }
 
-fn load_with_budget<R: Read + Seek>(reader: R, budget: LoadBudget) -> Result<ProjectFile> {
-    load_archive(open_archive(reader, MAX_ZIP_METADATA_BYTES)?, budget)
+fn load_with_budget<R: Read + Seek, O: Read + Seek>(reader: R, budget: LoadBudget, open: &load_threads::Open<O>) -> Result<ProjectFile> {
+    load_archive(open_archive(reader, MAX_ZIP_METADATA_BYTES)?, budget, open)
 }
 
-fn load_archive<R: Read + Seek>(mut zip: ZipArchive<R>, mut budget: LoadBudget) -> Result<ProjectFile> {
+/// What one archive entry holds. Entries decode on any thread and apply in archive order.
+enum Payload {
+    Skip,
+    UnknownBakedMap,
+    Thumbnail(Vec<u8>),
+    StrokeReplay(Result<Vec<u8>>),
+    Resource(String, Vec<u8>),
+    BakeMesh { cage: bool, name: String, bytes: Vec<u8> },
+    BakePaint((usize, BakePaintTarget), BakePaintData),
+    Mesh(String, Vec<u8>),
+    UvLayout(Vec<Vec2>),
+    Layer((LayerId, Channel), TileImage),
+    Mask(LayerId, TileImage),
+    Baked { name: String, texture_set: usize, map: BakedMap, width: u32, height: u32, data: Vec<f32> },
+}
+
+/// Read entry `index` of `zip`. Only reads; checks across entries happen in [`apply`].
+fn decode_entry<R: Read + Seek>(zip: &mut ZipArchive<R>, index: usize, project: &Project, version: u32, budget: &LoadBudget) -> Charged<Payload> {
+    let mut entry = match zip.by_index(index) {
+        Ok(entry) => entry,
+        Err(error) => return (0, Err(zip_err(error))),
+    };
+    let declared_bytes = entry.size();
+    let name = match entry.name() {
+        Ok(name) => name.into_owned(),
+        Err(error) => return (0, Err(zip_err(error))),
+    };
+    let bad = |message: String| (0, Err(malformed(KIND, message)));
+    let size_of = |id: LayerId| texture_set_of(project, id).and_then(|ts| project.texture_sets.get(ts)).map(|t| t.size());
+
+    // Unrecognized entries from newer minor revisions may be skipped
+    if name == "thumbnail.png" {
+        let (bytes, result) = read_all(&mut entry, MAX_THUMBNAIL, budget, &name);
+        (bytes, result.map(Payload::Thumbnail))
+    } else if name == STROKE_REPLAY_ENTRY {
+        let (bytes, result) = read_all(&mut entry, u64::MAX, budget, &name);
+        (bytes, Ok(Payload::StrokeReplay(result)))
+    } else if let Some(res_name) = name.strip_prefix("resources/") {
+        if res_name.is_empty() || sanitize_resource_name(res_name) != res_name {
+            return bad(format!("bad resource name {name}"));
+        }
+
+        let (bytes, result) = read_all(&mut entry, u64::MAX, budget, &name);
+        (bytes, result.map(|data| Payload::Resource(res_name.to_string(), data)))
+    } else if let Some((dir, file)) = name.split_once('/').filter(|(d, _)| *d == "highpoly" || *d == "cage") {
+        if file.is_empty() || sanitize_resource_name(file) != file {
+            return bad(format!("bad mesh name {name}"));
+        }
+
+        let (bytes, result) = read_all(&mut entry, u64::MAX, budget, &name);
+        (bytes, result.map(|data| Payload::BakeMesh { cage: dir == "cage", name: file.to_string(), bytes: data }))
+    } else if let Some(rest) = name.strip_prefix("bake_paint/").and_then(|name| name.strip_suffix(".bin")) {
+        let Some((texture_set, target)) = rest.split_once('_') else { return bad(format!("bad entry {name}")) };
+        let Ok(texture_set) = texture_set.parse::<usize>() else { return bad(format!("bad entry {name}")) };
+        if texture_set >= project.texture_sets.len() {
+            return bad(format!("unknown texture set in {name}"));
+        }
+
+        let target = match target {
+            "cage" => BakePaintTarget::Cage,
+            "skew" => BakePaintTarget::Skew,
+            _ => return bad(format!("unknown bake paint target in {name}")),
+        };
+        let (bytes, result) = read_baked(&mut entry, declared_bytes, 1, budget, &name);
+        (bytes, result.map(|(width, height, values)| Payload::BakePaint((texture_set, target), BakePaintData { width, height, values })))
+    } else if let Some(ext) = name.strip_prefix("mesh.").filter(|e| !e.contains('/')) {
+        let (bytes, result) = read_all(&mut entry, u64::MAX, budget, &name);
+        (bytes, result.map(|data| Payload::Mesh(ext.to_string(), data)))
+    } else if name == UV_LAYOUT_ENTRY {
+        if version < REBUILT_MESH_UVS_VERSION || !project.mesh_rebuild_uvs {
+            return bad(format!("{UV_LAYOUT_ENTRY} requires format {REBUILT_MESH_UVS_VERSION} or later and rebuilt mesh UVs"));
+        }
+
+        if declared_bytes > MAX_UV_LAYOUT_BYTES {
+            return (0, Err(FormatError::TooLarge(format!("{UV_LAYOUT_ENTRY} is larger than {MAX_UV_LAYOUT_BYTES} bytes"))));
+        }
+
+        // Charged as declared before reading, as the layout reader trusts the size
+        if declared_bytes > budget.remaining() {
+            return (declared_bytes, Ok(Payload::Skip));
+        }
+        (declared_bytes, read_uv_layout(&mut entry, declared_bytes).map(Payload::UvLayout))
+    } else if let Some(rest) = name.strip_prefix("pixels/layer_").and_then(|r| r.strip_suffix(".bin")) {
+        let Some((id, chan)) = rest.split_once('_') else { return bad(format!("bad entry name {name}")) };
+        let Ok(id) = id.parse().map(LayerId) else { return bad(format!("bad entry name {name}")) };
+        let Some(c) = Channel::ALL.into_iter().find(|c| c.id() == chan) else { return bad(format!("unknown channel in {name}")) };
+
+        // Drop pixels of layers that are no longer in any stack
+        let Some(size) = size_of(id) else { return (0, Ok(Payload::Skip)) };
+
+        let (bytes, result) = read_tiles(&mut entry, size, c.components() + 1, budget, &name);
+        (bytes, result.map(|img| Payload::Layer((id, c), img)))
+    } else if let Some(rest) = name.strip_prefix("pixels/mask_").and_then(|r| r.strip_suffix(".bin")) {
+        let Ok(id) = rest.parse().map(LayerId) else { return bad(format!("bad entry name {name}")) };
+        let Some(size) = size_of(id) else { return (0, Ok(Payload::Skip)) };
+
+        let (bytes, result) = read_tiles(&mut entry, size, 2, budget, &name);
+        (bytes, result.map(|img| Payload::Mask(id, img)))
+    } else if let Some(rest) = name.strip_prefix("baked/").and_then(|r| r.strip_suffix(".bin")) {
+        let Some((ts, map)) = rest.split_once('_') else { return bad(format!("bad entry name {name}")) };
+        let Ok(texture_set) = ts.parse::<usize>() else { return bad(format!("bad entry name {name}")) };
+        let Some(map) = recovery::baked_map(map) else { return (0, Ok(Payload::UnknownBakedMap)) };
+
+        if texture_set >= project.texture_sets.len() {
+            return (0, Ok(Payload::Skip));
+        }
+
+        let (bytes, result) = read_baked(&mut entry, declared_bytes, map.components(), budget, &name);
+        (bytes, result.map(|(width, height, data)| Payload::Baked { name, texture_set, map, width, height, data }))
+    } else {
+        (0, Ok(Payload::Skip))
+    }
+}
+
+/// Add one decoded entry to the project; entries apply in archive order.
+fn apply(project_file: &mut ProjectFile, payload: Payload, recovered: &mut bool) -> Result<()> {
+    match payload {
+        Payload::Skip => {}
+        Payload::UnknownBakedMap => *recovered = true,
+        Payload::Thumbnail(png) => project_file.thumbnail = Some(png),
+        Payload::StrokeReplay(Ok(bytes)) => project_file.stroke_replay = Some(StrokeReplayData::loaded(bytes)),
+        Payload::StrokeReplay(Err(FormatError::Malformed { .. })) => {
+            project_file.warnings.push("Could not read recorded paint strokes. The project's raster paint is available.".into());
+        }
+        Payload::StrokeReplay(Err(error)) => return Err(error),
+        Payload::Resource(name, bytes) => {
+            project_file.resources.insert(name, bytes);
+        }
+        Payload::BakeMesh { cage: true, name, bytes } => project_file.cage = Some((name, bytes)),
+        Payload::BakeMesh { cage: false, name, bytes } => project_file.high_poly.push((name, bytes)),
+        Payload::BakePaint(key, data) => {
+            project_file.bake_paint.insert(key, data);
+        }
+        Payload::Mesh(ext, bytes) => project_file.mesh = Some((ext, bytes)),
+        Payload::UvLayout(layout) => project_file.mesh_uvs = Some(layout),
+        Payload::Layer(key, img) => {
+            project_file.pixels.layers.insert(key, img);
+        }
+        Payload::Mask(id, img) => {
+            project_file.pixels.masks.insert(id, img);
+        }
+        Payload::Baked { name, texture_set, map, width, height, data } => {
+            let maps = project_file.baked.entry(texture_set).or_default();
+            if maps.maps.is_empty() {
+                maps.resolution = width;
+            } else if maps.resolution != width || maps.maps.keys().next().is_some_and(|k| maps.height(*k) != height) {
+                return Err(malformed(KIND, format!("{name}: baked maps of one texture set differ in size")));
+            }
+
+            maps.maps.insert(map, Arc::new(data));
+        }
+    }
+
+    Ok(())
+}
+
+fn load_archive<R: Read + Seek, O: Read + Seek>(zip: ZipArchive<R>, budget: LoadBudget, open: &load_threads::Open<O>) -> Result<ProjectFile> {
+    let workers = load_threads::workers(zip.len());
+    load_archive_on(zip, budget, open, workers)
+}
+
+/// Load on `workers` threads; `open` gives each worker its own view of the archive.
+fn load_archive_on<R: Read + Seek, O: Read + Seek>(mut zip: ZipArchive<R>, mut budget: LoadBudget, open: &load_threads::Open<O>, workers: usize) -> Result<ProjectFile> {
     check_archive(&mut zip, budget.remaining())?;
 
-    let json = read_all(&mut zip.by_name("project.json").map_err(zip_err)?, u64::MAX, &mut budget, "project.json")?;
+    let json = read_all(&mut zip.by_name("project.json").map_err(zip_err)?, u64::MAX, &budget, "project.json");
+    let json = charge(&mut budget, json)?;
     let version = craft_tcraft::project_version(&json).map_err(|e| malformed(KIND, format!("project.json: {e}")))?;
     if version > FORMAT_VERSION {
         return Err(FormatError::NewerVersion { found: version, supported: FORMAT_VERSION });
@@ -502,109 +678,18 @@ fn load_archive<R: Read + Seek>(mut zip: ZipArchive<R>, mut budget: LoadBudget) 
         project,
     };
 
+    // Entries decode on several threads when the machine has them, and always apply in order
+    let mut decoded = load_threads::decode_all(&zip, open, workers, |zip, index| decode_entry(zip, index, &project_file.project, version, &budget));
     for index in 0..zip.len() {
-        let mut entry = zip.by_index(index).map_err(zip_err)?;
-        let declared_bytes = entry.size();
-        let name = entry.name().map_err(zip_err)?.into_owned();
-        let size_of = |id: LayerId| texture_set_of(&project_file.project, id).and_then(|ts| project_file.project.texture_sets.get(ts)).map(|t| t.size());
-
-        // Unrecognized entries from newer minor revisions may be skipped
-        if name == "thumbnail.png" {
-            project_file.thumbnail = Some(read_all(&mut entry, MAX_THUMBNAIL, &mut budget, &name)?);
-        } else if name == STROKE_REPLAY_ENTRY {
-            match read_all(&mut entry, u64::MAX, &mut budget, &name) {
-                Ok(bytes) => project_file.stroke_replay = Some(StrokeReplayData::loaded(bytes)),
-                Err(FormatError::Malformed { .. }) => {
-                    project_file.warnings.push("Could not read recorded paint strokes. The project's raster paint is available.".into());
-                }
-                Err(error) => return Err(error),
-            }
-        } else if let Some(res_name) = name.strip_prefix("resources/") {
-            if res_name.is_empty() || sanitize_resource_name(res_name) != res_name {
-                return Err(malformed(KIND, format!("bad resource name {name}")));
-            }
-
-            let bytes = read_all(&mut entry, u64::MAX, &mut budget, &name)?;
-            project_file.resources.insert(res_name.to_string(), bytes);
-        } else if let Some((dir, file)) = name.split_once('/').filter(|(d, _)| *d == "highpoly" || *d == "cage") {
-            if file.is_empty() || sanitize_resource_name(file) != file {
-                return Err(malformed(KIND, format!("bad mesh name {name}")));
-            }
-
-            let entry = (file.to_string(), read_all(&mut entry, u64::MAX, &mut budget, &name)?);
-            match dir {
-                "cage" => project_file.cage = Some(entry),
-                _ => project_file.high_poly.push(entry),
-            }
-        } else if let Some(rest) = name.strip_prefix("bake_paint/").and_then(|name| name.strip_suffix(".bin")) {
-            let (texture_set, target) = rest.split_once('_').ok_or_else(|| malformed(KIND, format!("bad entry {name}")))?;
-            let texture_set: usize = texture_set.parse().map_err(|_| malformed(KIND, format!("bad entry {name}")))?;
-            if texture_set >= project_file.project.texture_sets.len() {
-                return Err(malformed(KIND, format!("unknown texture set in {name}")));
-            }
-
-            let target = match target {
-                "cage" => BakePaintTarget::Cage,
-                "skew" => BakePaintTarget::Skew,
-                _ => return Err(malformed(KIND, format!("unknown bake paint target in {name}"))),
-            };
-            let (width, height, values) = read_baked(&mut entry, declared_bytes, 1, &mut budget, &name)?;
-            project_file.bake_paint.insert((texture_set, target), BakePaintData { width, height, values });
-        } else if let Some(ext) = name.strip_prefix("mesh.").filter(|e| !e.contains('/')) {
-            let bytes = read_all(&mut entry, u64::MAX, &mut budget, &name)?;
-            project_file.mesh = Some((ext.to_string(), bytes));
-        } else if name == UV_LAYOUT_ENTRY {
-            if version < REBUILT_MESH_UVS_VERSION || !project_file.project.mesh_rebuild_uvs {
-                return Err(malformed(KIND, format!("{UV_LAYOUT_ENTRY} requires format {REBUILT_MESH_UVS_VERSION} or later and rebuilt mesh UVs")));
-            }
-
-            if declared_bytes > MAX_UV_LAYOUT_BYTES {
-                return Err(FormatError::TooLarge(format!("{UV_LAYOUT_ENTRY} is larger than {MAX_UV_LAYOUT_BYTES} bytes")));
-            }
-
-            budget.take(declared_bytes).map_err(FormatError::TooLarge)?;
-            project_file.mesh_uvs = Some(read_uv_layout(&mut entry, declared_bytes)?);
-        } else if let Some(rest) = name.strip_prefix("pixels/layer_").and_then(|r| r.strip_suffix(".bin")) {
-            let (id, chan) = rest.split_once('_').ok_or_else(|| malformed(KIND, format!("bad entry name {name}")))?;
-            let id = LayerId(id.parse().map_err(|_| malformed(KIND, format!("bad entry name {name}")))?);
-            let c = Channel::ALL.into_iter().find(|c| c.id() == chan).ok_or_else(|| malformed(KIND, format!("unknown channel in {name}")))?;
-
-            // Drop pixels of layers that are no longer in any stack
-            let Some(size) = size_of(id) else { continue };
-
-            let img = read_tiles(&mut entry, size, c.components() + 1, &mut budget, &name)?;
-            project_file.pixels.layers.insert((id, c), img);
-        } else if let Some(rest) = name.strip_prefix("pixels/mask_").and_then(|r| r.strip_suffix(".bin")) {
-            let id = LayerId(rest.parse().map_err(|_| malformed(KIND, format!("bad entry name {name}")))?);
-            let Some(size) = size_of(id) else { continue };
-
-            let img = read_tiles(&mut entry, size, 2, &mut budget, &name)?;
-            project_file.pixels.masks.insert(id, img);
-        } else if let Some(rest) = name.strip_prefix("baked/").and_then(|r| r.strip_suffix(".bin")) {
-            let (ts, map) = rest.split_once('_').ok_or_else(|| malformed(KIND, format!("bad entry name {name}")))?;
-            let ts: usize = ts.parse().map_err(|_| malformed(KIND, format!("bad entry name {name}")))?;
-            let Some(m) = recovery::baked_map(map) else {
-                recovered = true;
-                continue;
-            };
-
-            if ts >= project_file.project.texture_sets.len() {
-                continue;
-            }
-
-            let (res, height, data) = read_baked(&mut entry, declared_bytes, m.components(), &mut budget, &name)?;
-            let maps = project_file.baked.entry(ts).or_default();
-            if maps.maps.is_empty() {
-                maps.resolution = res;
-            } else if maps.resolution != res || maps.maps.keys().next().is_some_and(|k| maps.height(*k) != height) {
-                return Err(malformed(KIND, format!("{name}: baked maps of one texture set differ in size")));
-            }
-
-            maps.maps.insert(m, Arc::new(data));
-        }
+        let entry = match decoded.as_mut() {
+            Some(decoded) => decoded.get_mut(index).and_then(Option::take).unwrap_or_else(|| (0, Err(malformed(KIND, "project entry missing")))),
+            None => decode_entry(&mut zip, index, &project_file.project, version, &budget),
+        };
+        let payload = charge(&mut budget, entry)?;
+        apply(&mut project_file, payload, &mut recovered)?;
     }
 
-    // Rerunning the unwrapper could lay the saved paint over a different layout
+// Rerunning the unwrapper could lay the saved paint over a different layout
     project_file.validate_mesh_uvs()?;
 
     if version < TANGENT_BENT_NORMAL_VERSION {
