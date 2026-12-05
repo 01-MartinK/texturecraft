@@ -65,7 +65,7 @@ pub struct CompositeProgram {
     pub(super) thumb: [u32; 4],
     /// A flatten capture's f32 output in place of the display maps
     pub(super) capture: Option<super::FlattenCapture>,
-    /// A flatten program's layer draws: each stack layer and the operation its draw starts at
+    /// Operation boundaries for root layers, and for nested layers in flatten programs.
     pub(super) draws: Vec<(LayerId, u32)>,
 }
 
@@ -77,8 +77,8 @@ impl CompositeProgram {
 
     /// Cache the linear material at a root-layer boundary. The caller retains the identity
     /// while that lower stack and its inputs are unchanged.
-    pub fn cache_material_below(&mut self, paint_layer: LayerId, identity: Arc<()>, shift: u32, dirty: Option<CompositeRegion>) {
-        let Some(cut) = self.draw_start(paint_layer).filter(|&cut| cut > 0) else { return };
+    pub fn cache_material_below(&mut self, paint_layer: LayerId, identity: Arc<()>, _shift: u32, dirty: Option<CompositeRegion>) {
+        let Some((_, cut)) = self.draws.iter().copied().find(|&(draw, cut)| draw == paint_layer && cut > 0) else { return };
         if self.mask_preview || self.is_capture() || self.underlay.is_some() {
             return;
         }
@@ -88,22 +88,28 @@ impl CompositeProgram {
         let skip_fields = self.filters.anchor_slots.is_empty() && !self.filters.stages.iter().any(|stage| stage.layer >= cut && stage.anchor.is_some());
         // Effects below the edited layer still need their input halo on a cache miss, but
         // their reach cannot expand the dirty output when all live draws are pointwise.
-        let output = if skip_fields && self.filters.stages.iter().all(|stage| stage.layer < cut) { dirty.or(self.region) } else { self.region };
-        let Some(region) = output.and_then(|region| Self::material_cache_region(region, shift)) else { return };
-        self.region = Some(region);
-        self.below_cache = Some(super::below_cache::BelowPlan { identity, cut, skip_fields });
+        if skip_fields && self.filters.stages.iter().all(|stage| stage.layer < cut) {
+            self.region = dirty.or(self.region);
+        }
+        let channels = self.operations[..cut as usize]
+            .iter()
+            .filter(|op| !groups::is_group(op))
+            .filter_map(|op| 1u32.checked_shl(op.ids[0]))
+            .fold(0, |mask, channel| mask | channel);
+        let words = Channel::ALL
+            .into_iter()
+            .take(Channel::SHADED_COUNT)
+            .filter(|&channel| channels & (1 << channel_slot(channel)) != 0)
+            .map(|channel| channel.components() as u32)
+            .sum();
+        if words > 0 {
+            self.below_cache = Some(super::below_cache::BelowPlan { identity, cut, skip_fields, channels, words });
+        }
     }
 
-    /// Round small updates to GPU cache pages. A live stroke must supply paint pixels for
-    /// the entire aligned region, including earlier dabs in any of those pages.
-    pub fn material_cache_region(mut region: CompositeRegion, shift: u32) -> Option<CompositeRegion> {
-        let page = super::below_cache::PAGE << shift;
-        if (0..2).any(|axis| region.max[axis] - region.min[axis] > page * 4) {
-            return None;
-        }
-        region.min = region.min.map(|texel| texel / page * page);
-        region.max = region.max.map(|texel| texel.div_ceil(page).saturating_mul(page));
-        Some(region)
+    /// There is a nonempty lower stack to prepare on the device.
+    pub fn has_material_below(&self) -> bool {
+        self.below_cache.is_some()
     }
 
     /// Maximum size of a resident linear material underlay for this device.

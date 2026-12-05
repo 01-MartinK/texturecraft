@@ -1,0 +1,143 @@
+struct PageParams {
+    // Raw page width and height in display texels.
+    page: vec4<u32>,
+    // Page-local copy origin and extent, used by restore.
+    rect: vec4<u32>,
+    // Destination word offset, row pitch, and words per plane in compositor scratch.
+    scratch: vec4<u32>,
+}
+
+@group(0) @binding(0) var<uniform> params: PageParams;
+@group(0) @binding(1) var raw_page: texture_2d_array<u32>;
+@group(0) @binding(2) var<storage, read_write> bounds: array<vec2<u32>>;
+@group(0) @binding(3) var<storage, read_write> packed: array<u32>;
+@group(0) @binding(4) var<storage, read> cached: array<u32>;
+@group(0) @binding(5) var<storage, read_write> scratch: array<u32>;
+
+// Each plane's two header words hold the encoding followed by a constant value or a data offset.
+// The encodings agree with page_storage.rs.
+const CONSTANT: u32 = 0u;
+const UNORM8: u32 = 1u;
+const UNORM16: u32 = 2u;
+const SNORM16: u32 = 3u;
+const HALF: u32 = 4u;
+const BFLOAT16: u32 = 5u;
+
+fn raw_value(texel: u32, plane: u32) -> u32 {
+    let pixel = vec2<u32>(texel % params.page.x, texel / params.page.x);
+    return textureLoad(raw_page, vec2<i32>(pixel), i32(plane), 0).x;
+}
+
+// An unsigned sort key whose ordering follows the float, including distinct signed zeroes
+// and non-finite bit patterns. The host can detect a constant by comparing the extrema.
+fn sort_key(bits: u32) -> u32 {
+    return select(bits ^ 0x80000000u, ~bits, (bits & 0x80000000u) != 0u);
+}
+
+var<workgroup> lows: array<u32, 64>;
+var<workgroup> highs: array<u32, 64>;
+
+@compute @workgroup_size(64)
+fn classify_page(
+    @builtin(local_invocation_index) lane: u32,
+    @builtin(workgroup_id) group: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let area = params.page.x * params.page.y;
+    var low = 0xffffffffu;
+    var high = 0u;
+    for (var texel = group.x * 64u + lane; texel < area; texel += groups.x * 64u) {
+        let value = sort_key(raw_value(texel, group.y));
+        low = min(low, value);
+        high = max(high, value);
+    }
+
+    lows[lane] = low;
+    highs[lane] = high;
+    workgroupBarrier();
+    for (var stride = 32u; stride != 0u; stride /= 2u) {
+        if lane < stride {
+            lows[lane] = min(lows[lane], lows[lane + stride]);
+            highs[lane] = max(highs[lane], highs[lane + stride]);
+        }
+        workgroupBarrier();
+    }
+    if lane == 0u {
+        bounds[group.y * groups.x + group.x] = vec2<u32>(lows[0], highs[0]);
+    }
+}
+
+fn encode_bfloat(bits: u32) -> u32 {
+    let upper = bits >> 16u;
+    let magnitude = bits & 0x7fffffffu;
+    if magnitude > 0x7f800000u {
+        // Keep NaNs, including ones whose payload does not reach the upper 16 bits.
+        return upper | 0x40u;
+    }
+    if magnitude == 0x7f800000u {
+        return upper;
+    }
+    let rounded = (bits + 0x7fffu + (upper & 1u)) >> 16u;
+    if (rounded & 0x7fffu) == 0x7f80u {
+        // Rounding values just below the f32 limit should keep them finite.
+        return (rounded & 0x8000u) | 0x7f7fu;
+    }
+    return rounded;
+}
+
+fn pack_sample(bits: u32, encoding: u32) -> u32 {
+    let value = bitcast<f32>(bits);
+    switch encoding {
+        case UNORM8: { return u32(round(value * 255.0)); }
+        case UNORM16: { return u32(round(value * 65535.0)); }
+        case SNORM16: { return pack2x16snorm(vec2<f32>(value, 0.0)) & 0xffffu; }
+        case HALF: { return pack2x16float(vec2<f32>(value, 0.0)) & 0xffffu; }
+        default: { return encode_bfloat(bits); }
+    }
+}
+
+@compute @workgroup_size(64)
+fn pack_page(@builtin(global_invocation_id) id: vec3<u32>) {
+    let header = id.y * 2u;
+    let encoding = packed[header];
+    if encoding == CONSTANT { return; }
+
+    let samples_per_word = select(2u, 4u, encoding == UNORM8);
+    let bits_per_sample = 32u / samples_per_word;
+    let start = id.x * samples_per_word;
+    let area = params.page.x * params.page.y;
+    if start >= area { return; }
+
+    var word = 0u;
+    for (var sample = 0u; sample < samples_per_word && start + sample < area; sample++) {
+        word |= pack_sample(raw_value(start + sample, id.y), encoding) << (sample * bits_per_sample);
+    }
+    packed[packed[header + 1u] + id.x] = word;
+}
+
+fn unpack_sample(plane: u32, texel: u32) -> u32 {
+    let encoding = cached[plane * 2u];
+    let offset = cached[plane * 2u + 1u];
+    if encoding == CONSTANT { return offset; }
+
+    let samples_per_word = select(2u, 4u, encoding == UNORM8);
+    let bits_per_sample = 32u / samples_per_word;
+    let mask = select(0xffffu, 0xffu, encoding == UNORM8);
+    let sample = (cached[offset + texel / samples_per_word] >> ((texel % samples_per_word) * bits_per_sample)) & mask;
+    switch encoding {
+        case UNORM8: { return bitcast<u32>(f32(sample) / 255.0); }
+        case UNORM16: { return bitcast<u32>(f32(sample) / 65535.0); }
+        case SNORM16: { return bitcast<u32>(unpack2x16snorm(sample).x); }
+        case HALF: { return bitcast<u32>(unpack2x16float(sample).x); }
+        default: { return sample << 16u; }
+    }
+}
+
+@compute @workgroup_size(8, 8)
+fn restore_page(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= params.rect.zw) { return; }
+    let source = params.rect.xy + id.xy;
+    let texel = source.y * params.page.x + source.x;
+    let word = params.scratch.x + id.z * params.scratch.z + id.y * params.scratch.y + id.x;
+    scratch[word] = unpack_sample(id.z, texel);
+}

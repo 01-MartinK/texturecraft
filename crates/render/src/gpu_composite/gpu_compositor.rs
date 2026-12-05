@@ -1,7 +1,8 @@
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use super::PRE_PASS_CHUNK_WINDOWS;
-use super::below_cache::{self, BelowCache, Page};
+use super::below_cache::{BelowCache, CacheLayout, MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState, PageCodec, PreparingPage, RestoreRegion};
 use super::{FIRST_GENERATOR, MaterialUnderlay, generator_p2, generator_p3a, p3b};
+use std::sync::{Mutex, PoisonError, mpsc};
 
 use super::{
     Arc, BTreeMap, BakeCache, BakedInputs, BandInputs, BandedInputs, COLOR_SELECTION_OPCODE, CompositePaintWindow, CompositePipelines, CompositeProgram,
@@ -16,6 +17,23 @@ use super::{
 
 /// Bytes per texel a flatten capture writes: four f32 ([`super::FlattenCapture`])
 const CAPTURE_BYTES_PER_TEXEL: u32 = 16;
+// Keep the prefix's input atlases and maps separate from the live stack and its anchor captures.
+const WARM_SET: usize = 1 << (usize::BITS - 2);
+
+type PendingCodec = Mutex<mpsc::Receiver<Result<PageCodec, String>>>;
+
+fn band_axis(mut start: u32, stop: u32, step: u32, cache_pages: bool) -> impl Iterator<Item = (u32, u32)> + Clone {
+    std::iter::from_fn(move || {
+        if start >= stop {
+            return None;
+        }
+        let next_page = if cache_pages { (start / MATERIAL_CACHE_PAGE + 1) * MATERIAL_CACHE_PAGE } else { stop };
+        let end = start.saturating_add(step).min(stop).min(next_page);
+        let span = (start, end - start);
+        start = end;
+        Some(span)
+    })
+}
 
 /// Keep a rejected allocation fallible so the caller can collect its GPU error scopes.
 pub(super) fn upload_composite_buffer(device: &wgpu::Device, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> Result<wgpu::Buffer, String> {
@@ -92,6 +110,8 @@ pub(crate) struct GpuCompositor {
     pub(super) underlay_binding: bool,
     pub(super) underlays: BTreeMap<usize, (Weak<MaterialUnderlay>, wgpu::Buffer)>,
     below_cache: BelowCache,
+    below_codec: Option<PageCodec>,
+    pending_below_codec: Option<PendingCodec>,
     skip_below_once: bool,
     /// The working buffer of the last update, reused while the next one fits it
     pub(super) scratch: Option<wgpu::Buffer>,
@@ -245,6 +265,8 @@ impl GpuCompositor {
             underlay_binding,
             underlays: BTreeMap::new(),
             below_cache: BelowCache::default(),
+            below_codec: None,
+            pending_below_codec: None,
             skip_below_once: false,
             scratch: None,
             update_bytes: [0; 2],
@@ -380,7 +402,8 @@ impl GpuCompositor {
             let underlay = self.underlays.get(&key).map_or(0, |(_, buffer)| buffer.size());
             baked + id_bake + atlas + micro + underlay + self.below_cache.bytes(key)
         };
-        key_bytes(ts) + key_bytes(usize::MAX - ts)
+        let warm = if self.below_cache.owned_by(ts) { key_bytes(WARM_SET) + key_bytes(usize::MAX - WARM_SET) } else { 0 };
+        key_bytes(ts) + key_bytes(usize::MAX - ts) + warm
     }
 
     /// Bytes the UV surfaces (their vertices included) and coverage buffers of the tracked grids
@@ -519,7 +542,9 @@ impl GpuCompositor {
 
         self.tile_images.retain(|&ts, _| ts < count);
         self.underlays.retain(|&ts, _| ts < count);
-        self.below_cache.release_if(|ts| ts >= count);
+        if self.below_cache.release_if(|ts| ts >= count) {
+            self.release_warm_inputs();
+        }
     }
 
     pub(crate) fn release_unused_surfaces(&mut self) {
@@ -529,7 +554,9 @@ impl GpuCompositor {
 
         self.tile_images.retain(|_, atlas| atlas.is_live());
         self.underlays.retain(|_, (material, _)| material.strong_count() != 0);
-        self.below_cache.release_if(|_| false);
+        if self.below_cache.release_if(|_| false) {
+            self.release_warm_inputs();
+        }
         self.surfaces.retain(|cache| cache.gbuf.strong_count() != 0);
         self.coverage.retain(|(grid, _)| grid.strong_count() != 0);
         self.orphan_grids.retain(|grid| grid.strong_count() != 0);
@@ -555,6 +582,13 @@ impl GpuCompositor {
     }
 
     pub(crate) fn release_inputs(&mut self, ts: usize) {
+        self.release_input_key(ts);
+        if self.below_cache.release_if(|set| set == ts) {
+            self.release_warm_inputs();
+        }
+    }
+
+    fn release_input_key(&mut self, ts: usize) {
         self.baked.remove(&ts);
         self.id_bakes.remove(&ts);
         if let Some(curvature) = &mut self.curvature {
@@ -570,7 +604,26 @@ impl GpuCompositor {
 
         self.tile_images.remove(&ts);
         self.underlays.remove(&ts);
-        self.below_cache.release_if(|set| set == ts);
+    }
+
+    fn release_warm_inputs(&mut self) {
+        for key in [WARM_SET, usize::MAX - WARM_SET] {
+            self.release_input_key(key);
+            let grids = self.grids.remove(&key).unwrap_or_default();
+            self.release_unread_grids(&grids);
+        }
+    }
+
+    pub(crate) fn update_memory_budget(&mut self, budget: u64) {
+        let lowered = budget < self.memory_budget;
+        self.memory_budget = budget;
+        let expired = self.below_cache.release_if(|_| false);
+        if lowered && self.below_cache.has_owner() && self.held_bytes() > budget {
+            self.below_cache = BelowCache::default();
+            self.release_warm_inputs();
+        } else if expired {
+            self.release_warm_inputs();
+        }
     }
 
     pub(super) fn id_bake_input(
@@ -579,6 +632,7 @@ impl GpuCompositor {
         queue: &wgpu::Queue,
         ts: usize,
         id_bake: Option<&IdBake>,
+        wait_uploads: bool,
     ) -> Result<Option<wgpu::TextureView>, String> {
         let Some(id_bake) = id_bake else {
             self.id_bakes.remove(&ts);
@@ -627,9 +681,11 @@ impl GpuCompositor {
             if pending >= MAX_ID_UPLOAD_BYTES {
                 let submission = queue.submit([]);
                 #[cfg(not(target_arch = "wasm32"))]
-                device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).map_err(|error| error.to_string())?;
+                if wait_uploads {
+                    device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).map_err(|error| error.to_string())?;
+                }
                 #[cfg(target_arch = "wasm32")]
-                let _ = submission;
+                let _ = (submission, wait_uploads);
                 pending = 0;
             }
         }
@@ -822,7 +878,7 @@ impl GpuCompositor {
             if self.projector_depth.is_none() && raw.iter().any(|plane| plane.raster.is_some()) {
                 self.projector_depth = Some(crate::gpu_image_source::GpuProjectorDepth::new(device)?);
             }
-            let atlas = TileImageAtlas::new(device, queue, &gray, &color, raw, self.projector_depth.as_ref())?;
+            let atlas = TileImageAtlas::new(device, queue, &gray, &color, raw, self.projector_depth.as_ref(), ts != WARM_SET && ts != usize::MAX - WARM_SET)?;
             self.tile_images.insert(ts, atlas);
         }
         Ok(self.tile_images.get(&ts))
@@ -838,12 +894,100 @@ impl GpuCompositor {
         textures: &[&wgpu::Texture],
         submitted: &mut Option<CompositeRegion>,
     ) -> Result<(), String> {
-        let result = self.compose_frame(gpu, program, target, textures, submitted);
-        if result.is_err() {
-            // A buffer recorded for a band may still be in an encoder that was never submitted.
-            self.below_cache = BelowCache::default();
+        self.compose_frame(gpu, program, target, (textures, None), submitted)
+    }
+
+    pub(crate) fn prepare_material_below(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        program: &CompositeProgram,
+        (ts, size, shift): (usize, (u32, u32), u32),
+        job: &MaterialCacheJob,
+    ) -> Result<(), String> {
+        let Some(plan) = &program.below_cache else {
+            job.set(MaterialCacheState::Ready);
+            return Ok(());
+        };
+        let (device, queue) = gpu;
+        let extent = ((size.0 >> shift).max(1), (size.1 >> shift).max(1));
+        let view = job.region.viewport(shift, extent);
+        let pixels = [view.max[0].saturating_sub(view.min[0]), view.max[1].saturating_sub(view.min[1])];
+        let expected = [view.min[0].saturating_add(MATERIAL_CACHE_PAGE).min(extent.0), view.min[1].saturating_add(MATERIAL_CACHE_PAGE).min(extent.1)];
+        if pixels.contains(&0) || view.max != expected || view.min.iter().any(|p| p % MATERIAL_CACHE_PAGE != 0) {
+            return Err("The material cache job does not cover an aligned viewport page.".into());
         }
-        result
+        let padding = program.coverage.as_ref().map_or(0, |(_, radius)| *radius);
+        if self.below_cache.select(ts, &plan.identity, CacheLayout { extent, shift, padding, channels: plan.channels }) {
+            self.release_warm_inputs();
+        }
+        let at = view.min.map(|p| p / MATERIAL_CACHE_PAGE);
+        if self.below_cache.reuse(at, job) {
+            return Ok(());
+        }
+
+        if let Some(mut pending) = self.below_cache.preparing.take() {
+            if pending.job.same(job) {
+                let available = self.memory_budget.saturating_sub(self.held_bytes() + pending.pixels.bytes());
+                let Some(codec) = &self.below_codec else { return Err("The material cache encoder is missing.".into()) };
+                match codec.finish(device, queue, &mut pending.pixels, available) {
+                    Some(result) => self.below_cache.insert(pending.at, result?, pending.job),
+                    None => self.below_cache.preparing = Some(pending),
+                }
+                return Ok(());
+            }
+            pending.job.set(MaterialCacheState::Retry);
+        }
+
+        if !self.pipelines_ready(device, program)? {
+            return Err(GPU_PIPELINES_PENDING.into());
+        }
+        self.prepare_page_codec(device)?;
+        let raw = crate::gpu_trace::scoped(device, "material cache working page", || {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("tc_material_cache_working_page"),
+                size: wgpu::Extent3d { width: pixels[0], height: pixels[1], depth_or_array_layers: plan.words },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Uint,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        })?;
+        self.compose_frame(gpu, program, (WARM_SET, size, shift, Some(job.region)), (&[], Some((&raw, view.min))), &mut None)?;
+        let Some(codec) = &self.below_codec else { return Err("The material cache encoder is missing.".into()) };
+        let pixels = codec.begin(device, queue, raw, pixels, plan.channels)?;
+        self.below_cache.preparing = Some(PreparingPage { at, pixels, job: job.clone() });
+        Ok(())
+    }
+
+    fn prepare_page_codec(&mut self, device: &wgpu::Device) -> Result<(), String> {
+        if self.below_codec.is_some() {
+            return Ok(());
+        }
+        if let Some(pending) = &mut self.pending_below_codec {
+            match pending.get_mut().unwrap_or_else(PoisonError::into_inner).try_recv() {
+                Ok(result) => {
+                    self.pending_below_codec = None;
+                    self.below_codec = Some(result?);
+                    return Ok(());
+                }
+                Err(mpsc::TryRecvError::Disconnected) => return Err("GPU material cache pipeline compilation stopped.".into()),
+                Err(mpsc::TryRecvError::Empty) => return Err(GPU_PIPELINES_PENDING.into()),
+            }
+        }
+        if self.asynchronous {
+            let (send, receive) = mpsc::sync_channel(1);
+            let device = device.clone();
+            rayon::spawn(move || {
+                let result = crate::gpu_trace::scoped(&device, "GPU material cache pipelines", || PageCodec::new(&device));
+                let _ = send.send(result);
+            });
+            self.pending_below_codec = Some(Mutex::new(receive));
+            return Err(GPU_PIPELINES_PENDING.into());
+        }
+        self.below_codec = Some(crate::gpu_trace::scoped(device, "GPU material cache pipelines", || PageCodec::new(device))?);
+        Ok(())
     }
 
     fn compose_frame(
@@ -851,7 +995,7 @@ impl GpuCompositor {
         gpu: (&wgpu::Device, &wgpu::Queue),
         program: &CompositeProgram,
         target: (usize, (u32, u32), u32, Option<CompositeRegion>),
-        textures: &[&wgpu::Texture],
+        (textures, cache_target): (&[&wgpu::Texture], Option<(&wgpu::Texture, [u32; 2])>),
         submitted: &mut Option<CompositeRegion>,
     ) -> Result<(), String> {
         let (device, queue) = gpu;
@@ -862,14 +1006,29 @@ impl GpuCompositor {
         // P2: the anchor heights micro details read, composited by their capture programs first
         let captures = if program.micro.captures_anchors() { generator_p2::compose_captures(self, gpu, (ts, source_size), program)? } else { Vec::new() };
 
-        let base = textures.first().ok_or("The GPU output textures are missing.")?;
-        let extent = if program.is_capture() { source_size } else { (base.width(), base.height()) };
-        let below_budget = self.memory_budget.saturating_sub(self.held_bytes().saturating_sub(self.below_cache.total_bytes()));
-        let below = program.below_cache.as_ref().filter(|_| region.is_some() && !skip_below && below_budget >= below_cache::WORDS * 4);
-        if let Some(below) = below {
-            self.below_cache.select(ts, &below.identity, below_budget);
+        let extent = if cache_target.is_some() {
+            ((source_size.0 >> shift).max(1), (source_size.1 >> shift).max(1))
+        } else if program.is_capture() {
+            source_size
+        } else {
+            let base = textures.first().ok_or("The GPU output textures are missing.")?;
+            (base.width(), base.height())
+        };
+        let below = program.below_cache.as_ref().filter(|_| region.is_some() && (!skip_below || cache_target.is_some()));
+        if cache_target.is_none()
+            && let Some(below) = below
+        {
+            let padding = program.coverage.as_ref().map_or(0, |(_, radius)| *radius);
+            if self.below_cache.select(ts, &below.identity, CacheLayout { extent, shift, padding, channels: below.channels }) {
+                self.release_warm_inputs();
+            }
         }
         let region = region.map(|r| r.viewport(shift, extent)).unwrap_or(CompositeRegion { min: [0; 2], max: [extent.0, extent.1] });
+        let use_pages = below.is_some() && cache_target.is_none() && self.below_cache.intersects(region);
+        let skip_all_fields = use_pages
+            && self.below_cache.covers(region)
+            && below.is_some_and(|below| below.skip_fields && program.filters.stages.iter().all(|stage| stage.layer < below.cut));
+        let below = below.filter(|_| use_pages || cache_target.is_some());
 
         // Capture output starts at row zero even when its source band starts later
         let output_top = if program.is_capture() { region.min[1] } else { 0 };
@@ -891,8 +1050,8 @@ impl GpuCompositor {
         let radius = program.coverage.as_ref().map_or(0, |(_, radius)| *radius);
 
         // A band's halo leaves out the stages the whole-set pre-pass evaluates
-        let whole = program.filters.whole_set();
-        let halo = radius.saturating_add(program.filters.band_reach(whole.as_ref()));
+        let whole = (!skip_all_fields).then(|| program.filters.whole_set()).flatten();
+        let halo = radius.saturating_add(if skip_all_fields { 0 } else { program.filters.band_reach(whole.as_ref()) });
         let limits = device.limits();
 
         // Tiling: row-addressed inputs the device cannot hold whole upload per chunk of rows
@@ -916,7 +1075,7 @@ impl GpuCompositor {
         };
         let scratch_limit = scratch_limit(&limits);
         let (mut band_width, mut band_rows) = composite_band_size(width, tile_work);
-        let filtered = !program.filters.stages.is_empty();
+        let filtered = !skip_all_fields && !program.filters.stages.is_empty();
         if filtered {
             if limits.max_compute_workgroup_size_x < 64 {
                 return Err("The GPU cannot run the neighbourhood filter workgroups.".into());
@@ -928,9 +1087,9 @@ impl GpuCompositor {
             let shared = self.shared_test_kernels;
             self.filter_gpu.get_or_insert_with(|| NeighbourhoodGpu::for_device(device, shared));
         }
-        if below.is_some() {
-            band_width = band_width.min(below_cache::PAGE).min(width);
-            band_rows = band_rows.min(below_cache::PAGE).min(height);
+        if use_pages {
+            band_width = band_width.min(MATERIAL_CACHE_PAGE);
+            band_rows = band_rows.min(MATERIAL_CACHE_PAGE);
         }
         let (pipeline, prepare) =
             self.pipelines().get(device, &self.pipeline_layout, program, self.asynchronous, &self.compiles)?.ok_or(GPU_PIPELINES_PENDING)?;
@@ -969,7 +1128,7 @@ impl GpuCompositor {
         let micro_maps = micro.as_ref().map(|maps| maps.maps.clone()).or_else(|| self.default_micro_maps.clone());
         let micro_levels =
             micro.as_ref().and_then(|maps| maps.levels().cloned()).or_else(|| self.curvature.as_ref().map(|curvature| curvature.empty.image.clone()));
-        let id_bake = self.id_bake_input(device, queue, ts, program.id_bake.as_ref())?;
+        let id_bake = self.id_bake_input(device, queue, ts, program.id_bake.as_ref(), cache_target.is_none())?;
 
         // P3b: the whole-map generator fields, one array layer each
         let generator_fields = match &mut self.generator_fields {
@@ -993,7 +1152,7 @@ impl GpuCompositor {
         });
 
         // A wrapping stage's fields extend past the set's edges (FilterPlan::wraps)
-        let wraps = program.filters.wraps();
+        let wraps = !skip_all_fields && program.filters.wraps();
         let field_area = |width: u32, rows: u32| {
             let side = |pixels: u32, limit: u32| {
                 let side = (pixels << shift).saturating_add(halo.saturating_mul(2));
@@ -1004,12 +1163,15 @@ impl GpuCompositor {
         let band_area = |width: u32, rows: u32| u64::from(width.next_multiple_of(64) * rows);
         let display_words = |width, rows| band_area(width, rows) * words_per_pixel;
         let texel_words = program.filters.field_words();
-        let group_start = |width, rows| display_words(width, rows) + program.filters.words(field_area(width, rows), texel_words);
+        let group_start = |width, rows| display_words(width, rows) + if filtered { program.filters.words(field_area(width, rows), texel_words) } else { 0 };
         let below_start = |width, rows| group_start(width, rows) + program.groups.words(band_area(width, rows));
-        let below_bytes = |width, rows| u64::from(width) * u64::from(rows) * below_cache::WORDS * 4;
+        let below_bytes = |width, rows| band_area(width, rows) * below.map_or(0, |below| u64::from(below.words)) * 4;
         let required = |width, rows| below_start(width, rows) * 4 + below.map_or(0, |_| below_bytes(width, rows));
-        let filter_work: u64 =
-            program.filters.stages.iter().map(|stage| stage.filter.map_or(1, NeighbourhoodFilter::work_per_texel) + if stage.cell > 1 { 6 } else { 0 }).sum();
+        let filter_work: u64 = if filtered {
+            program.filters.stages.iter().map(|stage| stage.filter.map_or(1, NeighbourhoodFilter::work_per_texel) + if stage.cell > 1 { 6 } else { 0 }).sum()
+        } else {
+            0
+        };
 
         // Reserve stripe scratch for the whole-set pre-pass before sizing the bands
         let whole = whole.map(|whole| WholeSetPass::plan(whole, (region, shift), source_size, halo, wraps, texel_words, program.filters.stages.len()));
@@ -1160,7 +1322,7 @@ impl GpuCompositor {
         let mut max_words = device_words.min(self.paint_word_limit.unwrap_or(usize::MAX));
 
         // Without padding or filter stages, base_content reads only the display texels
-        let sampled = (shift, shift > 0 && halo == 0 && program.filters.stages.is_empty());
+        let sampled = (shift, shift > 0 && halo == 0 && !filtered);
 
         // Allow padding beyond the filter halo and one neighbor row for interpolation or slopes
         let reach = halo.saturating_add(radius).saturating_add(1);
@@ -1483,7 +1645,7 @@ impl GpuCompositor {
             let bytes = paint_bytes + if banded.any() { banded.bytes(program, source_size.1, input_band) } else { 0 };
             window.pack(&program.paint, words, &mut packed);
             let [paint_x, paint_y, paint_columns, paint_rows] = window.params();
-            if pending_bytes + bytes > (max_words * 4) as u64 {
+            if cache_target.is_none() && pending_bytes + bytes > (max_words * 4) as u64 {
                 #[cfg(all(test, not(target_arch = "wasm32")))]
                 super::UPLOAD_WAITS.set(super::UPLOAD_WAITS.get() + 1);
                 device.poll(wgpu::PollType::Wait { submission_index: last_submission.take(), timeout: None }).map_err(|e| e.to_string())?;
@@ -1508,12 +1670,10 @@ impl GpuCompositor {
             let mut encoder = make_encoder();
             let mut work = 0u64;
             let mut bounds: Option<CompositeRegion> = None;
-            let bands = (chunk.min[1]..chunk.max[1])
-                .step_by(band_rows as usize)
-                .flat_map(|top| (chunk.min[0]..chunk.max[0]).step_by(band_width as usize).map(move |left| (left, top)));
-            for (left, top) in bands {
-                let width = band_width.min(chunk.max[0] - left);
-                let rows = band_rows.min(chunk.max[1] - top);
+            let columns = band_axis(chunk.min[0], chunk.max[0], band_width, use_pages);
+            let bands = band_axis(chunk.min[1], chunk.max[1], band_rows, use_pages)
+                .flat_map(|(top, rows)| columns.clone().map(move |(left, width)| (left, top, width, rows)));
+            for (left, top, width, rows) in bands {
                 let source_work = u64::from(width).saturating_mul(u64::from(rows)).saturating_mul(tile_work);
                 let band_work = source_work.saturating_add(field_area(width, rows).saturating_mul(filter_work));
                 if let Some(written) = bounds.take_if(|_| work.saturating_add(band_work) > submit_budget) {
@@ -1538,29 +1698,31 @@ impl GpuCompositor {
                     whole.write_uniform(&mut values, whole_base);
                 }
                 let bindings = |values: &[u32]| make_bindings(values, paint, band_inputs.as_ref());
-                let below_page = below.map(|below| Page {
-                    band: [left, top, width, rows],
-                    field: field_rect,
-                    padding: program.coverage.as_ref().map(|(_, radius)| *radius),
-                    shift,
-                    cut: below.cut,
-                });
-                let cached_below = below_page.and_then(|page| self.below_cache.get(page));
-                if let Some(cache) = &cached_below {
+                let mut cached_below = false;
+                let page = [left / MATERIAL_CACHE_PAGE, top / MATERIAL_CACHE_PAGE];
+                if use_pages && let (Some(codec), Some(cache)) = (&self.below_codec, self.below_cache.get(page)) {
+                    let target = RestoreRegion {
+                        origin: [left % MATERIAL_CACHE_PAGE, top % MATERIAL_CACHE_PAGE],
+                        size: [width, rows],
+                        word: below_base as u32,
+                        pitch,
+                        plane_words: area,
+                    };
+                    codec.restore(device, &mut encoder, cache, &scratch, target)?;
+                    cached_below = true;
                     #[cfg(test)]
                     {
                         self.below_cache.hits += 1;
                     }
-                    encoder.copy_buffer_to_buffer(cache, 0, &scratch, below_base * 4, below_bytes(width, rows));
                 }
-                if let (Some(prepare), Some(kernels)) = (&prepare, &self.filter_gpu) {
+                if filtered && let (Some(prepare), Some(kernels)) = (&prepare, &self.filter_gpu) {
                     let fields = program.filters.stages.len() as u32;
                     let field_words = field_rect[2] * field_rect[3] * texel_words;
                     let offset = |slot| field_base + slot * field_words;
                     let (source_width, source_rows) =
                         if tile_work == 0 { (field_rect[2], field_rect[3]) } else { composite_band_size(field_rect[2], tile_work) };
                     for (output, stage) in program.filters.stages.iter().enumerate() {
-                        if cached_below.is_some() && below.is_some_and(|below| below.skip_fields && stage.layer < below.cut) {
+                        if cached_below && below.is_some_and(|below| below.skip_fields && stage.layer < below.cut) {
                             continue;
                         }
 
@@ -1646,15 +1808,14 @@ impl GpuCompositor {
                         }
                     }
                 }
-                let record_below =
-                    if cached_below.is_none() { below_page.and_then(|page| self.below_cache.allocate(device, page, below_bytes(width, rows))) } else { None };
-                if (cached_below.is_some() || record_below.is_some())
+                if (cached_below || cache_target.is_some())
                     && let Some(below) = below
                 {
-                    values[packages::BELOW_CACHE..packages::BELOW_CACHE + 3].copy_from_slice(&[
+                    values[packages::BELOW_CACHE..packages::BELOW_CACHE + 4].copy_from_slice(&[
                         below_base as u32,
                         below.cut,
-                        u32::from(cached_below.is_some()),
+                        if cache_target.is_some() { 2 } else { 1 },
+                        below.channels,
                     ]);
                 }
                 let bindings = bindings(&values)?;
@@ -1664,8 +1825,21 @@ impl GpuCompositor {
                     pass.set_bind_group(0, &bindings, &[]);
                     pass.dispatch_workgroups(width.div_ceil(WORKGROUP), rows.div_ceil(WORKGROUP), 1);
                 }
-                if let Some(cache) = record_below {
-                    encoder.copy_buffer_to_buffer(&scratch, below_base * 4, &cache, 0, below_bytes(width, rows));
+                if let (Some((raw, origin)), Some(plan)) = (cache_target, below) {
+                    for plane in 0..plan.words {
+                        encoder.copy_buffer_to_texture(
+                            wgpu::TexelCopyBufferInfo {
+                                buffer: &scratch,
+                                layout: wgpu::TexelCopyBufferLayout {
+                                    offset: (below_base + u64::from(area) * u64::from(plane)) * 4,
+                                    bytes_per_row: Some(pitch * 4),
+                                    rows_per_image: None,
+                                },
+                            },
+                            wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x: left - origin[0], y: top - origin[1], z: plane }, ..raw.as_image_copy() },
+                            wgpu::Extent3d { width, height: rows, depth_or_array_layers: 1 },
+                        );
+                    }
                 }
                 for (texture, copy) in textures.iter().copied().zip(copies) {
                     let Some((offset, bytes_per_texel)) = copy else { continue };
@@ -1789,17 +1963,18 @@ mod tests {
     use texturecraft_geom::primitives;
 
     #[test]
-    fn gpu_paint_reuses_the_material_below_a_blurred_layer() {
+    fn paint_reuses_material_prepared_on_multiple_pages_before_the_first_stroke() {
         use crate::readback::Readback;
         use texturecraft_core::Layer;
 
         let Some(gpu) = Headless::for_required_tests() else { return };
-        let side = 128;
-        // An 8K source and its real blur halo, with only the painted viewport page on the device.
-        let size = (8192, 8192);
+        let size = (256, 128);
         let color = Channel::BaseColor;
         let mut project = Project::new("Material below paint", "builtin:plane");
-        project.texture_sets.push(TextureSet::new("Plane", 0, size.0));
+        let mut set = TextureSet::new("Plane", 0, 128);
+        set.uv_tiles = vec![1001, 1002];
+        assert_eq!(set.size(), size);
+        project.texture_sets.push(set);
         let lower = project.alloc_id();
         let mut layer = Layer::new(lower, "Blurred", LayerKind::Paint, &[color]);
         layer.content_effects.push(Effect::new(project.alloc_id(), EffectKind::Filter(Filter::Blur { radius: 48.0, wrap: false })));
@@ -1808,17 +1983,15 @@ mod tests {
         project.insert_layer(0, Layer::new(upper, "Active", LayerKind::Paint, &[color]), None, false).unwrap();
         let mut pixels = PixelStore::default();
         for y in 24..92 {
-            for x in 24..92 {
+            for x in 24..220 {
                 pixels.layer_mut(lower, color, size).set(x, y, &[45000, 0, 0, u16::MAX]);
             }
         }
-        pixels.layer_mut(upper, color, size).set(56, 76, &[0, 60000, 0, u16::MAX]);
 
-        let device = &gpu.device;
-        let queue = &gpu.queue;
+        let (device, queue) = (&gpu.device, &gpu.queue);
         let output = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("tc_below_cache_test"),
-            size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -1827,37 +2000,44 @@ mod tests {
             view_formats: &[],
         });
         let mut compositor = GpuCompositor::new(device);
+        let identity = Arc::new(());
+        let mut prime = CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
+        prime.cache_material_below(upper, identity.clone(), 0, None);
+        assert!(prime.below_cache.as_ref().is_some_and(|plan| plan.cut == prime.layer_count), "the new paint layer is still empty");
+        let jobs = [0, 128].map(|x| MaterialCacheJob::new(CompositeRegion::from_pixels([x, 0], [x + 128, 128])));
+        for job in &jobs {
+            compositor.prepare_material_below((device, queue), &prime, (0, size, 0), job).unwrap();
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            compositor.prepare_material_below((device, queue), &prime, (0, size, 0), job).unwrap();
+            assert_eq!(job.state(), MaterialCacheState::Ready);
+        }
+        let cached_bytes = compositor.below_cache.bytes(0);
+        assert!(cached_bytes > 0);
+        assert_eq!(compositor.below_cache.hits, 0);
+        pixels.layer_mut(upper, color, size).set(56, 76, &[0, 60000, 0, u16::MAX]);
+        pixels.layer_mut(upper, color, size).set(175, 76, &[0, 0, 60000, u16::MAX]);
+
+        // This dirty rectangle straddles the cache page boundary and uses different bands
+        // from the two preparation jobs.
+        let dirty = CompositeRegion::from_pixels([32, 63], [192, 97]);
         let draw = |compositor: &mut GpuCompositor, pixels: &PixelStore, identity: Option<&Arc<()>>| {
-            let region = if identity.is_some() { CompositeRegion::from_tiles([(0, 0)]) } else { Some(CompositeRegion { min: [0; 2], max: [side; 2] }) };
-            let mut program = CompositeProgram::try_compile_region(&project, pixels, 0, region).unwrap();
+            let mut program = CompositeProgram::try_compile_region(&project, pixels, 0, Some(dirty)).unwrap();
             if let Some(identity) = identity {
-                program.cache_material_below(upper, identity.clone(), 0, region);
-                assert!(program.below_cache.as_ref().is_some_and(|plan| plan.skip_fields));
+                program.cache_material_below(upper, identity.clone(), 0, Some(dirty));
             }
-            compositor.compose((device, queue), &program, (0, size, 0, program.region()), &[&output], &mut None).unwrap();
+            compositor.compose((device, queue), &program, (0, size, 0, Some(dirty)), &[&output], &mut None).unwrap();
             Readback::blocking(device, queue, &output).unwrap().2
         };
-        let identity = Arc::new(());
-        let original = draw(&mut compositor, &pixels, Some(&identity));
-        assert!(compositor.below_cache.total_bytes() > 0);
-        assert_eq!(compositor.below_cache.hits, 0);
-
-        pixels.layer_mut(upper, color, size).set(57, 76, &[0, 0, 60000, u16::MAX]);
         let painted = draw(&mut compositor, &pixels, Some(&identity));
-        assert!(compositor.below_cache.hits > 0);
-        assert_ne!(painted, original);
+        assert_eq!(compositor.below_cache.bytes(0), cached_bytes, "foreground painting cannot build more cache pages");
+        assert!(compositor.below_cache.hits >= 2, "the first stroke reuses both prepared pages");
         let uncached = draw(&mut compositor, &pixels, None);
-        assert_eq!(painted, uncached);
+        assert!(painted.iter().zip(&uncached).all(|(&cached, &reference)| cached.abs_diff(reference) <= 1));
 
-        let paint = pixels.layer_mut(lower, color, size);
-        for y in 24..92 {
-            for x in 24..92 {
-                paint.set(x, y, &[0, 45000, 0, u16::MAX]);
-            }
-        }
+        pixels.layer_mut(lower, color, size).set(56, 78, &[0, 50000, 0, u16::MAX]);
         let edited = draw(&mut compositor, &pixels, Some(&Arc::new(())));
-        assert_eq!(compositor.below_cache.hits, 0, "editing lower paint replaces the cached pages");
-        assert_ne!(edited, painted);
+        assert_eq!(compositor.below_cache.bytes(0), 0);
+        assert!(jobs.iter().all(|job| job.state() == MaterialCacheState::Retry));
         assert_eq!(edited, draw(&mut compositor, &pixels, None));
     }
 

@@ -36,7 +36,7 @@ use crate::bake_visualization::BakeVisualization;
 use crate::cage_geometry::CageGeometry;
 use crate::cage_gpu::CageGpu;
 use crate::gpu_aux_view::{AuxSource, AuxViewGpu};
-use crate::gpu_composite::{CompositeProgram, CompositeRegion, GpuCompositor};
+use crate::gpu_composite::{CompositeProgram, CompositeRegion, GpuCompositor, MaterialCacheJob, MaterialCacheState};
 use crate::gpu_quick_mask::{QuickMaskAlpha, QuickMaskGpu, QuickMaskOverlay};
 use crate::gpu_trace::{Checked, checked};
 use crate::high_poly_gpu::HighPolyGpu;
@@ -1717,6 +1717,38 @@ impl Renderer {
         }
     }
 
+    /// Prepare one page of committed lower material without modifying the display textures.
+    pub fn warm_material_below(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ts: usize, program: &CompositeProgram, job: &MaterialCacheJob) {
+        let Some(set) = self.sets.get(ts) else {
+            job.set(MaterialCacheState::Retry);
+            return;
+        };
+        if job.state() != MaterialCacheState::Pending {
+            return;
+        }
+        if cfg!(target_arch = "wasm32") || !GpuCompositor::supports(device) {
+            job.set(MaterialCacheState::Refused);
+            return;
+        }
+
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles);
+        let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
+        compositor.memory_budget = self.memory_budget.bytes();
+        compositor.make_room(ts);
+        let result = crate::gpu_trace::scoped(device, "GPU paint cache preparation", || {
+            compositor.prepare_material_below((device, queue), program, (ts, set.size, set.shift), job)
+        });
+        match Self::keep_compositor_unless_gpu_failed(&mut self.compositor, compositor, result) {
+            Ok(()) => {}
+            Err(error) if error == crate::gpu_composite::GPU_PIPELINES_PENDING => {}
+            Err(error) => {
+                log::warn!("Texture set {ts}: {error}");
+                let state = if crate::gpu_memory::is_out_of_memory(&error) { MaterialCacheState::Retry } else { MaterialCacheState::Refused };
+                job.set(state);
+            }
+        }
+    }
+
     /// Bytes of the GPU compositor's last update: its working buffer and its paint upload buffer.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn composite_update_bytes(&self) -> [u64; 2] {
@@ -1798,6 +1830,9 @@ impl Renderer {
     /// How much GPU memory the compositor's cached inputs may hold: the setting, or automatic
     pub fn set_memory_budget(&mut self, budget: crate::gpu_memory::GpuMemoryBudget) {
         self.memory_budget = budget;
+        if let Some(compositor) = &mut self.compositor {
+            compositor.update_memory_budget(budget.bytes());
+        }
     }
 
     /// Composite a supported layer stack or standalone mask into the viewport's textures.

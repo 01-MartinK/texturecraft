@@ -108,6 +108,7 @@ mod bake_cache;
 mod baked_inputs;
 mod banded_inputs;
 mod below_cache;
+pub use below_cache::{MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState};
 mod composite_program;
 mod composite_region;
 mod curvature_cache;

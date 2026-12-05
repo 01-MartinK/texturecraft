@@ -33,12 +33,17 @@ use texturecraft_render::gpu_quick_mask::{QuickMaskAlpha, QuickMaskOverlay};
 
 use crate::bake_scene::{BakeSceneLink, CageUpload};
 use crate::i18n::n_;
+use crate::viewport::MaterialPriority;
 
 mod composite_submission;
+#[cfg(not(target_arch = "wasm32"))]
+mod material_warmup;
 #[cfg(not(target_arch = "wasm32"))]
 mod underlay;
 
 use composite_submission::CompositeSubmission;
+#[cfg(not(target_arch = "wasm32"))]
+use material_warmup::{MaterialWarmup, WarmDemand, WarmSelection, WarmSubmission};
 
 /// Content shown through the aux texture.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,7 +85,7 @@ use lit_environment::LitEnvironment;
 use mask_preview::MaskPreview;
 #[cfg(not(target_arch = "wasm32"))]
 use preview_composite_device::PreviewCompositeDevice;
-use set_compositor::SetCompositor;
+use set_compositor::{CompositeAvailability, SetCompositor};
 #[cfg(not(target_arch = "wasm32"))]
 use viewport_brush_device::ViewportBrushDevice;
 #[cfg(not(target_arch = "wasm32"))]
@@ -110,6 +115,8 @@ pub struct SceneSync {
     cleared_overviews: Vec<usize>,
     cpu_texture_sets: Vec<usize>,
     composites: Vec<CompositeSubmission>,
+    #[cfg(not(target_arch = "wasm32"))]
+    warm_material: Option<WarmSubmission>,
     /// Programs whose pipelines the GPU starts compiling ahead (the project's sets at load)
     prewarm: Vec<CompositeProgram>,
     /// The set whose live clone or smudge pipelines the GPU starts compiling ahead (the tool is
@@ -265,6 +272,12 @@ impl SceneSync {
         for dab in &self.released_dabs {
             dab.acknowledge_upload();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(warmup) = &self.warm_material
+            && warmup.begin()
+        {
+            renderer.warm_material_below(device, queue, warmup.ts, &warmup.program, &warmup.job);
+        }
         (reset, errors, waiting)
     }
 }
@@ -377,6 +390,8 @@ pub struct GpuLink {
     preview_memory_budget_mb: Arc<AtomicU32>,
     pub(crate) material_start_preview: bool,
     compositors: Vec<SetCompositor>,
+    #[cfg(not(target_arch = "wasm32"))]
+    material_warmup: MaterialWarmup,
     underlay_budget: u64,
     mask_preview: Option<MaskPreview>,
     quick_mask_failed: Arc<AtomicBool>,
@@ -511,6 +526,8 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         preview_memory_budget_mb,
         material_start_preview: true,
         compositors: Vec::new(),
+        #[cfg(not(target_arch = "wasm32"))]
+        material_warmup: MaterialWarmup::default(),
         underlay_budget: CompositeProgram::material_underlay_limit(&rs.device.limits()),
         mask_preview: None,
         quick_mask_failed: Arc::default(),
@@ -535,7 +552,35 @@ impl GpuLink {
 
     /// How many times the renderer halves a set of `size` texels for display
     fn set_shift(&self, size: (u32, u32)) -> u32 {
-        texturecraft_render::set_shift(size, self.shift, self.max_texture_side)
+        self.effective_material_shift(size, self.shift)
+    }
+
+    pub(crate) fn effective_material_shift(&self, size: (u32, u32), shift: u32) -> u32 {
+        texturecraft_render::set_shift(size, shift, self.max_texture_side)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn wants_material_priority(&self, session: &Session) -> bool {
+        if !self.prefer_gpu_layers || !self.gpu_composite_enabled || session.stroke_active() || session.solo.is_some() {
+            return false;
+        }
+
+        let project = &session.doc.project;
+        let ts = session.ts();
+        let Some((set, layer)) = project.texture_sets.get(ts).zip(session.selected_layer()) else { return false };
+        if !project.content_layer(layer).is_some_and(|layer| matches!(layer.kind, texturecraft_engine::core::LayerKind::Paint))
+            || !set.stack.iter().skip(1).any(|&id| id == layer)
+        {
+            return false;
+        }
+
+        let identity = self.compositors.get(ts).and_then(SetCompositor::gpu_below).filter(|(selected, _)| *selected == layer).map(|(_, token)| token);
+        self.material_warmup.wants_priority(identity, self.memory_budget_mb)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn material_cache_poll_after(&self) -> Option<std::time::Duration> {
+        self.material_warmup.poll_after()
     }
 
     /// The device rasterizing the paint camera's depth: the GPU unless compositing is off or the
@@ -706,7 +751,10 @@ impl GpuLink {
     }
 
     fn plan_gpu_composites(&mut self, session: &mut Session, shift: u32, interactive: bool, gpu_quick_mask: bool, out: &mut SceneSync, started: f64) {
-        let global_reason = self.gpu_composite_reason(interactive);
+        let availability = CompositeAvailability {
+            reason: self.gpu_composite_reason(interactive),
+            temporarily_hidden: interactive && self.gpu_composite_enabled && self.prefer_gpu_layers,
+        };
         let mut submitted_stroke = false;
         let mut cpu_changed = false;
         #[cfg(not(target_arch = "wasm32"))]
@@ -714,7 +762,7 @@ impl GpuLink {
         #[cfg(target_arch = "wasm32")]
         let overview_device = false;
         for (ts, state) in self.compositors.iter_mut().enumerate() {
-            let reason = match state.plan(session, ts, shift, global_reason, None, self.underlay_budget) {
+            let reason = match state.plan(session, ts, shift, availability, None, self.underlay_budget) {
                 Ok(program) => {
                     // Ignore an overview arriving after the first accepted full composite
                     let first_composite = overview_device && program.as_ref().is_some_and(|program| !program.is_neutral());
@@ -791,7 +839,7 @@ impl GpuLink {
         let global_reason = self.gpu_composite_reason(baking);
         let Some(preview) = self.mask_preview.as_mut() else { return false };
         let state = &mut preview.compositor;
-        let reason = match state.plan(session, ts, shift, global_reason, Some(layer), 0) {
+        let reason = match state.plan(session, ts, shift, CompositeAvailability { reason: global_reason, temporarily_hidden: false }, Some(layer), 0) {
             Ok(program) => {
                 if let Some(program) = program {
                     out.composites.push(state.submission(ts, program));
@@ -867,6 +915,21 @@ impl GpuLink {
         spent_ms: f64,
         visible_uv: Option<[Vec2; 2]>,
     ) -> SceneSync {
+        self.sync_view_with_material_priority(session, aux_map, bake, shift, spent_ms, (visible_uv, &MaterialPriority::default()))
+    }
+
+    pub(crate) fn sync_view_with_material_priority(
+        &mut self,
+        session: &mut Session,
+        aux_map: Option<AuxView>,
+        bake: Option<BakeVisualization>,
+        shift: u32,
+        spent_ms: f64,
+        view_demand: (Option<[Vec2; 2]>, &MaterialPriority),
+    ) -> SceneSync {
+        let (visible_uv, material_priority) = view_demand;
+        #[cfg(target_arch = "wasm32")]
+        let _ = material_priority;
         let start_ms = crate::now_ms();
         let mut queued = 0usize;
         let time_left_ms = |queued: usize| FRAME_BUDGET_MS - spent_ms - (crate::now_ms() - start_ms) - queued as f64 * UPLOAD_MS_PER_TILE;
@@ -985,6 +1048,30 @@ impl GpuLink {
             self.plan_gpu_composites(session, shift, interactive, gpu_quick_mask, &mut out, start_ms);
             let pickup = matches!(session.tool.tool, texturecraft_engine::Tool::Clone | texturecraft_engine::Tool::Smudge);
             out.prewarm_pickup = Some(session.ts()).filter(|&ts| pickup && self.compositors.get(ts).is_some_and(SetCompositor::uses_gpu));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ts = session.ts();
+            let paused = gpu_mask || interactive || gpu_quick_mask;
+            let selection = (self.gpu_composite_enabled && self.prefer_gpu_layers && session.solo.is_none())
+                .then(|| self.compositors.get(ts).filter(|state| paused || (state.uses_gpu() && state.reason.is_empty())).and_then(SetCompositor::gpu_below))
+                .flatten()
+                .filter(|(layer, _)| session.selected_layer() == Some(*layer))
+                .zip(session.caches.get(ts))
+                .map(|((layer, identity), cache)| WarmSelection {
+                    ts,
+                    layer,
+                    identity,
+                    shift: self.effective_material_shift(cache.size, shift),
+                    memory_budget_mb: self.memory_budget_mb,
+                });
+            let demand = WarmDemand {
+                priority: material_priority,
+                visible_uv,
+                can_submit: out.composites.is_empty() && !self.gpu_composite_pending() && time_left_ms(queued) >= MIN_SLICE_MS,
+                paused,
+            };
+            out.warm_material = self.material_warmup.plan(session, selection, demand);
         }
         if out.composites.iter().any(|submission| !submission.program.is_neutral()) {
             self.gpu_composite_in_flight.fetch_add(1, Ordering::AcqRel);
@@ -1695,6 +1782,8 @@ pub(crate) mod tests {
             preview_memory_budget_mb: Arc::default(),
             material_start_preview: true,
             compositors: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            material_warmup: MaterialWarmup::default(),
             underlay_budget: 0,
             mask_preview: None,
             quick_mask_failed: Arc::default(),
@@ -2323,13 +2412,13 @@ pub(crate) mod tests {
         let mut state = SetCompositor::default();
         execute(&mut session, "layer.add.fill", &json!({"ts":1,"color":[1.0,0.0,0.0]})).unwrap();
 
-        let initial = state.plan(&session, 1, 0, "", None, 0);
+        let initial = state.plan(&session, 1, 0, CompositeAvailability::default(), None, 0);
 
         assert!(matches!(initial, Err(reason) if reason.contains("UV seams")));
 
         execute(&mut session, "textureSet.settings", &json!({"ts":1,"uvPadding":"2d"})).unwrap();
 
-        assert!(state.plan(&session, 1, 0, "", None, 0).unwrap().is_some());
+        assert!(state.plan(&session, 1, 0, CompositeAvailability::default(), None, 0).unwrap().is_some());
     }
 
     /// A set that falls back to the CPU for its seam padding no longer keeps preparing a material underlay for a paint layer.
@@ -2345,7 +2434,7 @@ pub(crate) mod tests {
         underlay::Underlay::material(&mut state.underlay, &session, 1, (layer, 0), key, 1 << 20);
         assert!(state.underlay.is_some(), "the test needs a prepared underlay");
 
-        let rejected = state.plan(&session, 1, 0, "", None, 1 << 20);
+        let rejected = state.plan(&session, 1, 0, CompositeAvailability::default(), None, 1 << 20);
 
         assert!(matches!(rejected, Err(reason) if reason.contains("UV seams")));
         assert!(state.underlay.is_none());
@@ -2400,7 +2489,7 @@ pub(crate) mod tests {
         underlay::Underlay::material(&mut state.underlay, &session, 0, (paint, 1), key, 1 << 20);
         assert!(state.underlay.is_some());
 
-        let planned = state.plan(&session, 0, 0, "", None, 1 << 20);
+        let planned = state.plan(&session, 0, 0, CompositeAvailability::default(), None, 1 << 20);
 
         assert!(planned.is_err(), "the compositor rejects the upper Checker");
         assert!(state.underlay.is_none(), "an unrenderable suffix cannot use the underlay");

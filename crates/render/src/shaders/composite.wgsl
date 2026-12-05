@@ -991,43 +991,51 @@ fn pickup_texel(values: MaterialValues) -> vec2<u32> {
 }
 
 fn below_word(word: u32, index: u32) -> u32 {
-    return params.below_cache.x + word * (params.band.x * params.band.y) + index;
+    return params.below_cache.x + word * params.band.w + index;
 }
 
 fn write_below(index: u32, state: MaterialValues) {
-    for (var k = 0u; k < 3u; k++) {
-        output[below_word(k, index)] = bitcast<u32>(state.base[k]);
-        output[below_word(3u + k, index)] = bitcast<u32>(state.normal[k]);
-    }
-    for (var k = 0u; k < 6u; k++) {
-        output[below_word(6u + k, index)] = bitcast<u32>(state.scalars[k]);
-    }
-    for (var k = 0u; k < 4u; k++) {
-        for (var c = 0u; c < 3u; c++) {
-            output[below_word(12u + 3u * k + c, index)] = bitcast<u32>(state.lobe_colors[k][c]);
+    var channels = params.below_cache.w;
+    var word = 0u;
+    while channels != 0u {
+        let slot = firstTrailingBit(channels);
+        channels &= channels - 1u;
+        let value = bitcast<vec3<u32>>(material_value(state, slot));
+        output[below_word(word, index)] = value.x;
+        word += 1u;
+        if group_color_slot(slot) {
+            output[below_word(word, index)] = value.y;
+            output[below_word(word + 1u, index)] = value.z;
+            word += 2u;
         }
-    }
-    for (var k = 0u; k < 9u; k++) {
-        output[below_word(24u + k, index)] = bitcast<u32>(state.lobe_values[k]);
     }
 }
 
-fn read_below(index: u32) -> MaterialValues {
-    var state: MaterialValues;
-    for (var k = 0u; k < 3u; k++) {
-        state.base[k] = bitcast<f32>(output[below_word(k, index)]);
-        state.normal[k] = bitcast<f32>(output[below_word(3u + k, index)]);
-    }
-    for (var k = 0u; k < 6u; k++) {
-        state.scalars[k] = bitcast<f32>(output[below_word(6u + k, index)]);
-    }
-    for (var k = 0u; k < 4u; k++) {
-        for (var c = 0u; c < 3u; c++) {
-            state.lobe_colors[k][c] = bitcast<f32>(output[below_word(12u + 3u * k + c, index)]);
+fn read_below(index: u32, defaults: MaterialValues) -> MaterialValues {
+    var state = defaults;
+    var channels = params.below_cache.w;
+    var word = 0u;
+    while channels != 0u {
+        let slot = firstTrailingBit(channels);
+        channels &= channels - 1u;
+        var value = vec3(bitcast<f32>(output[below_word(word, index)]));
+        word += 1u;
+        if group_color_slot(slot) {
+            value.y = bitcast<f32>(output[below_word(word, index)]);
+            value.z = bitcast<f32>(output[below_word(word + 1u, index)]);
+            word += 2u;
         }
-    }
-    for (var k = 0u; k < 9u; k++) {
-        state.lobe_values[k] = bitcast<f32>(output[below_word(24u + k, index)]);
+        if slot == 0u {
+            state.base = value;
+        } else if slot == 7u {
+            state.normal = value;
+        } else if slot >= 12u {
+            state.lobe_values[slot - 12u] = value.x;
+        } else if slot >= 8u {
+            state.lobe_colors[slot - 8u] = value;
+        } else {
+            state.scalars[slot - 1u] = value.x;
+        }
     }
     return state;
 }
@@ -1139,11 +1147,13 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     // Share the mask call site to avoid inlining a separate copy for each mask
     var first = 0u;
     var end = params.program.x;
-    let below_index = id.y * params.band.x + id.x;
     let below_cut = params.below_cache.y;
-    let warm_below = covered && below_cut != 0u && params.below_cache.z != 0u;
-    if warm_below {
-        let cached = read_below(below_index);
+    let preparing_below = params.below_cache.z == 2u;
+    if preparing_below {
+        end = below_cut;
+    }
+    if covered && params.below_cache.z == 1u {
+        let cached = read_below(index, MaterialValues(base, normal, scalars, lobe_colors, lobe_values));
         base = cached.base;
         normal = cached.normal;
         scalars = cached.scalars;
@@ -1156,9 +1166,6 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         end = first + 1u;
     }
     for (var i = first; covered && i < end; i++) {
-        if below_cut != 0u && i == below_cut && !warm_below {
-            write_below(below_index, MaterialValues(base, normal, scalars, lobe_colors, lobe_values));
-        }
         // A folder flatten over the stack below starts every slot again where the folder draws
         if capture.z >= 2u && i + 2u == capture.z {
             let start = bitcast<f32>(capture.w);
@@ -1304,6 +1311,10 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
                 default: { scalars[5] = value; }
             }
         }
+    }
+    if preparing_below {
+        write_below(index, MaterialValues(base, normal, scalars, lobe_colors, lobe_values));
+        return;
     }
     if composite_thumb == 1u {
         // Nothing drawn: transparent black, as the CPU leaves it

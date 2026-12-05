@@ -83,6 +83,7 @@ impl TileImageAtlas {
         color: &[(&Arc<ImageRes>, AtlasMips)],
         raw: &[RawPlane],
         depth: Option<&crate::gpu_image_source::GpuProjectorDepth>,
+        wait_uploads: bool,
     ) -> Result<Self, String> {
         let limits = device.limits();
         let size = |image: &Arc<ImageRes>| [image.width.max(1), image.height.max(1)];
@@ -127,7 +128,9 @@ impl TileImageAtlas {
                 pending += u64::from(width) * u64::from(rows) * 4;
                 if pending >= MAX_PENDING_UPLOAD_BYTES {
                     let submission = queue.submit([]);
-                    device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).map_err(|error| error.to_string())?;
+                    if wait_uploads {
+                        device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).map_err(|error| error.to_string())?;
+                    }
                     pending = 0;
                 }
             }

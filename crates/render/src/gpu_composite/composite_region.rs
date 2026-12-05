@@ -8,6 +8,11 @@ pub struct CompositeRegion {
 }
 
 impl CompositeRegion {
+    /// Bounds in document texels, with an exclusive upper corner.
+    pub fn from_pixels(min: [u32; 2], max: [u32; 2]) -> Self {
+        Self { min, max }
+    }
+
     pub fn from_tiles(tiles: impl IntoIterator<Item = (u32, u32)>) -> Option<Self> {
         let last_tile = u32::MAX / TILE;
         let mut tiles = tiles.into_iter().filter(|&(x, y)| x <= last_tile && y <= last_tile);
