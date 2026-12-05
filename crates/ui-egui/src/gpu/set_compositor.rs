@@ -23,6 +23,8 @@ pub(super) struct SetCompositor {
     gpu_below: Option<GpuBelow>,
     pub(super) current: Option<CompositeKey>,
     pub(super) stroke: Option<u64>,
+    /// A pending pipeline for a local dab can retry all dabs over the valid material.
+    regional: bool,
     pub(super) rejected: Option<(CompositeKey, &'static str)>,
     pub(super) failed_key: Option<CompositeKey>,
     pub(super) failed: Arc<AtomicBool>,
@@ -284,7 +286,8 @@ impl SetCompositor {
 
         // If the frame was dropped before drawing, its acknowledgement has only this owner
         let dropped = self.underlay_drawn.as_ref().is_some_and(|drawn| Arc::strong_count(drawn) == 1 && !drawn.load(Ordering::Acquire));
-        let current = self.current == Some(key) && !waited && !dropped && same_underlay && self.environment.as_ref().is_none_or(|lit| lit.matches(session));
+        let same_material = self.current == Some(key) && !dropped && same_underlay && self.environment.as_ref().is_none_or(|lit| lit.matches(session));
+        let current = same_material && !waited;
         let unchanged_stroke = self.stroke == stroke_id;
         if current && unchanged_stroke && stroke.is_none_or(|(_, tiles)| tiles.is_empty()) {
             return Ok(None);
@@ -311,6 +314,8 @@ impl SetCompositor {
             && let Some((_, tiles)) = stroke
         {
             Some(tiles)
+        } else if waited && same_material && self.regional && unchanged_stroke && stroke.is_some() && !missed && underlay_drawn {
+            session.active_stroke_tiles()
         } else if stroke.is_none()
             // Only over a preview the renderer accepted: a pending one never wrote its tiles
             && !waited
@@ -460,6 +465,7 @@ impl SetCompositor {
                 program.set_cached_suffix(suffix);
             }
         }
+        self.regional = program.region().is_some();
         self.environment = program.environment().map(|_| LitEnvironment::of(session));
         self.neutral = program.is_neutral();
         if !current {

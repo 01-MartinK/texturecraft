@@ -802,7 +802,6 @@ pub(crate) fn display_format(k: DisplayKind) -> wgpu::TextureFormat {
 /// Texel of the aux texture before a mesh map or mask is shown.
 const AUX_NEUTRAL: [u8; 4] = [128, 128, 128, 255];
 
-/// A `w × h` texture filled with `texel`.
 /// Render-pass clears take linear values, whereas the stored texel is already encoded.
 fn neutral_clear_color(format: wgpu::TextureFormat, texel: &[u8]) -> Option<wgpu::Color> {
     let [r, g, b, a] = match format {
@@ -822,6 +821,7 @@ fn neutral_clear_color(format: wgpu::TextureFormat, texel: &[u8]) -> Option<wgpu
     Some(wgpu::Color { r, g, b, a })
 }
 
+/// A `w × h` texture filled with `texel`.
 fn neutral_tex(device: &wgpu::Device, queue: &wgpu::Queue, (w, h): (u32, u32), format: wgpu::TextureFormat, mips: u32, texel: &[u8]) -> Tex {
     let t = Tex::new(device, "tc_set", w, h, format, mips);
     if (w, h) != (1, 1)

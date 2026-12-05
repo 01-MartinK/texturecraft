@@ -1322,7 +1322,12 @@ impl Session {
 
     /// The stroke canvas alpha of the active stroke (for overlays and tests).
     pub fn stroke_tiles(&self) -> usize {
-        self.stroke.as_ref().map(|s| s.canvas.dirty.len()).unwrap_or(0)
+        self.active_stroke_tiles().map_or(0, BTreeSet::len)
+    }
+
+    /// All coverage tiles in this stroke, including dabs an earlier frame attempted to draw.
+    pub fn active_stroke_tiles(&self) -> Option<&BTreeSet<(u32, u32)>> {
+        self.stroke.as_ref().map(|stroke| &stroke.canvas.dirty)
     }
 
     /// Where the Clone tool reads for destination `at` (texture coordinates), in texture
