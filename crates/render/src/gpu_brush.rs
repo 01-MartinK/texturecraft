@@ -29,8 +29,12 @@ const IMAGE_ALPHA_KIND: u32 = 8;
 const PROJECTION_TILE_BYTES: u64 = (TILE * TILE) as u64 * size_of::<[f32; 4]>() as u64;
 const PROJECTION_READBACK_TILES: usize = 64;
 
+mod brush_compile;
+mod brush_compiles;
 mod brush_input;
 mod brush_pipeline;
+mod brush_pipeline_key;
+mod brush_shader;
 mod clone_source;
 mod dab;
 mod dab_batch;
@@ -40,9 +44,11 @@ mod pickup_source;
 mod smudge;
 mod visibility;
 
+pub(crate) use brush_compiles::BrushCompiles;
 pub use brush_input::BrushInput;
 pub(crate) use brush_pipeline::BrushPipeline;
 use brush_pipeline::SurfaceCovers;
+pub use brush_pipeline_key::BrushPipelineKey;
 use dab::Dab;
 pub use gpu_brush_stroke::GpuBrushStroke;
 use parameters::Parameters;
@@ -145,6 +151,83 @@ mod tests {
     use crate::headless::Headless;
     use texturecraft_geom::{OrbitCamera, glam::Vec3, primitives};
     use texturecraft_paint::{RasterCtx, Shape, StampBlending, StrokeCanvas, rasterize, rasterize_uv};
+
+    #[test]
+    fn the_selected_brush_warms_and_a_cold_click_keeps_painting_on_the_gpu() {
+        use crate::compile_queue::Priority;
+        use std::{sync::mpsc, time::Duration};
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        if !crate::gpu_composite::GpuCompositor::supports(&gpu.device) || gpu.device.limits().max_storage_buffers_per_shader_stage < 7 {
+            return;
+        }
+
+        const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let uv = Arc::new(UvGBuffer::new(&mesh, 0, 64, 64));
+        let bvh = Arc::new(Bvh::new(&mesh));
+        let input = |alpha| BrushInput {
+            mesh: mesh.clone(),
+            bvh: bvh.clone(),
+            uv: uv.clone(),
+            material: 0,
+            depth: None,
+            settings: BrushSettings { alpha, ..Default::default() },
+            alpha_image: None,
+            stencil: None,
+            limit: None,
+            clone: None,
+            smudge: None,
+        };
+        let key = |alpha| BrushPipelineKey::from_settings(&input(alpha).settings, false, uv.shared_surfaces, false);
+        gpu.renderer.set_asynchronous_compile(true);
+        let compiles = gpu.renderer.pipeline_compiles();
+        let queue = &compiles.device_pipelines().queue;
+        let block_worker = || {
+            let (running, started) = mpsc::channel();
+            let (release, blocked) = mpsc::channel();
+            queue
+                .submit(Priority::Background, move || {
+                    running.send(()).unwrap();
+                    let _ = blocked.recv_timeout(WAIT_TIMEOUT);
+                })
+                .unwrap();
+            started.recv_timeout(WAIT_TIMEOUT).unwrap();
+            release
+        };
+        let unblock = block_worker();
+        let (release_speculation, queued_speculation) = mpsc::channel();
+        queue
+            .submit(Priority::Background, move || {
+                let _ = queued_speculation.recv_timeout(WAIT_TIMEOUT);
+            })
+            .unwrap();
+
+        let (ready, done) = mpsc::channel();
+        assert!(!gpu.renderer.prewarm_gpu_brush(&gpu.device, key(BrushAlpha::Round)));
+        queue.submit(Priority::Interactive, move || ready.send(()).unwrap()).unwrap();
+        unblock.send(()).unwrap();
+        done.recv_timeout(WAIT_TIMEOUT).unwrap();
+        assert!(gpu.renderer.prewarm_gpu_brush(&gpu.device, key(BrushAlpha::Round)), "the worker prepared the selected brush before queued warmup");
+        release_speculation.send(()).unwrap();
+        let warm = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input(BrushAlpha::Round)).unwrap();
+        let round = warm.pipeline.clone();
+        drop(warm);
+
+        let release = block_worker();
+        assert!(!gpu.renderer.prewarm_gpu_brush(&gpu.device, key(BrushAlpha::Square)));
+        let mut stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input(BrushAlpha::Square)).unwrap();
+        release.send(()).expect("a cold click must not wait for unrelated warmup");
+        assert!(stroke.pipeline != round, "changing the tip selects a different kernel");
+
+        let dab = UvStamp { center: Vec2::splat(0.5), radius: 0.2, angle: 0.0, flow: 0.5, hardness: 0.7, seed: 0, source: None };
+        let tiles = stroke.append_uv(&[dab]).unwrap();
+        assert!(stroke.read_alpha(&tiles).unwrap().get(32, 32)[0] > 0, "the first input painted on the GPU");
+        let square = stroke.pipeline.clone();
+        drop(stroke);
+        let next = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input(BrushAlpha::Square)).unwrap();
+        assert!(next.pipeline == square, "the next stroke reuses the selected compiled handle");
+    }
 
     #[test]
     fn gpu_projection_readback_matches_screen_stencil_sampling() {

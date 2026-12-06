@@ -713,6 +713,8 @@ pub struct Renderer {
     aux_view: Option<AuxViewGpu>,
     #[cfg(not(target_arch = "wasm32"))]
     brush: Option<crate::gpu_brush::BrushPipeline>,
+    #[cfg(not(target_arch = "wasm32"))]
+    brush_compiles: crate::gpu_brush::BrushCompiles,
     mip_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     util_module: wgpu::ShaderModule,
     sampler: wgpu::Sampler,
@@ -1389,6 +1391,8 @@ impl Renderer {
             aux_view: None,
             #[cfg(not(target_arch = "wasm32"))]
             brush: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            brush_compiles: Default::default(),
             util_module,
             sampler,
             env_sampler,
@@ -1680,17 +1684,33 @@ impl Renderer {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn supports_gpu_brush(device: &wgpu::Device) -> bool {
+        // The brush binds one storage buffer more than the compositor (surface covers)
+        GpuCompositor::supports(device) && device.limits().max_storage_buffers_per_shader_stage >= 7
+    }
+
+    /// Prepare the selected brush kernels in the background. True when the handles are ready.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn prewarm_gpu_brush(&mut self, device: &wgpu::Device, key: crate::gpu_brush::BrushPipelineKey) -> bool {
+        self.asynchronous_compile
+            && Self::supports_gpu_brush(device)
+            && self.brush_compiles.get(device, &self.compiles, key, false).is_ok_and(|ready| ready.is_some())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn start_gpu_brush(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         input: crate::gpu_brush::BrushInput,
     ) -> Result<crate::gpu_brush::GpuBrushStroke, String> {
-        // The brush binds one storage buffer more than the compositor (surface covers)
-        if !GpuCompositor::supports(device) || device.limits().max_storage_buffers_per_shader_stage < 7 {
+        if !Self::supports_gpu_brush(device) {
             return Err("adapter limits do not support the GPU brush".into());
         }
 
+        let key =
+            crate::gpu_brush::BrushPipelineKey::from_settings(&input.settings, input.alpha_image.is_some(), input.uv.shared_surfaces, input.smudge.is_some());
+        let pipelines = self.brush_compiles.get(device, &self.compiles, key, true)?.ok_or("The GPU brush pipelines are unavailable.")?;
         let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles);
         let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
         compositor.memory_budget = self.memory_budget.bytes();
@@ -1698,7 +1718,7 @@ impl Renderer {
         let stroke = crate::gpu_trace::scoped(device, "GPU brush startup", || {
             let surface = compositor.uv_surface(device, queue, &input.mesh, &input.uv)?;
             let source_maps = crate::gpu_brush::composite_pickup_source(&mut compositor, (device, queue), &input)?;
-            brush.begin(device, queue, input, surface, source_maps)
+            brush.begin(device, queue, input, surface, source_maps, pipelines)
         });
 
         // Tests: the simulated failure drops the stroke that did start
