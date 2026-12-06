@@ -1,0 +1,196 @@
+use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
+
+use super::{GPU_PIPELINES_PENDING, uploaded_input::UploadedInput};
+use crate::gpu_memory::upload_reservation::{UploadReservation, drain};
+
+/// A replacement compositor on the same device must wait for an old worker's final fence.
+pub(super) struct WarmSlot {
+    device: wgpu::Device,
+    // A worker holds its lease through the fence; a queued result holds its budget through publication
+    reservations: Mutex<Vec<(Weak<UploadReservation>, Weak<()>)>>,
+}
+
+impl WarmSlot {
+    pub(super) fn for_device(device: &wgpu::Device) -> Arc<Self> {
+        static SLOTS: Mutex<Vec<Weak<WarmSlot>>> = Mutex::new(Vec::new());
+        let mut slots = SLOTS.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.retain(|slot| slot.strong_count() > 0);
+        if let Some(slot) = slots.iter().filter_map(Weak::upgrade).find(|slot| slot.device == *device) {
+            return slot;
+        }
+        let slot = Arc::new(Self { device: device.clone(), reservations: Mutex::default() });
+        slots.push(Arc::downgrade(&slot));
+        slot
+    }
+
+    fn reserve(&self, mut available: u64) -> Result<(Arc<UploadReservation>, Arc<()>), String> {
+        let mut reservations = self.reservations.lock().unwrap_or_else(PoisonError::into_inner);
+        reservations.retain(|(budget, worker)| budget.strong_count() > 0 || worker.strong_count() > 0);
+        for (budget, worker) in reservations.iter() {
+            if worker.strong_count() > 0 {
+                return Err(GPU_PIPELINES_PENDING.into());
+            }
+            if let Some(budget) = budget.upgrade() {
+                available = available.saturating_sub(budget.bytes());
+            }
+        }
+
+        let budget = Arc::new(UploadReservation::new(available));
+        let worker = Arc::new(());
+        reservations.push((Arc::downgrade(&budget), Arc::downgrade(&worker)));
+        Ok((budget, worker))
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.reservations.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|(_, worker)| worker.strong_count() > 0)
+    }
+
+    pub(super) fn bytes(&self) -> u64 {
+        self.reservations.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(|(budget, _)| budget.upgrade()).map(|budget| budget.bytes()).sum()
+    }
+}
+
+type UploadResult = Result<(UploadedInput, Arc<UploadReservation>), String>;
+
+/// Only one worker owns staging memory, including while its cancelled GPU submissions retire.
+pub(super) struct WarmUpload {
+    budget: Weak<UploadReservation>,
+    worker: std::thread::JoinHandle<()>,
+    result: Mutex<Option<mpsc::Receiver<UploadResult>>>,
+}
+
+impl WarmUpload {
+    pub(super) fn start(
+        slot: &Arc<WarmSlot>,
+        queue: &wgpu::Queue,
+        available: u64,
+        upload: impl FnOnce(&wgpu::Device, &wgpu::Queue, &UploadReservation) -> Result<UploadedInput, String> + Send + 'static,
+    ) -> Result<Self, String> {
+        let (control, lease) = slot.reserve(available)?;
+        let budget = Arc::downgrade(&control);
+        let (slot, queue) = (slot.clone(), queue.clone());
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new()
+            .name("material-input-upload".into())
+            .spawn(move || {
+                let device = &slot.device;
+                let result = crate::gpu_trace::scoped(device, "background material input", || {
+                    let input = upload(device, &queue, &control);
+                    // Even cancellation or a partial final window can leave writes on the queue
+                    drain(device, &queue)?;
+                    input
+                })
+                .and_then(|input| input);
+                let _ = sender.send(result.map(|input| (input, control)));
+                drop(lease);
+            })
+            .map_err(|error| error.to_string())?;
+
+        Ok(Self { budget, worker, result: Mutex::new(Some(receiver)) })
+    }
+
+    pub(super) fn cancel(&mut self) {
+        if let Some(budget) = self.budget.upgrade() {
+            budget.cancel();
+        }
+        // Drop a finished texture now, even if the user never requests another warm frame
+        self.result.get_mut().unwrap_or_else(PoisonError::into_inner).take();
+    }
+
+    pub(super) fn poll(&mut self) -> Result<Option<UploadedInput>, String> {
+        let Some(receiver) = self.result.get_mut().unwrap_or_else(PoisonError::into_inner) else {
+            // Keep the worker's slot until its final fence retires the cancelled writes
+            return if self.worker.is_finished() { Ok(None) } else { Err(GPU_PIPELINES_PENDING.into()) };
+        };
+        match receiver.try_recv() {
+            Ok(result) => result.map(|(input, _budget)| Some(input)),
+            Err(mpsc::TryRecvError::Empty) => Err(GPU_PIPELINES_PENDING.into()),
+            Err(mpsc::TryRecvError::Disconnected) => Err("Background material upload stopped.".into()),
+        }
+    }
+}
+
+impl Drop for WarmUpload {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu_composite::{IdBake, IdBakeCache, oracle};
+
+    #[test]
+    fn an_unclaimed_texture_counts_against_the_budget_without_blocking_a_second_upload() {
+        let Some(gpu) = oracle::headless() else { return };
+        let slot = WarmSlot::for_device(&gpu.device);
+        let upload = |budget_bytes| {
+            WarmUpload::start(&slot, &gpu.queue, budget_bytes, |device, queue, budget| {
+                let input = IdBake { size: [2, 1], data: Arc::new(vec![1.0; 6]) };
+                Ok(UploadedInput::IdBake(0, IdBakeCache::upload(device, queue, &input, Some(budget))?))
+            })
+            .unwrap()
+        };
+        let wait = |upload: &WarmUpload| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !upload.worker.is_finished() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        };
+
+        let mut first = upload(64);
+        wait(&first);
+        let resident = slot.bytes();
+        assert!(resident > 0 && !slot.busy());
+        let mut over_budget = upload(2 * resident - 1);
+        wait(&over_budget);
+        assert!(matches!(over_budget.poll(), Err(reason) if reason.contains("budget")));
+
+        let mut second = upload(2 * resident);
+        wait(&second);
+        assert_eq!(slot.bytes(), 2 * resident);
+        assert!(matches!(second.poll(), Ok(Some(_))));
+        assert_eq!(slot.bytes(), resident, "only the first result is still awaiting publication");
+        first.cancel();
+        assert_eq!(slot.bytes(), 0, "discarding the unclaimed texture releases its charge");
+    }
+
+    #[test]
+    fn cancelled_upload_keeps_its_slot_and_never_publishes_the_old_texture() {
+        let Some(gpu) = oracle::headless() else { return };
+        let (ready, started) = mpsc::channel();
+        let (resume, next) = mpsc::channel();
+        let slot = WarmSlot::for_device(&gpu.device);
+        let mut upload = WarmUpload::start(&slot, &gpu.queue, 64, move |device, queue, budget| {
+            let input = IdBake { size: [2, 1], data: Arc::new(vec![1.0; 6]) };
+            let cache = IdBakeCache::upload(device, queue, &input, Some(budget))?;
+            ready.send(()).unwrap();
+            next.recv().unwrap();
+            Ok(UploadedInput::IdBake(0, cache))
+        })
+        .unwrap();
+        started.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        assert_eq!(slot.bytes(), 32);
+
+        upload.cancel();
+        assert!(matches!(upload.poll(), Err(error) if error == GPU_PIPELINES_PENDING));
+        assert_eq!(slot.bytes(), 32);
+        drop(upload);
+        drop(slot);
+        let replacement = WarmSlot::for_device(&gpu.device);
+        assert!(replacement.busy());
+        assert_eq!(replacement.bytes(), 32);
+        assert!(matches!(replacement.reserve(64), Err(error) if error == GPU_PIPELINES_PENDING));
+        resume.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while replacement.busy() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        assert_eq!(replacement.bytes(), 0);
+        assert!(replacement.reserve(64).is_ok());
+    }
+}

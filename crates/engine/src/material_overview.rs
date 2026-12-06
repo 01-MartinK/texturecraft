@@ -17,6 +17,8 @@ pub struct MaterialOverview {
     pub maps: Vec<(DisplayKind, Vec<u8>)>,
 }
 
+mod histogram;
+pub use histogram::{HistogramInput, HistogramRequest, PanelHistogram};
 mod overview_snapshot;
 pub use overview_snapshot::OverviewSnapshot;
 
@@ -29,7 +31,12 @@ impl Session {
 
     /// What [`Self::material_overview`] reads, owned: render it on another thread
     pub fn overview_snapshot(&self, ts: usize, max_edge: u32) -> Option<OverviewSnapshot> {
-        let set = self.doc.project.texture_sets.get(ts)?;
+        let project = self.solo_view().unwrap_or_else(|| self.doc.project.clone());
+        self.overview_snapshot_with_project(ts, max_edge, project)
+    }
+
+    fn overview_snapshot_with_project(&self, ts: usize, max_edge: u32, project: Project) -> Option<OverviewSnapshot> {
+        let set = project.texture_sets.get(ts)?;
         let (w, h) = set.size();
         let limit = max_edge.clamp(TILE, 256);
         let mut shift = 0;
@@ -40,7 +47,7 @@ impl Session {
         Some(OverviewSnapshot {
             ts,
             shift,
-            project: self.solo_view().unwrap_or_else(|| self.doc.project.clone()),
+            project,
             pixels: self.doc.pixels.clone(),
             baked: self.doc.baked.get(&ts).cloned().unwrap_or_default(),
             images: self.images.clone(),

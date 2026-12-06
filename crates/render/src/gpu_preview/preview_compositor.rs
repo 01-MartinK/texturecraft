@@ -6,6 +6,7 @@ use super::{
 /// A renderer for previews, created on first use
 #[derive(Default)]
 pub struct PreviewCompositor {
+    pub(super) histogram_pipeline: Option<wgpu::ComputePipeline>,
     pub(super) renderer: Option<Renderer>,
     compiles: std::sync::Arc<crate::PipelineCompiles>,
     pub(super) asynchronous: bool,
@@ -45,7 +46,7 @@ impl PreviewCompositor {
         let prepared = PreparedPreview::maps(inputs, kinds)?;
         match run_until_ready(&prepared, None, |prepared| self.run(device, queue, prepared))? {
             PreviewResult::Maps(maps) => Ok(maps),
-            PreviewResult::Thumbnail(..) => Err(refused("the preview is not display maps")),
+            _ => Err(refused("the preview is not display maps")),
         }
     }
 
@@ -62,7 +63,7 @@ impl PreviewCompositor {
         let prepared = PreparedPreview::thumbnail(inputs, thumb)?;
         match run_until_ready(&prepared, None, |prepared| self.run(device, queue, prepared))? {
             PreviewResult::Thumbnail(width, height, rgba) => Ok((width, height, rgba)),
-            PreviewResult::Maps(_) => Err(refused("the preview is not a thumbnail")),
+            _ => Err(refused("the preview is not a thumbnail")),
         }
     }
 
@@ -72,6 +73,10 @@ impl PreviewCompositor {
         let Some(renderer) = self.composite(device, queue, prepared)? else { return Ok(None) };
         let ts = prepared.ts;
         match &prepared.output {
+            &Output::Histogram { color } => {
+                let texture = renderer.aux_texture(ts).ok_or_else(|| refused("missing histogram preview"))?.clone();
+                self.count_histogram(device, queue, &texture, color).map(PreviewResult::Histogram).map(Some)
+            }
             Output::Maps(kinds) => {
                 let (width, height) = renderer.display_extent(ts).ok_or_else(|| refused("texture set does not exist"))?;
                 let textures = renderer.display_textures();

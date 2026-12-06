@@ -19,6 +19,11 @@ pub use composite_job::CompositeJob;
 pub type DisplayMaps = ((u32, u32), Vec<Vec<u8>>);
 
 pub trait CompositeDevice: Send + Sync {
+    /// Count a small effect-input preview into 64 bins, keeping the pixels on the device.
+    fn histogram(&self, _job: &CompositeJob, _output: ThumbOutput) -> Result<texturecraft_compose::EffectHistogram, GpuFailure> {
+        Err(GpuFailure::Refused("this device has no histogram pass".into()))
+    }
+
     /// The display maps `kinds` of `job` and their size (the set's size halved by the job's
     /// shift, or more where the device's textures cannot hold it), row-major and packed as
     /// [`texturecraft_compose::tile_bytes`] packs them. A refusal composites on the CPU; a

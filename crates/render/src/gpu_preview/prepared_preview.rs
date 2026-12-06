@@ -39,6 +39,14 @@ impl PreparedPreview {
         Self::with(inputs, program, Output::Thumbnail { mask: matches!(thumb, ThumbOutput::Mask(_)) })
     }
 
+    pub fn histogram(inputs: &PreviewInputs, output: ThumbOutput) -> Result<Self, PreviewFailure> {
+        let mut prepared = Self::thumbnail(inputs, output)?;
+        let color = matches!(output, ThumbOutput::Flat(channel) | ThumbOutput::Composite(channel) if channel.kind() == texturecraft_core::ChannelKind::Color);
+        prepared.program.set_histogram_output();
+        prepared.output = Output::Histogram { color };
+        Ok(prepared)
+    }
+
     pub(super) fn with(inputs: &PreviewInputs, mut program: CompositeProgram, output: Output) -> Result<PreparedPreview, PreviewFailure> {
         let set = inputs.project.texture_set(inputs.ts).map_err(|error| refused(&error.to_string()))?;
         if (inputs.gbuf.width, inputs.gbuf.height) != set.size() {

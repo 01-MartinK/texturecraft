@@ -23,6 +23,9 @@ use crate::uv_stroke_state::UvStrokeState;
 use crate::uv_symmetry::UvMirror;
 use crate::{EngineError, Result};
 
+mod released_paint;
+pub use released_paint::{PreparePaint, PreparedPaint};
+
 /// The brush size (as in `BrushSettings::size`) at which a brush material's pattern has its natural size; a smaller brush makes the pattern smaller in proportion
 pub const BRUSH_PATTERN_SIZE: f32 = 0.1;
 
@@ -94,13 +97,12 @@ impl Session {
                 None => Err(EngineError::Other("the selected effect is not a paint effect".into())),
             },
             StackTarget::Mask => {
-                let eid = self.doc.project.alloc_id();
-                let layer = self.doc.project.layer_mut(id)?;
-                let mask = layer.mask.get_or_insert_with(|| Mask::new(MaskBackground::Black));
-                if let Some(top) = mask.effects.last().filter(|e| matches!(e.kind, EffectKind::Paint)) {
+                let project = &mut self.doc.project;
+                if let Some(top) = project.layer(id)?.mask.as_ref().and_then(|mask| mask.effects.last()).filter(|e| matches!(e.kind, EffectKind::Paint)) {
                     return Ok(PaintTarget::Mask(top.id));
                 }
-
+                let eid = project.alloc_id();
+                let mask = project.layer_mut(id)?.mask.get_or_insert_with(|| Mask::new(MaskBackground::Black));
                 mask.effects.push(Effect::new(eid, EffectKind::Paint));
                 Ok(PaintTarget::Mask(eid))
             }
@@ -485,6 +487,7 @@ impl Session {
             clone_source.offset.get_or_insert(offset);
         }
         self.stroke = Some(ActiveStroke {
+            releasing: false,
             display_id: next_mesh_id(),
             display_tiles: BTreeSet::new(),
             ts,
@@ -594,11 +597,24 @@ impl Session {
         }
     }
 
+    fn prepare_stroke_start(&mut self) -> Result<()> {
+        self.check_stroke_release()?;
+        self.refuse_while_baking()?;
+        self.cancel_stroke();
+        Ok(())
+    }
+
+    fn check_stroke_release(&self) -> Result<()> {
+        if self.releasing_stroke().is_some() {
+            return Err(EngineError::Other("The released paint stroke is still being recorded.".into()));
+        }
+        Ok(())
+    }
+
     /// Start a stroke at `screen` (viewport pixels). Returns false when the cursor misses the
     /// mesh (the stroke starts anyway and resumes when the cursor enters the mesh).
     pub fn begin_stroke(&mut self, screen: Vec2, viewport: Vec2, pressure: f32) -> Result<bool> {
-        self.refuse_while_baking()?;
-        self.cancel_stroke();
+        self.prepare_stroke_start()?;
         match self.tool.tool {
             Tool::PolygonFill => return self.polygon_fill(screen, viewport).map(|_| true),
             Tool::ColorPicker => return self.color_pick(screen, viewport).map(|_| true),
@@ -612,8 +628,7 @@ impl Session {
 
     /// Start a stroke in the 2D view at texture coordinate `uv` (polygon fill fills there).
     pub fn begin_stroke_uv(&mut self, uv: Vec2, pressure: f32) -> Result<()> {
-        self.refuse_while_baking()?;
-        self.cancel_stroke();
+        self.prepare_stroke_start()?;
         match self.tool.tool {
             Tool::PolygonFill => return self.polygon_fill_uv(uv).map(|_| ()),
             Tool::ColorPicker | Tool::GeometryMask => return Err(EngineError::Other("use this tool in the 3D view".into())),
@@ -627,7 +642,7 @@ impl Session {
 
     /// Add a 2D view sample (texture coordinates). Brush size is relative to the UV square.
     pub fn continue_stroke_uv(&mut self, uv: Vec2, pressure: f32) {
-        let Some(active) = self.stroke.as_mut() else { return };
+        let Some(active) = self.stroke.as_mut().filter(|s| !s.releasing) else { return };
         let Some(progress) = active.uv.as_mut() else { return };
         let Some(cache) = self.caches.get_mut(active.ts) else { return };
         if active.device_error.is_some() {
@@ -681,7 +696,7 @@ impl Session {
 
     /// Generate a batch with the same view policy, then rasterize it.
     fn continue_stroke_with(&mut self, use_view: bool, add: impl FnOnce(&mut Stroke, &PickCtx) -> Vec<Stamp>) -> bool {
-        let Some(active) = self.stroke.as_mut() else { return false };
+        let Some(active) = self.stroke.as_mut().filter(|s| !s.releasing) else { return false };
         let Some(cache) = self.caches.get_mut(active.ts) else { return false };
         let material = self.doc.project.texture_sets.get(active.ts).map(|set| set.material).unwrap_or(0);
         let pick_context = PickCtx { mesh: &self.mesh, bvh: &active.bvh, camera: &active.camera, viewport: active.viewport };
@@ -801,6 +816,9 @@ impl Session {
 
     /// Finish the GPU coverage when committing or switching to a CPU-only preview.
     pub fn materialize_device_stroke(&mut self, preview_fallback: Option<&str>) {
+        if self.releasing_stroke().is_some() {
+            return;
+        }
         let _ = self.take_device_stroke(preview_fallback);
     }
 
@@ -944,8 +962,25 @@ impl Session {
 
     /// Commit the active stroke (one undo step).
     pub fn end_stroke(&mut self) -> Result<()> {
+        self.check_stroke_release()?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let timing = (crate::log::gpu_diagnostics_enabled() && self.stroke_active())
+            .then(|| (std::time::Instant::now(), self.stroke_tiles(), self.device_stroke().is_some()));
         let device = self.take_device_stroke(None);
-        self.end_stroke_with(device)
+        #[cfg(not(target_arch = "wasm32"))]
+        let readback = timing.map(|(start, _, _)| start.elapsed());
+        let result = self.end_stroke_with(device);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(((start, tiles, gpu), readback)) = timing.zip(readback) {
+            let total = start.elapsed();
+            self.log.performance(format!(
+                "GPU trace stroke end: gpu={gpu} tiles={tiles} readback_ms={:.1} commit_including_history_ms={:.1} ok={}",
+                readback.as_secs_f64() * 1000.0,
+                (total - readback).as_secs_f64() * 1000.0,
+                result.is_ok(),
+            ));
+        }
+        result
     }
 
     /// Commit the active stroke whose device coverage was read back (`device`: the GPU brush that
@@ -1176,7 +1211,7 @@ impl Session {
 
     /// Paint a 3D path in one stroke, using camera visibility only for screen-space samples.
     pub(crate) fn stroke_surface_points(&mut self, samples: impl Iterator<Item = SurfaceSample>, viewport: Vec2) -> Result<usize> {
-        self.cancel_stroke();
+        self.prepare_stroke_start()?;
 
         // Surface samples may be hidden from the camera
         self.start_stroke(viewport, false, None, true)?;
@@ -1300,7 +1335,12 @@ impl Session {
 
     /// The stroke canvas alpha of the active stroke (for overlays and tests).
     pub fn stroke_tiles(&self) -> usize {
-        self.stroke.as_ref().map(|s| s.canvas.dirty.len()).unwrap_or(0)
+        self.active_stroke_tiles().map_or(0, BTreeSet::len)
+    }
+
+    /// All coverage tiles in this stroke, including dabs an earlier frame attempted to draw.
+    pub fn active_stroke_tiles(&self) -> Option<&BTreeSet<(u32, u32)>> {
+        self.stroke.as_ref().map(|stroke| &stroke.canvas.dirty)
     }
 
     /// Where the Clone tool reads for destination `at` (texture coordinates), in texture

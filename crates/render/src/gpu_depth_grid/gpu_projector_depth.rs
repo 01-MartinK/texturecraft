@@ -18,6 +18,7 @@ const ROW_STRIDE: u32 = 65_535 * WORKGROUP;
 const MAX_CELLS_PER_INVOCATION: u32 = 32_768;
 
 /// The compiled passes of projector_depth.wgsl
+#[derive(Clone)]
 pub(crate) struct GpuProjectorDepth {
     layout: wgpu::BindGroupLayout,
     clear: wgpu::ComputePipeline,

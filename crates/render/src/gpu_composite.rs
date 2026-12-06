@@ -68,6 +68,16 @@ use pipelines::CompositePipelines;
 pub(crate) use pipelines::DeviceVariants;
 
 const LOOKUP_WORDS: u32 = 4096;
+
+/// Lower-layer reuse chosen for a foreground material update.
+#[derive(Clone, Copy)]
+pub enum MaterialCacheUse {
+    Ineligible,
+    Cold,
+    Partial,
+    Covered,
+    Suffix,
+}
 const NO_PAINT_IMAGE: u32 = u32::MAX;
 const BAKED_LIGHTING_OPCODE: u32 = 35;
 const NEIGHBOURHOOD_OPCODE: u32 = 36;
@@ -102,12 +112,13 @@ const BAKE_MAPS: [BakedMap; 4] = [BakedMap::AmbientOcclusion, BakedMap::Normal, 
 const BAKE_ROW_MAPS: [BakedMap; 2] = [BakedMap::Height, BakedMap::WorldNormal];
 /// Side-table words of the environment's diffuse light (`ProceduralInputs::reserve_environment`)
 const ENVIRONMENT_WORDS: usize = 28;
-const MAX_ID_UPLOAD_BYTES: usize = 64 << 20;
 
 mod anchor_inputs;
 mod bake_cache;
 mod baked_inputs;
 mod banded_inputs;
+mod below_cache;
+pub use below_cache::{MATERIAL_CACHE_BATCH, MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState};
 mod composite_output;
 mod composite_program;
 mod composite_region;
@@ -127,6 +138,10 @@ mod operation;
 mod paint_inputs;
 mod procedural_inputs;
 mod surface_cache;
+#[cfg(not(target_arch = "wasm32"))]
+mod uploaded_input;
+#[cfg(not(target_arch = "wasm32"))]
+mod warm_upload;
 mod whole_pass;
 mod whole_set;
 mod whole_set_pass;
@@ -1120,6 +1135,8 @@ thread_local! {
     pub(crate) static PRE_PASS_TEST_BUDGET: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// Test seam: a smaller paint upload for the pre-pass (its per-chunk windows)
     pub(crate) static PRE_PASS_TEST_PAINT_WORDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Test seam: shorter whole-set pre-pass stripes
+    pub(crate) static PRE_PASS_TEST_STRIPE_ROWS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// Tests: the per-chunk paint windows the pre-pass uploaded
     pub(crate) static PRE_PASS_CHUNK_WINDOWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: the chunks that uploaded banded inputs (`BandedInputs::upload`)
@@ -3228,6 +3245,8 @@ mod paint_window_tests {
         CompositeProgram {
             retry_identity: Default::default(),
             underlay: None,
+            below_cache: None,
+            cached_suffix: None,
             filters: FilterPlan::default(),
             groups: GroupPlan::default(),
             geometry: GeometryMasks::default(),

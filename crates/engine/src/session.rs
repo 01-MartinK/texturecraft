@@ -496,6 +496,8 @@ pub enum StackTarget {
 }
 
 pub(crate) struct ActiveStroke {
+    /// A native mouse release owns the readback while the compositor still sees the stroke.
+    pub releasing: bool,
     pub display_id: u64,
     pub display_tiles: BTreeSet<(u32, u32)>,
     pub ts: usize,

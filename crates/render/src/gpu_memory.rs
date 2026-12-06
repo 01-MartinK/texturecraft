@@ -11,6 +11,7 @@
 mod gpu_memory_budget;
 mod upload_budget;
 pub(crate) use upload_budget::UploadBudget;
+pub(crate) mod upload_reservation;
 
 pub use gpu_memory_budget::GpuMemoryBudget;
 

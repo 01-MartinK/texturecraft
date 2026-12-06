@@ -1,17 +1,38 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::{GpuBrushStroke, LiveBrush, LiveBrushTarget, PaintTarget};
+#[cfg(not(target_arch = "wasm32"))]
+use texturecraft_engine::compose::StackKey;
 
 use super::{
     Arc, AtomicBool, CompositeKey, CompositeProgram, CompositeRegion, CompositeSubmission, GPU_COMPOSITE_REFUSED, LayerId, LitEnvironment, NO_COVERED_TEXELS,
     Ordering, Session, n_, view_project,
 };
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct CompositeAvailability {
+    pub(super) reason: &'static str,
+    /// An auxiliary view temporarily replaces the material display.
+    pub(super) temporarily_hidden: bool,
+}
+
+struct FullRedraw {
+    selection: Option<LayerId>,
+    program: Arc<CompositeProgram>,
+    job: Arc<std::sync::Mutex<texturecraft_render::renderer::MaterialRedraw>>,
+}
+
 #[derive(Default)]
 pub(super) struct SetCompositor {
+    redraw: Option<FullRedraw>,
+    redraw_retry: Option<CompositeKey>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) underlay: Option<super::underlay::Underlay>,
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_below: Option<GpuBelow>,
     pub(super) current: Option<CompositeKey>,
     pub(super) stroke: Option<u64>,
+    /// A pending pipeline for a local dab can retry all dabs over the valid material.
+    regional: bool,
     pub(super) rejected: Option<(CompositeKey, &'static str)>,
     pub(super) failed_key: Option<CompositeKey>,
     pub(super) failed: Arc<AtomicBool>,
@@ -30,11 +51,139 @@ pub(super) struct SetCompositor {
     pub(super) underlay_drawn: Option<Arc<AtomicBool>>,
 }
 
+/// The same draw order is used for warming, foreground draws and a hybrid underlay.
+/// Plain folders pass their children straight through. A masked or transformed
+/// folder stays in the foreground as a unit so its compositing state is preserved.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct LowerBoundary {
+    pub(super) layer: LayerId,
+    pub(super) first: usize,
+    pub(super) expanded: Option<Vec<LayerId>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl LowerBoundary {
+    pub(super) fn for_layer(project: &texturecraft_engine::core::Project, ts: usize, selected: LayerId) -> Option<Self> {
+        use texturecraft_engine::core::{BlendMode, LayerKind};
+        let set = project.texture_sets.get(ts)?;
+        if let Some(first) = set.stack.iter().position(|&id| id == selected) {
+            return (first > 0).then_some(Self { layer: selected, first, expanded: None });
+        }
+        let mut path = vec![selected];
+        let mut at = selected;
+        while !set.stack.contains(&at) {
+            if path.len() > texturecraft_engine::core::project::MAX_DEPTH {
+                return None;
+            }
+            let (owner, parent, _) = project.locate(at)?;
+            if owner != ts {
+                return None;
+            }
+            at = parent?;
+            path.push(at);
+        }
+        let mut expanded = None;
+        for &id in path.iter().rev() {
+            let stack = expanded.as_deref().unwrap_or(&set.stack[..]);
+            let first = stack.iter().position(|&layer| layer == id)?;
+            let layer = project.layers.get(&id)?;
+            if id != selected
+                && let LayerKind::Group { children, contents, .. } = &layer.kind
+                && layer.visible
+                && contents.is_none()
+                && layer.mask.is_none()
+                && layer.geometry_mask.is_none()
+                && layer.content_effects.is_empty()
+                && set.channels.iter().all(|(channel, _)| layer.blend(*channel).is_some_and(|blend| blend.mode != BlendMode::Disable && blend.opacity == 1.0))
+            {
+                expanded.get_or_insert_with(|| set.stack.clone()).splice(first..=first, children.iter().copied());
+            } else {
+                return (first > 0).then_some(Self { layer: id, first, expanded });
+            }
+        }
+        None
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct GpuBelow {
+    layer: LayerId,
+    boundary: LowerBoundary,
+    view: CompositeKey,
+    stroke: Option<u64>,
+    environment: LitEnvironment,
+    stack: StackKey,
+    identity: Arc<()>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl GpuBelow {
+    fn refresh(previous: Option<Self>, session: &Session, ts: usize, view: CompositeKey) -> Option<Self> {
+        let project = &session.doc.project;
+        let layer = session.selected_layer()?;
+        let owner = project.content_layer(layer)?;
+
+        let same_view = |cache: &Self| cache.layer == layer && cache.view.mesh == view.mesh && cache.view.size == view.size && cache.view.shift == view.shift;
+        let previous = previous.filter(same_view);
+        if previous.as_ref().is_some_and(|cache| cache.view.revision == view.revision && cache.environment.matches(session)) {
+            return previous;
+        }
+
+        let boundary = LowerBoundary::for_layer(project, ts, layer)?;
+        let roots = boundary.expanded.as_deref().unwrap_or(&project.texture_sets[ts].stack);
+        let lower = &roots[..boundary.first];
+        let dependencies = project.render_tree(lower);
+        if dependencies.contains(&owner.id) || dependencies.contains(&project.mask_owner(layer)) {
+            return None;
+        }
+        let stack = super::underlay::stack_key(session, ts, lower)?;
+        let mut current = Self { layer, boundary, view, stroke: None, environment: LitEnvironment::of(session), stack, identity: Arc::default() };
+        if let Some(previous) = previous.filter(|cache| cache.stack == current.stack) {
+            current.identity = previous.identity;
+            current.stroke = previous.stroke;
+        }
+        Some(current)
+    }
+}
+
+/// A solid top fill replaces every enabled channel. Draw it alone while the original
+/// lower stack warms for the first mask stroke. Partial coverage must keep the stack.
+fn covering_fill(project: &texturecraft_engine::core::Project, ts: usize) -> Option<LayerId> {
+    use texturecraft_engine::core::{ChannelBlend, LayerKind, MaskBackground, Source};
+    let set = project.texture_sets.get(ts)?;
+    let (&id, lower) = set.stack.split_last()?;
+    let layer = project.layers.get(&id)?;
+    let LayerKind::Fill(fill) = &layer.kind else { return None };
+    (!lower.is_empty()
+        && layer.visible
+        && layer.mask.as_ref().is_none_or(|mask| !mask.enabled || (mask.background == MaskBackground::White && mask.effects.is_empty()))
+        && layer.geometry_mask.is_none()
+        && layer.content_effects.is_empty()
+        && fill.projection == Default::default()
+        && fill.sampling == Default::default()
+        && fill.sources.values().all(|source| matches!(source, Source::Uniform(_)))
+        && set.channels.iter().all(|(channel, _)| layer.blend(*channel) == Some(ChannelBlend::default())))
+    .then_some(id)
+}
+
 impl SetCompositor {
+    /// Resubmit the display after a dropped callback. The device may still hold the
+    /// lower material; the next plan checks its mesh, resolution and inputs as usual.
+    pub(super) fn reset_display(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let below = self.gpu_below.take();
+        *self = Self::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.gpu_below = below;
+        }
+    }
+
     pub(super) fn submission(&self, ts: usize, program: Arc<CompositeProgram>) -> CompositeSubmission {
         CompositeSubmission {
             ts,
             program,
+            redraw: self.redraw.as_ref().map(|update| update.job.clone()),
             failed: self.failed.clone(),
             pending: self.pending.clone(),
             missed: self.missed.clone(),
@@ -47,12 +196,41 @@ impl SetCompositor {
         self.current.is_some() && !self.failed.load(Ordering::Acquire)
     }
 
-    /// Stop preparing the CPU material under a paint layer: this set does not composite on the GPU, so nothing reads it
+    /// Stop keeping material under the paint layer when GPU compositing is refused.
     fn drop_underlay(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.underlay = None;
+            self.gpu_below = None;
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn keep_lower_material(
+        &mut self,
+        session: &Session,
+        region: Option<CompositeRegion>,
+        stroke: Option<u64>,
+        program: &mut CompositeProgram,
+    ) -> Option<CompositeRegion> {
+        let cache = self.gpu_below.as_mut()?;
+        let owner = session.doc.project.content_layer(cache.layer).map(|layer| layer.id);
+        if session.stroke_active()
+            && !(session.stroke_paint_owner() == owner || session.stroke_mask_owner() == Some(session.doc.project.mask_owner(cache.layer)))
+        {
+            cache.stroke = None;
+            return None;
+        }
+        let finishing_same_stroke = cache.stroke.is_some() && cache.stroke == self.stroke;
+        let dirty = if stroke.is_some() || finishing_same_stroke { region } else { None };
+        program.cache_material_below(cache.boundary.layer, cache.identity.clone(), cache.view.shift, dirty);
+        cache.stroke = stroke;
+        dirty
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn gpu_below(&self) -> Option<(LayerId, &Arc<()>)> {
+        self.gpu_below.as_ref().map(|cache| (cache.layer, &cache.identity))
     }
 
     pub(super) fn uses_underlay(&self) -> bool {
@@ -72,7 +250,7 @@ impl SetCompositor {
         session: &Session,
         ts: usize,
         shift: u32,
-        global_reason: &'static str,
+        availability: CompositeAvailability,
         mask: Option<LayerId>,
         underlay_budget: u64,
     ) -> Result<Option<Arc<CompositeProgram>>, &'static str> {
@@ -84,14 +262,31 @@ impl SetCompositor {
 
         let cache = session.caches.get(ts).ok_or(n_("The texture set is missing."))?;
         let key = CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift };
+        #[cfg(not(target_arch = "wasm32"))]
+        if self
+            .gpu_below
+            .as_ref()
+            .is_some_and(|below| ts != session.ts() || mask.is_some() || session.solo.is_some() || session.selected_layer() != Some(below.layer))
+        {
+            self.gpu_below = None;
+        }
         if self.failed.load(Ordering::Acquire) {
             self.failed_key = self.current;
             self.failed = Arc::default();
             self.stroke = None;
         }
-        if !global_reason.is_empty() {
-            self.drop_underlay();
-            return Err(global_reason);
+        if !availability.reason.is_empty() {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.underlay = None;
+                if !availability.temporarily_hidden {
+                    self.gpu_below = None;
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = availability.temporarily_hidden;
+            self.redraw = None;
+            return Err(availability.reason);
         }
 
         if self.failed_key == Some(key) {
@@ -125,25 +320,22 @@ impl SetCompositor {
 
         let stroke_id = stroke.map(|(id, _)| id);
         #[cfg(not(target_arch = "wasm32"))]
+        if mask.is_none() && ts == session.ts() && session.solo.is_none() {
+            self.gpu_below = GpuBelow::refresh(self.gpu_below.take(), session, ts, key);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         let underlay_layer = if mask.is_none()
             && ts == session.ts()
             && session.solo.is_none()
             && underlay_budget > 0
             && (self.current != Some(key) || self.underlay.is_some())
         {
-            session.selected_layer().and_then(|id| {
-                let project = &session.doc.project;
-                let stack = &project.texture_sets.get(ts)?.stack;
-                let index = stack.iter().position(|layer| *layer == id)?;
-                let layer = project.content_layer(id)?;
-                if index == 0 || !matches!(layer.kind, texturecraft_engine::core::LayerKind::Paint) {
-                    return None;
-                }
-
-                let lower = project.render_tree(&stack[..index]);
-                let owner = session.stroke_paint_owner().unwrap_or(layer.id);
-                (!lower.contains(&owner)).then_some((id, index))
-            })
+            self.gpu_below
+                .as_ref()
+                .filter(|below| {
+                    session.stroke_paint_owner().is_none_or(|owner| session.doc.project.content_layer(below.layer).is_some_and(|layer| owner == layer.id))
+                })
+                .map(|below| (below.layer, below.boundary.first))
         } else {
             None
         };
@@ -168,22 +360,42 @@ impl SetCompositor {
         // If the frame was dropped before drawing, its acknowledgement has only this owner
         let dropped = self.underlay_drawn.as_ref().is_some_and(|drawn| Arc::strong_count(drawn) == 1 && !drawn.load(Ordering::Acquire));
         let same_inputs = self.current == Some(key) && same_underlay && self.environment.as_ref().is_none_or(|lit| lit.matches(session));
-        let current = same_inputs && !waited && !dropped;
+        let same_material = same_inputs && !dropped;
+        let current = same_material && !waited;
         let unchanged_stroke = self.stroke == stroke_id;
-        if same_inputs && unchanged_stroke && stroke.is_none_or(|(_, tiles)| tiles.is_empty()) {
-            if !self.missed.load(Ordering::Acquire)
-                && let Some(program) = submitted
-            {
-                return Ok(Some(program));
-            }
+        let settled = unchanged_stroke && stroke.is_none_or(|(_, tiles)| tiles.is_empty());
 
-            if current {
-                return Ok(None);
-            }
+        // A staged full redraw resumes only for the selection it started with and without a stroke
+        let resumable = self.redraw.as_ref().is_none_or(|redraw| stroke.is_none() && redraw.selection == session.selected_layer());
+        if same_inputs
+            && settled
+            && resumable
+            && !self.missed.load(Ordering::Acquire)
+            && let Some(program) = submitted
+        {
+            return Ok(Some(program));
+        }
+        let had_redraw = self.redraw.take().is_some();
+        let device_missed = self.missed.load(Ordering::Acquire);
+        let retry_redraw = had_redraw && device_missed && same_material;
+        if retry_redraw && self.redraw_retry == Some(key) {
+            // The caller takes current to replay all ready CPU tiles once
+            self.failed_key = Some(key);
+            self.drop_underlay();
+            return Err(GPU_COMPOSITE_REFUSED);
+        }
+        if retry_redraw {
+            self.redraw_retry = Some(key);
+        } else if !waited {
+            self.redraw_retry = None;
+        }
+        let interrupted = had_redraw && waited;
+        if current && !retry_redraw && settled {
+            return Ok(None);
         }
 
         // A composite that failed on the device left its tiles off the display texture
-        let missed = self.missed.swap(false, Ordering::AcqRel);
+        let missed = self.missed.swap(false, Ordering::AcqRel) || interrupted;
         let rejected = self.rejected.filter(|(rejected, _)| *rejected == key).map(|(_, reason)| reason);
         #[cfg(not(target_arch = "wasm32"))]
         let can_try_underlay = underlay_layer.is_some();
@@ -203,6 +415,8 @@ impl SetCompositor {
             && let Some((_, tiles)) = stroke
         {
             Some(tiles)
+        } else if waited && same_material && self.regional && unchanged_stroke && stroke.is_some() && !missed && underlay_drawn {
+            session.active_stroke_tiles()
         } else if stroke.is_none()
             // Only over a preview the renderer accepted: a pending one never wrote its tiles
             && !waited
@@ -218,7 +432,7 @@ impl SetCompositor {
         };
         let region = changed_tiles
             .and_then(|tiles| CompositeRegion::from_tiles(tiles.iter().copied()))
-            .map(|r| if padding.is_some() { r.expanded(texturecraft_engine::texel::TILE) } else { r });
+            .map(|r| if padding.is_some() { r.expanded(texturecraft_engine::session::DISPLAY_PADDING) } else { r });
         if changed_tiles.is_some() && region.is_none() {
             self.current = Some(key);
             self.stroke = stroke_id;
@@ -268,7 +482,19 @@ impl SetCompositor {
         };
         #[cfg(target_arch = "wasm32")]
         let brush = None;
-        let project = view_project(session, mask.is_some());
+        let mut project = view_project(session, mask.is_some());
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(roots) = self.gpu_below.as_ref().and_then(|below| below.boundary.expanded.as_ref()) {
+            project.to_mut().texture_sets[ts].stack.clone_from(roots);
+        }
+        if mask.is_none()
+            && stroke.is_none()
+            && let Some(layer) = covering_fill(&project, ts)
+        {
+            let stack = &mut project.to_mut().texture_sets[ts].stack;
+            stack.clear();
+            stack.push(layer);
+        }
         let program = match mask {
             Some(owner) => CompositeProgram::try_compile_mask_preview(&project, pixels, ts, owner, region, brush.clone()),
             None => match rejected.filter(|_| stroke.is_none() || can_try_underlay) {
@@ -276,12 +502,22 @@ impl SetCompositor {
                 None => CompositeProgram::try_compile_with_brush(&project, pixels, ts, region, brush.clone()),
             },
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut below_dirty = None;
         let mut program = match program {
             Ok(program) => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
+                    let mut program = program;
                     self.underlay = None;
+                    if mask.is_none() && ts == session.ts() && session.solo.is_none() {
+                        below_dirty = self.keep_lower_material(session, region, stroke_id, &mut program);
+                    } else {
+                        self.gpu_below = None;
+                    }
+                    program
                 }
+                #[cfg(target_arch = "wasm32")]
                 program
             }
             Err(reason) => {
@@ -290,12 +526,13 @@ impl SetCompositor {
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some((layer, first)) = underlay_layer {
-                    let Ok(mut suffix) = CompositeProgram::try_compile_above(&project, pixels, ts, first, region, brush) else {
-                        self.drop_underlay();
+                    let Ok(mut suffix) = CompositeProgram::try_compile_above(&project, pixels, ts, first, region, brush.clone()) else {
+                        self.underlay = None;
                         return Err(reason);
                     };
 
-                    let material = super::underlay::Underlay::material(&mut self.underlay, session, ts, (layer, first), key, underlay_budget).ok_or(reason)?;
+                    let lower = project.texture_sets[ts].stack.get(..first).ok_or(reason)?;
+                    let material = super::underlay::Underlay::material(&mut self.underlay, session, ts, (layer, lower), key, underlay_budget).ok_or(reason)?;
                     suffix.set_material_underlay(material)?;
                     suffix
                 } else {
@@ -307,11 +544,11 @@ impl SetCompositor {
             }
         };
         if let Some(tiles) = changed_tiles {
-            let margin = if padding.is_some() { texturecraft_engine::texel::TILE } else { 0 };
+            let margin = if padding.is_some() { texturecraft_engine::session::DISPLAY_PADDING } else { 0 };
             program.separate_dirty_tiles(tiles, key.size, shift, margin);
         }
-        if let Some(padding) = padding {
-            program.set_coverage(padding, texturecraft_engine::session::DISPLAY_PADDING);
+        if let Some(padding) = &padding {
+            program.set_coverage(padding.clone(), texturecraft_engine::session::DISPLAY_PADDING);
         }
         if let Err(reason) = program.set_surface_inputs(&session.mesh, &cache.gbuf, session.doc.baked.get(&ts)) {
             if stroke_id.is_none() {
@@ -321,6 +558,20 @@ impl SetCompositor {
         }
 
         program.set_tile_images(&session.images);
+        #[cfg(not(target_arch = "wasm32"))]
+        if program.has_material_below()
+            && let Some(cache_below) = &self.gpu_below
+            && let Ok(mut suffix) = CompositeProgram::try_compile_above(&project, pixels, ts, cache_below.boundary.first, below_dirty, brush)
+        {
+            if let Some(padding) = padding {
+                suffix.set_coverage(padding, texturecraft_engine::session::DISPLAY_PADDING);
+            }
+            if suffix.set_surface_inputs(&session.mesh, &cache.gbuf, session.doc.baked.get(&ts)).is_ok() {
+                suffix.set_tile_images(&session.images);
+                program.set_cached_suffix(suffix);
+            }
+        }
+        self.regional = program.region().is_some();
         self.environment = program.environment().map(|_| LitEnvironment::of(session));
         self.neutral = program.is_neutral();
         if !current {
@@ -330,9 +581,121 @@ impl SetCompositor {
                 self.underlay_drawn = self.underlay.as_ref().map(|_| Arc::default());
             }
         }
+        let program = Arc::new(program);
+        let display_texels = u64::from((key.size.0 >> shift).max(1)) * u64::from((key.size.1 >> shift).max(1));
+        if !cfg!(target_arch = "wasm32")
+            && display_texels >= 4096 * 4096
+            && mask.is_none()
+            && self.stroke.is_none()
+            && stroke.is_none()
+            && self.underlay_drawn.is_none()
+            && program.supports_material_strips()
+        {
+            self.redraw = Some(FullRedraw { selection: session.selected_layer(), program: program.clone(), job: Arc::default() });
+        }
         self.current = Some(key);
         self.stroke = stroke_id;
         self.pending = Arc::default();
-        Ok(Some(Arc::new(program)))
+        Ok(Some(program))
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use texturecraft_engine::{execute, geom::primitives};
+
+    #[test]
+    fn filter_and_generator_edits_keep_the_same_lower_material_inside_a_folder() {
+        let mut session = Session::new_project("Nested material", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"color":[0.3,0.2,0.7]})).unwrap();
+        let lower = session.selected_layer().unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"color":[0.8,0.4,0.1]})).unwrap();
+        let upper = session.selected_layer().unwrap();
+        execute(&mut session, "layer.group", &json!({"layers":[lower.0,upper.0]})).unwrap();
+        let folder = session.selected_layer().unwrap();
+        execute(&mut session, "layer.select", &json!({"layer":upper.0})).unwrap();
+        let mut compositor = SetCompositor::default();
+        let mut plan = |s: &Session| {
+            let program = compositor.plan(s, 0, 0, CompositeAvailability::default(), None, 0).unwrap();
+            let below = compositor.gpu_below.as_ref().unwrap();
+            (below.identity.clone(), below.boundary.layer, program.is_some_and(|p| p.has_material_below()))
+        };
+        let (original, cut, _) = plan(&session);
+        assert_eq!(cut, upper);
+        for (command, args) in [
+            ("effect.add.filter", json!({"target":"content","filter":"blur","intensity":0.3})),
+            ("mask.add.black", json!({})),
+            ("effect.add.generator", json!({"generator":"position"})),
+        ] {
+            execute(&mut session, command, &args).unwrap();
+            let (after, cut, attached) = plan(&session);
+            assert!(Arc::ptr_eq(&original, &after) && cut == upper && attached, "{command}");
+        }
+        execute(&mut session, "effect.add.filter", &json!({"layer":lower.0,"target":"content","filter":"blur","intensity":0.4})).unwrap();
+        assert!(!Arc::ptr_eq(&original, &plan(&session).0), "editing a lower sibling must invalidate its cached pixels");
+        execute(&mut session, "mask.add.black", &json!({"layer":folder.0})).unwrap();
+        let cut = LowerBoundary::for_layer(&session.doc.project, 0, upper).unwrap();
+        assert_eq!(cut.layer, folder, "a masked folder needs its own complete blend");
+    }
+
+    #[test]
+    fn failed_staged_redraw_retries_then_releases_the_set_to_cpu_composition() {
+        let mut session = Session::new_project("Redraw retry", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        let mut link = crate::gpu::tests::link();
+        link.gpu_composite_enabled = true;
+        link.compositors.push(SetCompositor::default());
+        let plan = |link: &mut crate::gpu::GpuLink, session: &mut Session| {
+            let mut out = crate::gpu::SceneSync::default();
+            link.plan_gpu_composites(session, 0, false, false, &mut out, 0.0);
+            out.composites
+        };
+        let program = plan(&mut link, &mut session).remove(0).program;
+        session.caches[0].dirty.remove(&(0, 0));
+        session.caches[0].upload.clear();
+        for first in [true, false] {
+            let compositor = &mut link.compositors[0];
+            compositor.redraw = Some(FullRedraw { selection: session.selected_layer(), program: program.clone(), job: Arc::default() });
+            compositor.missed.store(true, Ordering::Release);
+            let next = plan(&mut link, &mut session);
+            if first {
+                assert!(!next.is_empty(), "an unchanged frame must replace the failed redraw");
+            } else {
+                assert!(next.is_empty());
+                assert!(!link.compositors[0].uses_gpu());
+                assert!(session.caches[0].upload.contains(&(0, 0)), "ready CPU pixels replace the missing GPU display");
+            }
+        }
+        session.caches[0].upload.clear();
+        assert!(plan(&mut link, &mut session).is_empty());
+        assert!(session.caches[0].upload.is_empty(), "a settled refusal replays the CPU tiles only once");
+    }
+
+    #[test]
+    fn selecting_empty_paint_prepares_material_even_when_the_display_is_current() {
+        let mut session = Session::new_project("Preparing lower material", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        let bottom = session.doc.project.texture_sets[0].stack[0];
+        execute(&mut session, "layer.add.fill", &json!({"color":[0.3,0.2,0.7]})).unwrap();
+        execute(&mut session, "layer.add.paint", &json!({})).unwrap();
+        let paint = session.selected_layer().unwrap();
+        execute(&mut session, "layer.select", &json!({"layer":bottom.0})).unwrap();
+        let mut compositor = SetCompositor::default();
+        assert!(compositor.plan(&session, 0, 0, CompositeAvailability::default(), None, 0).unwrap().is_some());
+        assert!(compositor.gpu_below().is_none());
+
+        execute(&mut session, "layer.select", &json!({"layer":paint.0})).unwrap();
+        assert!(compositor.plan(&session, 0, 0, CompositeAvailability::default(), None, 0).unwrap().is_none(), "selection alone does not redraw the display");
+        assert_eq!(compositor.gpu_below().map(|(layer, _)| layer), Some(paint), "the settled display still needs the selected layer's cache");
+
+        let (_, before) = compositor.gpu_below().unwrap();
+        let before = before.clone();
+        compositor.reset_display();
+        assert!(compositor.plan(&session, 0, 0, CompositeAvailability::default(), None, 0).unwrap().is_some());
+        assert!(Arc::ptr_eq(&before, compositor.gpu_below().unwrap().1));
+        let auxiliary = CompositeAvailability { reason: "Auxiliary view", temporarily_hidden: true };
+        assert!(compositor.plan(&session, 0, 0, auxiliary, None, 0).is_err());
+        let (_, after) = compositor.gpu_below().unwrap();
+        assert!(Arc::ptr_eq(&before, after), "a temporary auxiliary view leaves the prepared material's identity intact");
     }
 }

@@ -285,6 +285,11 @@ impl GpuBrushStroke {
     }
 
     pub fn read_alpha(&self, tiles: &Tiles) -> Result<TileImage, String> {
+        self.read_alpha_batches(tiles, |_, _| {})
+    }
+
+    /// Hand each copied block to the document worker before reusing its transfer buffer.
+    pub fn read_alpha_batches(&self, tiles: &Tiles, mut copied: impl FnMut(&TileImage, &[(u32, u32)])) -> Result<TileImage, String> {
         self.validate_readback_tiles(tiles)?;
         let mut alpha = TileImage::new(self.input.uv.width, self.input.uv.height, 1);
         if tiles.is_empty() {
@@ -301,14 +306,9 @@ impl GpuBrushStroke {
             for (i, &(x, y)) in chunk.iter().enumerate() {
                 encoder.copy_texture_to_buffer(tile_copy(&self.alpha, x * TILE, y * TILE), buffer_copy(&read, i), extent(TILE, TILE));
             }
-            let index = queue.submit([encoder.finish()]);
+            queue.submit([encoder.finish()]);
             let slice = read.slice(..chunk.len() as u64 * TILE_BYTES);
-            let (send, receive) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |result| {
-                let _ = send.send(result);
-            });
-            device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None }).map_err(|e| e.to_string())?;
-            receive.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+            crate::readback::map_read(device, &slice)?;
             {
                 let mapped = slice.get_mapped_range().map_err(|e| e.to_string())?;
                 for (bytes, &(x, y)) in mapped.as_chunks::<{ TILE_BYTES as usize }>().0.iter().zip(chunk) {
@@ -324,6 +324,7 @@ impl GpuBrushStroke {
                 }
             }
             read.unmap();
+            copied(&alpha, chunk);
         }
         Ok(alpha)
     }

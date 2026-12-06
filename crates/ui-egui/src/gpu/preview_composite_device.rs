@@ -34,6 +34,15 @@ impl PreviewCompositeDevice {
 }
 
 impl CompositeDevice for PreviewCompositeDevice {
+    fn histogram(&self, job: &CompositeJob, output: ThumbOutput) -> Result<texturecraft_engine::compose::EffectHistogram, GpuFailure> {
+        self.follow_budget();
+        let prepared = PreparedPreview::histogram(&inputs(job), output).map_err(failure)?;
+        match run(&self.compositor, (&self.render_state.device, &self.render_state.queue), job, &prepared)? {
+            PreviewResult::Histogram(counts) => Ok(counts),
+            _ => Err(GpuFailure::Refused("the preview is not a histogram".into())),
+        }
+    }
+
     fn display_maps(&self, job: &CompositeJob, kinds: &[DisplayKind]) -> Result<texturecraft_engine::composite_device::DisplayMaps, GpuFailure> {
         self.follow_budget();
         display_maps(&self.compositor, (&self.render_state.device, &self.render_state.queue), job, kinds)
@@ -78,7 +87,7 @@ pub(super) fn display_maps(
     let prepared = PreparedPreview::maps(&inputs(job), kinds).map_err(failure)?;
     match run(compositor, gpu, job, &prepared)? {
         PreviewResult::Maps(maps) => Ok(maps),
-        PreviewResult::Thumbnail(..) => Err(GpuFailure::Refused("the preview is not display maps".into())),
+        _ => Err(GpuFailure::Refused("the preview is not display maps".into())),
     }
 }
 
@@ -92,6 +101,6 @@ pub(super) fn thumbnail(
     let prepared = PreparedPreview::thumbnail(&inputs(job), output).map_err(failure)?;
     match run(compositor, gpu, job, &prepared)? {
         PreviewResult::Thumbnail(width, height, rgba) => Ok(ThumbImage { width, height, rgba }),
-        PreviewResult::Maps(_) => Err(GpuFailure::Refused("the preview is not a thumbnail".into())),
+        _ => Err(GpuFailure::Refused("the preview is not a thumbnail".into())),
     }
 }
