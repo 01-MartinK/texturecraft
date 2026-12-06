@@ -117,7 +117,27 @@ impl CompositeProgram {
             .map(|channel| channel.components() as u32)
             .sum();
         if words > 0 {
-            self.below_cache = Some(super::below_cache::BelowPlan { identity, cut, skip_fields, channels, words });
+            // Dividing by a small value or normalizing a near-zero vector can turn a small
+            // cache quantization error into a visibly different result. Keep drawing those
+            // operations from their full-precision input, including after a blend-mode edit.
+            let sensitive = [
+                BlendMode::Divide,
+                BlendMode::InverseDivide,
+                BlendMode::ColorBurn,
+                BlendMode::ColorDodge,
+                BlendMode::VividLight,
+                BlendMode::Saturation,
+                BlendMode::Color,
+                BlendMode::Value,
+                BlendMode::NormalMapCombine,
+                BlendMode::NormalMapDetail,
+                BlendMode::NormalMapInverseDetail,
+            ]
+            .map(blend_code);
+            let exact_blend_input = self.operations[cut as usize..self.layer_count as usize]
+                .iter()
+                .any(|op| 1u32.checked_shl(op.ids[0]).is_some_and(|bit| channels & bit != 0) && sensitive.contains(&(op.balance[2] as u32)));
+            self.below_cache = Some(super::below_cache::BelowPlan { identity, cut, skip_fields, exact_blend_input, channels, words });
         }
     }
 
@@ -134,8 +154,14 @@ impl CompositeProgram {
             return;
         }
         below.skip_fields = true;
-        suffix.below_cache =
-            Some(super::below_cache::BelowPlan { identity: below.identity.clone(), cut: 0, skip_fields: true, channels: below.channels, words: below.words });
+        suffix.below_cache = Some(super::below_cache::BelowPlan {
+            identity: below.identity.clone(),
+            cut: 0,
+            skip_fields: true,
+            exact_blend_input: below.exact_blend_input,
+            channels: below.channels,
+            words: below.words,
+        });
         suffix.display_outputs = self.display_outputs;
         self.region = suffix.region;
         self.cached_suffix = Some(Box::new(suffix));

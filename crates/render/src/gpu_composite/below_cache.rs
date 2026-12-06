@@ -61,6 +61,7 @@ pub(super) struct BelowPlan {
     pub(super) identity: Arc<()>,
     pub(super) cut: u32,
     pub(super) skip_fields: bool,
+    pub(super) exact_blend_input: bool,
     pub(super) channels: u32,
     pub(super) words: u32,
 }
@@ -73,15 +74,11 @@ pub(super) struct CacheLayout {
     pub(super) channels: u32,
 }
 
-struct ReadyPage {
-    pixels: StoredPage,
-    job: MaterialCacheJob,
-}
-
 #[derive(Default)]
 pub(super) struct BelowCache {
     owner: Option<(usize, Weak<()>, CacheLayout)>,
-    pages: BTreeMap<[u32; 2], ReadyPage>,
+    pages: BTreeMap<[u32; 2], StoredPage>,
+    ready_jobs: Vec<Weak<AtomicU8>>,
     pub(super) occupied: Option<Arc<BTreeSet<(u32, u32)>>>,
     allocations: BTreeMap<wgpu::Buffer, BTreeSet<[u32; 2]>>,
     reclaim: Vec<PendingPackedSize>,
@@ -126,7 +123,7 @@ impl BelowCache {
     }
 
     pub(super) fn get(&self, at: [u32; 2]) -> Option<&StoredPage> {
-        self.pages.get(&at).map(|page| &page.pixels)
+        self.pages.get(&at)
     }
 
     /// The end of a horizontal run of resident pages or of missing pages.
@@ -191,13 +188,14 @@ impl BelowCache {
         if !self.covers(region) {
             return false;
         }
-        for at in page_coordinates(region) {
-            if let Some(page) = self.pages.get_mut(&at) {
-                page.job = job.clone();
-            }
-        }
-        job.set(MaterialCacheState::Ready);
+        self.mark_ready(job);
         true
+    }
+
+    fn mark_ready(&mut self, job: &MaterialCacheJob) {
+        self.ready_jobs.retain(|state| state.strong_count() != 0);
+        self.ready_jobs.push(Arc::downgrade(&job.state));
+        job.set(MaterialCacheState::Ready);
     }
 
     pub(super) fn covers(&self, region: CompositeRegion) -> bool {
@@ -231,8 +229,8 @@ impl BelowCache {
                     BTreeSet::new()
                 })
                 .insert(at);
-            if let Some(old) = self.pages.insert(at, ReadyPage { pixels, job: job.clone() }) {
-                let allocation = old.pixels.allocation();
+            if let Some(old) = self.pages.insert(at, pixels) {
+                let allocation = old.allocation();
                 if let Some(pages) = self.allocations.get_mut(allocation) {
                     pages.remove(&at);
                     if pages.is_empty() {
@@ -243,7 +241,7 @@ impl BelowCache {
             }
         }
         self.reclaim.push(pending);
-        job.set(MaterialCacheState::Ready);
+        self.mark_ready(&job);
         Ok(())
     }
 
@@ -279,7 +277,7 @@ impl BelowCache {
             let Some(pages) = self.allocations.remove(&old) else { continue };
             for at in &pages {
                 if let Some(page) = self.pages.get_mut(at) {
-                    page.pixels.use_allocation(new.clone());
+                    page.use_allocation(new.clone());
                 }
             }
             self.allocations.insert(new, pages);
@@ -298,8 +296,8 @@ fn page_coordinates(region: CompositeRegion) -> impl Iterator<Item = [u32; 2]> {
 
 impl Drop for BelowCache {
     fn drop(&mut self) {
-        for page in self.pages.values() {
-            page.job.set(MaterialCacheState::Retry);
+        for state in self.ready_jobs.iter().filter_map(Weak::upgrade) {
+            state.store(MaterialCacheState::Retry as u8, Ordering::Release);
         }
     }
 }
