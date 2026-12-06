@@ -239,9 +239,9 @@ impl NeighbourhoodGpu {
         if filter.uses_box() {
             for step in 0..2 * BOX_PASSES {
                 let vertical = step >= BOX_PASSES;
-                let line_count = if vertical { width } else { height };
+                let groups = super::box_groups(width, height, vertical, filter.radius);
                 let target = region.blur[step % 2];
-                run(&self.box_blur, [region.original, source, target, u32::from(vertical)], step == 0, [line_count.div_ceil(LINE_WORKGROUP), 1]);
+                run(&self.box_blur, [region.original, source, target, u32::from(vertical)], step == 0, groups);
                 source = target;
             }
         }

@@ -496,6 +496,8 @@ pub enum StackTarget {
 }
 
 pub(crate) struct ActiveStroke {
+    /// A native mouse release owns the readback while the compositor still sees the stroke.
+    pub releasing: bool,
     pub display_id: u64,
     pub display_tiles: BTreeSet<(u32, u32)>,
     pub ts: usize,
@@ -523,6 +525,7 @@ pub(crate) struct ActiveStroke {
     pub before: Document,
     /// Document revision before any edits made during the stroke.
     pub start_revision: u64,
+    pub start_save_revision: u64,
     pub label: String,
     /// The commit's destination tiles, copied as the stroke reaches them.
     pub staging: texturecraft_paint::Staging,
@@ -669,7 +672,6 @@ pub struct Session {
     pub project_open: bool,
     pub modified: bool,
     /// Edits to saved data, independent of viewport and tool changes.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) save_revision: u64,
     /// Bumps on every document change.
     pub revision: u64,
@@ -768,7 +770,6 @@ impl Session {
             path: None,
             project_open: true,
             modified: false,
-            #[cfg(not(target_arch = "wasm32"))]
             save_revision: 0,
             revision: 1,
             log: crate::log::SessionLog::new(),
@@ -799,10 +800,7 @@ impl Session {
     pub fn switch_to(&mut self, mut next: Session) {
         // Invalidate caches even when both projects were loaded with the same revision
         next.revision = self.revision.wrapping_add(1);
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            next.save_revision = self.save_revision.wrapping_add(1);
-        }
+        next.save_revision = self.save_revision.wrapping_add(1);
 
         next.viewport = self.viewport;
         next.flatten_device = self.flatten_device.take();
@@ -1192,10 +1190,7 @@ impl Session {
     pub fn mark_modified(&mut self) {
         self.modified = true;
         self.revision = self.revision.wrapping_add(1);
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.save_revision = self.save_revision.wrapping_add(1);
-        }
+        self.save_revision = self.save_revision.wrapping_add(1);
     }
 
     /// Make caches agree with the project's texture sets (resolution or channel changes). Fails,

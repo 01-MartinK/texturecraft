@@ -19,6 +19,7 @@ use crate::gpu_composite::{CompositeProgram, GPU_PIPELINES_PENDING};
 use crate::readback::Readback;
 use crate::renderer::Renderer;
 
+mod histogram;
 mod preview_inputs;
 pub use preview_inputs::PreviewInputs;
 
@@ -157,6 +158,7 @@ mod tests {
         let bytes = |result| match result {
             PreviewResult::Maps((_, mut maps)) => maps.remove(0),
             PreviewResult::Thumbnail(_, _, rgba) => rgba,
+            PreviewResult::Histogram(_) => panic!("these jobs make display maps and thumbnails"),
         };
 
         for shift in [4, 5] {
@@ -167,7 +169,7 @@ mod tests {
             compositor.renderer.as_mut().unwrap().release_all_composite_inputs();
 
             let mut results = [None, None];
-            let slices = (size as usize * size as usize * 8).div_ceil(crate::gpu_memory::UploadBudget::BYTES);
+            let slices = (size as usize * size as usize * 8).div_ceil(crate::gpu_memory::StagingBudget::BYTES);
             for _ in 0..jobs.len() * (slices + 1) {
                 gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
                 for (job, result) in jobs.iter().zip(&mut results) {

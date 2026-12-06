@@ -240,17 +240,25 @@ impl Thumbs {
         true
     }
 
-    /// Request once per asset and size; return None while pending or after failure
+    /// Request once per asset and size. A failed filter shows the empty thumbnail.
     /// Hover requests take priority in the native worker
     fn worker_rendered(&mut self, ctx: &egui::Context, preview: ShelfPreview, size_px: usize, hover: bool) -> Option<TextureHandle> {
         self.receive(ctx);
 
         let key = self.worker_key(&preview, size_px);
+        let filter = matches!(preview, ShelfPreview::Filter(_));
         if !self.rendered.contains_key(&key) && self.may_request(ctx) {
             let queued = self.worker.request(ctx, PreviewRequest { key: key.clone(), preview, size_px, hover });
             self.rendered.insert(key.clone(), if queued { WorkerPreview::Rendering } else { WorkerPreview::Failed });
         }
 
+        if filter
+            && !hover
+            && let Some(entry @ WorkerPreview::Failed) = self.rendered.get_mut(&key)
+        {
+            let empty = ColorImage::filled([1, 1], Color32::TRANSPARENT);
+            *entry = WorkerPreview::Ready(ctx.load_texture(format!("thumb_{key}"), empty, TextureOptions::LINEAR));
+        }
         self.ready(&key)
     }
 
@@ -407,7 +415,7 @@ impl Thumbs {
 
     /// Sphere thumbnail of library filter `id` applied to a sample material
     pub fn filter(&mut self, ctx: &egui::Context, id: &'static str) -> Option<TextureHandle> {
-        self.shelf(ctx, ShelfPreview::Filter(id), SPHERE_PX)
+        self.worker_rendered(ctx, ShelfPreview::Filter(id), SPHERE_PX, false)
     }
 
     /// Grayscale swatch of procedural `kind`
@@ -636,6 +644,40 @@ mod tests {
     use crate::orb_shape::OrbShape;
 
     static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn opening_filters_returns_while_the_first_preview_is_pending() {
+        let ctx = egui::Context::default();
+        let (requests, jobs) = std::sync::mpsc::channel();
+        let (_sender, results) = std::sync::mpsc::channel();
+        let mut thumbs = Thumbs { worker: PreviewWorker::Running { requests, pending: Default::default(), results }, ..Thumbs::default() };
+        for _ in 0..2 {
+            assert!(thumbs.filter(&ctx, "blur").is_none());
+        }
+
+        assert_eq!(jobs.try_iter().count(), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn failed_filter_previews_stop_showing_as_pending() {
+        let ctx = egui::Context::default();
+        let mut thumbs = Thumbs { worker: PreviewWorker::Stopped, ..Thumbs::default() };
+        let empty = thumbs.filter(&ctx, "blur").expect("failed preview has a terminal placeholder");
+
+        assert_eq!(thumbs.filter(&ctx, "blur").unwrap().id(), empty.id());
+
+        let preview = ShelfPreview::Filter("blur");
+        let small_key = thumbs.worker_key(&preview, SPHERE_PX);
+        let small = ctx.load_texture("valid small preview", ColorImage::filled([2, 2], Color32::WHITE), TextureOptions::LINEAR);
+        thumbs.rendered.insert(small_key, WorkerPreview::Ready(small.clone()));
+        let hover_size = 2 * SPHERE_PX;
+
+        assert!(thumbs.big(&ctx, preview.clone(), hover_size).is_none());
+        assert!(thumbs.rendered_big(&ctx, &preview, hover_size).is_none());
+        assert_eq!(thumbs.filter(&ctx, "blur").unwrap().id(), small.id());
+    }
 
     #[test]
     fn the_pictures_of_a_removed_generator_go() {

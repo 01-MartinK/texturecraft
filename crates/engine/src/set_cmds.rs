@@ -270,6 +270,9 @@ impl ResizeTask {
         let cache = (crate::session::uv_layout(&old) == crate::session::uv_layout(set)).then(|| SetCache::new(&mesh, set)).transpose()?;
         let cache_built = Instant::now();
         if let Some(cache) = &cache {
+            if crate::log::gpu_diagnostics_enabled() && !replay.is_empty() {
+                log.performance(format!("GPU trace stroke history replay started for texture set {}", ts + 1));
+            }
             let replayed = replay.run(&mut doc.pixels, &mut doc.stroke_replays, &cache.gbuf, &scene, progress)?;
             if replayed > 0 {
                 log.performance(format!("Replayed {replayed} recorded paint strokes in {} ms", cache_built.elapsed().as_millis()));

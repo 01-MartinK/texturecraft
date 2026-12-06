@@ -126,20 +126,29 @@ impl Readback {
 
     /// Submit `enc` (holding `r`'s copy) and wait for its pixels
     fn wait(device: &wgpu::Device, queue: &wgpu::Queue, enc: wgpu::CommandEncoder, r: &Readback) -> Option<(u32, u32, Vec<u8>)> {
-        let submitted = queue.submit([enc.finish()]);
-        r.map();
+        queue.submit([enc.finish()]);
+        map_read(device, &r.buf.slice(..)).ok()?;
+        r.pixels()
+    }
+}
 
-        // Another thread polling the same device may run the map callback: wait until it ran
-        loop {
-            if device.poll(wgpu::PollType::Wait { submission_index: Some(submitted.clone()), timeout: None }).is_err() {
-                return None;
-            }
+/// A blocking reader can share its device with the viewport. Wait on our callback
+/// outside wgpu: a driver fence wait inside Device::poll holds the device read
+/// lock and prevents the UI from freeing textures for as long as that fence takes.
+pub(crate) fn map_read(device: &wgpu::Device, slice: &wgpu::BufferSlice<'_>) -> Result<(), String> {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::time::Duration;
 
-            if let Some(pixels) = r.take() {
-                return pixels;
-            }
-
-            std::thread::yield_now();
+    let (send, receive) = channel();
+    slice.map_async(wgpu::MapMode::Read, move |result| {
+        let _ = send.send(result);
+    });
+    loop {
+        device.poll(wgpu::PollType::Poll).map_err(|error| error.to_string())?;
+        match receive.recv_timeout(Duration::from_millis(1)) {
+            Ok(mapped) => return mapped.map_err(|error| error.to_string()),
+            Err(RecvTimeoutError::Disconnected) => return Err("The GPU readback callback stopped.".into()),
+            Err(RecvTimeoutError::Timeout) => {}
         }
     }
 }

@@ -12,6 +12,7 @@ pub(super) type PendingComposite = Arc<OnceLock<Arc<CompositeProgram>>>;
 pub(super) struct CompositeSubmission {
     pub(super) ts: usize,
     pub(super) program: Arc<CompositeProgram>,
+    pub(super) redraw: Option<Arc<std::sync::Mutex<texturecraft_render::renderer::MaterialRedraw>>>,
     pub(super) failed: Arc<AtomicBool>,
     pub(super) pending: PendingComposite,
     /// Set when the GPU reported a device error for this composite: its region never reached the display texture

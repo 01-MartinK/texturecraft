@@ -312,7 +312,10 @@ pub struct Toast {
     announce: bool,
 }
 
+mod paint_release;
+
 pub struct TextureCraftApp {
+    paint_release: paint_release::PaintRelease,
     pub session: Session,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) session_log_file: Option<session_log_file::SessionLogFile>,
@@ -356,6 +359,7 @@ pub struct TextureCraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     link_imports: Vec<link_import::LinkImport>,
     pub thumbs: thumbs::Thumbs,
+    histograms: histogram_cache::Histograms,
     /// The Layers panel's thumbnails and folded groups.
     pub layer_panel: layer_panel::LayerPanel,
     /// The Mesh Map Bakers rows' thumbnails
@@ -528,6 +532,7 @@ impl TextureCraftApp {
 
         let project_id = session.project_id;
         let mut app = TextureCraftApp {
+            paint_release: Default::default(),
             camera_glide: None,
             orbit_snap: None,
             uv_rotation_snap: None,
@@ -558,6 +563,7 @@ impl TextureCraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             link_imports: Vec::new(),
             thumbs: thumbs::Thumbs::default(),
+            histograms: Default::default(),
             layer_panel: layer_panel::LayerPanel::default(),
             bake_map_thumbnails: bake_mode::MapThumbnails::default(),
             live_preview: bake_mode::LivePreview::default(),
@@ -949,6 +955,11 @@ impl TextureCraftApp {
         }
 
         ctx.request_repaint_after(BAKE_POLL_INTERVAL);
+        if self.paint_release.pending() {
+            // Publish the released stroke before a completed bake creates its undo step
+            return;
+        }
+
         if let Some(running) = &mut job.current {
             let set_index = running.set_index;
 
@@ -1298,7 +1309,7 @@ impl TextureCraftApp {
     /// and written on a worker thread; the project data is shared copy-on-write).
     #[cfg(not(target_arch = "wasm32"))]
     fn autosave(&mut self, ctx: &egui::Context, now: f64) {
-        if self.save_job.is_some() {
+        if self.paint_release.pending() || self.save_job.is_some() {
             return;
         }
 
@@ -1396,6 +1407,8 @@ impl TextureCraftApp {
 impl eframe::App for TextureCraftApp {
     /// A drag that holds the pointer reads the pointer's moves as moves of a pointer no screen edge stops
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.poll_paint_release(ctx);
+        self.paint_release.order_input(raw_input, ctx, self.session.project_id);
         self.before_input(ctx);
         pointer_lock::rewrite(ctx, raw_input);
     }
@@ -1451,10 +1464,14 @@ impl eframe::App for TextureCraftApp {
             // Flattening runs on the GPU unless the GPU is turned off or composites nothing
             self.session.flatten_device = if self.ui.prefs.gpu_compositing { self.gpu.as_ref().and_then(gpu::GpuLink::flatten_device) } else { None };
         }
-        control::poll(self, ctx);
+        if !self.paint_release.pending() {
+            control::poll(self, ctx);
+        }
         shelf_updates::tick(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
-        self.run_file_dialog_answers();
+        if !self.paint_release.pending() {
+            self.run_file_dialog_answers();
+        }
         web_files::poll(self);
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
 
@@ -1527,6 +1544,9 @@ impl eframe::App for TextureCraftApp {
         menus::shortcuts(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if let Some((events, held)) = self.paint_release.take_replayed_shortcuts(self.session.project_id) {
+                menus::dispatch_forwarded_shortcuts(self, ctx, events, held);
+            }
             let events = std::mem::take(&mut self.fired_clipboard);
             menus::forwarded_shortcuts(self, ctx, events, egui::Modifiers::NONE);
         }
@@ -1558,6 +1578,7 @@ impl eframe::App for TextureCraftApp {
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.histograms.shown = false;
         let ui_start_ms = now_ms();
 
         // Baking and rendering need a project (a saved layout may start in one of them)
@@ -1628,6 +1649,9 @@ impl eframe::App for TextureCraftApp {
         let end_ms = now_ms();
         let ui_frame_ms = (end_ms - ui_start_ms) as f32;
         self.ui_ms = if self.ui_ms == 0.0 { ui_frame_ms } else { self.ui_ms * FRAME_AVERAGE_KEEP + ui_frame_ms * (1.0 - FRAME_AVERAGE_KEEP) };
+        if !self.histograms.shown {
+            self.histograms.hide();
+        }
         self.profiler.end_frame(end_ms, ui_frame_ms);
     }
 }

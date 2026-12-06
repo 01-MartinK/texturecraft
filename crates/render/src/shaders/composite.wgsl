@@ -57,6 +57,9 @@ struct Params {
 
     // Band origins locate surface, coverage and bake rows, with zero bake rows denoting a whole bake
     inputs: vec4<u32>,
+
+    // The below-layer snapshot's scratch offset, draw cut, and whether it is warm
+    below_cache: vec4<u32>,
 }
 
 // A set texel's place in the UV surface input, which may hold only a band's rows
@@ -959,12 +962,31 @@ fn thumb_slot_value(values: MaterialValues, slot: u32) -> vec3<f32> {
     return vec3(scalars[slot - 1u]);
 }
 
+fn histogram_scalar(value: f32) -> u32 {
+    let bin = u32(min(clamp(value, 0.0, 1.0) * 64.0, 63.0));
+    return bin | 0xff000000u;
+}
+
 // Encode straight alpha with sRGB colors and signed zero at mid gray
 fn thumb_texel(value: vec3<f32>, alpha: f32) -> u32 {
+    if params.thumb.y == 3u {
+        // Store the four histogram bin indices before thumbnail clipping or quantization
+        let components = vec3<u32>(min(clamp(value, vec3(0.0), vec3(1.0)) * 64.0, vec3(63.0)));
+        let luminance = u32(min(clamp(dot(value, vec3(0.3, 0.59, 0.11)), 0.0, 1.0) * 64.0, 63.0));
+
+        // A zero alpha byte marks an uncovered sample
+        return components.x | (components.y << 8u) | (components.z << 16u) | ((luminance + 1u) << 24u);
+    }
+
+    if params.thumb.y == 4u || params.thumb.y == 5u {
+        return histogram_scalar(select(value.x, value.x * 0.5 + 0.5, params.thumb.y == 4u));
+    }
+
     let a = u32(clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24u;
     if params.thumb.y == 0u {
         return (pack_srgb(value, 0.0) & 0x00ffffffu) | a;
     }
+
     var shown = value;
     if params.thumb.y == 1u {
         shown = value * 0.5 + 0.5;
@@ -988,6 +1010,46 @@ fn pickup_texel(values: MaterialValues) -> vec2<u32> {
         return vec2(to_u16(color.r) | (to_u16(color.g) << 16u), to_u16(color.b));
     }
     return vec2(pickup_component(values, 0u) | (pickup_component(values, 1u) << 16u), pickup_component(values, 2u) | (pickup_component(values, 3u) << 16u));
+}
+
+fn below_word(word: u32, index: u32) -> u32 {
+    return params.below_cache.x + word * params.band.w + index;
+}
+
+fn write_below(index: u32, state: MaterialValues) {
+    var channels = params.below_cache.w;
+    var word = 0u;
+    while channels != 0u {
+        let slot = firstTrailingBit(channels);
+        channels &= channels - 1u;
+        let value = bitcast<vec3<u32>>(material_value(state, slot));
+        output[below_word(word, index)] = value.x;
+        word += 1u;
+        if group_color_slot(slot) {
+            output[below_word(word, index)] = value.y;
+            output[below_word(word + 1u, index)] = value.z;
+            word += 2u;
+        }
+    }
+}
+
+fn read_below(index: u32, defaults: MaterialValues) -> MaterialValues {
+    var state = defaults;
+    var channels = params.below_cache.w;
+    var word = 0u;
+    while channels != 0u {
+        let slot = firstTrailingBit(channels);
+        channels &= channels - 1u;
+        var value = vec3(bitcast<f32>(output[below_word(word, index)]));
+        word += 1u;
+        if group_color_slot(slot) {
+            value.y = bitcast<f32>(output[below_word(word, index)]);
+            value.z = bitcast<f32>(output[below_word(word + 1u, index)]);
+            word += 2u;
+        }
+        store_material_value(&state, slot, value);
+    }
+    return state;
 }
 
 @compute @workgroup_size(8, 8)
@@ -1035,9 +1097,10 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     // FlattenCapture::band_uniform defines the capture slots, start modes and mask sentinel
     let capture = params.packages[3];
     if composite_mask_preview && !covered {
-        output[index] = 0xff000000u;
+        output[index] = select(0xff000000u, 0u, params.thumb.y == 5u);
         return;
     }
+
     if composite_thumb != 0u && !covered {
         output[index] = 0u;
         return;
@@ -1097,6 +1160,20 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     // Share the mask call site to avoid inlining a separate copy for each mask
     var first = 0u;
     var end = params.program.x;
+    let below_cut = params.below_cache.y;
+    let preparing_below = params.below_cache.z == 2u;
+    if preparing_below {
+        end = below_cut;
+    }
+    if covered && params.below_cache.z == 1u {
+        let cached = read_below(index, MaterialValues(base, normal, scalars, lobe_colors, lobe_values));
+        base = cached.base;
+        normal = cached.normal;
+        scalars = cached.scalars;
+        lobe_colors = cached.lobe_colors;
+        lobe_values = cached.lobe_values;
+        first = below_cut;
+    }
     if composite_mask_preview {
         first = params.anchor.w;
         end = first + 1u;
@@ -1154,6 +1231,12 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
                     output[2u * index + 1u] = 0u;
                     return;
                 }
+
+                if params.thumb.y == 5u {
+                    output[index] = histogram_scalar(mask);
+                    return;
+                }
+
                 output[index] = (u32(mask * 255.0 + 0.5) * 0x00010101u) | 0xff000000u;
                 return;
             }
@@ -1248,21 +1331,29 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     }
+    if preparing_below {
+        write_below(index, MaterialValues(base, normal, scalars, lobe_colors, lobe_values));
+        return;
+    }
+
     if composite_thumb == 1u {
         // Nothing drawn: transparent black, as the CPU leaves it
         output[index] = select(0u, thumb_texel(thumb_value / max(thumb_cover, 1e-6), thumb_cover), thumb_cover > 0.0);
         return;
     }
+
     if composite_thumb == 2u && params.thumb.z != 0u {
         let words = pickup_texel(MaterialValues(base, normal, scalars, lobe_colors, lobe_values));
         output[2u * index] = words.x;
         output[2u * index + 1u] = words.y;
         return;
     }
+
     if composite_thumb == 2u {
         output[index] = thumb_texel(thumb_slot_value(MaterialValues(base, normal, scalars, lobe_colors, lobe_values), params.thumb.x), 1.0);
         return;
     }
+
     if capture.x != 0u {
         if capture.y != 0u {
             write_capture(index, alone);

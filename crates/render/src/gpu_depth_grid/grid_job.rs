@@ -20,6 +20,15 @@ impl GridJob {
         Self { corners, triangles, origin: setup.origin, cell: setup.cell, side: setup.grid_side as u32 }
     }
 
+    /// Peak bytes of the uniform, mesh inputs, two cell buffers and the aligned copy source.
+    pub(crate) fn gpu_bytes(&self) -> u64 {
+        let side = u64::from(self.side);
+        let mesh = (self.corners.len().max(1) + self.triangles.len().max(1)) as u64 * size_of::<[u32; 4]>() as u64;
+        let cells = (side * side * 4).max(4);
+        let front = (u64::from(self.row_words()) * side * 4).max(4);
+        size_of::<[u32; 12]>() as u64 + mesh + cells * 2 + front
+    }
+
     /// Words per output row: three per cell, padded to the copy alignment
     pub(super) fn row_words(&self) -> u32 {
         (self.side * 3).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT / 4)
