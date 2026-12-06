@@ -192,6 +192,7 @@ impl Session {
         let sources = self.task_bake_sources(set, settings.maps.enabled());
 
         Ok(BakeTask {
+            mesh_id: self.mesh_id,
             low_base_color,
             ts: texture_set,
             mesh: self.bake_mesh(texture_set)?,
@@ -288,6 +289,10 @@ impl Session {
 
     /// Apply a streamed bake like [`Session::apply_bake`], keeping the buffers the preview that showed them shares
     pub fn apply_streamed_bake(&mut self, texture_set: usize, output: StreamedBake) -> Result<()> {
+        if self.mesh_id != output.mesh_id || texture_set != output.texture_set {
+            return Err(EngineError::Other("The bake belongs to another mesh or texture set.".into()));
+        }
+
         let tracer = output.tracer.clone();
         self.edit("Bake mesh maps", |session| {
             session.store_bake_maps(texture_set, output.resolution, output.height, output.maps, Some((&output.sources, output.painted_stroke)))

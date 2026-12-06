@@ -13,7 +13,7 @@ use crate::gpu_memory::{GpuMemoryBudget, UploadBudget};
 use crate::headless::Headless;
 use crate::readback::Readback;
 
-// Each full surface is 18 MiB, so a viewport needs three 8 MiB staging opportunities.
+// Each full surface is 18 MiB, so a viewport needs three 8 MiB staging opportunities
 const SIZE: u32 = 1536;
 const DISPLAY_SHIFT: u32 = 3;
 
@@ -88,7 +88,7 @@ fn competing_viewport_surfaces_finish_with_a_budget_smaller_than_one_surface() {
     gpu.renderer.set_display_shift(DISPLAY_SHIFT);
     gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((size, size), 0), ((size, size), 1)], 2);
 
-    // Compile the pipelines and obtain the pixels each set produces in isolation.
+    // Compile the pipelines and obtain the pixels each set produces in isolation
     let expected = jobs.each_ref().map(|program| {
         draw(&mut gpu, 0, program).unwrap();
         pixels(&gpu, 0, program).unwrap()
@@ -122,13 +122,38 @@ fn competing_viewport_surfaces_finish_with_a_budget_smaller_than_one_surface() {
         assert!(pixels(&gpu, set, program).unwrap() == expected[set], "set {set} did not publish its complete composite");
     }
 
-    // Switching away from the admitted set must give its waiting neighbour the budget.
+    // Switching away from the admitted set must give its waiting neighbour the budget
     gpu.renderer.release_all_composite_inputs();
     assert_eq!(draw(&mut gpu, 0, &jobs[0]).unwrap_err(), GPU_SURFACE_PENDING);
     let waiting = draw(&mut gpu, 1, &jobs[1]);
     assert_eq!(waiting.as_ref().err().map(String::as_str), Some(GPU_SURFACE_PENDING));
     gpu.renderer.retain_pending_composites(std::iter::once((1, &jobs[1])));
+    assert!(!gpu.renderer.advance_pending_surface(&gpu.device, &gpu.queue).unwrap(), "an idle frame uploaded a canceled composite");
     assert_eq!(finish_upload(&mut gpu, 1, &jobs[1], size, waiting), Ok(()), "a canceled composite held the budget");
+}
+
+#[test]
+fn a_replacement_edit_gets_its_own_paint_retry_on_the_same_surface() {
+    let Some(mut gpu) = Headless::for_required_tests() else { return };
+    gpu.renderer.set_display_shift(DISPLAY_SHIFT);
+    gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((SIZE, SIZE), 0)], 1);
+    let [first, _] = projected_programs(SIZE, [1.0, 0.0, 0.0]).unwrap();
+    let [mut replacement, _] = projected_programs(SIZE, [0.0, 0.0, 1.0]).unwrap();
+    replacement.set_surface_inputs(&Arc::new(primitives::plane(1.0, 1)), first.surface_grid().unwrap(), None).unwrap();
+    draw(&mut gpu, 0, &replacement).unwrap();
+    let expected = pixels(&gpu, 0, &replacement).unwrap();
+    draw(&mut gpu, 0, &first).unwrap();
+    assert!(pixels(&gpu, 0, &first).unwrap() != expected);
+
+    gpu.renderer.set_asynchronous_compile(true);
+    gpu.renderer.fail_next_gpu_attempts(1);
+    assert_eq!(draw(&mut gpu, 0, &first).unwrap_err(), GPU_SURFACE_PENDING);
+    gpu.renderer.retain_pending_composites(std::iter::once((0, &replacement)));
+    gpu.renderer.fail_next_gpu_attempts(1);
+    let result = draw(&mut gpu, 0, &replacement);
+
+    finish_upload(&mut gpu, 0, &replacement, SIZE, result).unwrap();
+    assert!(pixels(&gpu, 0, &replacement).unwrap() == expected);
 }
 
 #[test]
@@ -163,7 +188,7 @@ fn viewport_material_and_mask_keep_the_paint_retry_across_surface_uploads() {
         assert_eq!(gpu.renderer.compositor.as_ref().unwrap().largest_paint_words, whole, "a fresh edit inherited the retry's budget");
     }
 
-    // An independent mask can finish while the material is recovering its shared surface.
+    // An independent mask can finish while the material is recovering its shared surface
     let [material, mask] = &programs;
     let mask_words = gpu.renderer.compositor.as_ref().unwrap().largest_paint_words;
     gpu.renderer.fail_next_gpu_attempts(1);
@@ -172,7 +197,7 @@ fn viewport_material_and_mask_keep_the_paint_retry_across_surface_uploads() {
     assert_eq!(finish_upload(&mut gpu, 0, mask, SIZE, result), Ok(()));
     assert_eq!(gpu.renderer.compositor.as_ref().unwrap().largest_paint_words, mask_words, "the mask inherited the material's reduced window");
 
-    // The material still reports a second allocation failure on the next frame.
+    // The material still reports a second allocation failure on the next frame
     gpu.renderer.fail_next_gpu_attempts(1);
     assert!(crate::gpu_memory::is_out_of_memory(&draw(&mut gpu, 0, material).unwrap_err()));
 }

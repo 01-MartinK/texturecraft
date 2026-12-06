@@ -110,7 +110,8 @@ fn bench_mixed_tile_pickup() {
     let mut handoff_ms = 0.0;
     for step in 0..steps {
         let now = Instant::now();
-        // Repeat the same pass in reverse for longer drags so all inputs stay over the authored source.
+
+        // Repeat the same pass in reverse for longer drags so all inputs stay over the authored source
         let position = 12 - (step % 24).abs_diff(12);
         let point = at(diameter as f32 * (-0.35 + position as f32 * 0.10));
         if step == 0 {
@@ -143,6 +144,7 @@ fn bench_mixed_tile_pickup() {
             .map_or(display_backend.1, |entry| entry.message.as_str());
         println!("pickup routing offered={offered} display={} reason={reason}", display_backend.0);
     }
+
     // A rejected live preview can move an active GPU stroke to the CPU
     let gpu_at_commit = session.device_stroke().is_some();
     assert_eq!(actual_gpu && route != "handoff", gpu_at_commit, "the pickup route changed during the measured drag");

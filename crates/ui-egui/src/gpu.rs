@@ -192,12 +192,13 @@ impl SceneSync {
         }
         let mut errors = Vec::new();
         let mut waiting = false;
-        renderer.retain_pending_composites(self.composites.iter().map(|job| (job.ts, &job.program)));
-        for CompositeSubmission { ts, program, failed, pending, missed, underlay_drawn, written } in &self.composites {
+        renderer.retain_pending_composites(self.composites.iter().map(|job| (job.ts, job.program.as_ref())));
+        for submission in &self.composites {
+            let CompositeSubmission { ts, program, failed, missed, underlay_drawn, written, .. } = submission;
             match renderer.composite_on_gpu(device, queue, *ts, program) {
                 // The viewport keeps its last result while pipelines compile or UV rows upload
                 Err(error) if matches!(error.as_str(), GPU_PIPELINES_PENDING | GPU_SURFACE_PENDING) => {
-                    pending.store(true, Ordering::Release);
+                    submission.defer();
                     waiting = true;
                 }
 
@@ -1097,6 +1098,7 @@ impl GpuLink {
             self.active_overviews.insert(ts);
             out.overview = Some((ts, overview));
         }
+
         // Small uploads repeatedly rebuild mips and redraw the scene on software WebGL
         let finish_overviews = cfg!(target_arch = "wasm32") && !session.stroke_active() && !demand.focused();
         let budget_ms = COMPOSITE_BUDGET_MS.min(time_left_ms(0)).max(MIN_SLICE_MS);
@@ -1105,6 +1107,7 @@ impl GpuLink {
             const MAX_OVERVIEW_SLICE_MS: f64 = 2.0 * FRAME_BUDGET_MS;
             let preparing = finish_overviews && out.mesh.is_none() && !self.active_overviews.is_empty() && pending > 0;
             let previous = std::mem::replace(&mut self.last_overview_frame_ms, preparing.then_some(start_ms));
+
             // A slow presentation leaves more time between input frames to prepare background detail
             previous.filter(|_| preparing).map_or(budget_ms, |previous| budget_ms.max((start_ms - previous - COMPOSITE_BUDGET_MS).min(MAX_OVERVIEW_SLICE_MS)))
         };
@@ -2425,6 +2428,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_pending_composite_resumes_until_its_material_changes() {
+        let mut session = Session::new_project("Pending", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+        let mut state = SetCompositor::default();
+        let first = state.plan(&session, 0, 0, "", None, 0).unwrap().unwrap();
+
+        state.submission(0, first.clone()).defer();
+        let resumed = state.plan(&session, 0, 0, "", None, 0).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &resumed));
+
+        execute(&mut session, "layer.add.fill", &json!({"color": [0.0, 0.0, 1.0]})).unwrap();
+        state.submission(0, resumed).defer();
+        let replacement = state.plan(&session, 0, 0, "", None, 0).unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&first, &replacement));
+
+        let completed = Arc::downgrade(&replacement);
+        drop(state.submission(0, replacement));
+        assert!(completed.upgrade().is_none(), "the planner retained a program whose frame did not defer it");
+    }
+
+    #[test]
     fn seam_padding_falls_back_per_set_and_switching_to_island_padding_retries_gpu() {
         let mut session = Session::new_project("seams", primitives::material_ball(), "builtin:material_ball", None, 256).unwrap();
         let mut state = SetCompositor::default();
@@ -3350,7 +3374,7 @@ pub(crate) mod tests {
             let mut scene = link.sync(session, None, None, 0, 0.0);
             assert!(scene.composites.iter().all(|submission| submission.ts == 0 && !submission.program.is_neutral()));
             for submission in std::mem::take(&mut scene.composites) {
-                submission.pending.store(true, Ordering::Release);
+                submission.defer();
             }
             scene.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
             scene.overview.is_some()

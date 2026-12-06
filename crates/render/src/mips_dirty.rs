@@ -48,9 +48,10 @@ impl MipsDirty {
         if self == Self::All {
             return Self::All;
         }
+
         let mut next = Self::Clean;
         for region in self.regions() {
-            // Bilinear sampling at an odd mip dimension can reach beyond a 2×2 parent.
+            // Bilinear sampling at an odd mip dimension can reach beyond a 2×2 parent
             let size = [width, height];
             let min = std::array::from_fn(|i| (region.min[i] / 2).saturating_sub(1).min(size[i] - 1));
             let max = std::array::from_fn(|i| (region.max[i].div_ceil(2) + 1).clamp(min[i] + 1, size[i]));

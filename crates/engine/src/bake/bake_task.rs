@@ -8,6 +8,7 @@ use texturecraft_geom::{Bvh, Mesh};
 
 /// A self-contained bake task that can run on another thread
 pub struct BakeTask {
+    pub(super) mesh_id: u64,
     pub low_base_color: super::MaterialColors,
     pub ts: usize,
     pub mesh: Arc<Mesh>,
@@ -72,6 +73,8 @@ impl BakeTask {
                     let mut retained: std::collections::BTreeMap<_, _> = output.maps.into_iter().map(|(map, pixels)| (map, Arc::new(pixels))).collect();
                     retained.insert(map, data);
                     combined = Some(StreamedBake {
+                        mesh_id: self.mesh_id,
+                        texture_set: self.ts,
                         resolution: output.resolution,
                         height: output.height,
                         maps: retained,
@@ -93,6 +96,8 @@ impl BakeTask {
             None => {
                 let output = self.run(progress)?;
                 Ok(StreamedBake {
+                    mesh_id: self.mesh_id,
+                    texture_set: self.ts,
                     resolution: output.resolution,
                     height: output.height,
                     maps: output.maps.into_iter().map(|(map, pixels)| (map, Arc::new(pixels))).collect(),

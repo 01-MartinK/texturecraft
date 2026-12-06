@@ -697,7 +697,12 @@ pub struct Session {
 impl Session {
     /// A session for `project` on `mesh` (its sets must reference mesh materials), with UV-tiled sets' UVs mapped into their atlas ([`Session::source_mesh`])
     pub fn new(doc: Document, mesh: Mesh, mesh_source: Option<(String, Vec<u8>)>) -> Result<Session> {
+        Self::new_for_project(doc, mesh, mesh_source, next_mesh_id())
+    }
+
+    pub(crate) fn new_for_project(mut doc: Document, mesh: Mesh, mesh_source: Option<(String, Vec<u8>)>, project_id: u64) -> Result<Session> {
         mesh.validate().map_err(|error| EngineError::Other(error.to_string()))?;
+        doc.bake_meshes.project_id = project_id;
 
         let source = Arc::new(mesh);
         let mesh = tiled_mesh(&source, &doc.project);
@@ -716,7 +721,7 @@ impl Session {
             flatten_device: None,
             doc,
             mesh_id: next_mesh_id(),
-            project_id: next_mesh_id(),
+            project_id,
             source,
             low_poly_fingerprint: Default::default(),
             low_material_file_fingerprint: Default::default(),
@@ -1548,7 +1553,8 @@ impl Session {
         }
         let solo_view = if self.pending_tiles() > 0 { self.solo_view() } else { None };
         let order = std::iter::once(active).chain((0..self.caches.len()).filter(|ts| *ts != active));
-        // Include one committed tile in a finite frame even while new edits keep the dirty queue busy.
+
+        // Include one committed tile in a finite frame even while new edits keep the dirty queue busy
         let mut settle_due = if budget_ms.is_finite() {
             order.clone().find(|&ts| include(ts) && self.caches.get(ts).is_some_and(|cache| !cache.settle.is_empty()))
         } else {
@@ -1562,6 +1568,7 @@ impl Session {
             if out_of_time && settle_due != Some(ts) {
                 continue;
             }
+
             let Some(cache) = self.caches.get_mut(ts) else { continue };
             if ts == active
                 && budget_ms.is_finite()
@@ -1596,6 +1603,7 @@ impl Session {
                     if cache.settle.is_empty() {
                         break;
                     }
+
                     let now = clock();
                     let frame_spent = now - start >= budget_ms;
                     let settling_ms = now - *settle_start.get_or_insert(now);
@@ -1603,11 +1611,11 @@ impl Session {
                         break;
                     }
 
-                    // A costly solo view can consume the frame before the first committed tile.
+                    // A costly solo view can consume the frame before the first committed tile
                     let count = if frame_spent { 1 } else { chunk.min(initial_chunk_size) };
                     cache.dirty.extend(next_chunk(&mut cache.settle, count));
                 } else if due && let Some(tile) = cache.settle.pop_first() {
-                    // Keep the promised tile outside the priority queue so demand cannot displace it.
+                    // Keep the promised tile outside the priority queue so demand cannot displace it
                     cache.dirty.remove(&tile);
                     reserved = Some(tile);
                 }
@@ -1656,7 +1664,8 @@ impl Session {
                 changed = true;
 
                 let now = clock();
-                // Leave the end of a finite slice for variation between tile batches and the upload queue.
+
+                // Leave the end of a finite slice for variation between tile batches and the upload queue
                 const SCHEDULING_FRACTION: f64 = 0.85;
                 let remaining_ms = budget_ms * SCHEDULING_FRACTION - (now - start);
 
@@ -1682,6 +1691,7 @@ impl Session {
                     if settle_due.is_none() {
                         return changed;
                     }
+
                     out_of_time = true;
                     break;
                 }

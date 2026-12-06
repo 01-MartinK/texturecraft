@@ -6,6 +6,7 @@ pub(super) struct SurfaceCache {
     pub(super) view: wgpu::TextureView,
     pub(super) vertices: Option<wgpu::Buffer>,
     pub(super) next_row: u32,
+    pub(super) brush_pending: bool,
 }
 
 impl SurfaceCache {

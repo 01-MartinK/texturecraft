@@ -1248,7 +1248,7 @@ mod tests {
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let kinds: Vec<_> = DisplayKind::ALL.into_iter().filter(|&kind| original.writes_display(kind)).collect();
 
-        // Vary both overlap and saved area without changing the stack, brush size or GPU residency.
+        // Vary both overlap and saved area without changing the stack, brush size or GPU residency
         for gap in [1, 2, 3, 4, 6, 9, 12] {
             let edits = [(1, 1), (1 + gap, 1 + gap)];
             let size = (SIDE, SIDE);
@@ -1287,7 +1287,7 @@ mod tests {
                 .collect();
             let changed: Vec<_> = changed.into_iter().collect();
 
-            // Poison the edited output before each route so a stale display cannot satisfy the comparison.
+            // Poison the edited output before each route so a stale display cannot satisfy the comparison
             let orders = [
                 ["cpu", "joined", "split"],
                 ["split", "joined", "cpu"],

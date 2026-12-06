@@ -112,6 +112,78 @@ mod tests {
         project
     }
 
+    #[test]
+    fn interleaved_overviews_and_thumbnails_finish_under_a_shared_surface_budget() {
+        let Some(gpu) = crate::headless::Headless::for_required_tests() else { return };
+        let size = 2048;
+        let plane = primitives::plane(1.0, 1);
+        let mut mesh = plane.clone();
+        mesh.append(&plane);
+        let mesh = Arc::new(mesh);
+        let mut project = Project::new("Previews", "");
+        let colors = [[0.9, 0.1, 0.1], [0.1, 0.1, 0.9]];
+        for (ts, color) in colors.into_iter().enumerate() {
+            project.texture_sets.push(TextureSet::new("Plane", ts, size));
+            let checker = Source::Procedural { pattern: Procedural::new(ProceduralKind::Checker), low: color.map(|v| v * 0.5), high: color, ramp: Vec::new() };
+            let projection = texturecraft_core::Projection::Triplanar {
+                scale: 1.0,
+                sharpness: 6.0,
+                offset: [0.0; 3],
+                uv: Default::default(),
+                projector: Default::default(),
+            };
+            let mut fill = Fill { projection, ..Fill::default() };
+            fill.sources.insert(Channel::BaseColor, checker);
+            let layer = Layer::new(project.alloc_id(), "Checker", LayerKind::Fill(fill), &[Channel::BaseColor]);
+            project.insert_layer(ts, layer, None, false).unwrap();
+        }
+
+        let grids = [0, 1].map(|ts| Arc::new(UvGBuffer::new(&mesh, ts, size, size)));
+        let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());
+        let inputs = |ts: usize, shift| PreviewInputs {
+            project: &project,
+            ts,
+            pixels: &pixels,
+            mesh: &mesh,
+            gbuf: &grids[ts],
+            baked: &baked,
+            images: &images,
+            shift,
+            padding: None,
+        };
+        let mut compositor = PreviewCompositor::asynchronous();
+        compositor.set_memory_budget(crate::gpu_memory::GpuMemoryBudget::from_megabytes(16));
+        let overview = PreparedPreview::maps(&inputs(0, 4), &[DisplayKind::BaseColor]).unwrap();
+        let bytes = |result| match result {
+            PreviewResult::Maps((_, mut maps)) => maps.remove(0),
+            PreviewResult::Thumbnail(_, _, rgba) => rgba,
+        };
+
+        for shift in [4, 5] {
+            let thumb = PreparedPreview::thumbnail(&inputs(1, shift), ThumbOutput::Composite(Channel::BaseColor)).unwrap();
+            let jobs = [&overview, &thumb];
+            let expected = jobs.map(|job| bytes(run_until_ready(job, None, |job| compositor.run(&gpu.device, &gpu.queue, job)).unwrap()));
+            assert!(expected[0] != expected[1]);
+            compositor.renderer.as_mut().unwrap().release_all_composite_inputs();
+
+            let mut results = [None, None];
+            let slices = (size as usize * size as usize * 8).div_ceil(crate::gpu_memory::UploadBudget::BYTES);
+            for _ in 0..jobs.len() * (slices + 1) {
+                gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                for (job, result) in jobs.iter().zip(&mut results) {
+                    if result.is_none() {
+                        *result = compositor.run(&gpu.device, &gpu.queue, job).unwrap().map(bytes);
+                    }
+                }
+                if results.iter().all(Option::is_some) {
+                    break;
+                }
+            }
+
+            assert!(results == expected.map(Some), "overlapping previews must reach the pixels they produced in isolation at shift {shift}");
+        }
+    }
+
     /// The GPU preview's display maps match the CPU composite the previews used before
     #[test]
     fn a_preview_composites_on_the_gpu_as_the_cpu_does() {

@@ -1759,7 +1759,7 @@ impl Renderer {
         stroke?
     }
 
-    /// Advance one pending UV upload when a viewport frame has no composite to drive it.
+    /// Advance a UV upload started by a brush that fell back to CPU
     pub fn advance_pending_surface(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<bool, String> {
         self.compositor.as_mut().map_or(Ok(false), |compositor| compositor.advance_pending_surface(device, queue))
     }
@@ -1862,14 +1862,13 @@ impl Renderer {
         self.compositor.as_mut().is_some_and(|compositor| compositor.prewarm_pickup(device, ts))
     }
 
-    /// Whether `program`'s pipelines are compiled (starting them otherwise): with asynchronous
-    /// compiles, a composite first waits for this. An error when their compile failed.
-    fn composite_pipelines_ready(&mut self, device: &wgpu::Device, program: &CompositeProgram) -> Result<bool, String> {
-        if !self.asynchronous_compile || cfg!(target_arch = "wasm32") || !GpuCompositor::supports(device) {
+    /// Start or poll a background pipeline compile without changing how this renderer uploads surfaces
+    pub(crate) fn composite_pipelines_ready(&mut self, device: &wgpu::Device, program: &CompositeProgram) -> Result<bool, String> {
+        if program.is_neutral() || cfg!(target_arch = "wasm32") || !GpuCompositor::supports(device) {
             return Ok(true);
         }
 
-        let compile = (true, self.shared_test_pipelines, &self.compiles);
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles);
         self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile)).pipelines_ready(device, program)
     }
 
@@ -1904,7 +1903,7 @@ impl Renderer {
         retry: &mut Option<PaintRetry>,
     ) -> Result<(), String> {
         // New pipelines compile on worker threads: the set keeps its textures meanwhile
-        if !program.is_neutral() && !self.composite_pipelines_ready(device, program)? {
+        if self.asynchronous_compile && !self.composite_pipelines_ready(device, program)? {
             return Err(crate::gpu_composite::GPU_PIPELINES_PENDING.into());
         }
 
@@ -2265,6 +2264,7 @@ impl Renderer {
         if submitted == MipsDirty::Clean {
             return;
         }
+
         let set = &mut self.sets[ts];
         let mut changed = false;
         for slot in slots {
@@ -3201,6 +3201,7 @@ impl Renderer {
         if sample.is_none() && self.sets.iter().all(|set| set.mips_dirty.iter().all(|dirty| *dirty == MipsDirty::Clean)) {
             return;
         }
+
         let encoder = encoder();
         self.generate_mips(device, encoder);
         let Some(sample) = sample else { return };

@@ -231,6 +231,7 @@ mod tests {
 
     fn fixture(width: u32) -> ImageRes {
         let mut sky = ibl::environment("Sunset", width);
+
         // HDR highlights at the longitude seam and poles exercise clamping and wrap
         sky.data[0] = [240.0, 105.0, 8.0];
         let last = sky.data.len() - 1;

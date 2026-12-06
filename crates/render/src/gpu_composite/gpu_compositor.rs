@@ -259,6 +259,7 @@ impl GpuCompositor {
         self.surface(device, queue, mesh, gbuf, program.needs_surface)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn uv_surface(
         &mut self,
         device: &wgpu::Device,
@@ -266,7 +267,13 @@ impl GpuCompositor {
         mesh: &Arc<Mesh>,
         gbuf: &Arc<UvGBuffer>,
     ) -> Result<(wgpu::TextureView, wgpu::Buffer), String> {
-        self.surface(device, queue, mesh, gbuf, true)
+        let result = self.surface(device, queue, mesh, gbuf, true);
+        if matches!(&result, Err(reason) if reason == super::GPU_SURFACE_PENDING)
+            && let Some(index) = self.surface_index(&Arc::downgrade(gbuf), true)
+        {
+            self.surfaces[index].brush_pending = true;
+        }
+        result
     }
 
     /// Start a cold viewport surface before allocating its output maps. Headless jobs can finish
@@ -274,7 +281,7 @@ impl GpuCompositor {
     pub(crate) fn prewarm_surface(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ts: usize, program: &CompositeProgram) -> Result<(), String> {
         let Some((mesh, grid)) = &program.surface else { return Ok(()) };
         let bytes = grid.tri.len().saturating_mul(if program.needs_surface { 8 } else { 4 });
-        if self.viewport_uploads
+        if (self.viewport_uploads || self.memory_budget != u64::MAX)
             && bytes > UploadBudget::BYTES
             && !BandedInputs::plan(&device.limits(), program, program.filters.whole_set().is_some())?.surface
         {
@@ -282,10 +289,11 @@ impl GpuCompositor {
             let grid_key = Arc::downgrade(grid);
             if self.warming_surfaces.get(&key).is_some_and(|previous| !previous.ptr_eq(&grid_key)) {
                 self.warming_surfaces.remove(&key);
+                self.discard_unclaimed_uploads();
             }
 
             if self.memory_budget != u64::MAX && self.surface_index(&grid_key, program.needs_surface).is_none() {
-                // Spare admitted uploads. A lone oversized set may use the soft budget through its draw.
+                // Spare admitted uploads. A lone oversized set may use the soft budget through its draw
                 let vertices = if program.needs_surface { Self::surface_vertex_bytes(mesh) } else { 0 };
                 let incoming = (bytes as u64).saturating_add(vertices);
                 self.evict_for(ts, incoming);
@@ -305,17 +313,41 @@ impl GpuCompositor {
     }
 
     pub(crate) fn finish_surface(&mut self, ts: usize, output: super::CompositeOutput) {
-        self.warming_surfaces.remove(&(ts, output));
+        if self.warming_surfaces.remove(&(ts, output)).is_some() {
+            self.discard_unclaimed_uploads();
+        }
     }
 
     pub(crate) fn cancel_set_surfaces(&mut self, ts: usize) {
         self.warming_surfaces.retain(|&(set, _), _| set != ts);
+        self.discard_unclaimed_uploads();
     }
 
     pub(crate) fn retain_pending_surfaces<'a>(&mut self, jobs: impl Iterator<Item = (usize, &'a CompositeProgram)> + Clone) {
+        let before = self.warming_surfaces.len();
         self.warming_surfaces.retain(|&(ts, output), grid| {
             jobs.clone()
                 .any(|(set, program)| set == ts && program.output() == output && program.surface_grid().is_some_and(|next| Arc::as_ptr(next) == grid.as_ptr()))
+        });
+        if self.warming_surfaces.len() == before {
+            return;
+        }
+
+        // A different queued output can take over the same partially uploaded grid
+        for (ts, program) in jobs {
+            if let Some(grid) = program.surface_grid().map(Arc::downgrade)
+                && let Some(index) = self.surface_index(&grid, program.needs_surface)
+                && self.surfaces[index].next_row < self.surfaces[index].view.texture().height()
+            {
+                self.warming_surfaces.insert((ts, program.output()), grid);
+            }
+        }
+        self.discard_unclaimed_uploads();
+    }
+
+    fn discard_unclaimed_uploads(&mut self) {
+        self.surfaces.retain(|cache| {
+            cache.next_row == cache.view.texture().height() || cache.brush_pending || self.warming_surfaces.values().any(|grid| grid.ptr_eq(&cache.gbuf))
         });
     }
 
@@ -335,9 +367,11 @@ impl GpuCompositor {
         if barycentrics && grid.bary.len() != grid.tri.len() {
             return Err("The UV surface is missing barycentric data.".into());
         }
+
         if grid.width.max(grid.height) > device.limits().max_texture_dimension_2d {
             return Err("UV surface data exceeds the GPU limits".into());
         }
+
         self.release_unused_surfaces();
         let key = Arc::downgrade(grid);
         let index = match self.surface_index(&key, barycentrics) {
@@ -347,13 +381,14 @@ impl GpuCompositor {
                 let vertices = if barycentrics { Some(Self::surface_vertices(device, mesh)?) } else { None };
                 let format = if barycentrics { wgpu::TextureFormat::Rg32Uint } else { wgpu::TextureFormat::R32Uint };
                 let texture = input_texture(device, "tc_composite_uv_surface", (grid.width, grid.height), 1, format);
-                self.surfaces.push(SurfaceCache { gbuf: key, view: texture.create_view(&Default::default()), vertices, next_row: 0 });
+                self.surfaces.push(SurfaceCache { gbuf: key, view: texture.create_view(&Default::default()), vertices, next_row: 0, brush_pending: false });
                 self.surfaces.len() - 1
             }
         };
         if !self.upload_surface_slice(device, queue, index, grid)? {
             return Err(super::GPU_SURFACE_PENDING.into());
         }
+
         let surface = &self.surfaces[index];
         let vertices = if barycentrics { surface.vertices.as_ref().unwrap_or(&self.default_vertices) } else { &self.default_vertices };
         Ok((surface.view.clone(), vertices.clone()))
@@ -390,17 +425,15 @@ impl GpuCompositor {
             }
         }
 
+        surface.brush_pending = false;
         Ok(true)
     }
 
     /// A brush can start an upload and immediately fall back to CPU. Finish that input on
     /// subsequent view updates even when no layer stack requests the same surface.
     pub(crate) fn advance_pending_surface(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<bool, String> {
-        let pending = self
-            .surfaces
-            .iter()
-            .enumerate()
-            .find_map(|(i, cache)| (cache.next_row < cache.view.texture().height()).then(|| cache.gbuf.upgrade()).flatten().map(|grid| (i, grid)));
+        let pending =
+            self.surfaces.iter().enumerate().filter(|(_, cache)| cache.brush_pending).find_map(|(i, cache)| cache.gbuf.upgrade().map(|grid| (i, grid)));
         let Some((index, grid)) = pending else { return Ok(false) };
         let result = crate::gpu_trace::scoped(device, "viewport UV surface upload", || self.upload_surface_slice(device, queue, index, &grid)).and_then(|r| r);
         if result.is_err() {
@@ -411,7 +444,7 @@ impl GpuCompositor {
     }
 
     fn surface_vertex_bytes(mesh: &Mesh) -> u64 {
-        // Two vec4 per vertex, then the tangents two per 32-byte element (surface_tangent in WGSL).
+        // Two vec4 per vertex, then the tangents two per 32-byte element (surface_tangent in WGSL)
         let indices = mesh.indices.len() as u64;
         (indices + indices.div_ceil(2)) * 32
     }
@@ -516,7 +549,7 @@ impl GpuCompositor {
     pub(super) fn set_grids(&mut self, ts: usize, grids: impl IntoIterator<Item = Weak<UvGBuffer>>) {
         let mut read: Vec<Weak<UvGBuffer>> = Vec::new();
 
-        // Another output of the same set can still be waiting to draw with its own grid.
+        // Another output of the same set can still be waiting to draw with its own grid
         let warming = self.warming_surfaces.iter().filter(|((set, _), _)| *set == ts).map(|(_, grid)| grid.clone());
         for grid in grids.into_iter().chain(warming) {
             if !read.iter().any(|known| known.ptr_eq(&grid)) {
@@ -592,6 +625,7 @@ impl GpuCompositor {
     pub(crate) fn retain_texture_sets(&mut self, count: usize) {
         self.last_use.retain(|&ts, _| ts < count);
         self.warming_surfaces.retain(|&(ts, _), _| ts < count);
+        self.discard_unclaimed_uploads();
         let removed: Vec<Weak<UvGBuffer>> = self.grids.range(count..).flat_map(|(_, grids)| grids.iter().cloned()).collect();
         self.grids.retain(|&ts, _| ts < count);
         self.orphan(removed);
@@ -1763,18 +1797,14 @@ impl GpuCompositor {
         Ok(())
     }
 
-    /// Whether `program`'s pipelines are compiled; starts compiling them otherwise (on worker
-    /// threads when [`Self::set_asynchronous_compile`] is on). An error when their compile failed.
+    /// Whether the background compile of `program`'s pipelines finished, starting it on first use
     pub(crate) fn pipelines_ready(&mut self, device: &wgpu::Device, program: &CompositeProgram) -> Result<bool, String> {
         if program.underlay.is_some() && !self.underlay_binding {
             return Err("The GPU cannot bind a CPU material underlay.".into());
         }
 
         let poll = |compositor: &Self| {
-            compositor
-                .pipelines()
-                .get(device, &compositor.pipeline_layout, program, compositor.asynchronous, &compositor.compiles)
-                .map(|pipelines| pipelines.is_some())
+            compositor.pipelines().get(device, &compositor.pipeline_layout, program, true, &compositor.compiles).map(|pipelines| pipelines.is_some())
         };
         let result = poll(self);
         if !self.pipelines().retry_viewport_compile(program, &result) {
@@ -1886,7 +1916,7 @@ mod tests {
         let mut compositor = GpuCompositor::new(&gpu.device);
         compositor.set_asynchronous_compile(true);
 
-        // Give the destination a readback usage to inspect the packed texels after the retry.
+        // Give the destination a readback usage to inspect the packed texels after the retry
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d { width: grid.width, height: grid.height, depth_or_array_layers: 1 },
@@ -1902,9 +1932,11 @@ mod tests {
             view: texture.create_view(&Default::default()),
             vertices: Some(GpuCompositor::surface_vertices(&gpu.device, &mesh).unwrap()),
             next_row: 0,
+            brush_pending: false,
         });
         let first = compositor.uv_surface(&gpu.device, &gpu.queue, &mesh, &grid);
         assert_eq!(first.unwrap_err(), GPU_SURFACE_PENDING);
+        compositor.retain_pending_surfaces(std::iter::empty());
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         assert!(compositor.advance_pending_surface(&gpu.device, &gpu.queue).unwrap());
         let (ready, _) = compositor.uv_surface(&gpu.device, &gpu.queue, &mesh, &grid).unwrap();
@@ -1940,7 +1972,8 @@ mod tests {
                 let result = compositor.uv_surface(&gpu.device, &gpu.queue, &mesh, &grid);
                 longest = longest.max(call.elapsed());
                 calls += 1;
-                // Simulate the GPU completing between viewport updates. The total includes this fence.
+
+                // Simulate the GPU completing between viewport updates. The total includes this fence
                 gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
                 match result {
                     Ok(_) => break,

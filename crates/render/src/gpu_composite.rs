@@ -3225,6 +3225,7 @@ mod paint_window_tests {
     /// A program of one paint image and nothing else
     fn program_of(paint: TileImage) -> CompositeProgram {
         CompositeProgram {
+            retry_identity: Default::default(),
             underlay: None,
             filters: FilterPlan::default(),
             groups: GroupPlan::default(),

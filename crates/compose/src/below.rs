@@ -145,10 +145,34 @@ impl StackKey {
         set.bake = Default::default();
 
         let effect_ids: BTreeSet<LayerId> = render_tree.iter().filter_map(|id| project.layers.get(id)).flat_map(effect_ids).collect();
-        let reads_pixels = |id: &LayerId| render_tree.contains(id) || effect_ids.contains(id);
-        let layers = pixels.layers.iter().filter(|((id, _), _)| reads_pixels(id)).map(|(&(id, channel), image)| ((id, Some(channel)), Shared(image.clone())));
-        let masks = pixels.masks.iter().filter(|(id, _)| reads_pixels(id)).map(|(&id, image)| ((id, None), Shared(image.clone())));
-        let pixel_handles = layers.chain(masks).collect();
+        let owners = render_tree.union(&effect_ids).copied();
+        let mut pixel_handles = BTreeMap::new();
+        let subtree_channels = render_tree.len().saturating_add(effect_ids.len()).saturating_mul(Channel::ALL.len());
+
+        // Walking a hash table visits empty buckets too: scan only when it is smaller than the subtree's possible channels
+        if pixels.layers.capacity() < subtree_channels {
+            for (&(id, channel), image) in &pixels.layers {
+                if render_tree.contains(&id) || effect_ids.contains(&id) {
+                    pixel_handles.insert((id, Some(channel)), Shared(image.clone()));
+                }
+            }
+        } else if !pixels.layers.is_empty() {
+            for id in owners.clone() {
+                for channel in Channel::ALL {
+                    if let Some(image) = pixels.layer(id, channel) {
+                        pixel_handles.insert((id, Some(channel)), Shared(image.clone()));
+                    }
+                }
+            }
+        }
+
+        if !pixels.masks.is_empty() {
+            for id in owners {
+                if let Some(image) = pixels.masks.get(&id) {
+                    pixel_handles.insert((id, None), Shared(image.clone()));
+                }
+            }
+        }
 
         let mut referenced_images = BTreeSet::new();
         if !images.is_empty() {
@@ -605,6 +629,23 @@ mod tests {
         assert_eq!(unpainted.changed_tiles(&after), Some(BTreeSet::from([(1, 0)])));
         assert_eq!(after.changed_tiles(&unpainted), Some(BTreeSet::from([(1, 0)])));
         assert_eq!(before.changed_tiles(&after), Some(BTreeSet::from([(1, 0)])));
+    }
+
+    #[test]
+    fn paint_on_another_set_keeps_the_first_sets_undo_tiles_local() {
+        let (mut project, mut pixels, id) = painted();
+        pixels.layer_mut(id, Channel::BaseColor, (128, 128)).set(70, 5, &[9; 4]);
+        let first = key(&project, &pixels);
+        project.texture_sets.push(TextureSet::new("Other", 1, 128));
+        let other = project.alloc_id();
+        project.insert_layer(1, Layer::new(other, "Paint", LayerKind::Paint, &Channel::ALL), None, false).unwrap();
+        for channel in Channel::ALL {
+            pixels.layer_mut(other, channel, (128, 128)).set(4, 4, &[7; 4][..channel.components() + 1]);
+        }
+
+        assert_eq!(first, key(&project, &pixels));
+        pixels.layer_mut(id, Channel::BaseColor, (128, 128)).set(70, 5, &[3; 4]);
+        assert_eq!(first.changed_tiles(&key(&project, &pixels)), Some(BTreeSet::from([(1, 0)])));
     }
 
     #[test]

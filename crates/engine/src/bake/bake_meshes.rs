@@ -5,6 +5,7 @@ use texturecraft_geom::{Bvh, Mesh};
 /// The high-definition meshes and the cage; undo and redo restore them with the document
 #[derive(Clone, Debug, Default)]
 pub struct BakeMeshes {
+    pub(crate) project_id: u64,
     pub(crate) low_base_color: OnceLock<std::result::Result<super::MaterialColors, String>>,
     pub high: Vec<BakeMesh>,
     pub cage: Option<BakeMesh>,
@@ -13,6 +14,11 @@ pub struct BakeMeshes {
 }
 
 impl BakeMeshes {
+    /// The high-poly list and its owning project at the time a worker starts loading a file
+    pub fn high_poly_inputs(&self) -> Self {
+        Self { project_id: self.project_id, high: self.high.clone(), ..Self::default() }
+    }
+
     /// Every high poly appended into one mesh, as bakes see it
     pub fn merged_high(&self) -> Option<&MergedHigh> {
         self.merged.as_ref()

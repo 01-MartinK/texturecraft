@@ -36,6 +36,7 @@ pub struct Bvh {
 const LEAF: usize = 4;
 /// Barycentric slack for hits on shared edges, also used by the GPU traversal.
 const TRIANGLE_EDGE_SLACK: f32 = 1e-5;
+
 // Both intersection precisions reject the same near-parallel rays
 const MIN_INTERSECTION_DETERMINANT: f64 = 1e-12;
 
@@ -555,6 +556,7 @@ mod tests {
         let mesh = primitives::material_ball();
         let bvh = Bvh::new(&mesh);
         let (lo, hi) = mesh.bounds();
+
         // Captured from an inward-facing ray in the 2048² Material Ball bake
         let origin = Vec3::new(-0.2806748, 2.1104724, 0.5436711);
         let direction = Vec3::new(0.32197255, 0.31420335, -0.89309007);
@@ -649,6 +651,7 @@ mod tests {
             let mut slow: Option<f32> = None;
             for t in 0..m.triangle_count() {
                 let [x, y, z] = m.tri(t).unwrap();
+
                 // The brute-force oracle rechecks every disputed edge in double precision
                 if let Some((tt, _, _)) = Bvh::hit_tri(&[m.positions[x], m.positions[y], m.positions[z]], o, d, f32::INFINITY) {
                     slow = Some(slow.map_or(tt, |s: f32| s.min(tt)));

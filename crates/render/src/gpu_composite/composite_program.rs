@@ -1,6 +1,7 @@
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use super::INPUT_LAYER;
 use super::{MaterialUnderlay, generator_p2, generator_p3a, gpu_curvature, p3b};
+use std::sync::OnceLock;
 
 use super::{
     ANCHOR_PUBLISH_LAYER, ANCHOR_PUBLISH_MASK, Arc, BEGIN_GROUP, BTreeMap, BakedInputs, BakedMaps, BlendMode, COLOR_SELECTION_OPCODE, Channel, CompositeRegion,
@@ -18,6 +19,8 @@ const MAX_PADDING_SEARCH_RADIUS: u32 = 15;
 
 #[derive(Debug)]
 pub struct CompositeProgram {
+    /// Allocated only after an OOM and retired when the submission's inputs or output change
+    pub(crate) retry_identity: OnceLock<Arc<()>>,
     pub(super) underlay: Option<Arc<MaterialUnderlay>>,
     pub(super) operations: Vec<Operation>,
     pub(super) layer_count: u32,
@@ -94,6 +97,7 @@ impl CompositeProgram {
         const MIN_JOINED_TILE_AREAS: u64 = 2;
         const FILTERED_SAVING_DIVISOR: u64 = 3;
         const POINTWISE_SAVING_DIVISOR: u64 = 2;
+        self.retry_identity.take();
         self.separate_regions = None;
         let Some(whole) = self.region else { return };
         if tiles.len() < 2 {
@@ -144,6 +148,7 @@ impl CompositeProgram {
             return Err("The GPU layer stack reads across the CPU material boundary.");
         }
 
+        self.retry_identity.take();
         for channel in Channel::ALL.into_iter().filter(|&channel| underlay.has_channel(channel)) {
             self.display_outputs |= display_bit(DisplayKind::of_channel(channel));
         }
@@ -179,6 +184,7 @@ impl CompositeProgram {
             super::ChannelKind::Signed => 1,
             super::ChannelKind::Scalar | super::ChannelKind::NormalMap => 2,
         };
+        self.retry_identity.take();
         self.thumb = [if flat { 1 } else { 2 }, super::channel_slot(channel), encoding, 0];
         self.display_outputs = display_bit(DisplayKind::BaseColor);
         Ok(())
@@ -205,6 +211,7 @@ impl CompositeProgram {
             slots |= super::channel_slot(channel) << (8 * k);
             encodings |= encoding << (2 * k);
         }
+        self.retry_identity.take();
         self.thumb[1..4].copy_from_slice(&[slots, encodings, channels.len() as u32]);
         self.display_outputs = display_bit(DisplayKind::Normal);
         Ok(())
@@ -217,6 +224,7 @@ impl CompositeProgram {
 
     /// Write `capture`'s four f32 per texel in place of the display maps (a mask preview: its mask)
     pub fn set_capture(&mut self, capture: super::FlattenCapture) {
+        self.retry_identity.take();
         self.capture = Some(capture);
         self.display_outputs = display_bit(DisplayKind::BaseColor);
     }
@@ -262,12 +270,14 @@ impl CompositeProgram {
 
     /// Let the shader sample the nearest covered UV texel for island padding.
     pub fn set_coverage(&mut self, coverage: Arc<UvGBuffer>, radius: u32) {
+        self.retry_identity.take();
         self.coverage = Some((coverage, if self.mask_preview || self.is_thumbnail() { 0 } else { radius.min(MAX_PADDING_SEARCH_RADIUS) }));
     }
 
     /// Resolve named images used by authored fills, decals and Tile Generators, and the
     /// environment's diffuse light (an imported environment is an image).
     pub fn set_tile_images(&mut self, images: &ImageStore) {
+        self.retry_identity.take();
         self.tile_patterns.set_images(images);
         self.material_images.set_images(images);
         self.micro.set_images(images);
@@ -308,12 +318,14 @@ impl CompositeProgram {
     #[cfg(test)]
     pub(super) fn set_environment(&mut self, environment: &EnvironmentSh) {
         if let Some(late) = &mut self.environment {
+            self.retry_identity.take();
             late.set(environment);
         }
     }
 
     /// Mesh-space projections and generators share the viewport's surface and bake inputs.
     pub fn set_surface_inputs(&mut self, mesh: &Arc<Mesh>, gbuf: &Arc<UvGBuffer>, baked: Option<&BakedMaps>) -> Result<(), &'static str> {
+        self.retry_identity.take();
         let bounds = mesh.bounds();
         self.material_images.set_surface(mesh, bounds);
         if self.needs_surface || !self.geometry.parts.is_empty() {
@@ -817,6 +829,7 @@ impl CompositeProgram {
         generator_p2::compile_captures(&mut procedural.micro, project, pixels, ts, remaining, brush_alpha.is_some())?;
 
         Ok(Self {
+            retry_identity: OnceLock::new(),
             underlay: None,
             operations,
             layer_count,
@@ -918,6 +931,7 @@ impl CompositeProgram {
         generator_p2::compile_captures(&mut procedural.micro, project, pixels, ts, &mut remaining, brush_alpha.is_some())?;
 
         Ok(Self {
+            retry_identity: OnceLock::new(),
             underlay: None,
             operations,
             layer_count: 1,

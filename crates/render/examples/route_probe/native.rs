@@ -95,6 +95,7 @@ fn closest(baker: &GpuBaker, state: &str, count: usize, cpu_first: bool, chunked
         "resident" => {
             let mut cpu = CpuTracer.scene(&meshes)?;
             let mut gpu = baker.scene(&meshes)?;
+
             // Both paths have processed this batch. The GPU scene and its I/O buffers are resident
             drop(cpu.closest(0, &batch, false)?);
             drop(gpu_hits(gpu.as_mut(), &batch, chunked)?);
@@ -106,6 +107,7 @@ fn closest(baker: &GpuBaker, state: &str, count: usize, cpu_first: bool, chunked
                 let small_bvh = Bvh::new(&small);
                 baker.scene(&[trace_mesh(&small, &small_bvh)])?.closest(0, &batch[..1], false)?;
             }
+
             // The geometry is already present on the CPU. Charge each path for its own scene setup
             paired(cpu_first, || CpuTracer.scene(&meshes)?.closest(0, &batch, false), || gpu_hits(baker.scene(&meshes)?.as_mut(), &batch, chunked))?
         }
