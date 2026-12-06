@@ -160,17 +160,23 @@ mod tests {
         gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((64, 64), 0)], 1);
         gpu.renderer.set_asynchronous_compile(true);
 
-        // Keep the workers queued until the initial progress has been observed
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
         let folder = tempfile::tempdir().unwrap();
         let cached = gpu.renderer.open_pipeline_cache(&gpu.device, folder.path(), "test");
         let first = program(&project(8.0));
         let compiles = gpu.renderer.pipeline_compiles();
-        pool.install(|| {
-            assert_eq!(gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &first), Err(GPU_PIPELINES_PENDING.to_string()));
-            let progress = compiles.progress().unwrap();
-            assert!(progress.total > progress.done, "the viewport's notice counts the queued compiles");
-        });
+        // An earlier interactive job owns this device's compiler until we have observed the queued work.
+        let (unblock, blocked) = std::sync::mpsc::channel::<()>();
+        compiles
+            .device_pipelines()
+            .queue
+            .submit(crate::compile_queue::Priority::Interactive, move || {
+                let _ = blocked.recv();
+            })
+            .unwrap();
+        assert_eq!(gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &first), Err(GPU_PIPELINES_PENDING.to_string()));
+        let progress = compiles.progress().unwrap();
+        assert!(progress.total > progress.done, "the viewport's notice counts the queued compiles");
+        drop(unblock);
 
         let started = Instant::now();
         loop {
