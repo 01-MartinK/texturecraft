@@ -192,7 +192,8 @@ agents* switch in the ArtCraft settings decides instead, and the page also sets 
 what happens while TextureCraft is closed. Then register plain `texturecraft-cli mcp` (no
 `--headless`, no roots): tool calls go to the open window, which `mcp` finds by itself through the
 connection file the window publishes in its settings folder (no port or token in the client's
-configuration). Its files are opened and saved in the agent folders, by default
+configuration). A window started with `--control` doesn't publish it, so start TextureCraft
+without `--control` for this setup (or use `mcp --bridge` for that run). Its files are opened and saved in the agent folders, by default
 `Documents/ArtCraft/Agents/TextureCraft` (folders saved on that page win, also after the flag is
 gone). A session that went without a window (TextureCraft closed, or agents off) stays so until
 the MCP client restarts it: restart it after opening TextureCraft or turning agents on. While agents

@@ -494,7 +494,8 @@ A `prefs` object without `language` sets the system language (`""`), the default
   the session works without a window (headless, below). While agents may use TextureCraft but it is
   closed, `--when-closed launch|headless|error` decides (with the `AI-MCP` flag also Edit › Settings ›
   AI Agents › *When TextureCraft is closed*, which `--when-closed` overrides): open TextureCraft and wait for
-  it, work without a window in the agent folders, or answer with an error asking to open it. A
+  it, work without a window in the agent folders (a `--read-root` or `--write-root` given to `mcp`
+  replaces the agent folder for its direction), or answer with an error asking to open it. A
   session that went without a window (TextureCraft closed, or agents off) stays so until the MCP
   client restarts it, so the project doesn't move under the agent: restart the client after opening
   TextureCraft or turning agents on.
