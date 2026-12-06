@@ -77,6 +77,32 @@ pub(crate) fn wait_for_submission(device: &wgpu::Device, queue: &wgpu::Queue, su
     }
 }
 
+/// Submit a background upload's staged writes and let them retire without a blocking wait: the
+/// worker polls, so the viewport's own submissions never queue behind its device wait.
+pub(crate) fn settle(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String> {
+    let submission = queue.submit([]);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        // Short sleeps for quick writes, backing off to about 2 ms for long ones
+        let mut sleep = std::time::Duration::from_micros(200);
+        loop {
+            match device.poll(wgpu::PollType::Wait { submission_index: Some(submission.clone()), timeout: Some(std::time::Duration::ZERO) }) {
+                Ok(_) => return Ok(()),
+                Err(wgpu::PollError::Timeout) => {
+                    std::thread::sleep(sleep);
+                    sleep = (sleep * 2).min(std::time::Duration::from_millis(2));
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (device, submission);
+        Ok(())
+    }
+}
+
 /// Limit live staging allocations independently of the size of the persistent texture.
 /// Paint windows are also written in pieces of this size.
 pub(crate) const MAX_PENDING_BYTES: u64 = 32 << 20;
@@ -92,7 +118,13 @@ pub(crate) fn begin_band(
     preview: bool,
 ) -> Result<(), String> {
     if *pending + bytes > MAX_PENDING_BYTES {
-        drain(device, queue, preview)?;
+        // A budget marks a background upload, which retires its writes by polling (never a
+        // blocking device wait); otherwise a `preview` waits without holding the device
+        if budget.is_some() {
+            settle(device, queue)?
+        } else {
+            drain(device, queue, preview)?
+        }
         *pending = 0;
     }
     if let Some(budget) = budget {
@@ -102,21 +134,21 @@ pub(crate) fn begin_band(
     Ok(())
 }
 
-/// Write `words` to `buffer` in pieces of at most the pending limit, each counted against it,
-/// so a window larger than the limit never goes through staging at once. A `preview` waits
-/// for earlier pieces without holding the device.
+/// Write `words` to `buffer` at byte `offset` in pieces of at most the pending limit, each
+/// counted against it, so a window larger than the limit never goes through staging at once. A
+/// `preview` waits for earlier pieces without holding the device.
 pub(crate) fn write_words(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     budget: Option<&UploadBudget>,
     pending: &mut u64,
-    (buffer, words): (&wgpu::Buffer, &[u32]),
+    (buffer, offset, words): (&wgpu::Buffer, u64, &[u32]),
     preview: bool,
 ) -> Result<(), String> {
     let piece = MAX_PENDING_BYTES as usize;
     for (i, bytes) in bytemuck::cast_slice::<u32, u8>(words).chunks(piece).enumerate() {
         begin_band(device, queue, budget, pending, bytes.len() as u64, preview)?;
-        queue.write_buffer(buffer, (i * piece) as u64, bytes);
+        queue.write_buffer(buffer, offset + (i * piece) as u64, bytes);
     }
     Ok(())
 }

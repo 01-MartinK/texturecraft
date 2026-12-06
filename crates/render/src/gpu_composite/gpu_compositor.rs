@@ -1,6 +1,7 @@
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use super::PRE_PASS_CHUNK_WINDOWS;
 use super::below_cache::{BelowCache, CacheLayout, MATERIAL_CACHE_BATCH, MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState, PageCodec, RestoreRegion};
+use super::paint_tile_cache::{PaintTileCache, PaintTilePlan};
 use super::{FIRST_GENERATOR, MaterialCacheUse, MaterialUnderlay, generator_p2, generator_p3a, p3b};
 use crate::gpu_memory::StagingBudget;
 use crate::mips_dirty::MipsDirty;
@@ -157,6 +158,8 @@ pub(crate) struct GpuCompositor {
     /// The projector depth raster's passes, compiled when a program first culls by depth
     pub(super) projector_depth: Option<crate::gpu_image_source::GpuProjectorDepth>,
     pub(super) paint_upload: Option<wgpu::Buffer>,
+    /// Paint tiles kept between the composites of a moving region
+    paint_tiles: Option<super::paint_tile_cache::PaintTileCache>,
     /// The memory retry's paint window is half the largest window the failed attempt uploaded.
     /// None uses what the device binds.
     pub(crate) paint_word_limit: Option<usize>,
@@ -328,6 +331,7 @@ impl GpuCompositor {
             tile_images: BTreeMap::new(),
             projector_depth: None,
             paint_upload: None,
+            paint_tiles: None,
             paint_word_limit: None,
             largest_paint_words: 0,
             underlay_binding,
@@ -642,7 +646,7 @@ impl GpuCompositor {
     }
 
     fn held_bytes(&self) -> u64 {
-        let held = self.cached_input_bytes();
+        let held = self.cached_input_bytes() + self.paint_tiles.as_ref().map_or(0, PaintTileCache::bytes);
         #[cfg(not(target_arch = "wasm32"))]
         let held = held + self.warm_slot.bytes();
         held
@@ -687,6 +691,11 @@ impl GpuCompositor {
 
     /// Free every texture set's cached inputs and working buffers after the GPU ran out of memory,
     /// keeping the compiled pipelines
+    /// Free the paint tiles kept for a stroke's moving region, once the stroke has ended
+    pub(crate) fn release_paint_tiles(&mut self) {
+        self.paint_tiles = None;
+    }
+
     pub(crate) fn release_all_inputs(&mut self) {
         self.clear_baked_inputs();
         self.tile_images.clear();
@@ -704,6 +713,7 @@ impl GpuCompositor {
         self.orphan_grids.clear();
         self.scratch = None;
         self.paint_upload = None;
+        self.paint_tiles = None;
         self.warm_capture = None;
         self.warm_scratch = None;
         self.warm_paint_upload = None;
@@ -752,6 +762,8 @@ impl GpuCompositor {
     }
 
     pub(crate) fn retain_texture_sets(&mut self, count: usize) {
+        // Its tiles may belong to a removed set
+        self.paint_tiles = None;
         self.last_use.retain(|&ts, _| ts < count);
         self.warming_surfaces.retain(|&(ts, _), _| ts < count);
         self.discard_unclaimed_uploads();
@@ -1931,7 +1943,7 @@ impl GpuCompositor {
                         mapped_at_creation: false,
                     })),
                 };
-                crate::gpu_memory::upload_budget::write_words(device, queue, None, staged, (paint, packed), preview)
+                crate::gpu_memory::upload_budget::write_words(device, queue, None, staged, (paint, 0, packed), preview)
             };
 
             // Bound the uploads still in flight by the windows' limit, as the windows below do. Background
@@ -2155,10 +2167,32 @@ impl GpuCompositor {
             cursor.whole_unit = 0;
         }
         let start_window = warm_window.as_deref().filter(|cursor| cursor.paint_words == max_words).map_or(0, |cursor| cursor.next);
+
+        // A regional draw (a stroke's frames) keeps its paint tiles on the device for the next
+        // overlapping window, within the device's paint limit and any set memory budget
+        let tile_limit = (self.paint_word_limit.is_none() && warm_window.is_none() && program.region.is_some()).then(|| {
+            let budget = if self.memory_budget == u64::MAX { u64::MAX } else { self.memory_budget.saturating_sub(self.held_bytes()) / 4 };
+            (max_words as u64).min(budget)
+        });
+        // Any other draw ends the moving region: its tiles and buffer go
+        if tile_limit.is_none() {
+            self.paint_tiles = None;
+        }
         for (index, (chunk, window, words)) in windows.into_iter().enumerate().skip(start_window) {
             // The chunk's paint and banded inputs stay resident until its submission runs
             let input_band = input_rows(chunk, shift, reach, source_size.1);
-            let paint_bytes = (words * 4) as u64;
+            let tiles = match (&window, tile_limit) {
+                (CompositePaintWindow::Uniform(tiles), Some(limit)) => {
+                    let plan = PaintTileCache::plan(self.paint_tiles.as_ref(), &program.paint, *tiles, limit);
+                    // A window the cache cannot take uploads directly; the next one builds a cache of its size
+                    if plan.is_none() {
+                        self.paint_tiles = None;
+                    }
+                    plan
+                }
+                _ => None,
+            };
+            let paint_bytes = tiles.as_ref().map_or((words * 4) as u64, PaintTilePlan::bytes);
             let bytes = paint_bytes + if banded.any() { banded.bytes(program, source_size.1, input_band) } else { 0 };
             if pending_bytes + bytes > (max_words * 4) as u64 && last_submission.is_some() {
                 if let Some(cursor) = &mut warm_window {
@@ -2187,21 +2221,32 @@ impl GpuCompositor {
                 return Err(GPU_PIPELINES_PENDING.into());
             }
 
-            window.pack(&program.paint, words, &mut packed);
             let [paint_x, paint_y, paint_columns, paint_rows] = window.params();
+            let paint = match tiles {
+                Some(plan) => {
+                    // The cache replaces the window-sized upload buffer
+                    self.paint_upload = None;
+                    PaintTileCache::upload(&mut self.paint_tiles, device, queue, plan, &mut staged, preview)?;
+                    self.paint_tiles.as_ref().ok_or("The paint tile cache is missing.")?.buffer()
+                }
+                None => {
+                    window.pack(&program.paint, words, &mut packed);
 
-            // The paint buffer holds the paint alone; the banded inputs have buffers of their own
-            let upload_size = paint_bytes.max(4).next_power_of_two().min((max_words * 4) as u64);
-            if self.paint_upload.as_ref().is_none_or(|buffer| buffer.size() < paint_bytes) {
-                self.paint_upload = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("tc_composite_paint"),
-                    size: upload_size,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-            }
-            let paint = self.paint_upload.as_ref().ok_or("paint upload buffer is missing")?;
-            crate::gpu_memory::upload_budget::write_words(device, queue, None, &mut staged, (paint, &packed), preview)?;
+                    // The paint buffer holds the paint alone; the banded inputs have buffers of their own
+                    let upload_size = paint_bytes.max(4).next_power_of_two().min((max_words * 4) as u64);
+                    if self.paint_upload.as_ref().is_none_or(|buffer| buffer.size() < paint_bytes) {
+                        self.paint_upload = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("tc_composite_paint"),
+                            size: upload_size,
+                            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        }));
+                    }
+                    let paint = self.paint_upload.as_ref().ok_or("paint upload buffer is missing")?;
+                    crate::gpu_memory::upload_budget::write_words(device, queue, None, &mut staged, (paint, 0, &packed), preview)?;
+                    paint
+                }
+            };
 
             // Tiling: this chunk's rows of the inputs the device cannot hold whole
             let band_inputs = if banded.any() { Some(banded.upload(gpu, program, source_size.1, input_band)?) } else { None };
@@ -2396,7 +2441,7 @@ impl GpuCompositor {
             }
             pending_bytes += bytes;
         }
-        self.update_bytes[1] = self.paint_upload.as_ref().map_or(0, wgpu::Buffer::size);
+        self.update_bytes[1] = self.paint_upload.as_ref().map_or(0, wgpu::Buffer::size) + self.paint_tiles.as_ref().map_or(0, PaintTileCache::bytes);
         if can_use_pages {
             self.cache_use = if fully_cached {
                 MaterialCacheUse::Covered
@@ -2682,6 +2727,39 @@ mod tests {
         assert!(matches!(compositor.cache_use, MaterialCacheUse::Suffix));
         let result = Readback::blocking(device, queue, &output).unwrap().2;
         assert!(result.iter().zip(original).all(|(&cached, reference)| cached.abs_diff(reference) <= 1));
+    }
+
+    /// A stroke's regional draws keep their paint tiles, counted as held memory; a whole-set
+    /// draw afterwards frees them
+    #[test]
+    fn a_whole_set_draw_after_a_stroke_frees_the_counted_paint_tiles() {
+        use texturecraft_core::Layer;
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let size = (128, 128);
+        let color = Channel::BaseColor;
+        let mut project = Project::new("Stroke tiles", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, size.0));
+        let id = project.alloc_id();
+        project.insert_layer(0, Layer::new(id, "Paint", LayerKind::Paint, &[color]), None, false).unwrap();
+        let mut pixels = PixelStore::default();
+        pixels.layer_mut(id, color, size).set(10, 10, &[40_000, 0, 0, u16::MAX]);
+        gpu.renderer.set_texture_sets(device, queue, &[(size, 0)], 1);
+        let whole = CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
+        gpu.renderer.composite_on_gpu(device, queue, 0, &whole).unwrap();
+        let output = gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize];
+
+        let mut compositor = GpuCompositor::new(device);
+        compositor.make_room(0);
+        let region = CompositeRegion::from_pixels([0, 0], [64, 64]);
+        let stroke = CompositeProgram::try_compile_region(&project, &pixels, 0, Some(region)).unwrap();
+        compositor.compose((device, queue), &stroke, (0, size, 0, Some(region)), &[output], &mut MipsDirty::Clean).unwrap();
+        let tiles = compositor.paint_tiles.as_ref().map(super::PaintTileCache::bytes).expect("a regional draw keeps its tiles");
+        assert!(compositor.held_bytes() >= tiles);
+
+        compositor.compose((device, queue), &whole, (0, size, 0, None), &[output], &mut MipsDirty::Clean).unwrap();
+        assert!(compositor.paint_tiles.is_none());
     }
 
     #[test]

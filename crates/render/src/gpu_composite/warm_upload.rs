@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 
 use super::{GPU_PIPELINES_PENDING, uploaded_input::UploadedInput};
-use crate::gpu_memory::upload_budget::{UploadBudget, drain};
+use crate::gpu_memory::upload_budget::{UploadBudget, settle};
 
 /// A replacement compositor on the same device must wait for an old worker's final fence.
 pub(super) struct WarmSlot {
@@ -77,7 +77,7 @@ impl WarmUpload {
                 let result = crate::gpu_trace::scoped(device, "background material input", || {
                     let input = upload(device, &queue, &control);
                     // Even cancellation or a partial final window can leave writes on the queue
-                    drain(device, &queue, false)?;
+                    settle(device, &queue)?;
                     input
                 })
                 .and_then(|input| input);
@@ -192,5 +192,22 @@ mod tests {
 
         assert_eq!(replacement.bytes(), 0);
         assert!(replacement.reserve(64).is_ok());
+    }
+
+    /// A background upload larger than the pending limit retires its earlier bands by polling,
+    /// never with a blocking device wait
+    #[test]
+    fn a_background_upload_over_the_pending_limit_never_blocks_the_device() {
+        let Some(gpu) = oracle::headless() else { return };
+        let (width, height) = (2048, 1500);
+        let input = IdBake { size: [width, height], data: Arc::new(vec![0.5; (width * height * 3) as usize]) };
+        let budget = UploadBudget::new(u64::MAX);
+        crate::gpu_composite::UPLOAD_WAITS.set(0);
+
+        IdBakeCache::upload(&gpu.device, &gpu.queue, &input, Some(&budget), false).unwrap();
+        settle(&gpu.device, &gpu.queue).unwrap();
+
+        assert!(budget.bytes() > crate::gpu_memory::upload_budget::MAX_PENDING_BYTES);
+        assert_eq!(crate::gpu_composite::UPLOAD_WAITS.get(), 0);
     }
 }

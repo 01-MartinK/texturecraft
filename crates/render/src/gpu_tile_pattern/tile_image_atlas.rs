@@ -174,7 +174,7 @@ impl TileImageAtlas {
                     }
                     depth.raster_into((device, queue), &job, &texture, region.origin)?;
                     if let Some(budget) = budget {
-                        crate::gpu_memory::upload_budget::drain(device, queue, preview)?;
+                        crate::gpu_memory::upload_budget::settle(device, queue)?;
                         budget.reserve(bytes)?;
                     }
                 }

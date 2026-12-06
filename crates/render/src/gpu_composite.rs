@@ -136,10 +136,12 @@ mod live_brush;
 mod live_brush_target;
 mod operation;
 mod paint_inputs;
+mod paint_tile_cache;
 mod procedural_inputs;
 mod surface_cache;
 #[cfg(not(target_arch = "wasm32"))]
 mod uploaded_input;
+mod uv_coverage;
 #[cfg(not(target_arch = "wasm32"))]
 mod warm_upload;
 mod whole_pass;
