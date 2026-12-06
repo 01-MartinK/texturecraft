@@ -1,8 +1,9 @@
 use std::sync::{Mutex, PoisonError};
 
+use super::brush_compile::compile_brush_pipeline;
 use super::smudge::SmudgePipelines;
 use crate::cached_pipelines::CachedPipelines as _;
-use crate::gpu_trace::{compile_checked, entry, storage};
+use crate::gpu_trace::{entry, storage};
 
 #[derive(Clone)]
 pub(super) struct BrushShader {
@@ -18,7 +19,7 @@ impl BrushShader {
             return Ok(shader.clone());
         }
 
-        let ready = compile_checked(device, "GPU brush shader", || Self::new(device))?;
+        let ready = compile_brush_pipeline(device, "GPU brush shader", || Self::new(device))?;
         *shader = Some(ready.clone());
         Ok(ready)
     }
@@ -61,7 +62,7 @@ impl BrushShader {
     }
 
     pub(super) fn paint(&self, device: &wgpu::Device, alpha_kind: u32, shared_surfaces: bool) -> Result<wgpu::ComputePipeline, String> {
-        compile_checked(device, "GPU paint pipeline", || {
+        compile_brush_pipeline(device, "GPU paint pipeline", || {
             device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                 label: Some("tc_brush"),
                 layout: Some(&self.layout),
@@ -78,6 +79,6 @@ impl BrushShader {
 
     pub(super) fn smudge(&self, device: &wgpu::Device, alpha_kind: u32, shared_surfaces: bool) -> Result<SmudgePipelines, String> {
         super::smudge::check_limits(device)?;
-        compile_checked(device, "GPU smudge pipelines", || SmudgePipelines::new(device, &self.shader, &self.inputs, alpha_kind, shared_surfaces))
+        compile_brush_pipeline(device, "GPU smudge pipelines", || SmudgePipelines::new(device, &self.shader, &self.inputs, alpha_kind, shared_surfaces))
     }
 }

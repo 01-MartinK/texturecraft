@@ -1,7 +1,13 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, mpsc};
 
 use crate::PipelineCompiles;
 use crate::compile_queue::{Priority, Ticket};
+
+pub(super) fn compile_brush_pipeline<T>(device: &wgpu::Device, label: &str, build: impl FnOnce() -> T) -> Result<T, String> {
+    crate::gpu_trace::compile_checked(device, label, build)
+        .map_err(|error| if crate::gpu_memory::is_device_error(&error) { error } else { crate::gpu_memory::device_error(label, &error) })
+}
 
 pub(super) enum BrushCompile<T> {
     Empty,
@@ -39,7 +45,11 @@ impl<T: Clone + Send + 'static> BrushCompile<T> {
                 match result {
                     Ok(result) => result,
                     Err(mpsc::TryRecvError::Empty) => return Ok(None),
-                    Err(mpsc::TryRecvError::Disconnected) => Err("The GPU brush compilation worker stopped.".into()),
+                    Err(mpsc::TryRecvError::Disconnected) if foreground => build(device).inspect(|_| compiles.compiled()),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        *self = Self::Empty;
+                        return Ok(None);
+                    }
                 }
             }
             Self::Empty if foreground => build(device).inspect(|_| compiles.compiled()),
@@ -48,7 +58,8 @@ impl<T: Clone + Send + 'static> BrushCompile<T> {
                 let (device, owner) = (device.clone(), compiles.clone());
                 compiles.start();
                 let queued = compiles.device_pipelines().queue.submit(Priority::Interactive, move || {
-                    let result = build(&device);
+                    let result = catch_unwind(AssertUnwindSafe(|| build(&device)))
+                        .unwrap_or_else(|_| Err(crate::gpu_memory::device_error("GPU brush pipelines", "the compiler stopped unexpectedly")));
                     if result.is_ok() {
                         owner.compiled();
                     }
@@ -82,5 +93,23 @@ impl<T: Clone + Send + 'static> BrushCompile<T> {
                 Err(error)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_worker_can_recompile_and_a_driver_panic_is_a_device_error() {
+        let Some(gpu) = crate::headless::Headless::for_required_tests() else { return };
+        let compiles = gpu.renderer.pipeline_compiles();
+        let (sender, receiver) = mpsc::channel();
+        drop(sender);
+        let mut slot = BrushCompile::Pending(receiver, Ticket::default());
+        assert_eq!(slot.get(&gpu.device, &compiles, true, |_| Ok(7)), Ok(Some(7)));
+
+        let error = compile_brush_pipeline::<()>(&gpu.device, "test brush pipeline", || panic!("driver panic")).unwrap_err();
+        assert!(crate::gpu_memory::is_device_error(&error));
     }
 }

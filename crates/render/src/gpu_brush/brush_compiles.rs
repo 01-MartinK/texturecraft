@@ -1,10 +1,14 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use super::{BrushPipelineKey, LIBRARY_ALPHA_KIND, brush_compile::BrushCompile, brush_shader::BrushShader, smudge::SmudgePipelines};
+use super::{
+    BrushPipelineKey, LIBRARY_ALPHA_KIND,
+    brush_compile::{BrushCompile, compile_brush_pipeline},
+    brush_shader::BrushShader,
+    smudge::SmudgePipelines,
+};
 use crate::PipelineCompiles;
 use crate::gpu_alpha::AlphaGenerator;
-use crate::gpu_trace::compile_checked;
 
 pub(crate) type StrokePipelines = (wgpu::ComputePipeline, Option<SmudgePipelines>, Option<Arc<AlphaGenerator>>);
 
@@ -47,7 +51,7 @@ impl BrushCompiles {
         let library_tip = if alpha_kind == LIBRARY_ALPHA_KIND {
             self.library_tip
                 .get(device, compiles, foreground, |device| {
-                    compile_checked(device, "GPU library brush tip pipelines", || Arc::new(AlphaGenerator::new(device)))
+                    compile_brush_pipeline(device, "GPU library brush tip pipelines", || Arc::new(AlphaGenerator::new(device)))
                 })?
                 .map(Some)
         } else {
