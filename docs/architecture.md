@@ -29,6 +29,8 @@ L5  ui-egui   the egui shell (swappable)
 `cargo xtask layers` enforces that a crate depends only on lower layers and that nothing below
 `ui-egui` touches egui, eframe, winit or rfd.
 
+Features with both CPU and GPU paths can measure the cost of device startup, scene upload and resident execution at their caller boundary. The routing guide provides the calibration command and the measured brackets. [CPU/GPU routing measurements](optimization-refactor/performance-routing.md)
+
 ## The UV-space G-buffer: one source of truth
 
 For every texture set (one per mesh material) `geom::UvGBuffer` rasterizes the mesh's UV layout
@@ -61,9 +63,11 @@ planar, spherical or cylindrical projections) or image resources; masks evaluate
 stack (painted bitmaps, fills, mesh-map generators, levels, filters, ID color selection,
 compare); a layer's geometry mask (mesh part names) zeroes its mask on texels whose triangle, from
 the UV G-buffer, lies in another part; each enabled channel blends with its mode and opacity. Only
-dirty tiles are recomposited
-(a stroke dirties the tiles it touches), then padded, converted to display formats and uploaded to
-the GPU.
+dirty tiles are recomposited. Interactive CPU evaluation works in bounded groups when filters
+need neighboring tiles. The viewport prioritizes touched tiles during display conversion and
+limits the aligned payload it queues in one frame. On an eligible GPU layer stack, two distant
+edits can use separate dispatches when their filter-expanded regions save enough work. Each
+dispatch samples the same layer inputs and retains the surrounding display pixels.
 
 Flatten layer, Flatten folder, Flatten all instances and Clone from layer work out their pixels on
 the GPU while GPU compositing is on: `engine::flatten_device` is the hook, which the desktop app (its
@@ -83,8 +87,9 @@ the folders holding it are flattened as if shown, on the GPU and on the CPU. The
 GPU compositing is off, the adapter cannot composite, or on the web (the result is read back with a
 blocking wait). Otherwise a case the GPU cannot flatten (anything the GPU compositor does not compile)
 stops the flatten with its reason. Out of GPU memory, a
-capture frees its texture and the compositor's buffers and tries once more. The smudge and clone
-brushes' composite pickup, layer thumbnails and export stay on the CPU.
+capture frees its texture and the compositor's buffers and tries once more. Eligible native smudge
+and clone strokes can have the GPU compositor prepare their pickup source. The CPU compositor
+also supports pickup and serves layer thumbnails and export.
 
 The CPU compositor is the reference for everything users see and export. Export
 (`formats::export`) reads the same composite, adds height-to-normal (Sobel) combined with the
@@ -125,14 +130,17 @@ copies that tile's texels.
 
 ## Rendering
 
-`render::Renderer` draws the mesh with metal/roughness PBR: GGX specular with height-correlated
-Smith visibility, Lambert diffuse, image-based lighting from procedural studio environments
-(prefiltered on the CPU into a mip chain for specular, nine spherical-harmonic coefficients for
-diffuse), the analytic split-sum environment BRDF, horizon fading, baked AO, height-to-normal and
-the painted normal channel. Debug views show any channel, any baked mesh map or a UV checker.
-The 2D view draws the UV layout with the material and a wireframe. Everything is fragment passes,
-so it runs on Vulkan, Metal, DX12, WebGPU and WebGL2. `render::headless` renders without a window
-(CLI, MCP, tests).
+`render::Renderer` draws the mesh with metal/roughness PBR, GGX specular with height-correlated
+Smith visibility, Lambert diffuse, the analytic split-sum environment BRDF, horizon fading, baked
+AO, height-to-normal and the painted normal channel. The environment supplies a prefiltered mip
+chain for specular and nine spherical-harmonic coefficients for diffuse. A native viewport prepares
+lighting changes on a worker and shows the previous environment until both parts are ready. Large
+imported HDRs can use compute on the existing device. The CPU path also serves small imports,
+procedural skies, software renderers and the browser. Headless lighting changes complete synchronously.
+
+Debug views show any channel, any baked mesh map or a UV checker. The 2D view draws the UV layout
+with the material and a wireframe. The drawing passes support Vulkan, Metal, DX12, WebGPU and
+WebGL2. `render::headless` renders without a window for the CLI, MCP and tests.
 
 Displacement draws a dense, flat subdivision of the mesh (wgpu has no tessellation stage) and moves
 it along the normals by the height channel in the vertex shader of the 3D view and of the

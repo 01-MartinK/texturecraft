@@ -101,6 +101,7 @@ fn chosen_tracer(installed: Option<&Arc<dyn Tracer>>, enabled: bool) -> Option<A
     if cfg!(coverage) {
         return None;
     }
+
     installed.filter(|_| enabled).cloned()
 }
 
@@ -241,6 +242,7 @@ impl Session {
         if meshes.merged.is_none() && !meshes.high.is_empty() {
             return Err(EngineError::Other("the high poly meshes together hold more vertices or indices than one mesh can address".into()));
         }
+
         Ok(meshes.merged.clone())
     }
 

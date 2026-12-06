@@ -21,6 +21,11 @@
 //! the refracted ray leaves the view or shows nothing. Displacement draws a dense copy of the
 //! mesh ([`crate::subdivide`]) moved along its normals by the height channel in the vertex shader.
 
+mod environment_filter;
+mod prepared_environment;
+pub use environment_filter::EnvironmentFilter;
+pub use prepared_environment::PreparedEnvironment;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -40,7 +45,6 @@ use crate::gpu_composite::{CompositeProgram, CompositeRegion, GpuCompositor};
 use crate::gpu_quick_mask::{QuickMaskAlpha, QuickMaskGpu, QuickMaskOverlay};
 use crate::gpu_trace::{Checked, checked};
 use crate::high_poly_gpu::HighPolyGpu;
-use crate::ibl;
 use crate::mips_dirty::MipsDirty;
 use crate::missing_seam_gpu::MissingSeamGpu;
 use crate::overlay_quad::OverlayQuad;
@@ -402,7 +406,7 @@ pub fn uv_view_scale(aspect: f32, zoom: f32, size: (u32, u32)) -> [f32; 2] {
 }
 
 /// Display texture size of a set of `size` texels halved `shift` times.
-fn display_dims(size: (u32, u32), shift: u32) -> (u32, u32) {
+pub(crate) fn display_dims(size: (u32, u32), shift: u32) -> (u32, u32) {
     ((size.0 >> shift).max(1), (size.1 >> shift).max(1))
 }
 
@@ -727,6 +731,7 @@ pub struct Renderer {
     memory_failures: Vec<usize>,
     accum_pipeline: wgpu::RenderPipeline,
     env: Tex,
+    environment_filter: EnvironmentFilter,
     env_name: String,
     env_is_imported: bool,
     sh: [[f32; 4]; 9],
@@ -790,21 +795,38 @@ const AUX_NEUTRAL: [u8; 4] = [128, 128, 128, 255];
 /// A `w × h` texture filled with `texel`.
 fn neutral_tex(device: &wgpu::Device, queue: &wgpu::Queue, (w, h): (u32, u32), format: wgpu::TextureFormat, mips: u32, texel: &[u8]) -> Tex {
     let t = Tex::new(device, "tc_set", w, h, format, mips);
-    let row = texel.repeat(w as usize);
-    // Fill in bands of rows: an 8K texture's bytes at once would be hundreds of megabytes.
-    let band = (NEUTRAL_BAND_BYTES / row.len().max(1)).clamp(1, h.max(1) as usize) as u32;
-    let data = row.repeat(band as usize);
-    let mut y = 0;
-    while y < h {
-        let rows = band.min(h - y);
+    let row_bytes = w * texel.len() as u32;
+    let extent = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+    if u64::from(row_bytes) * u64::from(h) <= u64::from(NEUTRAL_BAND_BYTES) {
         queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &t.texture, mip_level: 0, origin: wgpu::Origin3d { x: 0, y, z: 0 }, aspect: wgpu::TextureAspect::All },
-            data.get(..row.len() * rows as usize).unwrap_or_default(),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row.len() as u32), rows_per_image: Some(rows) },
-            wgpu::Extent3d { width: w, height: rows, depth_or_array_layers: 1 },
+            t.texture.as_image_copy(),
+            &texel.repeat(w as usize * h as usize),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: None },
+            extent,
         );
-        y += rows;
+        return t;
     }
+
+    // Reuse one aligned band so the full atlas never occupies host-visible staging
+    let pitch = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let rows = (NEUTRAL_BAND_BYTES / pitch).clamp(1, h);
+    let bytes = u64::from(pitch) * u64::from(rows);
+    let band = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("tc_neutral_band"),
+        size: bytes,
+        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&band, 0, &texel.repeat(bytes as usize / texel.len()));
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_neutral_fill") });
+    for y in (0..h).step_by(rows as usize) {
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo { buffer: &band, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch), rows_per_image: None } },
+            wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x: 0, y, z: 0 }, ..t.texture.as_image_copy() },
+            wgpu::Extent3d { height: rows.min(h - y), ..extent },
+        );
+    }
+    queue.submit([encoder.finish()]);
     t
 }
 
@@ -816,8 +838,8 @@ fn memory_failed(failures: &mut Vec<usize>, ts: usize, error: &str) {
     }
 }
 
-/// Bytes per write when filling a texture with one texel.
-const NEUTRAL_BAND_BYTES: usize = 8 << 20;
+/// Host staging per large neutral fill, independent of the atlas height.
+const NEUTRAL_BAND_BYTES: u32 = 256 << 10;
 
 /// The bind group of a set's textures (`set_bgl`): textures, then the sampler.
 fn set_bind_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, tex: &[Tex]) -> wgpu::BindGroup {
@@ -885,6 +907,7 @@ fn hdr_renderable(device: &wgpu::Device) -> bool {
     if device.adapter_info().backend != wgpu::Backend::Gl {
         return true;
     }
+
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let _probe = texture(device, "tc_probe", [1, 1], HDR_FORMAT, MSAA, wgpu::TextureUsages::RENDER_ATTACHMENT);
     let mut error = std::pin::pin!(scope.pop());
@@ -1380,6 +1403,7 @@ impl Renderer {
             default_texels: DisplayKind::ALL.map(DisplayKind::default_texel).to_vec(),
             memory_failures: Vec::new(),
             env,
+            environment_filter: EnvironmentFilter::default(),
             env_name: String::new(),
             env_is_imported: false,
             sh: [[0.0; 4]; 9],
@@ -1413,34 +1437,31 @@ impl Renderer {
     }
 
     /// Use environment `name`: with `image`, that equirect image (an imported `.hdr`/`.exr`, or
-    /// any image, linearized), prefiltered on the CPU (rayon); otherwise the built-in of that
+    /// any image, linearized), synchronously prepared on the selected backend; otherwise the built-in of that
     /// name (no-op when already current; unknown names give the default studio).
     pub fn set_environment(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, name: &str, image: Option<&ImageRes>) {
-        let imported = image.and_then(|image| ibl::EnvImage::from_rgba(image.width, image.height, &image.rgba, image.srgb));
-        let is_imported = imported.is_some();
-        let img = match imported {
-            Some(img) => img,
-            None if !self.env_is_imported && self.env_name == name => return,
-            None => ibl::environment(name, texturecraft_compose::environment_sky::VIEWPORT_WIDTH),
-        };
+        if image.is_none() && self.environment_is_current(name) {
+            return;
+        }
 
-        let levels = ibl::prefilter(&img, ENV_LEVELS);
-        if self.env.texture.width() != img.width || self.env.texture.height() != img.height {
-            self.env = Tex::environment(device, img.width, img.height);
+        if let Some(light) = self.environment_filter.prepare(device, queue, name, image, self.environment_filter.prefer_compute(image), || false) {
+            self.install_environment(light);
         }
-        for (l, lv) in levels.iter().enumerate() {
-            let bytes: Vec<u8> = lv.data.iter().flat_map(|c| [c[0], c[1], c[2], 1.0]).flat_map(|v| half::f16::from_f32(v).to_le_bytes()).collect();
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo { texture: &self.env.texture, mip_level: l as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                &bytes,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(lv.width * 8), rows_per_image: Some(lv.height) },
-                wgpu::Extent3d { width: lv.width, height: lv.height, depth_or_array_layers: 1 },
-            );
-        }
-        let sh = ibl::sh9(&img);
-        self.sh = sh.map(|c| [c[0], c[1], c[2], 0.0]);
-        self.env_name = name.to_string();
-        self.env_is_imported = is_imported;
+    }
+
+    pub fn environment_is_current(&self, name: &str) -> bool {
+        !self.env_is_imported && self.env_name == name
+    }
+
+    pub fn environment_filter(&self) -> EnvironmentFilter {
+        self.environment_filter.clone()
+    }
+
+    pub fn install_environment(&mut self, light: PreparedEnvironment) {
+        self.env = light.texture;
+        self.sh = light.irradiance.map(|c| [c[0], c[1], c[2], 0.0]);
+        self.env_name = light.name;
+        self.env_is_imported = light.imported;
         self.content_rev += 1;
         for v in self.views.values_mut() {
             v.globals_bg = None;
@@ -1668,6 +1689,18 @@ impl Renderer {
         queue: &wgpu::Queue,
         input: crate::gpu_brush::BrushInput,
     ) -> Result<crate::gpu_brush::GpuBrushStroke, String> {
+        self.start_gpu_brush_for_view(device, queue, input, false)
+    }
+
+    /// UV dabs without a stencil only sample coverage. World dabs and projected paint need the full surface.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn start_gpu_brush_for_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        input: crate::gpu_brush::BrushInput,
+        uv_only: bool,
+    ) -> Result<crate::gpu_brush::GpuBrushStroke, String> {
         // The brush binds one storage buffer more than the compositor (surface covers)
         if !GpuCompositor::supports(device) || device.limits().max_storage_buffers_per_shader_stage < 7 {
             return Err("adapter limits do not support the GPU brush".into());
@@ -1678,9 +1711,16 @@ impl Renderer {
         compositor.memory_budget = self.memory_budget.bytes();
         let mut brush = self.brush.take().unwrap_or_else(|| crate::gpu_brush::BrushPipeline::new(device));
         let stroke = crate::gpu_trace::scoped(device, "GPU brush startup", || {
-            let surface = compositor.uv_surface(device, queue, &input.mesh, &input.uv)?;
+            let coverage_bytes = u64::from(input.uv.width.div_ceil(32)) * u64::from(input.uv.height) * 4;
+            let limits = device.limits();
+            let (surface, coverage) =
+                if uv_only && input.stencil.is_none() && coverage_bytes <= limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) {
+                    (compositor.empty_surface_inputs(), Some(compositor.coverage_buffer(device, Some(&input.uv))?))
+                } else {
+                    (compositor.uv_surface(device, queue, &input.mesh, &input.uv)?, None)
+                };
             let source_maps = crate::gpu_brush::composite_pickup_source(&mut compositor, (device, queue), &input)?;
-            brush.begin(device, queue, input, surface, source_maps)
+            brush.begin(device, queue, input, surface, coverage, source_maps)
         });
 
         // Tests: the simulated failure drops the stroke that did start
@@ -2999,6 +3039,7 @@ impl Renderer {
         if self.shadow.key == Some(key) && self.shadow.visible == visible {
             return Some(self.shadow.vp);
         }
+
         // An orthographic light frustum around the mesh's bounding sphere.
         let up = if l.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
         let vp = Mat4::orthographic_rh(-radius, radius, -radius, radius, radius * 0.5, radius * 3.5) * Mat4::look_at_rh(center + l * radius * 2.0, center, up);
@@ -3042,15 +3083,20 @@ impl Renderer {
         self.views.get(&id).is_some_and(|v| v.history.as_ref().is_some_and(|(f, _)| f.shade.taa && f.kind == ViewKind::Scene) && v.samples + 1 < TAA_SAMPLES)
     }
 
-    /// Render `frame` into its offscreen target (and regenerate dirty mips). A 3D frame with
-    /// `shade.taa` that repeats the previous one adds a jittered sample to the average instead,
-    /// and renders nothing once [`TAA_SAMPLES`] are in.
+    /// Render a changed frame into its offscreen target. An unchanged 3D view accumulates
+    /// anti-aliasing samples when enabled, then reuses the resolved image.
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, frame: &Frame) {
         self.resolve_pending(device, queue);
         self.generate_mips(device, encoder);
         let rev = self.content_rev;
         let sample = match self.views.get(&frame.view_id) {
-            Some(v) if frame.shade.taa && frame.kind == ViewKind::Scene && v.history.as_ref().is_some_and(|(f, r)| *r == rev && f == frame) => v.samples + 1,
+            Some(view) if view.history.as_ref().is_some_and(|(previous, revision)| *revision == rev && previous == frame) => {
+                if !frame.shade.taa || frame.kind != ViewKind::Scene {
+                    return;
+                }
+
+                view.samples + 1
+            }
             _ => 0,
         };
         if sample >= TAA_SAMPLES {
@@ -3642,6 +3688,18 @@ mod tests {
     /// A composite or mask preview that runs out of GPU memory frees the compositor's caches and
     /// composites again on the GPU instead of failing
     #[test]
+    fn neutral_texture_repeats_exact_texels_through_the_final_partial_band() {
+        let Some(h) = Headless::for_required_tests() else { return };
+        for (format, pixel) in
+            [(wgpu::TextureFormat::Rgba8UnormSrgb, &[5, 106, 179, 255][..]), (wgpu::TextureFormat::Rgba16Float, &[0, 56, 0, 56, 0, 60, 0, 60])]
+        {
+            let texture = neutral_tex(&h.device, &h.queue, (1027, 131), format, 1, pixel);
+            let (_, _, bytes) = crate::readback::Readback::blocking(&h.device, &h.queue, &texture.texture).unwrap();
+            assert!(bytes.chunks(pixel.len()).all(|rgba| rgba == pixel));
+        }
+    }
+
+    #[test]
     fn a_composite_out_of_gpu_memory_frees_caches_and_retries() {
         let Some(mut h) = Headless::for_required_tests() else { return };
         let mut project = texturecraft_core::Project::new("Memory retry", "builtin:plane");
@@ -3835,6 +3893,7 @@ mod tests {
             eprintln!("skipping: no GPU adapter");
             return None;
         };
+
         h.renderer.set_texture_sets(&h.device, &h.queue, &[((256, 256), 0)], 1);
         let (tx, rx) = std::sync::mpsc::channel();
         let full = neutral_tex(&h.device, &h.queue, (256, 256), display_format(DisplayKind::BaseColor), mip_count(256), &[0, 0, 0, 255]);
@@ -3856,6 +3915,7 @@ mod tests {
             eprintln!("skipping: no GPU adapter");
             return;
         };
+
         let usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST;
         assert_eq!(h.renderer.env.texture.usage(), usage, "the built-in environment");
         // An imported image of another size makes a new texture.

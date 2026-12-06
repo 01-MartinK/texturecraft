@@ -72,6 +72,8 @@ pub struct SetCache {
     pub below: BelowCache,
     /// Tiles per composite chunk that fit the last frame's budget (0: not measured yet).
     pub chunk: usize,
+    /// Recent high cost of a chunk that may rebuild a neighbourhood filter field.
+    filter_chunk_ms: f64,
     /// Invalidated when the document stack is synchronized.
     paint_margin: Option<(PaintTarget, Option<u32>)>,
 }
@@ -107,6 +109,7 @@ impl SetCache {
             material_revision: 0,
             below: BelowCache::default(),
             chunk: 0,
+            filter_chunk_ms: 0.0,
             paint_margin: None,
         })
     }
@@ -265,6 +268,7 @@ impl Tool {
             Tool::GeometryMask => "Geometry mask",
         }
     }
+
     pub fn id(self) -> &'static str {
         match self {
             Tool::Paint => "paint",
@@ -278,6 +282,7 @@ impl Tool {
             Tool::GeometryMask => "geometryMask",
         }
     }
+
     pub fn parse(s: &str) -> Option<Tool> {
         let n = |x: &str| x.to_ascii_lowercase().replace([' ', '_', '-'], "");
         Tool::ALL.into_iter().find(|t| n(t.id()) == n(s) || n(t.label()) == n(s))
@@ -1564,6 +1569,10 @@ impl Session {
             // Instances in sets of the stroke's size show the live stroke too
             let preview = preview.as_ref().filter(|_| Some(cache.size) == stroke_size);
 
+            let look_ahead = budget_ms.is_finite()
+                && preview.is_none()
+                && (!cache.dirty.is_empty() || !cache.settle.is_empty())
+                && texturecraft_compose::stack_reads_neighbours(solo_view.as_ref().unwrap_or(&self.doc.project), ts);
             // Reuse the last affordable chunk size for heavy stacks
             let mut chunk = if budget_ms.is_finite() && cache.chunk > 0 { cache.chunk } else { initial_chunk_size };
             loop {
@@ -1601,7 +1610,7 @@ impl Session {
                 };
 
                 // Look ahead so sliced updates filter a run of tiles once
-                cache.below.ahead = if budget_ms.is_finite() { tiles_ahead(&cache.dirty, &tiles) } else { Vec::new() };
+                cache.below.ahead = if look_ahead { tiles_ahead(&cache.dirty, &tiles) } else { Vec::new() };
                 texturecraft_compose::composite_tiles_with_projectors(
                     &inputs,
                     &self.mesh,
@@ -1618,15 +1627,28 @@ impl Session {
                 changed = true;
 
                 let now = clock();
-                let remaining_ms = budget_ms - (now - start);
+                // Leave the end of a finite slice for variation between tile batches and the upload queue.
+                const SCHEDULING_FRACTION: f64 = 0.85;
+                let remaining_ms = budget_ms * SCHEDULING_FRACTION - (now - start);
 
                 // Estimate how many tiles fit in the remaining frame budget
-                let ms_per_tile = (now - chunk_started) / tiles.len().max(1) as f64;
+                let chunk_ms = now - chunk_started;
+                let ms_per_tile = chunk_ms / tiles.len().max(1) as f64;
                 if budget_ms.is_finite() && ms_per_tile > 0.0 {
                     // Never above one tile per thread: work can turn heavy from one frame to the next
                     cache.chunk = ((budget_ms / ms_per_tile) as usize).clamp(1, initial_chunk_size);
                 }
-                if remaining_ms <= 0.0 {
+
+                // A cached field can make the last chunk much cheaper than the next field rebuild
+                let reserve_ms = if look_ahead {
+                    const COST_RETENTION: f64 = 0.98;
+                    const REBUILD_HEADROOM: f64 = 1.4;
+                    cache.filter_chunk_ms = chunk_ms.max(cache.filter_chunk_ms * COST_RETENTION);
+                    cache.filter_chunk_ms * REBUILD_HEADROOM
+                } else {
+                    0.0
+                };
+                if remaining_ms <= reserve_ms {
                     return changed;
                 }
 
@@ -1635,7 +1657,10 @@ impl Session {
                     return changed;
                 }
 
-                chunk = fitting_tiles.min(CHUNK);
+                // A cheap cache hit cannot predict the cost of the next filter field
+                const FILTER_TILES_PER_WORKER: usize = 2;
+                let maximum = if look_ahead { (initial_chunk_size * FILTER_TILES_PER_WORKER).min(CHUNK) } else { CHUNK };
+                chunk = fitting_tiles.min(maximum);
             }
         }
 
@@ -1868,11 +1893,24 @@ const FILTER_AHEAD: usize = 64;
 
 /// The dirty tiles composited after `chunk` in its 16 × 16 tile blocks, in the order [`next_chunk`] takes them, at most [`FILTER_AHEAD`].
 fn tiles_ahead(dirty: &BTreeSet<(u32, u32)>, chunk: &[(u32, u32)]) -> Vec<(u32, u32)> {
-    let block = |&(x, y): &(u32, u32)| (y / texturecraft_compose::BLOCK, x / texturecraft_compose::BLOCK);
-    let blocks: BTreeSet<(u32, u32)> = chunk.iter().map(block).collect();
-    let mut ahead: Vec<(u32, u32)> = dirty.iter().copied().filter(|tile| blocks.contains(&block(tile))).collect();
-    ahead.sort_by_key(|tile| (block(tile), tile.1, tile.0));
-    ahead.truncate(FILTER_AHEAD);
+    use texturecraft_compose::BLOCK;
+
+    // Warm at most four comparable chunks of neighbouring filter input
+    const LOOKAHEAD_CHUNKS: usize = 4;
+    let limit = chunk.len().saturating_mul(LOOKAHEAD_CHUNKS).min(FILTER_AHEAD);
+    let blocks: BTreeSet<_> = chunk.iter().map(|&(x, y)| (y / BLOCK, x / BLOCK)).collect();
+    let mut ahead = Vec::with_capacity(limit);
+    for (by, bx) in blocks {
+        let start = ahead.len();
+        for x in bx * BLOCK..(bx + 1) * BLOCK {
+            ahead.extend(dirty.range((x, by * BLOCK)..=(x, (by + 1) * BLOCK - 1)).copied());
+        }
+        ahead[start..].sort_unstable_by_key(|&(x, y)| (y, x));
+        if ahead.len() >= limit {
+            ahead.truncate(limit);
+            break;
+        }
+    }
     ahead
 }
 
@@ -1945,6 +1983,7 @@ fn tiled_mesh(source: &Arc<Mesh>, project: &Project) -> Arc<Mesh> {
     if tiled.is_empty() {
         return source.clone();
     }
+
     let mut mesh = (**source).clone();
     let mut done = BTreeSet::new();
     for (ts, grid) in tiled {

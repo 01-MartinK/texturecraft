@@ -293,6 +293,10 @@ impl SetCompositor {
                 return Err(reason);
             }
         };
+        if let Some(tiles) = changed_tiles {
+            let margin = if padding.is_some() { texturecraft_engine::texel::TILE } else { 0 };
+            program.separate_dirty_tiles(tiles, key.size, shift, margin);
+        }
         if let Some(padding) = padding {
             program.set_coverage(padding, texturecraft_engine::session::DISPLAY_PADDING);
         }

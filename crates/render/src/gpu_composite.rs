@@ -2985,6 +2985,7 @@ mod procedural_tests {
             }
         }
     }
+
     #[test]
     fn tile_generator_matches_cpu_with_shaped_and_authored_tiles() {
         use texturecraft_compose::{ImageRes, ImageStore, PatternContext, pattern::procedural_in};
@@ -3234,6 +3235,7 @@ mod paint_window_tests {
             brush_alpha: None,
             brush_stencil: None,
             brush_carried: None,
+            separate_regions: None,
             region: None,
             coverage: None,
             surface: None,

@@ -228,6 +228,8 @@ mod view_mode_picker;
 pub mod viewport;
 mod viewport_mesh_bounds;
 mod warp_checker;
+#[cfg(target_arch = "wasm32")]
+pub mod web_assets;
 pub mod web_files;
 pub mod widgets;
 pub mod windows;
@@ -1662,6 +1664,7 @@ pub fn data_folder(pref: &str) -> std::path::PathBuf {
     if chosen.is_absolute() {
         return chosen.to_path_buf();
     }
+
     let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".into());
     std::path::Path::new(&home).join("Documents").join("TextureCraft")
 }
@@ -1708,6 +1711,7 @@ pub fn data_dir() -> std::path::PathBuf {
     if let Some(root) = DATA_ROOT.get() {
         return root.clone();
     }
+
     DATA_FOLDER.get().cloned().unwrap_or_else(|| data_folder(""))
 }
 
@@ -1723,7 +1727,7 @@ pub fn library_dir() -> std::path::PathBuf {
     user_dir("library")
 }
 
-/// Milliseconds since the first call (0 on the web, where `std::time` is unavailable).
+/// Monotonic milliseconds for frame deadlines and elapsed times.
 pub fn now_ms() -> f64 {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -1731,7 +1735,9 @@ pub fn now_ms() -> f64 {
         START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1000.0
     }
     #[cfg(target_arch = "wasm32")]
-    0.0
+    {
+        eframe::web::now_sec() * 1000.0
+    }
 }
 
 /// The dismissable notice under the menu bar.

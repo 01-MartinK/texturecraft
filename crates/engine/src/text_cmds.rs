@@ -100,6 +100,7 @@ fn font_bytes(family: Option<&str>, style: Option<&str>) -> Result<(std::borrow:
     if let Some((_, bytes)) = built_in.iter().find(|(name, _)| family.is_some_and(|f| is(f, name))) {
         return Ok((std::borrow::Cow::Borrowed(bytes), 0));
     }
+
     #[cfg(not(target_arch = "wasm32"))]
     {
         let faces = installed();
@@ -118,6 +119,7 @@ fn font_bytes(family: Option<&str>, style: Option<&str>) -> Result<(std::borrow:
             if size > MAX_FONT_BYTES {
                 return Err(bad("resource.text", format!("{} is too large", face.path.display())));
             }
+
             let bytes = std::fs::read(&face.path).map_err(|e| bad("resource.text", format!("cannot read {}: {e}", face.path.display())))?;
             return Ok((std::borrow::Cow::Owned(bytes), face.index));
         }

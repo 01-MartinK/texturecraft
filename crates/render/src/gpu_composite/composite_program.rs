@@ -6,7 +6,7 @@ use super::{
     ANCHOR_PUBLISH_LAYER, ANCHOR_PUBLISH_MASK, Arc, BEGIN_GROUP, BTreeMap, BakedInputs, BakedMaps, BlendMode, COLOR_SELECTION_OPCODE, Channel, CompositeRegion,
     ContentsOffset, DisplayKind, END_GROUP, Effect, EffectKind, EnvironmentSh, FilterPlan, GeometryMasks, GpuStencil, GroupPlan, IdBake, ImageStore,
     LOOKUP_WORDS, LateEnvironment, LayerId, LayerKind, LiveBrush, MaterialImages, Mesh, NO_TRI, NOOP_EFFECT_OPCODE, Operation, PaintInputs, PixelStore,
-    ProceduralInputs, Project, Source, StackWork, TILE_GENERATOR_OPCODE, TileImage, TilePatterns, UvGBuffer, Zeroable, bind_generator_sources,
+    ProceduralInputs, Project, Source, StackWork, TILE, TILE_GENERATOR_OPCODE, TileImage, TilePatterns, UvGBuffer, Zeroable, bind_generator_sources,
     bind_input_sources, bind_tile_source, blend_code, blends_per_channel, channel_filter, channel_slot, compile_mask, content_depends_on_channel,
     content_deposit, content_filter, content_paint, display_bit, fill_projection, fill_source_operation, groups, needs_surface, packages, placed,
     register_decal, sparse_channel, stack, udim,
@@ -34,6 +34,7 @@ pub struct CompositeProgram {
     /// A live clone's or smudge's carried values on the device
     pub(super) brush_carried: Option<super::LiveCarried>,
     pub(crate) region: Option<CompositeRegion>,
+    pub(super) separate_regions: Option<[CompositeRegion; 2]>,
     pub(super) coverage: Option<(Arc<UvGBuffer>, u32)>,
     pub(super) surface: Option<(Arc<Mesh>, Arc<UvGBuffer>)>,
     pub(super) needs_surface: bool,
@@ -72,6 +73,46 @@ impl CompositeProgram {
     /// The part of the set the program composites; None for the whole set
     pub fn region(&self) -> Option<CompositeRegion> {
         self.region
+    }
+
+    /// Split a sparse paint update only when both expanded regions save substantial display work.
+    pub fn separate_dirty_tiles(&mut self, tiles: &std::collections::BTreeSet<(u32, u32)>, size: (u32, u32), shift: u32, padding: u32) {
+        const MIN_JOINED_TILE_AREAS: u64 = 2;
+        const FILTERED_SAVING_DIVISOR: u64 = 3;
+        const POINTWISE_SAVING_DIVISOR: u64 = 2;
+        self.separate_regions = None;
+        let Some(whole) = self.region else { return };
+        if tiles.len() < 2 {
+            return;
+        }
+
+        let extent = crate::renderer::display_dims(size, shift);
+        let area = |region: CompositeRegion| {
+            let (min, max) = region.viewport(shift, extent).bounds();
+            u64::from(max[0].saturating_sub(min[0])) * u64::from(max[1].saturating_sub(min[1]))
+        };
+        let joined = area(whole);
+
+        let tile_area = u64::from(TILE).pow(2);
+        if joined <= MIN_JOINED_TILE_AREAS * tile_area {
+            return;
+        }
+
+        // The filtered two-tile replay amortizes a second dispatch at a smaller area saving
+        let divisor = if self.filters.reach > 0 { FILTERED_SAVING_DIVISOR } else { POINTWISE_SAVING_DIVISOR };
+        let minimum_saving = joined.div_ceil(divisor).max(tile_area);
+        let axis = usize::from(whole.max[1] - whole.min[1] > whole.max[0] - whole.min[0]);
+        let middle = whole.min[axis].midpoint(whole.max[axis]);
+        let left = |&(x, y): &(u32, u32)| [x, y][axis].saturating_mul(TILE) < middle;
+        let bounds = |part| {
+            let region = CompositeRegion::from_tiles(tiles.iter().copied().filter(|tile| left(tile) == part))?;
+            self.filters.expand(Some(region.expanded(padding)), size)
+        };
+        if let (Some(a), Some(b)) = (bounds(true), bounds(false))
+            && joined.saturating_sub(area(a).saturating_add(area(b))) >= minimum_saving
+        {
+            self.separate_regions = Some([a, b]);
+        }
     }
 
     /// Maximum size of a resident linear material underlay for this device.
@@ -777,6 +818,7 @@ impl CompositeProgram {
             brush_stencil,
             brush_carried,
             region,
+            separate_regions: None,
             coverage: None,
             surface: None,
             needs_surface,
@@ -877,6 +919,7 @@ impl CompositeProgram {
             brush_stencil,
             brush_carried,
             region,
+            separate_regions: None,
             coverage: None,
             surface: None,
             needs_surface,

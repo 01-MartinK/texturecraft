@@ -45,10 +45,15 @@ impl BakeTask {
         let maps = self.maps();
         let total = maps.len();
         let mut combined: Option<StreamedBake> = None;
+        let mut ray_routes = Vec::new();
 
         let mut passes = BakePasses::new(self.request());
-        for (index, map) in maps.iter().copied().enumerate() {
-            let mut output = passes.bake_map_in(map, progress, &self.excluded_tiles, self.region(), self.tracer.as_deref()).map_err(bake_error)?;
+        let outputs = passes.maps_in(progress, &self.excluded_tiles, self.region(), self.tracer.as_deref()).map_err(bake_error)?;
+        for (index, (map, output)) in outputs.enumerate() {
+            let mut output = output.map_err(bake_error)?;
+            if output.tracer != "CPU" && !ray_routes.contains(&output.tracer) {
+                ray_routes.push(output.tracer.clone());
+            }
             super::preserve_tiles::restore(&mut output, &self.previous_maps, &self.excluded_tiles, self.tiles)?;
             let Some(data) = output.maps.remove(&map) else { continue };
             if combined.is_none() {
@@ -79,7 +84,12 @@ impl BakeTask {
         }
 
         match combined {
-            Some(output) => Ok(output),
+            Some(mut output) => {
+                if !ray_routes.is_empty() {
+                    output.tracer = ray_routes.join(", ");
+                }
+                Ok(output)
+            }
             None => {
                 let output = self.run(progress)?;
                 Ok(StreamedBake {

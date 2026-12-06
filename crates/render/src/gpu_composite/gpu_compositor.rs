@@ -1,6 +1,7 @@
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use super::PRE_PASS_CHUNK_WINDOWS;
 use super::{FIRST_GENERATOR, MaterialUnderlay, generator_p2, generator_p3a, p3b};
+use crate::gpu_memory::UploadBudget;
 
 use super::{
     Arc, BTreeMap, BakeCache, BakedInputs, BandInputs, BandedInputs, COLOR_SELECTION_OPCODE, CompositePaintWindow, CompositePipelines, CompositeProgram,
@@ -228,6 +229,10 @@ impl GpuCompositor {
         }
     }
 
+    pub(crate) fn empty_surface_inputs(&self) -> (wgpu::TextureView, wgpu::Buffer) {
+        (self.default_surface.clone(), self.default_vertices.clone())
+    }
+
     pub(super) fn surface_inputs(
         &mut self,
         device: &wgpu::Device,
@@ -239,7 +244,7 @@ impl GpuCompositor {
                 return Err("Missing UV surface inputs for GPU layer composition".into());
             }
 
-            return Ok((self.default_surface.clone(), self.default_vertices.clone()));
+            return Ok(self.empty_surface_inputs());
         };
 
         if program.needs_surface {
@@ -261,7 +266,9 @@ impl GpuCompositor {
         }
 
         let texture = input_texture(device, "tc_composite_uv_triangles", size, 1, wgpu::TextureFormat::R32Uint);
+        let mut uploads = UploadBudget::default();
         for (band, triangles) in gbuf.tri.chunks((size.0 * ROWS) as usize).enumerate() {
+            uploads.before(device, queue, std::mem::size_of_val(triangles))?;
             write_input(queue, &texture, (size.0, triangles.len() as u32 / size.0), (band as u32 * ROWS, 0), triangles);
         }
         let view = texture.create_view(&Default::default());
@@ -298,6 +305,7 @@ impl GpuCompositor {
         let texture = input_texture(device, "tc_composite_uv_surface", (gbuf.width, gbuf.height), 1, wgpu::TextureFormat::Rg32Uint);
         let stride = (gbuf.width * ROWS) as usize;
         let mut pixels = Vec::new();
+        let mut uploads = UploadBudget::default();
         for (band, (tri, bary)) in gbuf.tri.chunks(stride).zip(gbuf.bary.chunks(stride)).enumerate() {
             tri.par_iter()
                 .zip(bary)
@@ -306,6 +314,7 @@ impl GpuCompositor {
                     [tri, pack(u) | (pack(v) << 16)]
                 })
                 .collect_into_vec(&mut pixels);
+            uploads.before(device, queue, std::mem::size_of_val(pixels.as_slice()))?;
             write_input(queue, &texture, (gbuf.width, tri.len() as u32 / gbuf.width), (band as u32 * ROWS, 0), &pixels);
         }
         let view = texture.create_view(&Default::default());
@@ -678,7 +687,7 @@ impl GpuCompositor {
         Ok(view)
     }
 
-    pub(super) fn coverage_buffer(&mut self, device: &wgpu::Device, map: Option<&Arc<UvGBuffer>>) -> Result<wgpu::Buffer, String> {
+    pub(crate) fn coverage_buffer(&mut self, device: &wgpu::Device, map: Option<&Arc<UvGBuffer>>) -> Result<wgpu::Buffer, String> {
         let Some(map) = map else { return Ok(self.uniform_coverage.clone()) };
         validate_triangle_grid(map)?;
         let key = Arc::downgrade(map);
@@ -812,6 +821,26 @@ impl GpuCompositor {
     /// Compose bands into reusable GPU scratch space, then copy them into display textures.
     /// Indexed/SRGB and floating-point maps use the same formats as the CPU uploader.
     pub(crate) fn compose(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        program: &CompositeProgram,
+        target: (usize, (u32, u32), u32, Option<CompositeRegion>),
+        textures: &[&wgpu::Texture],
+        submitted: &mut Option<CompositeRegion>,
+    ) -> Result<(), String> {
+        if target.3.is_some()
+            && let Some(regions) = program.separate_regions
+        {
+            for region in regions {
+                self.compose_region(gpu, program, (target.0, target.1, target.2, Some(region)), textures, submitted)?;
+            }
+            return Ok(());
+        }
+
+        self.compose_region(gpu, program, target, textures, submitted)
+    }
+
+    fn compose_region(
         &mut self,
         gpu: (&wgpu::Device, &wgpu::Queue),
         program: &CompositeProgram,
@@ -1200,11 +1229,15 @@ impl GpuCompositor {
             let coverage = band.and_then(|band| band.coverage.as_ref()).unwrap_or(&coverage);
             let surface = band.and_then(|band| band.surface.as_ref()).unwrap_or(&surface);
             let baked = band.and_then(|band| band.baked.as_ref()).unwrap_or(&baked);
-            let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+
+            // An unmapped buffer keeps allocation failure recoverable by the cache eviction retry
+            let params = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("tc_composite_band"),
-                contents: bytemuck::cast_slice(values),
-                usage: wgpu::BufferUsages::UNIFORM,
+                size: std::mem::size_of_val(values) as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
             });
+            queue.write_buffer(&params, 0, bytemuck::cast_slice(values));
             let mut entries = [
                 wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: ops.as_entire_binding() },
@@ -1263,6 +1296,10 @@ impl GpuCompositor {
             submission
         };
 
+        // The device's storage-binding limit can exceed its entire host-visible heap
+        // Reuse staging across pre-pass and output windows
+        let mut uploads = UploadBudget::default();
+
         // Evaluate each whole-set stack once in shared stripe scratch before the bands read its results
         if let (Some(whole), Some(prepare), Some(kernels)) = (&whole, &prepare, &self.filter_gpu) {
             let [x0, y0, x1, y1] = whole.region;
@@ -1270,10 +1307,10 @@ impl GpuCompositor {
             let paint_limit = (max_words * 4) as u64;
 
             // Pack and upload a paint window, after submitting what reads the previous one
-            let upload = |window: &CompositePaintWindow,
-                          words: usize,
-                          encoder: &mut wgpu::CommandEncoder,
-                          (buffer, packed): (&mut Option<wgpu::Buffer>, &mut Vec<u32>)| {
+            let mut upload = |window: &CompositePaintWindow,
+                              words: usize,
+                              encoder: &mut wgpu::CommandEncoder,
+                              (buffer, packed): (&mut Option<wgpu::Buffer>, &mut Vec<u32>)| {
                 queue.submit([std::mem::replace(encoder, make_encoder()).finish()]);
                 window.pack(&program.paint, words, packed);
                 let bytes = (words * 4) as u64;
@@ -1286,7 +1323,7 @@ impl GpuCompositor {
                         mapped_at_creation: false,
                     })),
                 };
-                queue.write_buffer(paint, 0, bytemuck::cast_slice(packed));
+                uploads.write_words(device, queue, paint, packed)
             };
             for top in (y0..y1).step_by(whole.stripe_rows as usize) {
                 let rows = whole.stripe_rows.min(y1 - top);
@@ -1299,7 +1336,7 @@ impl GpuCompositor {
                 let stripe_words = stripe_window.words(&program.paint, paint_words);
                 if let Some(words) = stripe_words {
                     self.largest_paint_words = self.largest_paint_words.max(words);
-                    upload(&stripe_window, words, &mut encoder, (&mut self.paint_upload, &mut packed));
+                    upload(&stripe_window, words, &mut encoder, (&mut self.paint_upload, &mut packed))?;
                 }
                 for pass in &whole.stages.passes {
                     let field_rect = whole.field_rect(pass, top, rows);
@@ -1364,7 +1401,7 @@ impl GpuCompositor {
                                 };
 
                                 self.largest_paint_words = self.largest_paint_words.max(words);
-                                upload(&window, words, &mut encoder, (&mut self.paint_upload, &mut packed));
+                                upload(&window, words, &mut encoder, (&mut self.paint_upload, &mut packed))?;
                                 #[cfg(all(test, not(target_arch = "wasm32")))]
                                 PRE_PASS_CHUNK_WINDOWS.set(PRE_PASS_CHUNK_WINDOWS.get() + 1);
                                 work = 0;
@@ -1467,7 +1504,7 @@ impl GpuCompositor {
                 }));
             }
             let paint = self.paint_upload.as_ref().ok_or("paint upload buffer is missing")?;
-            queue.write_buffer(paint, 0, bytemuck::cast_slice(&packed));
+            uploads.write_words(device, queue, paint, &packed)?;
 
             // Tiling: this chunk's rows of the inputs the device cannot hold whole
             let band_inputs = if banded.any() { Some(banded.upload(gpu, program, source_size.1, input_band)?) } else { None };

@@ -1205,6 +1205,7 @@ fn geometry_mask_menu(app: &mut TextureCraftApp, ui: &mut Ui, layer: &Layer) {
     if parts.len() < 2 {
         return;
     }
+
     let lid = layer.id.0;
     let shown = layer.geometry_mask.clone().unwrap_or_else(|| parts.clone());
     ui.menu_button(tr("Geometry mask"), |ui| {

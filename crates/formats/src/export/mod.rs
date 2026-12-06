@@ -81,12 +81,15 @@ pub fn template_error(template: &str) -> Option<String> {
     if template.trim().is_empty() || template.len() > MAX_TEMPLATE {
         return Some(format!("file name \"{template}\" is empty or longer than {MAX_TEMPLATE} bytes"));
     }
+
     if template.contains('\\') || template.contains("..") || template.chars().any(char::is_control) {
         return Some(format!("file name \"{template}\" contains a backslash, \"..\" or a control character"));
     }
+
     if template.split('/').any(|segment| segment.trim().is_empty()) {
         return Some(format!("file name \"{template}\" starts or ends with \"/\" or has an empty folder name"));
     }
+
     let mut rest = template;
     while let Some(i) = rest.find('$') {
         let tail = rest.get(i..).unwrap_or_default();
@@ -1636,6 +1639,7 @@ fn resize(data: Vec<f32>, from: (u32, u32), n: usize, to: (u32, u32)) -> Vec<f32
     if to == from || from.0 == 0 || from.1 == 0 || to.0 == 0 || to.1 == 0 {
         return data;
     }
+
     let ((r, rh), (t, th)) = ((from.0 as usize, from.1 as usize), (to.0 as usize, to.1 as usize));
     let mut out = vec![0.0f32; t * th * n];
     let px = |x: usize, y: usize, k: usize| data.get((y * r + x) * n + k).copied().unwrap_or(0.0);

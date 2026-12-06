@@ -32,6 +32,7 @@ pub(crate) fn read(bytes: &[u8]) -> Result<RawMesh> {
         if !craft_mesh::fbx::package::is_package(bytes) {
             return read_inner(bytes, &mut |_| None);
         }
+
         let mut package = craft_mesh::fbx::package::Package::open(bytes, package_limits()).map_err(convert)?;
         let fbx = package.model().map_err(convert)?;
         read_inner(&fbx, &mut |paths| package.texture(paths))
@@ -42,12 +43,14 @@ pub(crate) fn package(file_name: &str, bytes: &[u8], found: &mut dyn FnMut(&str)
     if craft_mesh::fbx::package::is_package(bytes) {
         return Ok((None, Vec::new()));
     }
+
     crate::guard(KIND, || {
         let limits = limits();
         let doc = craft_mesh::fbx::read_document_strict(bytes, &limits).map_err(convert)?;
         if doc.version == 0 {
             return Err(malformed(KIND, "not an FBX file (no FBXHeaderExtension / FBXVersion)"));
         }
+
         doc.scene_with_options(
             &limits,
             &mut craft_mesh::no_external,

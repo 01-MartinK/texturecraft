@@ -178,6 +178,7 @@ impl<'a> Stage<'a> {
             if out.contains(&s) || depth > MAX_DEPTH {
                 continue;
             }
+
             out.push(s);
             let Some(spec) = self.spec(s) else { continue };
             let targets: Vec<usize> = spec
@@ -309,6 +310,7 @@ impl<'a> Stage<'a> {
         if self.visits > MAX_PRIM_VISITS || depth > MAX_DEPTH {
             return Err(FormatError::TooLarge("the USD prim hierarchy is too large, too deep or instanced too often".into()));
         }
+
         let (local, reset) = self.xform(c);
         let world = if reset { self.global } else { parent } * local;
         let binding = self.binding(c).or(binding);
@@ -348,6 +350,7 @@ impl<'a> Stage<'a> {
                 (m, reset) = (DMat4::IDENTITY, true);
                 continue;
             }
+
             let (invert, name) = match op.strip_prefix("!invert!") {
                 Some(n) => (true, n),
                 None => (false, op.as_str()),
@@ -358,6 +361,7 @@ impl<'a> Stage<'a> {
                 self.sink.warn(format!("xform op \"{name}\" is missing or not supported and was ignored"));
                 continue;
             };
+
             if invert {
                 step = if step.determinant().abs() > 1e-300 { step.inverse() } else { DMat4::IDENTITY };
             }
@@ -375,6 +379,7 @@ impl<'a> Stage<'a> {
             if self.type_name(&child) != "GeomSubset" || !self.shown(&child) {
                 continue;
             }
+
             let family_ok = self.token(&child, "familyName").is_none_or(|f| f == "materialBind");
             let faces_ok = self.token(&child, "elementType").is_none_or(|e| e == "face");
             let (Some(material), true) = (self.binding(&child), family_ok && faces_ok) else { continue };
@@ -432,11 +437,13 @@ impl<'a> Stage<'a> {
             self.sink.warn(format!("mesh \"{name}\" has no points or faces and was skipped"));
             return Ok(());
         };
+
         let total: f64 = counts.iter().map(|n| n.max(0.0)).sum();
         if total > indices.len() as f64 {
             self.sink.warn(format!("mesh \"{name}\" has fewer face vertex indices than its face sizes need and was skipped"));
             return Ok(());
         }
+
         let sizes = (points.len() / 3, indices.len(), counts.len());
         let normals = self.primvar(c, "primvars:normals", 3, sizes).or_else(|| self.primvar(c, "normals", 3, sizes));
         let uvs = self.uv_primvar(c, sizes);
@@ -456,6 +463,7 @@ impl<'a> Stage<'a> {
             if n < 3 || holes.contains(&face) {
                 continue;
             }
+
             corners.clear();
             for corner in start..end {
                 let point = indices.get(corner).copied().and_then(index);

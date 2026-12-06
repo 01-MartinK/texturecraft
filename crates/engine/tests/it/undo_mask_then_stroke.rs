@@ -53,6 +53,35 @@ fn assert_mask_has_paint(session: &Session) {
 }
 
 #[test]
+fn the_first_mask_dab_undoes_and_redoes_locally_through_a_blur() {
+    let mut session = Session::new_project("Mask history", primitives::plane(1.0, 1), "builtin:plane", None, 512).unwrap();
+    let layer = execute(&mut session, "layer.add.fill", &json!({"color": [1.0, 0.25, 0.0]})).unwrap()["layer"].clone();
+    execute(&mut session, "mask.add.black", &Value::Null).unwrap();
+    let paint = execute(&mut session, "effect.add.paint", &json!({"target": "mask"})).unwrap()["effect"].clone();
+    execute(&mut session, "effect.add.filter", &json!({"target": "mask", "filter": "blur", "radius": 8})).unwrap();
+    execute(&mut session, "layer.select", &json!({"layer": layer, "target": paint})).unwrap();
+    execute(&mut session, "tool.brush", &json!({"size": 0.03, "hardness": 100})).unwrap();
+    session.update();
+    let before = session.caches[0].composite.clone();
+    session.begin_stroke_uv(Vec2::splat(0.499), 1.0).unwrap();
+    session.end_stroke().unwrap();
+    session.update();
+    let painted = session.caches[0].composite.clone();
+    assert_ne!(painted, before);
+
+    for (command, expected) in [("edit.undo", &before), ("edit.redo", &painted)] {
+        execute(&mut session, command, &Value::Null).unwrap();
+        let cache = &session.caches[0];
+        assert!(!cache.dirty.is_empty() && cache.dirty.len() < cache.covered_tiles.len());
+        session.update();
+        assert_eq!(&session.caches[0].composite, expected);
+        session.caches[0].invalidate_all();
+        session.update();
+        assert_eq!(&session.caches[0].composite, expected);
+    }
+}
+
+#[test]
 fn redoing_add_mask_paints_into_the_mask_again() {
     let mut session = paint_session();
     stroke(&mut session, [130, 130], [170, 150]);

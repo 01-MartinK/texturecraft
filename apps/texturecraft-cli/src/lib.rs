@@ -273,6 +273,7 @@ fn batch(args: &BatchArgs, prefs: &DesktopPrefs, out: &mut dyn Write, err: &mut 
             message: failure["error"].as_str().unwrap_or_default().to_string(),
         });
     }
+
     match output {
         Some(path) => save(&mut headless, Path::new(path), err),
         None => Ok(()),
@@ -368,6 +369,7 @@ fn workspace(roots: &RootArgs) -> Result<Filesystem, CliError> {
     if roots.read_root.is_none() && roots.write_root.is_none() {
         return Ok(Filesystem::Denied);
     }
+
     Ok(Filesystem::Workspace(AuthorizedWorkspace::new(roots.read_root.as_deref(), roots.write_root.as_deref())?))
 }
 

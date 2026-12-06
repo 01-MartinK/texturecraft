@@ -26,14 +26,32 @@ impl BakeMeshes {
             return Ok(());
         }
 
-        let (mut mesh, mut base_color, mut file_ids) = (Mesh::default(), Vec::new(), Vec::new());
+        // A single imported high poly already has the geometry and indexing the baker needs
+        let mesh = match self.high.as_slice() {
+            [source] if can_share_geometry(&source.mesh) => source.mesh.clone(),
+            sources => {
+                let mut joined = Mesh::default();
+                for source in sources {
+                    joined.try_append(&source.mesh).map_err(|e| format!("the high poly meshes together do not fit: {e}"))?;
+                }
+                Arc::new(joined)
+            }
+        };
+        let (mut base_color, mut file_ids) = (Vec::new(), Vec::new());
         for (file_index, source) in self.high.iter().enumerate() {
             file_ids.extend(std::iter::repeat_n(file_index as u32, source.mesh.submeshes.len()));
-            mesh.try_append(&source.mesh).map_err(|e| format!("the high poly meshes together do not fit: {e}"))?;
             base_color.extend(source.base_color.iter().cloned().chain(std::iter::repeat(None)).take(source.mesh.materials.len()));
         }
         let bvh = Bvh::new(&mesh);
-        self.merged = Some(MergedHigh { file_ids: Arc::new(file_ids), mesh: Arc::new(mesh), bvh: Arc::new(bvh), base_color: Arc::new(base_color) });
+        self.merged = Some(MergedHigh { file_ids: Arc::new(file_ids), mesh, bvh: Arc::new(bvh), base_color: Arc::new(base_color) });
         Ok(())
     }
+}
+
+/// Appending to an empty mesh normally preserves every array. The general path also handles partial attributes.
+fn can_share_geometry(mesh: &Mesh) -> bool {
+    u32::try_from(mesh.positions.len()).is_ok()
+        && u32::try_from(mesh.indices.len()).is_ok()
+        && (mesh.colors.is_empty() || mesh.colors.len() == mesh.positions.len())
+        && (mesh.diagonals.is_empty() || mesh.diagonals.len() == mesh.triangle_count())
 }

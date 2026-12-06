@@ -760,6 +760,7 @@ pub fn open_path(app: &mut TextureCraftApp, path: &str) {
     if ask_to_save(app, crate::state::Unsaved::Open(path.into())) {
         return;
     }
+
     if app.run("file.open", json!({"path": path})).is_some() {
         remember(app, path);
         app.ui.mode = Mode::Painting;

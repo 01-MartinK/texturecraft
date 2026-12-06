@@ -28,10 +28,12 @@ impl Img {
         let i = ((y * self.w + x) * 4) as usize;
         [self.px[i], self.px[i + 1], self.px[i + 2]]
     }
+
     fn luma(&self, x: u32, y: u32) -> f32 {
         let [r, g, b] = self.at(x, y);
         0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32
     }
+
     /// Mean luma over a rectangle.
     fn mean(&self, x0: u32, y0: u32, x1: u32, y1: u32) -> f32 {
         let mut sum = 0.0;

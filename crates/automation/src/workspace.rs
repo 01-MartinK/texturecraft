@@ -147,6 +147,7 @@ impl AuthorizedWorkspace {
             let _ = root.remove_file(&tmp);
             return Err(file_error("write", path, e));
         }
+
         Ok(())
     }
 
@@ -179,6 +180,7 @@ fn open_root(path: Option<&Path>, authority: &str) -> Result<Option<Arc<Dir>>, A
     if path.as_os_str().is_empty() {
         return Err(bad(format!("the automation {authority} root is empty")));
     }
+
     let dir =
         Dir::open_ambient_dir(path, ambient_authority()).map_err(|e| AutomationError::Io(format!("cannot open {authority} root `{}`: {e}", path.display())))?;
     Ok(Some(Arc::new(dir)))
@@ -190,22 +192,28 @@ pub fn relative_path(raw: &str) -> Result<PathBuf, AutomationError> {
     if raw.is_empty() {
         return Err(reject("empty"));
     }
+
     if raw.contains('\\') {
         return Err(reject("backslash"));
     }
+
     if raw.starts_with('/') {
         return Err(reject("absolute"));
     }
+
     if raw.contains(':') {
         return Err(reject("drive, scheme or stream prefix"));
     }
+
     for c in raw.split('/') {
         if c.is_empty() || c == "." || c == ".." {
             return Err(reject("empty, `.` or `..` component"));
         }
+
         if c.ends_with(['.', ' ']) || c.chars().any(char::is_control) {
             return Err(reject("component ends in a dot or space, or has control characters"));
         }
+
         let stem = c.split('.').next().unwrap_or(c).to_ascii_uppercase();
         let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
             || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.ends_with(|ch: char| ch.is_ascii_digit()));
@@ -263,6 +271,7 @@ fn resolved(path: &Path) -> PathBuf {
             found.extend(rest.iter().rev());
             return found;
         }
+
         match (existing.parent(), existing.file_name()) {
             (Some(parent), Some(name)) => {
                 rest.push(name.to_os_string());
@@ -381,6 +390,7 @@ mod tests {
             eprintln!("skipping: cannot create a junction");
             return;
         }
+
         assert!(ws.read("junction/secret.txt").is_err());
         assert!(ws.write("junction/new.txt", b"x").is_err());
         assert!(!outside.join("new.txt").exists());
