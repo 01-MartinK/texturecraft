@@ -166,10 +166,11 @@ pub fn write_settings(dir: &Path, settings: &AgentSettings, connect_agents: bool
 }
 
 /// Whether the person lets agents use TextureCraft now ([`shared::agents_allowed`]): with the
-/// suite's `AI-MCP` flag, the launcher's switch; without it, the app's own consent saved in the
-/// settings folder `dir` ([`read_connect_agents`]).
-pub fn allowed_now(dir: &Path) -> bool {
-    shared::agents_allowed(shared::mcp_flag(), shared::launcher_allows(LAUNCHER_APP_ID), read_connect_agents(dir))
+/// suite's `AI-MCP` flag, the launcher's switch; without it, the app's own consent
+/// `connect_agents`, as saved in the settings folder ([`read_agents_file`], read together with the
+/// settings it is checked with).
+pub fn allowed_now(connect_agents: bool) -> bool {
+    shared::agents_allowed(shared::mcp_flag(), shared::launcher_allows(LAUNCHER_APP_ID), connect_agents)
 }
 
 /// The file access of an agent session with these folders: paths relative to the read folder

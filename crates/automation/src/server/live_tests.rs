@@ -92,7 +92,7 @@ fn agent_folder(dir: &Path) -> PathBuf {
 
 /// A live session over the settings folder `dir`, with the launcher's switch given by `allowed`
 /// and no app to start.
-fn live(dir: &Path, allowed: fn(&Path) -> bool) -> TexturecraftMcp {
+fn live(dir: &Path, allowed: fn(bool) -> bool) -> TexturecraftMcp {
     let mut config = LiveConfig::new(dir.to_path_buf());
     config.allowed = allowed;
     config.default_folder = Some(agent_folder(dir));
