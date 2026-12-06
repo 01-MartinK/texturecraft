@@ -113,17 +113,21 @@ mod tests {
         let grid = Arc::new(grid);
         let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());
         let mut compositor = PreviewCompositor::default();
-        for output in
-            [ThumbOutput::Mask(owner), ThumbOutput::Flat(Channel::BaseColor), ThumbOutput::Flat(Channel::Roughness), ThumbOutput::Flat(Channel::Height)]
-        {
-            if matches!(output, ThumbOutput::Flat(_)) {
+        for output in [
+            ThumbOutput::Mask(owner),
+            ThumbOutput::Flat(Channel::BaseColor),
+            ThumbOutput::Composite(Channel::BaseColor),
+            ThumbOutput::Flat(Channel::Roughness),
+            ThumbOutput::Flat(Channel::Height),
+        ] {
+            if !matches!(output, ThumbOutput::Mask(_)) {
                 project.layers.get_mut(&owner).unwrap().mask = None;
             }
             let inputs =
                 PreviewInputs { project: &project, ts: 0, pixels: &pixels, mesh: &mesh, gbuf: &grid, baked: &baked, images: &images, shift: 1, padding: None };
             let prepared = PreparedPreview::histogram(&inputs, output).unwrap();
             let Some(PreviewResult::Histogram(got)) = compositor.run(&gpu.device, &gpu.queue, &prepared).unwrap() else { panic!("missing histogram") };
-            let color = matches!(output, ThumbOutput::Flat(Channel::BaseColor));
+            let color = matches!(output, ThumbOutput::Flat(Channel::BaseColor) | ThumbOutput::Composite(Channel::BaseColor));
             let mut expected = EffectHistogram::new(64, color);
             for _ in 0..covered {
                 if color {
