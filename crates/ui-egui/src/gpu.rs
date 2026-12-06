@@ -3872,7 +3872,7 @@ pub(crate) mod tests {
         use texturecraft_render::gpu_preview::{PreparedPreview, PreviewCompositor, PreviewInputs, PreviewResult};
 
         let Some(gpu) = Headless::for_required_tests() else { return };
-        let mut session = Session::new_project("idle", primitives::plane(1.0, 1), "builtin:plane", None, 64).unwrap();
+        let mut session = Session::new_project("idle", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
         execute(&mut session, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
         let baked = Default::default();
         let inputs = PreviewInputs {

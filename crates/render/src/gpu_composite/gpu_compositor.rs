@@ -517,12 +517,12 @@ impl GpuCompositor {
         while surface.next_row < grid.height {
             if let Some((index, done)) = &self.surface_submission {
                 if !done.load(Ordering::Acquire) {
-                    let poll = if self.viewport_uploads {
-                        wgpu::PollType::Poll
+                    if self.viewport_uploads {
+                        device.poll(wgpu::PollType::Poll).map_err(|error| error.to_string())?;
                     } else {
-                        wgpu::PollType::Wait { submission_index: Some(index.clone()), timeout: None }
-                    };
-                    device.poll(poll).map_err(|error| error.to_string())?;
+                        // A preview waits for the slice without holding the device
+                        crate::gpu_memory::upload_budget::wait_for_submission(device, queue, Some(index.clone()), self.preview)?;
+                    }
                     if !done.load(Ordering::Acquire) {
                         return Ok(false);
                     }
@@ -2557,13 +2557,14 @@ impl GpuCompositor {
     /// Compile new pipelines on worker threads (the app's viewport) or in place (tests, wasm).
     pub(crate) fn set_asynchronous_compile(&mut self, asynchronous: bool) {
         self.asynchronous = asynchronous && !cfg!(target_arch = "wasm32");
-        self.viewport_uploads = self.asynchronous;
+        self.viewport_uploads = self.asynchronous && !self.preview;
     }
 
     /// A preview or thumbnail compositor queues its compiles at background priority and waits for
     /// the GPU without holding the device
     pub(crate) fn set_preview(&mut self, preview: bool) {
         self.preview = preview;
+        self.viewport_uploads = self.asynchronous && !preview;
     }
 
     fn compile_priority(&self) -> crate::compile_queue::Priority {
