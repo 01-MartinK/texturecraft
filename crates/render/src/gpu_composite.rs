@@ -1104,7 +1104,7 @@ fn write_input<T: Pod>(queue: &wgpu::Queue, texture: &wgpu::Texture, size: (u32,
 /// asks again.
 pub const GPU_PIPELINES_PENDING: &str = "GPU pipelines are compiling.";
 
-/// The batch fits the configured budget once existing cached inputs release enough space.
+/// The input fits beside resident inputs once outstanding reservations retire.
 pub(crate) use crate::gpu_memory::upload_budget::MATERIAL_CACHE_BUDGET_BUSY;
 
 /// A bounded UV upload will continue on the next viewport update.
@@ -1219,8 +1219,8 @@ fn input_rows(chunk: CompositeRegion, shift: u32, reach: u32, height: u32) -> [u
 
 /// Split only when the paint for this viewport window exceeds the device budget. Include a
 /// source halo because the UV padding shader can choose a texel from an adjoining window.
-/// `sampled`: the composite reads paint only at its display texels (every 2^shift-th texel), so
-/// the windows hold only those texels. `inputs` says whether the banded inputs of a chunk's
+/// `sampled`: the composite reads paint at one texel per display block, so the windows hold
+/// only those texels. `inputs` says whether the banded inputs of a chunk's
 /// input rows ([`input_rows`]) fit the device; chunks whose inputs do not split by rows.
 fn paint_windows(
     program: &CompositeProgram,
@@ -1231,6 +1231,12 @@ fn paint_windows(
     limit: usize,
     inputs: &dyn Fn(CompositeRegion) -> bool,
 ) -> Result<Vec<(CompositeRegion, CompositePaintWindow, usize)>, String> {
+    let step = 1 << shift;
+
+    // Match the histogram coordinates in composite.wgsl, including a source narrower than a block
+    let histogram = (program.mask_preview || program.thumb[0] != 0) && program.thumb[3] == 0 && program.thumb[2] >= 3;
+    let sample_offset = if histogram { [size.0, size.1].map(|side| side.min(step) / 2) } else { [0; 2] };
+
     let mut work = vec![region];
     let mut windows = Vec::new();
     while let Some(chunk) = work.pop() {
@@ -1258,8 +1264,9 @@ fn paint_windows(
         }
         let mut window = CompositePaintWindow::covering(source.min, source.max, [size.0, size.1], &program.paint);
         if sampled {
-            window = window.sampled(1 << shift);
+            window = window.sampled(step, sample_offset);
         }
+
         if let Some(words) = window.words(&program.paint, limit) {
             windows.push((chunk, window, words));
             continue;
@@ -3346,6 +3353,32 @@ mod paint_window_tests {
                 assert_eq!([packed[texel], packed[texel + 1]], [pixel[0] | (pixel[1] << 16), 7 | (9 << 16)], "texel {pixel:?} at step {step}");
             }
         }
+    }
+
+    #[test]
+    fn a_wide_histogram_step_packs_the_tile_containing_the_block_center() {
+        let mut paint = TileImage::new(256, 256, 4);
+        let step = 2 * TILE;
+        let center = step + step / 2;
+        paint.set(step, step, &[3, 0, 0, 0]);
+        paint.set(center, center, &[7, 0, 0, 0]);
+        let mut program = program_of(paint);
+        program.thumb[0] = 1;
+        program.set_histogram_output();
+        let region = CompositeRegion { min: [1, 1], max: [2, 2] };
+
+        let windows = paint_windows(&program, region, (256, 256), (step.ilog2(), true), 0, usize::MAX, &|_| true).unwrap();
+        let (_, window, words) = &windows[0];
+        let [origin_x, origin_y, columns, _] = window.params();
+        let columns = columns & !(1 << 31);
+        let mut packed = Vec::new();
+        window.pack(&program.paint, *words, &mut packed);
+
+        let tile_index = (center / TILE - origin_y) * columns + center / TILE - origin_x;
+        let offset = packed[(packed[0] + tile_index) as usize] as usize;
+        assert_eq!(packed.len(), *words);
+        assert!(offset > 0, "the sampled tile must be the tile containing the centre");
+        assert_eq!(packed[offset], 7);
     }
 
     #[test]

@@ -233,6 +233,16 @@ impl SceneSync {
                 renderer.prewarm_gpu_brush(device, brush, shown);
             }
         }
+        if let Some(ts) = self.prewarm_pickup {
+            renderer.prewarm_pickup_composite(device, ts);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(programs) = &self.prewarm_shelf {
+            for program in programs.iter() {
+                renderer.prewarm_composite(device, program);
+            }
+        }
+
         let mut errors = Vec::new();
         let mut waiting = false;
         renderer.retain_pending_composites(self.composites.iter().map(|job| (job.ts, job.program.as_ref())));
@@ -3998,6 +4008,100 @@ pub(crate) mod tests {
         }
         link.gpu_composite_enabled = false;
         assert_eq!(link.sync(&mut session, None, None, 0, 0.0).prewarm_pickup, None, "a CPU set has no GPU variant");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_display_callback_starts_the_pickup_variant_before_the_first_stroke() {
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        gpu.renderer = Renderer::new(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8Unorm);
+        let mut session = Session::new_project("Pickup", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+        let mut link = link();
+        link.gpu_composite_enabled = true;
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        gpu.renderer.set_asynchronous_compile(true);
+        let initial = link.sync(&mut session, None, None, 0, 0.0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let (_, errors, waiting) = initial.apply_display(&mut gpu.renderer, device, queue);
+            assert!(errors.is_empty(), "{errors:?}");
+            if !waiting {
+                break;
+            }
+
+            assert!(std::time::Instant::now() < deadline, "initial composite did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        execute(&mut session, "tool.select", &json!({"tool": "clone"})).unwrap();
+        let scene = link.sync(&mut session, None, None, 0, 0.0);
+        let compiles = gpu.renderer.pipeline_compiles();
+
+        // Keep the round open even if the worker finishes before the assertion
+        compiles.start();
+        scene.apply_display(&mut gpu.renderer, device, queue);
+
+        let submitted = compiles.progress().unwrap().total > 1;
+        compiles.finish();
+        assert!(submitted, "selecting Clone schedules the live compositor variant");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !gpu.renderer.prewarm_pickup_composite(device, 0) {
+            assert!(std::time::Instant::now() < deadline, "pickup compile did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_display_callback_starts_each_idle_shelf_program() {
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        gpu.renderer = Renderer::new(&gpu.device, &gpu.queue, wgpu::TextureFormat::Rgba8Unorm);
+        let session = Session::new_project("Shelf", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        let mut link = link();
+        link.shelf_start = Some(egui::Context::default());
+        link.activity.set_active(true);
+        let mut scene = SceneSync::default();
+        gpu.renderer.set_asynchronous_compile(true);
+        let compiles = gpu.renderer.pipeline_compiles();
+
+        link.plan_pipeline_warmup(&session, &mut scene);
+        assert!(link.shelf_start.is_some() && scene.prewarm_shelf.is_none(), "active input holds shelf work");
+        link.activity.set_active(false);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let programs = loop {
+            link.plan_pipeline_warmup(&session, &mut scene);
+            if let Some(programs) = scene.prewarm_shelf.take() {
+                break programs;
+            }
+
+            assert!(std::time::Instant::now() < deadline, "shelf programs were never prepared");
+            std::thread::yield_now();
+        };
+        assert_eq!(programs.len(), 2, "Blur and Dirt are prepared");
+        scene.prewarm_shelf = Some(programs.clone());
+
+        // Keep the round open even if the workers finish before the assertion
+        compiles.start();
+        scene.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
+        let submitted = compiles.progress().unwrap().total > 1;
+        compiles.finish();
+
+        assert!(submitted, "the idle display callback schedules shelf programs");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while compiles.progress().is_some() {
+            assert!(std::time::Instant::now() < deadline, "shelf compiles did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        compiles.start();
+        for program in programs.iter() {
+            gpu.renderer.prewarm_composite(&gpu.device, program);
+        }
+
+        let no_new_compiles = compiles.progress().unwrap().total == 1;
+        compiles.finish();
+        assert!(no_new_compiles, "both shelf programs are already compiled");
     }
 
     /// The previews' composite device and the resize's stroke-replay brush follow the GPU

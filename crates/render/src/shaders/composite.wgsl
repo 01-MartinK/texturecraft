@@ -378,7 +378,7 @@ fn fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> {
     return decal_fill_value(placed, uv, surface);
 }
 
-// Sampled paint tiles store only display-step texels in row-major order
+// Sampled paint tiles store one texel per display step, at the block centre for histograms
 const SAMPLED_PAINT = 0x80000000u;
 
 fn stored_sample(layer: Operation, table: u32, origin: vec2<u32>, size: vec2<u32>, pixel: vec2<u32>, empty: vec4<f32>, sampled: bool) -> vec4<f32> {

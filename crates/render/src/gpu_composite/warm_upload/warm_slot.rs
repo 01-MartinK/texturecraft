@@ -21,7 +21,9 @@ impl WarmSlot {
         slot
     }
 
-    pub(super) fn reserve(&self, mut available: u64, total_budget: u64) -> Result<(Arc<UploadBudget>, Arc<()>), String> {
+    pub(super) fn reserve(&self, resident_headroom: u64, total_budget: u64) -> Result<(Arc<UploadBudget>, Arc<()>), String> {
+        let resident_headroom = resident_headroom.min(total_budget);
+        let mut available = resident_headroom;
         let mut reservations = self.reservations.lock().unwrap_or_else(PoisonError::into_inner);
         reservations.retain(|(budget, worker)| budget.strong_count() > 0 || worker.strong_count() > 0);
         for (budget, worker) in reservations.iter() {
@@ -34,7 +36,7 @@ impl WarmSlot {
             }
         }
 
-        let budget = Arc::new(UploadBudget::new(available, total_budget));
+        let budget = Arc::new(UploadBudget::new(available, resident_headroom));
         let worker = Arc::new(());
         reservations.push((Arc::downgrade(&budget), Arc::downgrade(&worker)));
         Ok((budget, worker))

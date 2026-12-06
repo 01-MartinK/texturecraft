@@ -82,6 +82,32 @@ mod tests {
     use crate::gpu_composite::{IdBake, IdBakeCache, oracle};
 
     #[test]
+    fn a_warm_upload_distinguishes_resident_headroom_from_retiring_reservations() {
+        use crate::gpu_memory::upload_budget::MATERIAL_CACHE_BUDGET_BUSY;
+
+        let Some(gpu) = crate::headless::Headless::for_required_tests() else { return };
+        let slot = WarmSlot::for_device(&gpu.device);
+        let (queued, worker) = slot.reserve(64, 128).unwrap();
+        queued.reserve(32).unwrap();
+        drop(worker);
+        let (pending, worker) = slot.reserve(64, 128).unwrap();
+
+        assert_eq!(slot.bytes(), 32);
+        assert_ne!(pending.reserve(65).unwrap_err(), MATERIAL_CACHE_BUDGET_BUSY, "foreground occupancy blocks this input");
+        assert_eq!(pending.reserve(64).unwrap_err(), MATERIAL_CACHE_BUDGET_BUSY, "the queued result can release its reservation");
+        assert_eq!(slot.bytes(), 32, "refusals add no charge");
+
+        drop((pending, worker, queued));
+        let (retried, worker) = slot.reserve(64, 128).unwrap();
+        retried.reserve(64).unwrap();
+
+        assert_eq!(slot.bytes(), 64);
+        drop((retried, worker));
+        assert_eq!(slot.bytes(), 0);
+        eprintln!("reservation bytes: 32 while queued, 32 after refusals, 64 on retry, 0 after release");
+    }
+
+    #[test]
     fn an_unclaimed_texture_counts_against_the_budget_without_blocking_a_second_upload() {
         let Some(gpu) = oracle::headless() else { return };
         let slot = WarmSlot::for_device(&gpu.device);

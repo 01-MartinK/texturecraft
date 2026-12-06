@@ -287,6 +287,62 @@ mod tests {
         gpu.device.features().contains(wgpu::Features::PIPELINE_CACHE).then_some(gpu)
     }
 
+    #[test]
+    fn generator_and_neighbourhood_pipelines_have_disjoint_cache_keys() {
+        use crate::gpu_composite::CompositeProgram;
+        use std::sync::Arc;
+        use texturecraft_core::{Channel, Effect, EffectKind, Fill, Generator, GeneratorKind, Layer, LayerKind, Mask, MaskBackground, Project, TextureSet};
+        use texturecraft_geom::{UvGBuffer, primitives};
+
+        let Some(_gpu) = device() else { return };
+        // Devices from the same adapter get distinct wgpu IDs within one instance
+        let adapter = crate::headless::adapter().unwrap();
+        let descriptor =
+            wgpu::DeviceDescriptor { required_features: wgpu::Features::PIPELINE_CACHE, required_limits: crate::device_limits(&adapter), ..Default::default() };
+        let (neighbourhood_device, _) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
+        let (generator_device, generator_queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
+        let mut renderer = crate::Renderer::new(&generator_device, &generator_queue, wgpu::TextureFormat::Rgba8Unorm);
+        let folder = tempfile::tempdir().unwrap();
+        let neighbourhood_cache = crate::PipelineCompiles::default();
+        let generator_cache = renderer.pipeline_compiles();
+        assert!(neighbourhood_cache.open_cache(&neighbourhood_device, folder.path(), "neighbourhood"));
+        assert!(generator_cache.open_cache(&generator_device, folder.path(), "generator"));
+        const SIDE: u32 = 64;
+        let mut project = Project::new("Distance generator", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, SIDE));
+        let mut layer = Layer::new(project.alloc_id(), "Fill", LayerKind::Fill(Fill::default()), &[Channel::BaseColor]);
+        let mut mask = Mask::new(MaskBackground::Black);
+        mask.effects.push(Effect::new(project.alloc_id(), EffectKind::Generator(Generator::new(GeneratorKind::UvBorderDistance))));
+        layer.mask = Some(mask);
+        let owner = layer.id;
+        project.insert_layer(0, layer, None, false).unwrap();
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let grid = Arc::new(UvGBuffer::new(&mesh, 0, SIDE, SIDE));
+        let mut program = CompositeProgram::try_compile_mask_preview(&project, &Default::default(), 0, owner, None, None).unwrap();
+        program.set_surface_inputs(&mesh, &grid, None).unwrap();
+        renderer.set_texture_sets(&generator_device, &generator_queue, &[((SIDE, SIDE), 0)], 1);
+
+        crate::gpu_trace::compile_checked(&neighbourhood_device, "neighbourhood cache keys", || {
+            crate::gpu_neighbourhood::NeighbourhoodGpu::new(&neighbourhood_device, None)
+        })
+        .unwrap();
+        renderer.composite_on_gpu(&generator_device, &generator_queue, 0, &program).unwrap();
+
+        let keys = |compiles: &crate::PipelineCompiles| {
+            compiles.save();
+            let disk = compiles.device_pipelines().disk.get().unwrap();
+            let snapshot = std::fs::read(&disk.path).unwrap();
+            let (keys, _) = DiskPipelineCache::snapshot(&snapshot).unwrap();
+            keys.as_chunks::<8>().0.iter().copied().map(u64::from_le_bytes).collect::<BTreeSet<_>>()
+        };
+        let neighbourhood_keys = keys(&neighbourhood_cache);
+        let generator_keys = keys(&generator_cache);
+
+        assert!(!neighbourhood_keys.is_empty() && !generator_keys.is_empty(), "both factories must publish cache keys");
+        let shared = neighbourhood_keys.intersection(&generator_keys).count();
+        assert_eq!(shared, 0, "the two shader families must have separate supplemental entries");
+    }
+
     fn compile(device: &wgpu::Device, cache: &wgpu::PipelineCache, multiplier: f64) {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tc_test_module"),

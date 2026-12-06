@@ -100,4 +100,26 @@ mod tests {
 
         assert!(!clipped_frame(&mut histograms, &session));
     }
+
+    #[test]
+    fn changing_a_clipped_levels_input_invalidates_the_pending_auto_request() {
+        let mut session = Session::new_project("Levels", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({})).unwrap();
+        execute(&mut session, "mask.add.black", &json!({})).unwrap();
+        let levels = execute(&mut session, "effect.add.levels", &json!({"target":"mask"})).unwrap()["effect"].as_u64().unwrap();
+        let request = HistogramRequest::Levels(LayerId(levels), Channel::BaseColor);
+        let mut histograms = Histograms::default();
+        histograms.request_auto(&session, request, LevelsDisplay::Luminance);
+        execute(&mut session, "mask.invertBackground", &json!({})).unwrap();
+
+        let context = egui::Context::default();
+        let mut output = context.run_ui(Default::default(), |ui| {
+            ui.set_clip_rect(egui::Rect::NOTHING);
+            assert!(histograms.show(&session, ui, request).is_none());
+        });
+        output.textures_delta.clear();
+
+        assert!(histograms.job.is_none(), "the changed input needs a fresh Auto request");
+        assert!(!histograms.take_auto(LevelsDisplay::Luminance));
+    }
 }

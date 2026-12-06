@@ -41,17 +41,21 @@ impl NeighbourhoodGpu {
     pub(crate) const ENTRY_POINTS: [&str; 5] = ["box_blur", "apply_neighbourhood", "average_cells", "interpolate_cells", "copy_field"];
 
     pub(crate) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
-        let module = device
-            .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tc_neighbourhood"), source: wgpu::ShaderSource::Wgsl(Self::source().into()) });
+        const SHADER_FAMILY: &str = "tc_neighbourhood";
+        let module =
+            device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(SHADER_FAMILY), source: wgpu::ShaderSource::Wgsl(Self::source().into()) });
         let pipeline = |entry: &'static str| {
-            device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: None,
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache,
-            })
+            device.cached_compute_variant(
+                wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache,
+                },
+                SHADER_FAMILY,
+            )
         };
         Self {
             box_blur: pipeline("box_blur"),

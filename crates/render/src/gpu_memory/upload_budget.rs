@@ -5,23 +5,24 @@ pub(crate) const MATERIAL_CACHE_BUDGET_BUSY: &str = "The GPU cache budget is in 
 /// Memory reserved for a background texture and cancellation shared with its owner.
 pub(crate) struct UploadBudget {
     available: u64,
-    total_budget: u64,
+    resident_headroom: u64,
     bytes: AtomicU64,
     cancelled: AtomicBool,
 }
 
 impl UploadBudget {
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn new(available: u64, total_budget: u64) -> Self {
-        Self { available, total_budget, bytes: 0.into(), cancelled: false.into() }
+    pub(crate) fn new(available: u64, resident_headroom: u64) -> Self {
+        Self { available, resident_headroom, bytes: 0.into(), cancelled: false.into() }
     }
 
     pub(crate) fn reserve(&self, bytes: u64) -> Result<(), String> {
         self.check()?;
-        if bytes > self.total_budget {
+        if bytes > self.resident_headroom {
             return Err("The GPU cache budget has no room for this material input.".into());
         }
 
+        // Only a reservation can retire while the resident footprint stays the same
         if bytes > self.available {
             return Err(MATERIAL_CACHE_BUDGET_BUSY.into());
         }

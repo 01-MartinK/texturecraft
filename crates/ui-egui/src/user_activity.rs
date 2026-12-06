@@ -23,7 +23,7 @@ impl UserActivity {
         self.active.store(active, Ordering::Release);
     }
 
-    /// Wait on a worker thread until the user is idle: false when `cancel` is set first
+    /// Wait on a worker thread until the user is idle and check cancellation before returning
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn wait_until_idle(&self, cancel: Option<&AtomicBool>) -> bool {
         while self.is_active() {
@@ -33,7 +33,9 @@ impl UserActivity {
 
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        true
+
+        // Cancellation and the transition to idle can both occur during the last sleep
+        !cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 }
 
@@ -58,4 +60,18 @@ fn is_user_input(event: &egui::Event) -> bool {
             | Event::Touch { .. }
             | Event::MouseWheel { .. }
     )
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_idle_preview_wait_still_honours_cancellation() {
+        let activity = UserActivity::default();
+        let cancelled = AtomicBool::new(true);
+
+        assert!(!activity.wait_until_idle(Some(&cancelled)));
+        assert!(activity.wait_until_idle(None));
+    }
 }

@@ -1,6 +1,9 @@
 //! Cheap shelf previews on a unit sphere: plain materials and library filters (smart ones use [`crate::orb_preview`])
 
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use rayon::prelude::*;
 use texturecraft_compose::pattern::{Coords, procedural};
@@ -175,6 +178,11 @@ fn render_filter_preview(
     device: Option<&dyn CompositeDevice>,
     cancel: Option<&AtomicBool>,
 ) -> Result<Option<Vec<Option<Sample>>>, String> {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+    if cancelled() {
+        return Err("the preview was cancelled".into());
+    }
+
     let mesh = Arc::new(texturecraft_geom::primitives::plane(2.0, 2));
     let gbuf = Arc::new(texturecraft_geom::UvGBuffer::new(&mesh, 0, res, res));
     let (pixels, baked, images) = (Default::default(), Default::default(), Default::default());
@@ -183,8 +191,18 @@ fn render_filter_preview(
     let job = CompositeJob { project: p, ts: 0, pixels: &pixels, mesh: &mesh, gbuf: &gbuf, baked: &baked, images: &images, shift: 0, padding: None, cancel };
     let samples = match crate::composite_device::samples(device, &job, texels)? {
         Some(samples) => samples,
-        None => cpu_samples(p, &mesh, &gbuf, (&pixels, &baked, &images), res),
+        None => {
+            if cancelled() {
+                return Err("the preview was cancelled".into());
+            }
+
+            cpu_samples(p, &mesh, &gbuf, (&pixels, &baked, &images), res)
+        }
     };
+    if cancelled() {
+        return Err("the preview was cancelled".into());
+    }
+
     Ok(Some(sphere_normals(size).enumerate().map(|(i, n)| n.and_then(|_| samples.get(i).copied())).collect()))
 }
 
