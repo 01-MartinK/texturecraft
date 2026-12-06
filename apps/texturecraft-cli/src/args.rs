@@ -228,7 +228,7 @@ pub(crate) struct RootArgs {
     pub(crate) write_root: Option<PathBuf>,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args)]
 pub(crate) struct McpArgs {
     /// Work without a window, even while agents may use the open app
     #[arg(long)]
@@ -244,6 +244,18 @@ pub(crate) struct McpArgs {
     pub(crate) token: Option<String>,
     #[command(flatten)]
     pub(crate) roots: RootArgs,
+}
+
+impl std::fmt::Debug for McpArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpArgs")
+            .field("headless", &self.headless)
+            .field("when_closed", &self.when_closed)
+            .field("bridge", &self.bridge)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("roots", &self.roots)
+            .finish()
+    }
 }
 
 #[derive(Args, Debug)]
