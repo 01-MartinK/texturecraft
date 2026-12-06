@@ -115,7 +115,15 @@ fn magnified(f: Filter, k: f32) -> Filter {
 pub fn filter(id: &str, size: usize, device: Option<&dyn CompositeDevice>) -> Result<Option<Vec<Option<Sample>>>, String> {
     let Ok(res) = u32::try_from(size) else { return Ok(None) };
     let res = res.max(1);
-    let Ok(kind) = crate::filter_lib::build(id, &serde_json::Value::Null) else { return Ok(None) };
+    let Some(project) = filter_project(id, res) else { return Ok(None) };
+    render_filter_preview(&project, size, res, device)
+}
+
+/// The small material used by an actual filter tile. Preparing its pipeline needs only this
+/// description, so native startup can warm it without baking surfaces or rendering pixels.
+pub fn filter_project(id: &str, res: u32) -> Option<Project> {
+    let res = res.max(1);
+    let kind = crate::filter_lib::build(id, &serde_json::Value::Null).ok()?;
     let kind = match kind {
         // Transform changes nothing as the library adds it: its picture shows it scaled and turned
         EffectKind::Filter(Filter::Transform(transform)) => {
@@ -127,18 +135,10 @@ pub fn filter(id: &str, size: usize, device: Option<&dyn CompositeDevice>) -> Re
 
     // The filters that shape a mask's edge read where values cross 0.5: they get black and white shapes, where the clouds would leave them black
     let shapes = matches!(kind, EffectKind::Filter(Filter::BevelSmooth(_) | Filter::DirectionalDistance(_)));
-    render_filter_preview(kind, size, res, shapes, device)
+    sample_material(kind, res, shapes)
 }
 
-fn render_filter_preview(
-    kind: EffectKind,
-    size: usize,
-    res: u32,
-    shapes: bool,
-    device: Option<&dyn CompositeDevice>,
-) -> Result<Option<Vec<Option<Sample>>>, String> {
-    let mesh = Arc::new(texturecraft_geom::primitives::plane(2.0, 2));
-    let gbuf = Arc::new(texturecraft_geom::UvGBuffer::new(&mesh, 0, res, res));
+fn sample_material(kind: EffectKind, res: u32, shapes: bool) -> Option<Project> {
     let mut p = Project::new("preview", "");
     p.texture_sets.push(TextureSet::new("preview", 0, res));
     let procedural =
@@ -154,18 +154,21 @@ fn render_filter_preview(
     fill.sources.insert(Channel::Height, procedural(ProceduralKind::Cells, 3.0, [-0.12; 3], [0.12; 3]));
     let mut layer = Layer::new(p.alloc_id(), "sample", LayerKind::Fill(fill), &CHANNELS);
     layer.content_effects.push(Effect::new(p.alloc_id(), kind));
-    if p.insert_layer(0, layer, None, false).is_err() {
-        return Ok(None);
-    }
+    p.insert_layer(0, layer, None, false).ok()?;
+    Some(p)
+}
 
+fn render_filter_preview(p: &Project, size: usize, res: u32, device: Option<&dyn CompositeDevice>) -> Result<Option<Vec<Option<Sample>>>, String> {
+    let mesh = Arc::new(texturecraft_geom::primitives::plane(2.0, 2));
+    let gbuf = Arc::new(texturecraft_geom::UvGBuffer::new(&mesh, 0, res, res));
     let (pixels, baked, images) = (Default::default(), Default::default(), Default::default());
     let side = res as usize;
     let texels = (0..side * side).map(|index| ((index % side) as u32, (index / side) as u32));
     let job =
-        CompositeJob { project: &p, ts: 0, pixels: &pixels, mesh: &mesh, gbuf: &gbuf, baked: &baked, images: &images, shift: 0, padding: None, cancel: None };
+        CompositeJob { project: p, ts: 0, pixels: &pixels, mesh: &mesh, gbuf: &gbuf, baked: &baked, images: &images, shift: 0, padding: None, cancel: None };
     let samples = match crate::composite_device::samples(device, &job, texels)? {
         Some(samples) => samples,
-        None => cpu_samples(&p, &mesh, &gbuf, (&pixels, &baked, &images), res),
+        None => cpu_samples(p, &mesh, &gbuf, (&pixels, &baked, &images), res),
     };
     Ok(Some(sphere_normals(size).enumerate().map(|(i, n)| n.and_then(|_| samples.get(i).copied())).collect()))
 }
@@ -248,7 +251,8 @@ mod tests {
         let size = SIDE_PX as usize;
 
         // Use the same checker input with an inactive filter
-        let checker = render_filter_preview(EffectKind::Filter(Filter::InvertOff), size, SIDE_PX, true, None).unwrap().unwrap();
+        let plain = sample_material(EffectKind::Filter(Filter::InvertOff), SIDE_PX, true).unwrap();
+        let checker = render_filter_preview(&plain, size, SIDE_PX, None).unwrap().unwrap();
         for id in ["bevelSmooth", "directionalDistance"] {
             let pixels = filter(id, size, None).unwrap().unwrap();
             assert!(pixels != checker, "{id}: the preview shows the unchanged checker");
