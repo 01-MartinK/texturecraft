@@ -1,5 +1,6 @@
 //! The screen-pinned image and camera shared by live painting and stroke readback.
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::cached_pipelines::CachedPipelines as _;
 use bytemuck::{Pod, Zeroable};
 #[cfg(not(target_arch = "wasm32"))]

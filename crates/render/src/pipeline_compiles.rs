@@ -23,6 +23,7 @@ impl PipelineCompiles {
         self.device.owner.get_or_init(|| device.clone()) == device
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn for_previews(&self) -> Self {
         Self { device: self.device.clone(), round: Mutex::default() }
     }
