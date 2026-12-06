@@ -71,8 +71,8 @@ where
     run_with(args, out, err, &window_reachable)
 }
 
-/// [`run`] as on a computer where `mcp` never finds the open window (no AI-MCP flag and no Control
-/// Port set in TextureCraft): what the in-process tests check, whatever the machine running them has.
+/// [`run`] as on a computer where `mcp` never finds the open window (no AI-MCP flag and agents not
+/// turned on in TextureCraft): what the in-process tests check, whatever the machine running them has.
 #[doc(hidden)]
 pub fn run_without_window<I, T>(args: I, out: &mut dyn Write, err: &mut dyn Write) -> i32
 where
@@ -84,9 +84,10 @@ where
 
 /// Whether plain `mcp` can find the open window: the app has a settings folder to publish its
 /// connection in, and the suite's AI-MCP flag is on (the launcher's switch decides) or, without it,
-/// TextureCraft's own consent is saved there (a Control Port set in Edit › Settings › AI Agents).
+/// TextureCraft's own consent is saved there (Edit › Settings › AI Agents › *Let AI agents use this
+/// window*).
 fn window_reachable() -> bool {
-    agents::settings_dir().is_some_and(|dir| agents::mcp_flag() || agents::own_consent(&agents::read_settings(&dir)))
+    agents::settings_dir().is_some_and(|dir| agents::mcp_flag() || agents::read_connect_agents(&dir))
 }
 
 fn run_with<I, T>(args: I, out: &mut dyn Write, err: &mut dyn Write, window: &dyn Fn() -> bool) -> i32
@@ -382,7 +383,7 @@ fn mcp(args: &McpArgs, prefs: &DesktopPrefs, window: bool, err: &mut dyn Write) 
         Some(port) => {
             outln!(
                 err,
-                "texturecraft-cli: `mcp --bridge` is deprecated and goes away in the next release: set a Control Port in TextureCraft's Edit › Settings › AI Agents (or turn on AI agents for it in the ArtCraft settings) and run plain `texturecraft-cli mcp`, which finds the open window by itself"
+                "texturecraft-cli: `mcp --bridge` is deprecated and goes away in the next release: turn on Let AI agents use this window in TextureCraft's Edit › Settings › AI Agents (or turn on AI agents for it in the ArtCraft settings) and run plain `texturecraft-cli mcp`, which finds the open window by itself"
             );
             TexturecraftMcp::bridge(BridgeClient::new(port, client_token(port, args.token.clone())?))
         }

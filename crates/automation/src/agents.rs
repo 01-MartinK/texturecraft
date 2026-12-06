@@ -1,9 +1,9 @@
 //! Agents in the open window: TextureCraft's side of the ArtCraft Launcher's switch.
 //!
 //! While agents may use TextureCraft ([`allowed_now`]: with the suite's `AI-MCP` flag the
-//! launcher's *Settings › AI agents* switch names it, without the flag a Control Port is set in Edit
-//! › Settings › AI Agents), the desktop app serves agents on loopback and publishes where in its settings
-//! folder (`craft_automation::agents::AgentLink`, in `texturecraft-ui-egui`). Plain
+//! launcher's *Settings › AI agents* switch names it, without the flag Edit › Settings › AI Agents ›
+//! *Let AI agents use this window* is on), the desktop app serves agents on loopback and publishes
+//! where in its settings folder (`craft_automation::agents::AgentLink`, in `texturecraft-ui-egui`). Plain
 //! `texturecraft-cli mcp` reads that file before every tool call ([`crate::live`], over the shared
 //! `craft_control::agents::Live`), so an MCP client's configuration holds no port and no token, and
 //! the app may start, quit or move to another port while the client stays connected. Adding
@@ -31,7 +31,8 @@ pub const APP_NAME: &str = "TextureCraft";
 /// The desktop app's file name beside the CLI (without `.exe`).
 pub const APP_EXE: &str = "texturecraft";
 /// The agent settings in the settings folder: `{"controlPort", "readRoot", "writeRoot",
-/// "whenAppClosed", "allowAgentControl"}` (`craft_control::agents::AgentSettings`). The app writes it
+/// "whenAppClosed", "allowAgentControl"}` (`craft_control::agents::AgentSettings`) and
+/// `"connectAgents"` (TextureCraft's own consent, [`read_connect_agents`]). The app writes it
 /// when they change, so `texturecraft-cli mcp` reads the current choice before every tool call.
 pub const SETTINGS_FILE: &str = "agents.json";
 /// The control method the `agent_folders` tool calls in the window.
@@ -73,13 +74,7 @@ pub fn stable_settings_dir() -> Option<PathBuf> {
 /// The agent settings saved in `dir`; the defaults when nothing is saved or the file can't be
 /// read, so neither the app nor the CLI fails over them. One bad value resets only itself.
 pub fn read_settings(dir: &Path) -> AgentSettings {
-    let text = (|| {
-        let file = std::fs::File::open(dir.join(SETTINGS_FILE)).ok()?;
-        let mut text = String::new();
-        file.take(MAX_SETTINGS_FILE + 1).read_to_string(&mut text).ok()?;
-        (text.len() as u64 <= MAX_SETTINGS_FILE).then_some(text)
-    })();
-    let Some(Value::Object(saved)) = text.and_then(|text| serde_json::from_str::<Value>(&text).ok()) else { return AgentSettings::default() };
+    let Some(saved) = saved_object(dir) else { return AgentSettings::default() };
     let mut settings = AgentSettings::default();
     for (key, value) in saved {
         let mut one = serde_json::to_value(&settings).unwrap_or_default();
@@ -95,10 +90,50 @@ pub fn read_settings(dir: &Path) -> AgentSettings {
     settings
 }
 
-/// Saves `settings` in `dir` (created when missing), replacing the file in one step so a
-/// `texturecraft-cli mcp` reading it at the same time sees the old or the new settings, never half.
-pub fn write_settings(dir: &Path, settings: &AgentSettings) -> Result<(), String> {
-    let text = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
+/// The settings file in `dir` as a JSON object; `None` when it is missing, too large, unreadable
+/// or not an object.
+fn saved_object(dir: &Path) -> Option<serde_json::Map<String, Value>> {
+    let file = std::fs::File::open(dir.join(SETTINGS_FILE)).ok()?;
+    let mut text = String::new();
+    file.take(MAX_SETTINGS_FILE + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 > MAX_SETTINGS_FILE {
+        return None;
+    }
+    match serde_json::from_str::<Value>(&text).ok()? {
+        Value::Object(saved) => Some(saved),
+        _ => None,
+    }
+}
+
+/// The key of TextureCraft's own consent in the settings file.
+pub const CONNECT_AGENTS: &str = "connectAgents";
+
+/// TextureCraft's own consent saved in `dir`, which decides without the suite's `AI-MCP` flag
+/// (Edit › Settings › AI Agents › *Let AI agents use this window*), as PhotoCraft's
+/// `connectAgents`: off by default and when it can't be read. A file without the key that names a
+/// usable Control Port (1 to 65535) reads as on; a saved `connectAgents` always wins. Allow Agent
+/// Control off still refuses agents ([`AgentSettings::allow_agent_control`], which the agent link
+/// and the CLI check either way).
+pub fn read_connect_agents(dir: &Path) -> bool {
+    saved_object(dir).is_some_and(|saved| connect_agents_in(&saved))
+}
+
+fn connect_agents_in(saved: &serde_json::Map<String, Value>) -> bool {
+    match saved.get(CONNECT_AGENTS) {
+        Some(value) => value.as_bool().unwrap_or(false),
+        None => saved.get("controlPort").and_then(Value::as_u64).is_some_and(|port| (1..=u64::from(u16::MAX)).contains(&port)),
+    }
+}
+
+/// Saves `settings` and the consent `connect_agents` in `dir` (created when missing), replacing the
+/// file in one step so a `texturecraft-cli mcp` reading it at the same time sees the old or the new
+/// settings, never half.
+pub fn write_settings(dir: &Path, settings: &AgentSettings, connect_agents: bool) -> Result<(), String> {
+    let mut value = serde_json::to_value(settings).map_err(|e| e.to_string())?;
+    if let Some(saved) = value.as_object_mut() {
+        saved.insert(CONNECT_AGENTS.into(), Value::Bool(connect_agents));
+    }
+    let text = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let file = dir.join(SETTINGS_FILE);
     let tmp = dir.join(format!(".{SETTINGS_FILE}.{}.tmp", std::process::id()));
@@ -111,19 +146,11 @@ pub fn write_settings(dir: &Path, settings: &AgentSettings) -> Result<(), String
     Ok(())
 }
 
-/// TextureCraft's own consent, which decides without the suite's `AI-MCP` flag: a Control Port set
-/// in Edit › Settings › AI Agents (1 to 65535) lets agents use the open window, as in PhotoCraft;
-/// 0, the default, keeps them out. Allow Agent Control off still refuses them
-/// ([`AgentSettings::allow_agent_control`], which the agent link and the CLI check either way).
-pub fn own_consent(settings: &AgentSettings) -> bool {
-    (1..=u32::from(u16::MAX)).contains(&settings.control_port)
-}
-
 /// Whether the person lets agents use TextureCraft now ([`shared::agents_allowed`]): with the
-/// suite's `AI-MCP` flag, the launcher's switch; without it, the app's own consent in `settings`
-/// ([`own_consent`]).
-pub fn allowed_now(settings: &AgentSettings) -> bool {
-    shared::agents_allowed(shared::mcp_flag(), shared::launcher_allows(LAUNCHER_APP_ID), own_consent(settings))
+/// suite's `AI-MCP` flag, the launcher's switch; without it, the app's own consent saved in the
+/// settings folder `dir` ([`read_connect_agents`]).
+pub fn allowed_now(dir: &Path) -> bool {
+    shared::agents_allowed(shared::mcp_flag(), shared::launcher_allows(LAUNCHER_APP_ID), read_connect_agents(dir))
 }
 
 /// The file access of an agent session with these folders: paths relative to the read folder
@@ -177,8 +204,20 @@ mod tests {
         let mut mine = AgentSettings::default();
         mine.read_root = "/in".into();
         mine.when_app_closed = WhenAppClosed::Error;
-        write_settings(&dir, &mine).unwrap();
+        write_settings(&dir, &mine, true).unwrap();
         assert_eq!(read_settings(&dir), mine);
+        assert!(read_connect_agents(&dir), "the saved consent reads back");
+        // Off by default; a usable Control Port saved without the key reads as on; a saved
+        // `connectAgents` always wins.
+        let consent = |text: &str| {
+            std::fs::write(dir.join(SETTINGS_FILE), text).unwrap();
+            read_connect_agents(&dir)
+        };
+        assert!(!consent("{}"));
+        assert!(consent(r#"{"controlPort": 7878}"#));
+        assert!(!consent(r#"{"controlPort": 0}"#));
+        assert!(!consent(r#"{"controlPort": 70000}"#));
+        assert!(!consent(r#"{"controlPort": 7878, "connectAgents": false}"#));
 
         std::fs::write(dir.join(SETTINGS_FILE), r#"{"readRoot": "/in", "whenAppClosed": "sometimes", "controlPort": 7}"#).unwrap();
         let read = read_settings(&dir);

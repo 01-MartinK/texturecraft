@@ -273,13 +273,13 @@ impl eframe::App for Shell {
 }
 
 /// Agents in the open window: while agents may use TextureCraft (with the suite's `AI-MCP` flag the
-/// ArtCraft Launcher's switch, Settings › AI agents; without it a Control Port set in Edit › Settings ›
-/// AI Agents), the agent link serves the control channel for `texturecraft-cli mcp` and publishes
+/// ArtCraft Launcher's switch, Settings › AI agents; without it Edit › Settings › AI Agents › *Let AI
+/// agents use this window*), the agent link serves the control channel for `texturecraft-cli mcp` and publishes
 /// `agent-connection.json` in the settings folder `dir` (`texturecraft_ui_egui::agents`), with the
 /// agent settings Edit › Settings › AI Agents saves there. `--control` manages its own server for the
 /// whole run instead.
 fn agents(ctx: &egui::Context, dir: Option<std::path::PathBuf>, control: Option<u16>) -> texturecraft_ui_egui::agents::Agents {
-    use texturecraft_automation::agents::{LAUNCHER_APP_ID, read_settings, write_settings};
+    use texturecraft_automation::agents::{LAUNCHER_APP_ID, read_connect_agents, read_settings, write_settings};
     // A file a crashed (or, on macOS, quit) launch left behind names a port nothing serves.
     if let Some(dir) = &dir {
         craft_control::agents::remove_stale_connection(dir);
@@ -288,11 +288,12 @@ fn agents(ctx: &egui::Context, dir: Option<std::path::PathBuf>, control: Option<
     let switch = craft_control::agents::AgentSwitch::watch(LAUNCHER_APP_ID, move || wake.request_repaint());
     let settings = dir.as_deref().map(read_settings).unwrap_or_default();
     let save_dir = dir.clone();
-    let save: texturecraft_ui_egui::agents::SaveFn = Box::new(move |settings| match &save_dir {
-        Some(dir) => write_settings(dir, settings),
+    let connect_agents = dir.as_deref().is_some_and(read_connect_agents);
+    let save: texturecraft_ui_egui::agents::SaveFn = Box::new(move |settings, connect_agents| match &save_dir {
+        Some(dir) => write_settings(dir, settings, connect_agents),
         None => Err("TextureCraft has no settings folder, so the agent settings can't be saved".into()),
     });
-    let agents = texturecraft_ui_egui::agents::Agents::new(dir, version(), switch, settings, save);
+    let agents = texturecraft_ui_egui::agents::Agents::new(dir, version(), switch, settings, connect_agents, save);
     match control {
         Some(port) => agents.launched_with_control(port),
         None => agents,

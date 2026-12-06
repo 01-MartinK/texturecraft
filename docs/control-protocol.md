@@ -486,8 +486,8 @@ A `prefs` object without `language` sets the system language (`""`), the default
 
 `texturecraft-cli mcp` speaks MCP on stdin/stdout (stdout carries only protocol messages).
 
-- **Open window** (plain `mcp`): while agents may use TextureCraft (a *Control Port* set in Edit ›
-  Settings › AI Agents; with the suite's `AI-MCP` flag, ArtCraft Launcher › Settings › AI agents ›
+- **Open window** (plain `mcp`): while agents may use TextureCraft (Edit › Settings › AI Agents ›
+  *Let AI agents use this window*; with the suite's `AI-MCP` flag, ArtCraft Launcher › Settings › AI agents ›
   *Let AI agents use Craft apps* naming TextureCraft instead), each tool call goes to the open window, which `mcp` finds by itself before every call: no port or token in the MCP
   client's configuration. See [Agents in the open window](#agents-in-the-open-window). While agents
   are off, the session works without a window (headless, below). While agents
@@ -562,9 +562,12 @@ mask.add.black` → `command_run effect.add.generator {"generator": "edgeWear"}`
 ### Agents in the open window
 
 Without the suite's `AI-MCP` flag, TextureCraft's own consent decides whether agents may use the
-open window: Edit › Settings › AI Agents › *Control Port* set to a port from 1 to 65535 lets them
-in, 0 (the default) keeps them out, and *Allow Agent Control* off refuses them either way. The page
-then shows where the link stands. With the flag, the ArtCraft Launcher's *Settings › AI agents*
+open window: Edit › Settings › AI Agents › *Let AI agents use this window* (`connectAgents` in the
+settings folder's `agents.json`, off by default) lets them in, and *Allow Agent Control* off refuses
+them either way. A file an earlier version saved with a Control Port from 1 to 65535 and no
+`connectAgents` reads as on; a saved `connectAgents` always wins. The page then shows where the link
+stands. Only the person changes this: the Settings window's OK saves it, agent requests can't reach
+the settings folder's files, refuse `ui.set` of preferences and have no clicks or keys to press OK. With the flag, the ArtCraft Launcher's *Settings › AI agents*
 switch decides instead (the page then also sets the agent folders and what happens while
 TextureCraft is closed). While agents are allowed, the window serves its control channel on loopback (`127.0.0.1`, Edit › Settings
 › AI Agents › *Control Port*, 0 picks a free port) and publishes where in its settings folder
@@ -612,8 +615,8 @@ folder it starts in.
 claude mcp add texturecraft -- /abs/path/to/texturecraft-cli mcp --headless --read-root /work/project --write-root /work/project
 ```
 
-**In the open window**: turn agents on in TextureCraft (Edit › Settings › AI Agents › *Control
-Port*, see [Agents in the open window](#agents-in-the-open-window)), then register plain
+**In the open window**: turn agents on in TextureCraft (Edit › Settings › AI Agents › *Let AI
+agents use this window*, see [Agents in the open window](#agents-in-the-open-window)), then register plain
 `texturecraft-cli mcp`, no `--headless` and no roots. Every tool call goes to the open window,
 found through `agent-connection.json`; the agent folders hold its files. While agents are off plain
 `mcp` works without a window, and then needs both roots.

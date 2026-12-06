@@ -70,8 +70,8 @@ pub(crate) enum Command {
     New(NewArgs),
     /// MCP server on stdio: the open window, or a session without one
     ///
-    /// While agents may use TextureCraft (a Control Port set in Edit › Settings › AI Agents, or with the
-    /// suite's AI-MCP flag ArtCraft Launcher › Settings › AI agents), each tool call goes to the open
+    /// While agents may use TextureCraft (Edit › Settings › AI Agents › Let AI agents use this
+    /// window, or with the suite's AI-MCP flag ArtCraft Launcher › Settings › AI agents), each tool call goes to the open
     /// window, found by itself: no port or token to configure.
     /// Its files are opened and saved only in the agent folders of Edit › Settings › AI Agents
     /// (Documents/ArtCraft/Agents/TextureCraft by default; the roots, when given, replace them).

@@ -150,7 +150,7 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
                                                 let mcp_flag = agents.mcp_flag();
                                                 craft_automation::ui::agents::AgentsPage::new(AGENTS, &mut draft.agents, &status).mcp_flag(mcp_flag).show(ui);
                                                 if !mcp_flag {
-                                                    own_consent_note(ui, &status);
+                                                    own_consent(ui, &mut draft.agents, &status);
                                                 }
                                             }
                                         }
@@ -197,12 +197,17 @@ fn agents_page_shown(app: &TextureCraftApp) -> bool {
     app.agents.is_some()
 }
 
-/// Under the AI Agents page without the suite's `AI-MCP` flag: what the Control Port does there, and where the link
-/// stands (the shared page shows its status only with the flag).
+/// Under the AI Agents page without the suite's `AI-MCP` flag: TextureCraft's own consent (`connectAgents`, off by
+/// default), what it does, and where the link stands (the shared page shows its status only with the flag).
 #[cfg(not(target_arch = "wasm32"))]
-fn own_consent_note(ui: &mut Ui, status: &craft_automation::agents::AgentLinkStatus) {
+fn own_consent(ui: &mut Ui, draft: &mut craft_ui::patterns::preferences::SettingsDraft, status: &craft_automation::agents::AgentLinkStatus) {
+    let key = format!("{AGENTS}.{}", texturecraft_automation::agents::CONNECT_AGENTS);
+    let mut on = draft.get::<bool>(&key).unwrap_or(false);
     ui.add_space(6.0);
-    ui.label(tr("Set a Control Port to let AI agents use this window: texturecraft-cli mcp then finds it by itself. 0 keeps agents out."));
+    if ui.checkbox(&mut on, tr("Let AI agents use this window")).changed() {
+        draft.set(&key, &on);
+    }
+    ui.label(tr("AI apps on this computer then reach this window through texturecraft-cli mcp, which finds it by itself."));
     let env = craft_ui::runtime::env::Env::of(ui);
     let words = env.words::<craft_automation::ui::agents::AgentsWords>();
     let line = if status.launch_flags {
@@ -228,11 +233,12 @@ fn agents_page_shown(_: &TextureCraftApp) -> bool {
 fn apply_agent_settings(app: &mut TextureCraftApp, draft: &SettingsDraft) {
     let Some(agents) = app.agents.as_mut() else { return };
     let Some(next) = draft.agent_settings() else { return };
-    if &next == agents.settings() {
+    let connect_agents = draft.connect_agents().unwrap_or(agents.connect_agents());
+    if &next == agents.settings() && connect_agents == agents.connect_agents() {
         return;
     }
 
-    if let Err(error) = agents.set(next) {
+    if let Err(error) = agents.set(next, connect_agents) {
         app.toast(trf("The AI agent settings were not saved: {error}", &[("error", &error)]), true);
     }
 }

@@ -69,9 +69,9 @@ fn plain_mcp_with_the_flag_needs_no_roots() {
     let headless = plain("-AI-MCP");
     assert_eq!(headless.status.code(), Some(2), "{}", String::from_utf8_lossy(&headless.stderr));
     assert!(String::from_utf8_lossy(&headless.stderr).contains("--read-root"));
-    // Without the flag, TextureCraft's own consent (a Control Port saved in its agent settings)
-    // lets plain `mcp` look for the open window too.
-    std::fs::write(dir.join("agents.json"), r#"{"controlPort": 7878}"#).unwrap();
+    // Without the flag, TextureCraft's own consent saved in its agent settings lets plain `mcp`
+    // look for the open window too.
+    std::fs::write(dir.join("agents.json"), r#"{"connectAgents": true}"#).unwrap();
     let own = plain("-AI-MCP");
     assert_eq!(own.status.code(), live.status.code(), "{}", String::from_utf8_lossy(&own.stderr));
     assert!(!String::from_utf8_lossy(&own.stderr).contains("--read-root"), "{}", String::from_utf8_lossy(&own.stderr));

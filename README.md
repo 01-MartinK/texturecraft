@@ -185,9 +185,9 @@ paths of folders that exist. It refuses to start without both, and reaches no fi
 claude mcp add texturecraft -- /abs/path/to/texturecraft-cli mcp --headless --read-root /work/project --write-root /work/project
 ```
 
-**In the open window**: turn agents on in TextureCraft, under **Edit ▸ Settings ▸ AI Agents**: set a
-**Control Port** (1 to 65535; 0, the default, keeps agents out, and **Allow Agent Control** off
-refuses them). Then register plain `texturecraft-cli mcp` (no `--headless`, no roots): each tool
+**In the open window**: turn agents on in TextureCraft, under **Edit ▸ Settings ▸ AI Agents**: tick
+**Let AI agents use this window** (off by default; **Allow Agent Control** off still refuses
+agents, and a Control Port saved by an earlier version turns it on once). Then register plain `texturecraft-cli mcp` (no `--headless`, no roots): each tool
 call goes to the open window, which `mcp` finds by itself through the connection file the window
 publishes in its settings folder (no port or token in the client's configuration), with files in
 `Documents/ArtCraft/Agents/TextureCraft`. With the suite's `AI-MCP` flag, the *AI agents* switch in
