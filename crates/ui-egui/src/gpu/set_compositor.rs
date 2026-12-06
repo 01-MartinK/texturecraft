@@ -289,11 +289,6 @@ impl SetCompositor {
             }
             #[cfg(target_arch = "wasm32")]
             let _ = availability.temporarily_hidden;
-
-            // Older rows below a redraw drawn in place are redrawn when the set returns
-            if self.partial_redraw() {
-                self.current = None;
-            }
             self.redraw = None;
             return Err(availability.reason);
         }
@@ -711,6 +706,26 @@ mod tests {
         link.plan_gpu_composites(&mut session, 0, false, false, &mut out, 0.0);
 
         assert_eq!(out.composites.len(), 1, "an unchanged material must not keep a half-drawn display");
+    }
+
+    #[test]
+    fn choosing_cpu_compositing_during_a_redraw_drawn_in_place_replays_the_ready_tiles() {
+        let mut session = Session::new_project("Partial redraw on CPU", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        let mut link = crate::gpu::tests::link();
+        link.gpu_composite_enabled = true;
+        link.compositors.push(SetCompositor::default());
+        let mut out = crate::gpu::SceneSync::default();
+        link.plan_gpu_composites(&mut session, 0, false, false, &mut out, 0.0);
+        let program = out.composites.remove(0).program;
+        session.caches[0].dirty.remove(&(0, 0));
+        session.caches[0].upload.clear();
+        let job = Arc::new(std::sync::Mutex::new(texturecraft_render::renderer::MaterialRedraw::drawn_in_place(64)));
+        link.compositors[0].redraw = Some(FullRedraw { selection: session.selected_layer(), program, job });
+
+        link.prefer_gpu_layers = false;
+        link.plan_gpu_composites(&mut session, 0, false, false, &mut crate::gpu::SceneSync::default(), 0.0);
+
+        assert!(session.caches[0].upload.contains(&(0, 0)), "the CPU replaces the rows the redraw had not drawn yet");
     }
 
     #[test]
