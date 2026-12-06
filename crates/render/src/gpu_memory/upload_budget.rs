@@ -52,9 +52,10 @@ pub(crate) fn drain(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), St
     Ok(())
 }
 
+// Limit live staging allocations independently of the size of the persistent texture
+const MAX_PENDING_BYTES: u64 = 64 << 20;
+
 pub(crate) fn begin_band(device: &wgpu::Device, queue: &wgpu::Queue, budget: Option<&UploadBudget>, pending: &mut u64, bytes: u64) -> Result<(), String> {
-    // Limit live staging allocations independently of the size of the persistent texture
-    const MAX_PENDING_BYTES: u64 = 64 << 20;
     if *pending + bytes > MAX_PENDING_BYTES {
         drain(device, queue)?;
         *pending = 0;
@@ -63,5 +64,23 @@ pub(crate) fn begin_band(device: &wgpu::Device, queue: &wgpu::Queue, budget: Opt
         budget.check()?;
     }
     *pending += bytes;
+    Ok(())
+}
+
+/// Write `words` to `buffer` in pieces of at most the pending limit, each counted against it,
+/// so a window larger than the limit never goes through staging at once.
+pub(crate) fn write_words(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    budget: Option<&UploadBudget>,
+    pending: &mut u64,
+    buffer: &wgpu::Buffer,
+    words: &[u32],
+) -> Result<(), String> {
+    let piece = MAX_PENDING_BYTES as usize;
+    for (i, bytes) in bytemuck::cast_slice::<u32, u8>(words).chunks(piece).enumerate() {
+        begin_band(device, queue, budget, pending, bytes.len() as u64)?;
+        queue.write_buffer(buffer, (i * piece) as u64, bytes);
+    }
     Ok(())
 }

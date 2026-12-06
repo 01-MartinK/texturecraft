@@ -1865,6 +1865,9 @@ impl GpuCompositor {
             submission
         };
 
+        // Paint staging shared by the pre-pass and the output windows, written in pieces within the pending limit
+        let mut staged = 0;
+
         // Evaluate each whole-set stack once in shared stripe scratch before the bands read its results
         if !resumed_whole && let (Some(whole), Some(prepare), Some(kernels)) = (&whole, &prepare, &self.filter_gpu) {
             let [x0, y0, x1, y1] = whole.region;
@@ -1872,10 +1875,10 @@ impl GpuCompositor {
             let paint_limit = (max_words * 4) as u64;
 
             // Pack and upload a paint window, after submitting what reads the previous one
-            let upload = |window: &CompositePaintWindow,
-                          words: usize,
-                          encoder: &mut wgpu::CommandEncoder,
-                          (buffer, packed): (&mut Option<wgpu::Buffer>, &mut Vec<u32>)| {
+            let mut upload = |window: &CompositePaintWindow,
+                              words: usize,
+                              encoder: &mut wgpu::CommandEncoder,
+                              (buffer, packed): (&mut Option<wgpu::Buffer>, &mut Vec<u32>)| {
                 queue.submit([std::mem::replace(encoder, make_encoder()).finish()]);
                 window.pack(&program.paint, words, packed);
                 let bytes = (words * 4) as u64;
@@ -1888,7 +1891,7 @@ impl GpuCompositor {
                         mapped_at_creation: false,
                     })),
                 };
-                queue.write_buffer(paint, 0, bytemuck::cast_slice(packed));
+                crate::gpu_memory::upload_budget::write_words(device, queue, None, &mut staged, paint, packed)
             };
 
             // Bound the uploads still in flight by the windows' limit, as the windows below do. Background
@@ -1925,7 +1928,7 @@ impl GpuCompositor {
                         return Err(GPU_PIPELINES_PENDING.into());
                     }
                     self.largest_paint_words = self.largest_paint_words.max(words);
-                    upload(&stripe_window, words, &mut encoder, (&mut self.paint_upload, &mut packed));
+                    upload(&stripe_window, words, &mut encoder, (&mut self.paint_upload, &mut packed))?;
                 }
                 for pass in &whole.stages.passes {
                     let field_rect = whole.field_rect(pass, top, rows);
@@ -1997,7 +2000,7 @@ impl GpuCompositor {
                                     return Err(GPU_PIPELINES_PENDING.into());
                                 }
                                 self.largest_paint_words = self.largest_paint_words.max(words);
-                                upload(&window, words, &mut encoder, (&mut self.paint_upload, &mut packed));
+                                upload(&window, words, &mut encoder, (&mut self.paint_upload, &mut packed))?;
                                 #[cfg(all(test, not(target_arch = "wasm32")))]
                                 PRE_PASS_CHUNK_WINDOWS.set(PRE_PASS_CHUNK_WINDOWS.get() + 1);
                                 work = 0;
@@ -2097,6 +2100,9 @@ impl GpuCompositor {
                 super::UPLOAD_WAITS.set(super::UPLOAD_WAITS.get() + 1);
                 device.poll(wgpu::PollType::Wait { submission_index: last_submission.take(), timeout: None }).map_err(|e| e.to_string())?;
                 pending_bytes = 0;
+
+                // The wait also retired the staged paint
+                staged = 0;
             }
 
             window.pack(&program.paint, words, &mut packed);
@@ -2113,7 +2119,7 @@ impl GpuCompositor {
                 }));
             }
             let paint = self.paint_upload.as_ref().ok_or("paint upload buffer is missing")?;
-            queue.write_buffer(paint, 0, bytemuck::cast_slice(&packed));
+            crate::gpu_memory::upload_budget::write_words(device, queue, None, &mut staged, paint, &packed)?;
 
             // Tiling: this chunk's rows of the inputs the device cannot hold whole
             let band_inputs = if banded.any() { Some(banded.upload(gpu, program, source_size.1, input_band)?) } else { None };
