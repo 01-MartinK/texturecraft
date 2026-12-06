@@ -1410,7 +1410,7 @@ impl eframe::App for TextureCraftApp {
     /// A drag that holds the pointer reads the pointer's moves as moves of a pointer no screen edge stops
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         self.poll_paint_release();
-        self.paint_release.order_input(raw_input, ctx);
+        self.paint_release.order_input(raw_input, ctx, self.session.project_id);
         self.before_input(ctx);
         pointer_lock::rewrite(ctx, raw_input);
     }
@@ -1551,7 +1551,7 @@ impl eframe::App for TextureCraftApp {
         menus::shortcuts(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if let Some((events, held)) = self.paint_release.replayed_shortcuts.take() {
+            if let Some((events, held)) = self.paint_release.take_replayed_shortcuts(self.session.project_id) {
                 menus::dispatch_forwarded_shortcuts(self, ctx, events, held);
             }
             let events = std::mem::take(&mut self.fired_clipboard);

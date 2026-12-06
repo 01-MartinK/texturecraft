@@ -12,12 +12,13 @@ use texturecraft_engine::painting::PreparedPaint;
 pub(super) struct PaintRelease {
     #[cfg(not(target_arch = "wasm32"))]
     job: Option<ReleaseJob>,
-    input: HashMap<egui::ViewportId, VecDeque<InputFrame>>,
+    /// Queued input, each frame with the project it was meant for
+    input: HashMap<egui::ViewportId, VecDeque<(u64, InputFrame)>>,
     navigation: HashMap<egui::ViewportId, u8>,
     /// The last replayed click per viewport: when it happened, and when egui saw it.
     clicks: HashMap<egui::ViewportId, (f64, f64)>,
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) replayed_shortcuts: Option<(Vec<Event>, egui::Modifiers)>,
+    replayed_shortcuts: Option<(Vec<Event>, egui::Modifiers, u64)>,
 }
 
 enum InputFrame {
@@ -76,17 +77,23 @@ impl PaintRelease {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn defer_shortcuts(&mut self, events: &mut Vec<Event>, held: egui::Modifiers) -> bool {
+    pub(super) fn defer_shortcuts(&mut self, events: &mut Vec<Event>, held: egui::Modifiers, project: u64) -> bool {
         let root = egui::ViewportId::ROOT;
         if events.is_empty() || (!self.pending() && !self.input.contains_key(&root)) {
             return false;
         }
 
-        self.input.entry(root).or_default().push_back(InputFrame::Shortcuts(std::mem::take(events), held));
+        self.input.entry(root).or_default().push_back((project, InputFrame::Shortcuts(std::mem::take(events), held)));
         true
     }
 
-    pub(super) fn order_input(&mut self, raw: &mut RawInput, ctx: &Context) {
+    /// The shortcuts replayed this frame, unless another project has opened since they were pressed
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn take_replayed_shortcuts(&mut self, project: u64) -> Option<(Vec<Event>, egui::Modifiers)> {
+        self.replayed_shortcuts.take().filter(|(.., owner)| *owner == project).map(|(events, held, _)| (events, held))
+    }
+
+    pub(super) fn order_input(&mut self, raw: &mut RawInput, ctx: &Context, project: u64) {
         let pending = self.pending();
         let viewport = raw.viewport_id;
         if !self.input.contains_key(&viewport)
@@ -97,16 +104,20 @@ impl PaintRelease {
         }
 
         let frames = self.input.entry(viewport).or_default();
+        // Input meant for a project that has since been replaced never reaches the new one
+        frames.retain(|(owner, _)| *owner == project);
         if !raw.events.is_empty() || !raw.dropped_files.is_empty() {
-            frames.push_back(InputFrame::Raw(std::mem::take(&mut raw.events), std::mem::take(&mut raw.dropped_files), raw.time));
+            frames.push_back((project, InputFrame::Raw(std::mem::take(&mut raw.events), std::mem::take(&mut raw.dropped_files), raw.time)));
         }
         let wait = match frames.front() {
-            Some(InputFrame::Raw(events, _, time)) if !pending => click_wait(&mut self.clicks, viewport, *time, events, raw.time, ctx),
+            Some((_, InputFrame::Raw(events, _, time))) if !pending => click_wait(&mut self.clicks, viewport, *time, events, raw.time, ctx),
             _ => None,
         };
         if let Some(wait) = wait {
             ctx.request_repaint_after_for(std::time::Duration::from_secs_f64(wait), viewport);
-        } else if !pending && let Some(frame) = frames.pop_front() {
+        } else if frames.is_empty() {
+            self.input.remove(&viewport);
+        } else if !pending && let Some((_, frame)) = frames.pop_front() {
             if frames.is_empty() {
                 self.input.remove(&viewport);
             } else {
@@ -123,7 +134,7 @@ impl PaintRelease {
                     self.admit_input(raw, ctx, false);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                InputFrame::Shortcuts(events, held) => self.replayed_shortcuts = Some((events, held)),
+                InputFrame::Shortcuts(events, held) => self.replayed_shortcuts = Some((events, held, project)),
             }
         }
     }
@@ -340,14 +351,14 @@ pub(crate) mod tests {
         output.textures_delta.clear();
         let button = |button, pressed| Event::PointerButton { pos: pos2(20.0, 30.0), button, pressed, modifiers: Modifiers::NONE };
         let mut input = RawInput { events: vec![button(PointerButton::Secondary, true)], ..Default::default() };
-        release.order_input(&mut input, &ctx);
+        release.order_input(&mut input, &ctx, 1);
         assert_eq!(input.events.len(), 1);
         let outside_release = Event::PointerButton { pos: pos2(120.0, 30.0), button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE };
         input.events = vec![outside_release.clone()];
-        release.order_input(&mut input, &ctx);
+        release.order_input(&mut input, &ctx, 1);
         assert_eq!(input.events, [outside_release]);
         input.events = vec![button(PointerButton::Secondary, true), button(PointerButton::Secondary, false)];
-        release.order_input(&mut input, &ctx);
+        release.order_input(&mut input, &ctx, 1);
         assert_eq!(input.events.len(), 2);
 
         let panel_click = Event::PointerButton { pos: pos2(120.0, 30.0), button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE };
@@ -360,22 +371,22 @@ pub(crate) mod tests {
         ];
         for (i, frame) in frames.iter().enumerate() {
             input.events = frame.clone();
-            release.order_input(&mut input, &ctx);
+            release.order_input(&mut input, &ctx, 1);
             assert!(input.events.is_empty());
             if i == 0 {
-                assert!(release.defer_shortcuts(&mut vec![Event::Cut], Modifiers::SHIFT));
+                assert!(release.defer_shortcuts(&mut vec![Event::Cut], Modifiers::SHIFT, 1));
             }
         }
         release.job = None;
         for (i, frame) in frames.into_iter().enumerate() {
             input.events.clear();
-            release.order_input(&mut input, &ctx);
+            release.order_input(&mut input, &ctx, 1);
             assert_eq!(input.events, frame);
             if i == 0 {
                 input.events.clear();
-                release.order_input(&mut input, &ctx);
+                release.order_input(&mut input, &ctx, 1);
                 assert!(input.events.is_empty());
-                assert_eq!(release.replayed_shortcuts.take(), Some((vec![Event::Cut], Modifiers::SHIFT)));
+                assert_eq!(release.take_replayed_shortcuts(1), Some((vec![Event::Cut], Modifiers::SHIFT)));
             }
         }
     }
@@ -389,7 +400,7 @@ pub(crate) mod tests {
         let (mut release, _hold) = held(1);
         for (time, pressed) in frames {
             let mut input = RawInput { events: vec![button(pressed)], time: Some(time), ..Default::default() };
-            release.order_input(&mut input, &ctx);
+            release.order_input(&mut input, &ctx, 1);
             assert!(input.events.is_empty());
         }
         release.job = None;
@@ -397,7 +408,7 @@ pub(crate) mod tests {
         let mut replayed = Vec::new();
         while replayed.len() < frames.len() {
             let mut input = RawInput { time: Some(now), ..Default::default() };
-            release.order_input(&mut input, &ctx);
+            release.order_input(&mut input, &ctx, 1);
             if !input.events.is_empty() {
                 replayed.push(now);
             }
@@ -406,6 +417,29 @@ pub(crate) mod tests {
         let gap = |i: usize| replayed[i] - replayed[i - 1];
         assert!(gap(2) >= 0.3 - 1e-9, "the second click must not read as a double-click");
         assert!(gap(4) >= 0.3 - 1e-9 && gap(6) < 0.3, "only the real double-click replays inside the double-click delay");
+    }
+
+    #[test]
+    fn input_queued_or_replayed_for_a_replaced_project_never_reaches_the_next_one() {
+        let (mut release, _hold) = held(1);
+        let ctx = Context::default();
+        let mut input = RawInput { events: vec![Event::Copy], ..Default::default() };
+        release.order_input(&mut input, &ctx, 1);
+        assert!(input.events.is_empty());
+        assert!(release.defer_shortcuts(&mut vec![Event::Cut], Modifiers::NONE, 1));
+        release.job = None;
+
+        // Another project opened before the queue replays
+        for _ in 0..2 {
+            release.order_input(&mut input, &ctx, 2);
+            assert!(input.events.is_empty());
+            assert_eq!(release.take_replayed_shortcuts(2), None);
+        }
+        assert!(release.input.is_empty());
+
+        // A shortcut replayed this frame, then another project opened before its dispatch
+        release.replayed_shortcuts = Some((vec![Event::Cut], Modifiers::NONE, 1));
+        assert_eq!(release.take_replayed_shortcuts(2), None);
     }
 
     #[test]
