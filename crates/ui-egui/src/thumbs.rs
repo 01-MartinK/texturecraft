@@ -72,6 +72,8 @@ pub struct Thumbs {
     budget: (u64, usize),
     /// Renders the orb thumbnails and the big previews
     worker: PreviewWorker,
+    /// Previews start only while the user is idle
+    activity: Arc<crate::user_activity::UserActivity>,
     /// Worker-rendered previews by [`worker_key`]
     rendered: HashMap<String, WorkerPreview>,
     /// The keys of the big previews in `rendered`, least recently shown first
@@ -85,6 +87,11 @@ pub struct Thumbs {
 }
 
 impl Thumbs {
+    /// Thumbnails that wait for `activity` to clear before rendering
+    pub(crate) fn with_activity(activity: Arc<crate::user_activity::UserActivity>) -> Thumbs {
+        Thumbs { activity, ..Thumbs::default() }
+    }
+
     /// A larger cached texture of an image resource for the stencil overlay (up to 1024 px)
     pub fn stencil(&mut self, ctx: &egui::Context, name: &str, image: &Arc<ImageRes>) -> TextureHandle {
         if let Some((cached_image, texture)) = &self.stencil
@@ -247,8 +254,8 @@ impl Thumbs {
 
         let key = self.worker_key(&preview, size_px);
         let filter = matches!(preview, ShelfPreview::Filter(_));
-        if !self.rendered.contains_key(&key) && self.may_request(ctx) {
-            let queued = self.worker.request(ctx, PreviewRequest { key: key.clone(), preview, size_px, hover });
+        if !self.rendered.contains_key(&key) && !self.activity.is_active() && self.may_request(ctx) {
+            let queued = self.worker.request(ctx, PreviewRequest { key: key.clone(), preview, size_px, hover }, &self.activity);
             self.rendered.insert(key.clone(), if queued { WorkerPreview::Rendering } else { WorkerPreview::Failed });
         }
 

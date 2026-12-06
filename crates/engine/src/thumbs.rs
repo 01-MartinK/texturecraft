@@ -327,6 +327,8 @@ pub struct ThumbService {
     last_error: Option<String>,
     /// The cached pictures' bytes in the cache ledger
     ledger: LedgerShare,
+    /// The user is painting, dragging or has just given input: no picture starts (`set_user_active`)
+    user_active: bool,
 }
 
 impl Default for ThumbService {
@@ -343,6 +345,7 @@ impl Default for ThumbService {
             wanted: HashSet::new(),
             late: HashSet::new(),
             polled: false,
+            user_active: false,
             gbufs: GbufCache::default(),
             ledger: LedgerShare::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -391,6 +394,11 @@ impl ThumbService {
         }
     }
 
+    /// While the user is active, pictures wait: nothing new starts, finished ones still arrive
+    pub fn set_user_active(&mut self, active: bool) {
+        self.user_active = active;
+    }
+
     /// The GPU errors of thumbnails finished since the last call
     pub fn take_errors(&mut self) -> Vec<String> {
         std::mem::take(&mut self.errors)
@@ -403,7 +411,9 @@ impl ThumbService {
         let texture_set = session.ts();
         // A live stroke changes the viewport. The panel pictures represent committed
         // pixels, so let consecutive dabs and strokes finish before refreshing them.
-        if session.stroke_active() && self.snapshot.as_ref().is_some_and(|snapshot| snapshot.ts == texture_set && snapshot.mesh_id == session.mesh_id) {
+        if (session.stroke_active() || self.user_active)
+            && self.snapshot.as_ref().is_some_and(|snapshot| snapshot.ts == texture_set && snapshot.mesh_id == session.mesh_id)
+        {
             self.last_check = now;
             return;
         }
@@ -502,7 +512,7 @@ impl ThumbService {
         self.polled = true;
         let changed = self.collect();
         self.queue.retain(|target| self.wanted.contains(target));
-        if !session.stroke_active() && self.checked(session) {
+        if !session.stroke_active() && !self.user_active && self.checked(session) {
             self.dispatch();
         }
         self.trim();
@@ -567,8 +577,10 @@ impl ThumbService {
             }
         }
 
-        // Without a thread, bound each poll to one render
-        if let Some(job) = self.inline.pop_front() {
+        // Without a thread, bound each poll to one render, and render none while the user works
+        if !self.user_active
+            && let Some(job) = self.inline.pop_front()
+        {
             let image = job.snapshot.render(job.target);
             completed.push(Done { generation: job.generation, target: job.target, image });
         }

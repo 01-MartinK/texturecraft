@@ -450,6 +450,8 @@ pub struct GpuLink {
     overview_job: Option<OverviewJob>,
     #[cfg(not(target_arch = "wasm32"))]
     shelf_start: Option<egui::Context>,
+    /// Preview work (material overviews, shelf warmup) starts only while the user is idle
+    activity: Arc<crate::user_activity::UserActivity>,
     #[cfg(not(target_arch = "wasm32"))]
     shelf_warmup: ShelfPipelineWarmup,
     #[cfg(not(target_arch = "wasm32"))]
@@ -543,7 +545,8 @@ fn gpu_composite_refusal(backend: wgpu::Backend, device_type: wgpu::DeviceType, 
     }
 }
 
-pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
+/// `activity`: preview work (overviews, shelf warmup, the preview device) starts only while it is clear
+pub(crate) fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context, activity: Arc<crate::user_activity::UserActivity>) -> GpuLink {
     let reset = Arc::new(AtomicBool::new(false));
     let recreated = Arc::new(Mutex::new(BTreeMap::new()));
     let reports = Arc::new(Mutex::new(GpuReports::default()));
@@ -622,6 +625,7 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         overview_job: None,
         #[cfg(not(target_arch = "wasm32"))]
         shelf_start: Some(ctx.clone()),
+        activity: activity.clone(),
         #[cfg(not(target_arch = "wasm32"))]
         shelf_warmup: ShelfPipelineWarmup::default(),
         #[cfg(not(target_arch = "wasm32"))]
@@ -636,7 +640,7 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         #[cfg(not(target_arch = "wasm32"))]
         depth_device: Some(Arc::new(ViewportDepthDevice { render_state: rs.clone(), passes: Default::default() })),
         #[cfg(not(target_arch = "wasm32"))]
-        composite_device: Some(Arc::new(PreviewCompositeDevice::new(rs.clone(), preview_memory_budget_mb.clone(), previews))),
+        composite_device: Some(Arc::new(PreviewCompositeDevice::new(rs.clone(), preview_memory_budget_mb.clone(), previews, activity))),
         #[cfg(not(target_arch = "wasm32"))]
         flatten_device: Some(Arc::new(ViewportFlattenDevice(rs.clone()))),
         prefer_gpu_layers: true,
@@ -910,6 +914,10 @@ impl GpuLink {
                 out.prewarm_brush = keys.clone();
                 self.warmed_brush = keys;
             }
+        }
+        // The shelf's speculative warmup starts and compiles only while the user is idle
+        if self.activity.is_active() {
+            return;
         }
         if let Some(ctx) = self.shelf_start.take() {
             self.shelf_warmup = ShelfPipelineWarmup::start(&ctx);
@@ -1285,6 +1293,18 @@ impl GpuLink {
             Some(active)
         } else {
             self.pending_overviews.pop_first()
+        };
+
+        // Overviews wait until the user is idle. The active set skips its overview and takes its
+        // regular uploads, as under a brush, so what the user works on keeps updating.
+        let next_overview = match next_overview {
+            Some(ts) if self.activity.is_active() => {
+                if ts != active {
+                    self.pending_overviews.insert(ts);
+                }
+                None
+            }
+            next => next,
         };
         #[cfg(not(target_arch = "wasm32"))]
         let next_overview = {
@@ -2067,6 +2087,7 @@ pub(crate) mod tests {
             overview_job: None,
             #[cfg(not(target_arch = "wasm32"))]
             shelf_start: None,
+            activity: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             shelf_warmup: ShelfPipelineWarmup::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -3760,6 +3781,48 @@ pub(crate) mod tests {
         link.pending_overviews.insert(0);
         link.sync(&mut session, None, None, 0, 0.0);
         assert!(link.overview_job.is_none() && !link.pending_overviews.contains(&0), "no overview waits once the composite is accepted");
+    }
+
+    /// Preview work waits while the user paints and runs once the user is idle
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_preview_requested_during_a_stroke_starts_once_the_user_is_idle_and_completes() {
+        use texturecraft_render::gpu_preview::{PreparedPreview, PreviewCompositor, PreviewInputs, PreviewResult};
+
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let mut session = Session::new_project("idle", primitives::plane(1.0, 1), "builtin:plane", None, 64).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+        let baked = Default::default();
+        let inputs = PreviewInputs {
+            project: &session.doc.project,
+            ts: 0,
+            pixels: &session.doc.pixels,
+            mesh: &session.mesh,
+            gbuf: &session.caches[0].gbuf,
+            baked: &baked,
+            images: &session.images,
+            shift: 0,
+            padding: None,
+        };
+        let prepared = PreparedPreview::maps(&inputs, &[DisplayKind::BaseColor]).unwrap();
+
+        // A stroke's frame marks the user active before the preview is requested
+        let activity = crate::user_activity::UserActivity::default();
+        activity.set_active(true);
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let mut compositor = PreviewCompositor::default();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                assert_eq!(tries.load(Ordering::Acquire), 0, "no preview work starts during the stroke");
+                activity.set_active(false);
+            });
+            preview_composite_device::run_when_idle(&activity, None, &prepared, |prepared| {
+                tries.fetch_add(1, Ordering::AcqRel);
+                compositor.run(&gpu.device, &gpu.queue, prepared)
+            })
+        });
+        assert!(matches!(result, Ok(PreviewResult::Maps((_, maps))) if maps.len() == 1), "the preview completes once the user is idle");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

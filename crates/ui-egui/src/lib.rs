@@ -221,6 +221,7 @@ pub mod ui_state_store;
 pub mod unavailable;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod updates_ui;
+mod user_activity;
 pub mod uv_paint_point;
 mod uv_tile_grid;
 mod uv_view_map;
@@ -316,6 +317,9 @@ mod paint_release;
 
 pub struct TextureCraftApp {
     paint_release: paint_release::PaintRelease,
+    /// When the user last gave input, and the flag preview work checks before it starts (`user_activity`)
+    activity_clock: user_activity::ActivityClock,
+    activity: Arc<user_activity::UserActivity>,
     pub session: Session,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) session_log_file: Option<session_log_file::SessionLogFile>,
@@ -515,7 +519,8 @@ impl TextureCraftApp {
         // Bakes cast their rays on a GPU device of their own (created on the first bake)
         #[cfg(not(target_arch = "wasm32"))]
         texturecraft_engine::bake::install_gpu_tracer(Arc::new(texturecraft_render::gpu_bake::GpuBaker::new()));
-        let gpu = cc.wgpu_render_state.as_ref().map(|render_state| gpu::init(render_state, &cc.egui_ctx));
+        let activity = Arc::<user_activity::UserActivity>::default();
+        let gpu = cc.wgpu_render_state.as_ref().map(|render_state| gpu::init(render_state, &cc.egui_ctx, activity.clone()));
 
         // The first run speaks the OS (or browser) language
         let mut ui_store = ui_state_store::UiStateStore::new(ui_state_store::FILE.get().cloned());
@@ -533,6 +538,8 @@ impl TextureCraftApp {
         let project_id = session.project_id;
         let mut app = TextureCraftApp {
             paint_release: Default::default(),
+            activity_clock: Default::default(),
+            activity: activity.clone(),
             camera_glide: None,
             orbit_snap: None,
             uv_rotation_snap: None,
@@ -562,7 +569,7 @@ impl TextureCraftApp {
             link_cooks: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             link_imports: Vec::new(),
-            thumbs: thumbs::Thumbs::default(),
+            thumbs: thumbs::Thumbs::with_activity(activity),
             histograms: Default::default(),
             layer_panel: layer_panel::LayerPanel::default(),
             bake_map_thumbnails: bake_mode::MapThumbnails::default(),
@@ -1428,6 +1435,11 @@ impl eframe::App for TextureCraftApp {
             self.fps = self.fps * FRAME_AVERAGE_KEEP + (1.0 / frame_seconds) * (1.0 - FRAME_AVERAGE_KEEP);
         }
         self.last_time = now;
+
+        // Previews and thumbnails start only once the user has stopped painting, dragging and typing
+        let busy = self.session.stroke_active() || self.paint_release.pending() || self.camera_glide.is_some();
+        let user_active = self.activity_clock.frame(ctx, busy, &self.activity);
+        self.layer_panel.set_user_active(user_active);
 
         let style = (self.ui.prefs.brightness, self.ui.prefs.accent);
         if self.styled != Some(style) {

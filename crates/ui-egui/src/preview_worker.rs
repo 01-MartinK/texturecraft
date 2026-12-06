@@ -32,9 +32,10 @@ pub enum PreviewWorker {
 impl PreviewWorker {
     /// Submit work, starting the worker on first use; false if it has stopped
     /// Completed results request a repaint so the UI polls them on the next pass
-    pub fn request(&mut self, context: &egui::Context, request: PreviewRequest) -> bool {
+    /// The native worker starts queued previews only while `activity` is clear
+    pub fn request(&mut self, context: &egui::Context, request: PreviewRequest, activity: &std::sync::Arc<crate::user_activity::UserActivity>) -> bool {
         if matches!(self, PreviewWorker::NotStarted) {
-            *self = PreviewWorker::start(context);
+            *self = PreviewWorker::start(context, activity.clone());
         }
 
         match self {
@@ -101,7 +102,7 @@ impl PreviewWorker {
 
     /// Start the worker thread (Stopped when it cannot start)
     #[cfg(not(target_arch = "wasm32"))]
-    fn start(ctx: &egui::Context) -> PreviewWorker {
+    fn start(ctx: &egui::Context, activity: std::sync::Arc<crate::user_activity::UserActivity>) -> PreviewWorker {
         use std::collections::VecDeque;
         use std::sync::mpsc::channel;
 
@@ -124,6 +125,12 @@ impl PreviewWorker {
                     queue.push_back(request);
                 }
                 queue.extend(request_rx.try_iter());
+
+                // Queued previews wait while the user works; newer requests keep arriving meanwhile
+                while activity.is_active() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    queue.extend(request_rx.try_iter());
+                }
 
                 let Some(key) = next_request(&mut queue) else { continue };
                 let request = queued_inputs.upgrade().and_then(|pending| pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key));
@@ -152,7 +159,7 @@ impl PreviewWorker {
 
     /// Render inline (no threads on the web)
     #[cfg(target_arch = "wasm32")]
-    fn start(_ctx: &egui::Context) -> PreviewWorker {
+    fn start(_ctx: &egui::Context, _activity: std::sync::Arc<crate::user_activity::UserActivity>) -> PreviewWorker {
         PreviewWorker::Inline { shape: OrbShape::default(), results: Vec::new() }
     }
 }
@@ -194,7 +201,7 @@ mod tests {
             let mut worker = PreviewWorker::Inline { shape: OrbShape::default(), results: Vec::new() };
             assert!(worker.poll().is_empty(), "the UI polls before submitting work");
             let request = PreviewRequest { key: id.into(), preview: ShelfPreview::Material(id), size_px: 8, hover: false };
-            assert!(worker.request(&context, request));
+            assert!(worker.request(&context, request, &Default::default()));
 
             let results = worker.poll();
             assert_eq!(results.len(), 1);
@@ -232,7 +239,7 @@ mod tests {
         ];
         let requests_sent = requests.len();
         for (key, preview) in requests {
-            assert!(worker.request(&ctx, PreviewRequest { key: key.into(), preview, size_px, hover: false }), "{key}");
+            assert!(worker.request(&ctx, PreviewRequest { key: key.into(), preview, size_px, hover: false }, &Default::default()), "{key}");
         }
 
         let mut answers = HashMap::new();
