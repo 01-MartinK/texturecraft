@@ -21,8 +21,9 @@ pub(super) struct PaintRelease {
 }
 
 enum InputFrame {
-    /// Events, files, the modifiers held, and the time of the frame that brought them.
-    Raw(Vec<Event>, Vec<egui::DroppedFileHandle>, egui::Modifiers, Option<f64>),
+    /// Events, files, and the time of the frame that brought them. Held modifiers replay as
+    /// their `ModifiersChanged` events, in order.
+    Raw(Vec<Event>, Vec<egui::DroppedFileHandle>, Option<f64>),
     #[cfg(not(target_arch = "wasm32"))]
     Shortcuts(Vec<Event>, egui::Modifiers),
 }
@@ -97,10 +98,10 @@ impl PaintRelease {
 
         let frames = self.input.entry(viewport).or_default();
         if !raw.events.is_empty() || !raw.dropped_files.is_empty() {
-            frames.push_back(InputFrame::Raw(std::mem::take(&mut raw.events), std::mem::take(&mut raw.dropped_files), raw.modifiers, raw.time));
+            frames.push_back(InputFrame::Raw(std::mem::take(&mut raw.events), std::mem::take(&mut raw.dropped_files), raw.time));
         }
         let wait = match frames.front() {
-            Some(InputFrame::Raw(events, _, _, time)) if !pending => click_wait(&mut self.clicks, viewport, *time, events, raw.time, ctx),
+            Some(InputFrame::Raw(events, _, time)) if !pending => click_wait(&mut self.clicks, viewport, *time, events, raw.time, ctx),
             _ => None,
         };
         if let Some(wait) = wait {
@@ -112,14 +113,13 @@ impl PaintRelease {
                 ctx.request_repaint_of(viewport);
             }
             match frame {
-                InputFrame::Raw(events, files, modifiers, time) => {
+                InputFrame::Raw(events, files, time) => {
                     let click = events.iter().any(|event| matches!(event, Event::PointerButton { pressed: false, .. }));
                     if click && let (Some(time), Some(now)) = (time, raw.time) {
                         self.clicks.insert(viewport, (time, now));
                     }
                     raw.events = events;
                     raw.dropped_files = files;
-                    raw.modifiers = modifiers;
                     self.admit_input(raw, ctx, false);
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -171,7 +171,7 @@ fn click_wait(
         return None;
     }
     let button = events.iter().any(|event| matches!(event, Event::PointerButton { .. }));
-    (button && time - last >= delay).then(|| replayed + delay - now)
+    (button && time - last >= delay).then_some(replayed + delay - now)
 }
 
 fn navigation(event: &Event, ctx: &Context, viewport: egui::ViewportId, owned: &mut u8) -> bool {
@@ -381,14 +381,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn replayed_clicks_keep_their_modifiers_and_stay_single_or_double() {
+    fn replayed_clicks_stay_single_or_double() {
         let ctx = Context::default();
-        let button = |pressed| Event::PointerButton { pos: pos2(20.0, 30.0), button: PointerButton::Primary, pressed, modifiers: Modifiers::SHIFT };
+        let button = |pressed| Event::PointerButton { pos: pos2(20.0, 30.0), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
         // Two clicks one second apart, then a double-click, all queued behind the release.
         let frames = [(0.0, true), (0.05, false), (1.0, true), (1.05, false), (2.0, true), (2.05, false), (2.15, true), (2.2, false)];
         let (mut release, _hold) = held(1);
         for (time, pressed) in frames {
-            let mut input = RawInput { events: vec![button(pressed)], modifiers: Modifiers::SHIFT, time: Some(time), ..Default::default() };
+            let mut input = RawInput { events: vec![button(pressed)], time: Some(time), ..Default::default() };
             release.order_input(&mut input, &ctx);
             assert!(input.events.is_empty());
         }
@@ -399,7 +399,6 @@ pub(crate) mod tests {
             let mut input = RawInput { time: Some(now), ..Default::default() };
             release.order_input(&mut input, &ctx);
             if !input.events.is_empty() {
-                assert_eq!(input.modifiers, Modifiers::SHIFT);
                 replayed.push(now);
             }
             now += 0.01;

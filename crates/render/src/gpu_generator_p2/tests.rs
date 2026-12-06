@@ -495,14 +495,18 @@ fn a_micro_anchor_stack_keeps_stroke_tiles_and_resumes_its_warm_pre_pass() {
     let job = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [size, size]));
     let mut compositor = GpuCompositor::new(device);
     compositor.make_room(0);
-    // One horizontal pair of paint tiles fills an upload; the stripes each read at least that much
-    compositor.paint_word_limit = Some(2 * 64 * 64 * 2 + 32);
+    // The blur's pair of paint tiles and the active layer's tile fill an upload; the stripes each read at least that much
+    compositor.paint_word_limit = Some(3 * 64 * 64 * 2 + 32);
     PRE_PASS_TEST_STRIPE_ROWS.set(Some(32));
-    for _ in 0..64 {
+    // The input uploads finish on a worker; the pre-pass then yields at each upload limit
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while job.state() == MaterialCacheState::Pending && std::time::Instant::now() < deadline {
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        if compositor.prepare_material_below((device, queue), &program, (0, (size, size), 0), &job).is_ok() {
-            break;
+        let step = compositor.prepare_material_below((device, queue), &program, (0, (size, size), 0), &job);
+        if let Err(error) = step {
+            assert_eq!(error, crate::gpu_composite::GPU_PIPELINES_PENDING);
         }
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
     PRE_PASS_TEST_STRIPE_ROWS.set(None);
     assert_eq!(job.state(), MaterialCacheState::Ready, "each step starts the pre-pass over at its first stripe");
