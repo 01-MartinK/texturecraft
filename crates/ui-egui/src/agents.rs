@@ -251,7 +251,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Without the suite's `AI-MCP` flag and with no Control Port set, TextureCraft takes no agents
+    /// Without the suite's `AI-MCP` flag and without its own consent, TextureCraft takes no agents
     /// this way. With `--control` the launch options manage the channel.
     #[test]
     fn without_the_flag_or_with_control_nothing_listens() {

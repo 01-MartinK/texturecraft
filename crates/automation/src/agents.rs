@@ -74,7 +74,23 @@ pub fn stable_settings_dir() -> Option<PathBuf> {
 /// The agent settings saved in `dir`; the defaults when nothing is saved or the file can't be
 /// read, so neither the app nor the CLI fails over them. One bad value resets only itself.
 pub fn read_settings(dir: &Path) -> AgentSettings {
-    let Some(saved) = saved_object(dir) else { return AgentSettings::default() };
+    read_agents_file(dir).0
+}
+
+/// The agent settings and TextureCraft's own consent ([`read_connect_agents`]) from one read of
+/// the settings file in `dir`, so the two always come from the same saved revision.
+pub fn read_agents_file(dir: &Path) -> (AgentSettings, bool) {
+    match saved_object(dir) {
+        Some(saved) => {
+            let connect = connect_agents_in(&saved);
+            (settings_in(saved), connect)
+        }
+        None => (AgentSettings::default(), false),
+    }
+}
+
+/// The agent settings in a saved object; one bad value resets only itself.
+fn settings_in(saved: serde_json::Map<String, Value>) -> AgentSettings {
     let mut settings = AgentSettings::default();
     for (key, value) in saved {
         let mut one = serde_json::to_value(&settings).unwrap_or_default();
@@ -110,19 +126,22 @@ pub const CONNECT_AGENTS: &str = "connectAgents";
 
 /// TextureCraft's own consent saved in `dir`, which decides without the suite's `AI-MCP` flag
 /// (Edit › Settings › AI Agents › *Let AI agents use this window*), as PhotoCraft's
-/// `connectAgents`: off by default and when it can't be read. A file without the key that names a
-/// usable Control Port (1 to 65535) reads as on; a saved `connectAgents` always wins. Allow Agent
-/// Control off still refuses agents ([`AgentSettings::allow_agent_control`], which the agent link
-/// and the CLI check either way).
+/// `connectAgents`: off by default, when the key is missing and when it can't be read; only a saved
+/// `true` turns it on. Allow Agent Control off still refuses agents
+/// ([`AgentSettings::allow_agent_control`], which the agent link and the CLI check either way).
 pub fn read_connect_agents(dir: &Path) -> bool {
-    saved_object(dir).is_some_and(|saved| connect_agents_in(&saved))
+    read_agents_file(dir).1
 }
 
 fn connect_agents_in(saved: &serde_json::Map<String, Value>) -> bool {
-    match saved.get(CONNECT_AGENTS) {
-        Some(value) => value.as_bool().unwrap_or(false),
-        None => saved.get("controlPort").and_then(Value::as_u64).is_some_and(|port| (1..=u64::from(u16::MAX)).contains(&port)),
-    }
+    saved.get(CONNECT_AGENTS).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Whether, without the suite's `AI-MCP` flag, the saved settings in `dir` let agents into the open
+/// window: the app's own consent on and Allow Agent Control on, read from one saved revision.
+pub fn own_consent_allows(dir: &Path) -> bool {
+    let (settings, connect) = read_agents_file(dir);
+    connect && settings.allow_agent_control
 }
 
 /// Saves `settings` and the consent `connect_agents` in `dir` (created when missing), replacing the
@@ -207,17 +226,17 @@ mod tests {
         write_settings(&dir, &mine, true).unwrap();
         assert_eq!(read_settings(&dir), mine);
         assert!(read_connect_agents(&dir), "the saved consent reads back");
-        // Off by default; a usable Control Port saved without the key reads as on; a saved
-        // `connectAgents` always wins.
+        // Off by default and without the key, also with a Control Port saved; only a saved `true`
+        // turns it on, and Allow Agent Control off still keeps agents out.
         let consent = |text: &str| {
             std::fs::write(dir.join(SETTINGS_FILE), text).unwrap();
-            read_connect_agents(&dir)
+            (read_connect_agents(&dir), own_consent_allows(&dir))
         };
-        assert!(!consent("{}"));
-        assert!(consent(r#"{"controlPort": 7878}"#));
-        assert!(!consent(r#"{"controlPort": 0}"#));
-        assert!(!consent(r#"{"controlPort": 70000}"#));
-        assert!(!consent(r#"{"controlPort": 7878, "connectAgents": false}"#));
+        assert_eq!(consent("{}"), (false, false));
+        assert_eq!(consent(r#"{"controlPort": 7878}"#), (false, false), "a saved Control Port is no consent");
+        assert_eq!(consent(r#"{"connectAgents": "yes"}"#), (false, false));
+        assert_eq!(consent(r#"{"connectAgents": true}"#), (true, true));
+        assert_eq!(consent(r#"{"connectAgents": true, "allowAgentControl": false}"#), (true, false));
 
         std::fs::write(dir.join(SETTINGS_FILE), r#"{"readRoot": "/in", "whenAppClosed": "sometimes", "controlPort": 7}"#).unwrap();
         let read = read_settings(&dir);

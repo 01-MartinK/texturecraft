@@ -279,16 +279,16 @@ impl eframe::App for Shell {
 /// agent settings Edit › Settings › AI Agents saves there. `--control` manages its own server for the
 /// whole run instead.
 fn agents(ctx: &egui::Context, dir: Option<std::path::PathBuf>, control: Option<u16>) -> texturecraft_ui_egui::agents::Agents {
-    use texturecraft_automation::agents::{LAUNCHER_APP_ID, read_connect_agents, read_settings, write_settings};
+    use texturecraft_automation::agents::{LAUNCHER_APP_ID, read_agents_file, write_settings};
     // A file a crashed (or, on macOS, quit) launch left behind names a port nothing serves.
     if let Some(dir) = &dir {
         craft_control::agents::remove_stale_connection(dir);
     }
     let wake = ctx.clone();
     let switch = craft_control::agents::AgentSwitch::watch(LAUNCHER_APP_ID, move || wake.request_repaint());
-    let settings = dir.as_deref().map(read_settings).unwrap_or_default();
+    // The settings and the consent from one read, so they come from the same saved revision.
+    let (settings, connect_agents) = dir.as_deref().map(read_agents_file).unwrap_or_default();
     let save_dir = dir.clone();
-    let connect_agents = dir.as_deref().is_some_and(read_connect_agents);
     let save: texturecraft_ui_egui::agents::SaveFn = Box::new(move |settings, connect_agents| match &save_dir {
         Some(dir) => write_settings(dir, settings, connect_agents),
         None => Err("TextureCraft has no settings folder, so the agent settings can't be saved".into()),

@@ -85,9 +85,10 @@ where
 /// Whether plain `mcp` can find the open window: the app has a settings folder to publish its
 /// connection in, and the suite's AI-MCP flag is on (the launcher's switch decides) or, without it,
 /// TextureCraft's own consent is saved there (Edit › Settings › AI Agents › *Let AI agents use this
-/// window*).
+/// window*) with Allow Agent Control on. Otherwise plain `mcp` works without a window and needs both
+/// roots.
 fn window_reachable() -> bool {
-    agents::settings_dir().is_some_and(|dir| agents::mcp_flag() || agents::read_connect_agents(&dir))
+    agents::settings_dir().is_some_and(|dir| agents::mcp_flag() || agents::own_consent_allows(&dir))
 }
 
 fn run_with<I, T>(args: I, out: &mut dyn Write, err: &mut dyn Write, window: &dyn Fn() -> bool) -> i32
@@ -375,9 +376,10 @@ fn workspace(roots: &RootArgs) -> Result<Filesystem, CliError> {
     Ok(Filesystem::Workspace(AuthorizedWorkspace::new(roots.read_root.as_deref(), roots.write_root.as_deref())?))
 }
 
-/// `mcp`: with the suite's AI-MCP flag, the open window while agents may use it, otherwise
-/// headless (`texturecraft_automation::live`); without the flag, and with `--headless`, headless as
-/// before it; `--bridge` (deprecated) an app started with `texturecraft --control`.
+/// `mcp`: plain `mcp` where the open window can be reached ([`window_reachable`]) goes to the open
+/// window while agents may use it, otherwise headless (`texturecraft_automation::live`); elsewhere,
+/// and with `--headless`, headless in the roots; `--bridge` (deprecated) an app started with
+/// `texturecraft --control`.
 fn mcp(args: &McpArgs, prefs: &DesktopPrefs, window: bool, err: &mut dyn Write) -> Result<(), CliError> {
     let server = match args.bridge {
         Some(port) => {
