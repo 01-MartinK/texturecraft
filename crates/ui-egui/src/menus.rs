@@ -416,7 +416,11 @@ fn menu_item(app: &mut TextureCraftApp, ctx: &egui::Context, ui: &mut egui::Ui, 
 /// Keys pressed in a floating panel's own OS window run the shortcuts the main window's keys do.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn forwarded_shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context, mut events: Vec<egui::Event>, held: Modifiers) {
-    if events.is_empty() || app.paint_release.defer_shortcuts(&mut events, held) {
+    // Keys blocked now must not run later, once the modal or key capture has closed
+    if events.is_empty() || crate::keymap::capturing(ctx) || crate::updates_ui::blocks_input(app) {
+        return;
+    }
+    if app.paint_release.defer_shortcuts(&mut events, held) {
         return;
     }
     dispatch_forwarded_shortcuts(app, ctx, events, held);

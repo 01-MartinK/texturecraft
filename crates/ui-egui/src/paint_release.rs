@@ -341,4 +341,16 @@ pub(crate) mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_floating_panel_shortcut_blocked_by_key_capture_is_not_queued_behind_the_release() {
+        let ctx = Context::default();
+        let session = texturecraft_engine::Session::closed().unwrap();
+        let mut app = TextureCraftApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), session);
+        let (release, _hold) = held(app.session.project_id);
+        app.paint_release = release;
+        crate::keymap::start_capture(&ctx);
+        crate::menus::forwarded_shortcuts(&mut app, &ctx, vec![Event::Cut], Modifiers::SHIFT);
+        assert!(app.paint_release.input.is_empty(), "the blocked shortcut would run after the capture ends");
+    }
 }
