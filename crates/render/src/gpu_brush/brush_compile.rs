@@ -86,7 +86,8 @@ impl<T: Clone + Send + 'static> BrushCompile<T> {
                 Ok(Some(pipeline))
             }
             Err(error) => {
-                *self = if foreground && crate::gpu_memory::is_out_of_memory(&error) { Self::Empty } else { Self::Failed(error.clone()) };
+                // A lack of memory may pass, whoever polled it: the next stroke compiles again
+                *self = if crate::gpu_memory::is_out_of_memory(&error) { Self::Empty } else { Self::Failed(error.clone()) };
                 Err(error)
             }
         }
@@ -108,5 +109,16 @@ mod tests {
 
         let error = compile_brush_pipeline::<()>(&gpu.device, "test brush pipeline", || panic!("driver panic")).unwrap_err();
         assert!(crate::gpu_memory::is_device_error(&error));
+    }
+
+    #[test]
+    fn a_background_compile_out_of_memory_lets_the_next_stroke_compile_again() {
+        let Some(gpu) = crate::headless::Headless::for_required_tests() else { return };
+        let compiles = gpu.renderer.pipeline_compiles();
+        let (sender, receiver) = mpsc::channel();
+        sender.send(Err(crate::gpu_memory::out_of_memory_error("a test brush compile", "simulated"))).unwrap();
+        let mut slot = BrushCompile::Pending(Mutex::new(receiver), Ticket::default());
+        assert!(slot.get(&gpu.device, &compiles, false, |_| Ok(7)).is_err(), "the prewarm poll sees the failure");
+        assert_eq!(slot.get(&gpu.device, &compiles, true, |_| Ok(7)), Ok(Some(7)), "the stroke compiles again");
     }
 }
