@@ -222,12 +222,11 @@ impl CompositeProgram {
         Ok(())
     }
 
-    /// Mask histograms discard uncovered texels. Colour histograms read linear channel values.
+    /// Mark the preview for direct bin encoding before any display quantization.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn set_histogram_output(&mut self, color: bool) {
-        if self.mask_preview || color {
-            self.thumb[2] = 3;
-        }
+    pub(crate) fn set_histogram_output(&mut self) {
+        // 3 = linear RGB, 4 = signed scalar, 5 = unsigned scalar or mask.
+        self.thumb[2] = if self.mask_preview { 5 } else { self.thumb[2] + 3 };
     }
 
     /// Write a brush's pickup source instead of the display maps or the thumbnail: `channels`

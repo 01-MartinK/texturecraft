@@ -83,7 +83,7 @@ mod tests {
     use crate::gpu_preview::{PreparedPreview, PreviewResult};
     use std::sync::Arc;
     use texturecraft_compose::{BakedMaps, ImageStore, PixelStore, ThumbOutput};
-    use texturecraft_core::{Channel, Fill, Layer, LayerKind, Mask, MaskBackground, Project, Source, TextureSet};
+    use texturecraft_core::{Channel, Effect, EffectKind, Fill, Layer, LayerKind, Levels, Mask, MaskBackground, Project, Source, TextureSet};
     use texturecraft_geom::{UvGBuffer, primitives};
 
     #[test]
@@ -94,9 +94,16 @@ mod tests {
         let owner = project.alloc_id();
         let mut fill = Fill::default();
         let input = [2.0, 0.0, 0.24];
+        // The next display byte would cross the 9/64 bin edge.
+        let scalar = 0.1405;
+        let signed = scalar * 2.0 - 1.0;
         fill.sources.insert(Channel::BaseColor, Source::Uniform(input));
-        let mut layer = Layer::new(owner, "Fill", LayerKind::Fill(fill), &[Channel::BaseColor]);
-        layer.mask = Some(Mask::new(MaskBackground::Black));
+        fill.sources.insert(Channel::Roughness, Source::Uniform([scalar; 3]));
+        fill.sources.insert(Channel::Height, Source::Uniform([signed; 3]));
+        let mut layer = Layer::new(owner, "Fill", LayerKind::Fill(fill), &[Channel::BaseColor, Channel::Roughness, Channel::Height]);
+        let mut mask = Mask::new(MaskBackground::Black);
+        mask.effects.push(Effect::new(project.alloc_id(), EffectKind::Levels(Levels { out_low: scalar, ..Levels::default() })));
+        layer.mask = Some(mask);
         project.insert_layer(0, layer, None, false).unwrap();
         let mesh = Arc::new(primitives::plane(1.0, 1));
         let mut grid = UvGBuffer::new(&mesh, 0, 128, 128);
@@ -106,24 +113,26 @@ mod tests {
         let grid = Arc::new(grid);
         let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());
         let mut compositor = PreviewCompositor::default();
-        for output in [ThumbOutput::Mask(owner), ThumbOutput::Flat(Channel::BaseColor)] {
+        for output in
+            [ThumbOutput::Mask(owner), ThumbOutput::Flat(Channel::BaseColor), ThumbOutput::Flat(Channel::Roughness), ThumbOutput::Flat(Channel::Height)]
+        {
             if matches!(output, ThumbOutput::Flat(_)) {
                 project.layers.get_mut(&owner).unwrap().mask = None;
             }
             let inputs =
                 PreviewInputs { project: &project, ts: 0, pixels: &pixels, mesh: &mesh, gbuf: &grid, baked: &baked, images: &images, shift: 1, padding: None };
             let prepared = PreparedPreview::histogram(&inputs, output).unwrap();
-            let color = matches!(output, ThumbOutput::Flat(_));
             let Some(PreviewResult::Histogram(got)) = compositor.run(&gpu.device, &gpu.queue, &prepared).unwrap() else { panic!("missing histogram") };
-            if color {
-                let mut expected = EffectHistogram::new(64, true);
-                for _ in 0..covered {
+            let color = matches!(output, ThumbOutput::Flat(Channel::BaseColor));
+            let mut expected = EffectHistogram::new(64, color);
+            for _ in 0..covered {
+                if color {
                     expected.add_color(input);
+                } else {
+                    expected.add_value(scalar);
                 }
-                assert_eq!(got, expected, "luminance is computed from the unclipped input");
-            } else {
-                assert_eq!(got.all[0], covered);
             }
+            assert_eq!(got, expected, "bin indices use the original inputs");
             assert_eq!(got.luminance.iter().sum::<u32>(), covered);
         }
     }

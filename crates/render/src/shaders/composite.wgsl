@@ -959,6 +959,11 @@ fn thumb_slot_value(values: MaterialValues, slot: u32) -> vec3<f32> {
     return vec3(scalars[slot - 1u]);
 }
 
+fn histogram_scalar(value: f32) -> u32 {
+    let bin = u32(min(clamp(value, 0.0, 1.0) * 64.0, 63.0));
+    return bin | 0xff000000u;
+}
+
 // Encode straight alpha with sRGB colors and signed zero at mid gray
 fn thumb_texel(value: vec3<f32>, alpha: f32) -> u32 {
     if params.thumb.y == 3u {
@@ -967,6 +972,9 @@ fn thumb_texel(value: vec3<f32>, alpha: f32) -> u32 {
         let luminance = u32(min(clamp(dot(value, vec3(0.3, 0.59, 0.11)), 0.0, 1.0) * 64.0, 63.0));
         // A zero alpha byte marks an uncovered sample
         return components.x | (components.y << 8u) | (components.z << 16u) | ((luminance + 1u) << 24u);
+    }
+    if params.thumb.y == 4u || params.thumb.y == 5u {
+        return histogram_scalar(select(value.x, value.x * 0.5 + 0.5, params.thumb.y == 4u));
     }
     let a = u32(clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24u;
     if params.thumb.y == 0u {
@@ -1082,7 +1090,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     // FlattenCapture::band_uniform defines the capture slots, start modes and mask sentinel
     let capture = params.packages[3];
     if composite_mask_preview && !covered {
-        output[index] = select(0xff000000u, 0u, params.thumb.y == 3u);
+        output[index] = select(0xff000000u, 0u, params.thumb.y == 5u);
         return;
     }
     if composite_thumb != 0u && !covered {
@@ -1213,6 +1221,10 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
                 if params.thumb.z != 0u {
                     output[2u * index] = to_u16(mask);
                     output[2u * index + 1u] = 0u;
+                    return;
+                }
+                if params.thumb.y == 5u {
+                    output[index] = histogram_scalar(mask);
                     return;
                 }
                 output[index] = (u32(mask * 255.0 + 0.5) * 0x00010101u) | 0xff000000u;
