@@ -1,8 +1,8 @@
 //! Composite pipelines compiling on worker threads: how far the current round is, for the
 //! viewport's notice, and the app's pipeline cache on disk they read from and add to.
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::OnceLock;
+mod device_pipelines;
+use device_pipelines::DevicePipelines;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::PipelineCompileProgress;
@@ -16,17 +16,6 @@ pub struct PipelineCompiles {
     /// has not finished, so its total stays put as more start; the next start after it begins anew.
     round: Mutex<PipelineCompileProgress>,
     device: Arc<DevicePipelines>,
-}
-
-/// Compiled handles and driver data belong to a device. Each renderer keeps its own progress and inputs.
-#[derive(Default)]
-pub(crate) struct DevicePipelines {
-    owner: std::sync::OnceLock<wgpu::Device>,
-    pub(crate) variants: Arc<crate::gpu_composite::DeviceVariants>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) filters: crate::gpu_neighbourhood::FilterPipelines,
-    #[cfg(not(target_arch = "wasm32"))]
-    disk: OnceLock<DiskPipelineCache>,
 }
 
 impl PipelineCompiles {

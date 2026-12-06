@@ -10,22 +10,7 @@ use super::pipeline_slot::PipelineSlot;
 use super::pipeline_variants::PipelineVariants;
 use crate::PipelineCompiles;
 
-#[derive(Default)]
-pub(crate) struct DeviceVariants(Mutex<BTreeMap<PipelineFeatures, PipelineVariants>>);
-
-impl DeviceVariants {
-    fn try_lock(&self) -> Option<std::sync::MutexGuard<'_, BTreeMap<PipelineFeatures, PipelineVariants>>> {
-        match self.0.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-            Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
-        }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<PipelineFeatures, PipelineVariants>> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-}
+use super::device_variants::DeviceVariants;
 
 pub(in crate::gpu_composite) struct CompositePipelines {
     pub(super) supports_curvature: bool,
@@ -64,28 +49,10 @@ pub(in crate::gpu_composite) fn shared(
     Arc::new(Mutex::new(CompositePipelines { variants, ..CompositePipelines::new(supports_curvature, supports_id, supports_fields) }))
 }
 
-/// Run a pipeline compile on a worker thread and report how it went. wgpu keeps error scopes per
-/// thread and the app's uncaptured-error handler only logs, so without a scope here an invalid
-/// pipeline (a driver compile failure, a layout mismatch) would come back as a usable `Ok` and the
-/// slot would be Ready instead of Failed. Panics from a default handler are failures as well.
 #[cfg(not(target_arch = "wasm32"))]
-fn compile_checked(device: &wgpu::Device, label: &str, compile: impl FnOnce() -> wgpu::ComputePipeline) -> Result<wgpu::ComputePipeline, String> {
-    let scoped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::gpu_trace::scoped(device, label, compile)));
-    match scoped {
-        Ok(result) => result.map_err(|error| compile_error(label, error)),
-        Err(panic) => {
-            let message = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()));
-            Err(format!("GPU pipeline {label} failed to compile: {}", message.unwrap_or_default()))
-        }
-    }
-}
-
-/// A compile's error as the caller sees it: a lack of GPU memory stays as the device reported it,
-/// so callers free their caches and retry; other errors name the pipeline.
-#[cfg(not(target_arch = "wasm32"))]
-fn compile_error(label: &str, error: String) -> String {
-    if crate::gpu_memory::is_out_of_memory(&error) { error } else { format!("GPU pipeline {label} failed to compile: {error}") }
-}
+use crate::gpu_trace::compile_checked;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+use crate::gpu_trace::compile_error;
 
 impl CompositePipelines {
     pub(in crate::gpu_composite) fn new(supports_curvature: bool, supports_id: bool, supports_fields: bool) -> Self {

@@ -1,10 +1,11 @@
 mod composite_pipelines;
+mod device_variants;
 mod pipeline_features;
 mod pipeline_slot;
 mod pipeline_variants;
 
-pub(crate) use composite_pipelines::DeviceVariants;
 pub(super) use composite_pipelines::{CompositePipelines, shared};
+pub(crate) use device_variants::DeviceVariants;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
@@ -137,7 +138,13 @@ mod tests {
             let mut project = Project::new("Asynchronous", "builtin:plane");
             project.texture_sets.push(TextureSet::new("Plane", 0, 64));
             let id = project.alloc_id();
-            let fill = Fill { sources: BTreeMap::from([(Channel::BaseColor, Source::Uniform([0.6, 0.3, 0.2]))]), ..Default::default() };
+            let checker = Source::Procedural {
+                pattern: texturecraft_core::Procedural::new(texturecraft_core::ProceduralKind::Checker),
+                low: [0.0; 3],
+                high: [1.0; 3],
+                ramp: Vec::new(),
+            };
+            let fill = Fill { sources: BTreeMap::from([(Channel::BaseColor, checker)]), ..Default::default() };
             let mut layer = Layer::new(id, "Fill", LayerKind::Fill(fill), &[Channel::BaseColor]);
             layer.content_effects.push(Effect::new(project.alloc_id(), EffectKind::Filter(Filter::Blur { radius, wrap: false })));
             project.insert_layer(0, layer, None, false).unwrap();

@@ -153,6 +153,29 @@ fn caught(f: impl Future<Output = Option<wgpu::Error>>) -> Option<wgpu::Error> {
     }
 }
 
+/// Run a pipeline compile on a worker thread and report how it went. wgpu keeps error scopes per
+/// thread and the app's uncaptured-error handler only logs, so without a scope here an invalid
+/// pipeline (a driver compile failure, a layout mismatch) would come back as a usable `Ok` and the
+/// slot would be Ready instead of Failed. Panics from a default handler are failures as well.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn compile_checked<T>(device: &wgpu::Device, label: &str, compile: impl FnOnce() -> T) -> Result<T, String> {
+    let scoped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::gpu_trace::scoped(device, label, compile)));
+    match scoped {
+        Ok(result) => result.map_err(|error| compile_error(label, error)),
+        Err(panic) => {
+            let message = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()));
+            Err(format!("GPU pipeline {label} failed to compile: {}", message.unwrap_or_default()))
+        }
+    }
+}
+
+/// A compile's error as the caller sees it: a lack of GPU memory stays as the device reported it,
+/// so callers free their caches and retry; other errors name the pipeline.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn compile_error(label: &str, error: String) -> String {
+    if crate::gpu_memory::is_out_of_memory(&error) { error } else { format!("GPU pipeline {label} failed to compile: {error}") }
+}
+
 /// Run `f` with validation and out-of-memory errors turned into an `Err` instead of wgpu's
 /// default handler (which panics).
 pub(crate) fn scoped<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> T) -> Result<T, String> {

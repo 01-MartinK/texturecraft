@@ -1,19 +1,11 @@
 use std::sync::{Arc, Mutex, PoisonError, TryLockError, mpsc};
 
-use super::NeighbourhoodGpu;
+use super::{NeighbourhoodGpu, filter_compile_state::FilterCompileState};
 use crate::PipelineCompiles;
 
 /// One set of spatial filter kernels per live device, shared by its viewport and previews.
 #[derive(Default)]
-pub(crate) struct FilterPipelines(Mutex<State>);
-
-#[derive(Default)]
-enum State {
-    #[default]
-    Empty,
-    Compiling(mpsc::Receiver<Result<NeighbourhoodGpu, String>>),
-    Ready(NeighbourhoodGpu),
-}
+pub(crate) struct FilterPipelines(Mutex<FilterCompileState>);
 
 impl FilterPipelines {
     pub(crate) fn get(
@@ -32,16 +24,13 @@ impl FilterPipelines {
         } else {
             self.0.lock().unwrap_or_else(PoisonError::into_inner)
         };
-        if let State::Ready(kernels) = &*state {
-            return Ok(Some(kernels.clone()));
-        }
         let compile = move |device: &wgpu::Device, compiles: &PipelineCompiles| {
-            crate::gpu_trace::scoped(device, "GPU spatial filter pipelines", || {
+            crate::gpu_trace::compile_checked(device, "GPU spatial filter pipelines", || {
                 if shared_test_kernels { NeighbourhoodGpu::for_device(device, true) } else { NeighbourhoodGpu::new(device, compiles.cache()) }
             })
         };
         let result = match &*state {
-            State::Empty if asynchronous => {
+            FilterCompileState::Empty if asynchronous => {
                 let (send, receive) = mpsc::sync_channel(1);
                 let (device, owner) = (device.clone(), compiles.clone());
                 compiles.start();
@@ -60,11 +49,11 @@ impl FilterPipelines {
                     compiles.finish();
                     return Err(error.to_string());
                 }
-                *state = State::Compiling(receive);
+                *state = FilterCompileState::Compiling(receive);
                 return Ok(None);
             }
-            State::Empty => compile(device, compiles).inspect(|_| compiles.compiled()),
-            State::Compiling(worker) => {
+            FilterCompileState::Empty => compile(device, compiles).inspect(|_| compiles.compiled()),
+            FilterCompileState::Compiling(worker) => {
                 let result = if asynchronous { worker.try_recv() } else { worker.recv().map_err(|_| mpsc::TryRecvError::Disconnected) };
                 match result {
                     Ok(result) => result,
@@ -72,11 +61,13 @@ impl FilterPipelines {
                     Err(mpsc::TryRecvError::Disconnected) => Err("The GPU filter compilation worker stopped.".into()),
                 }
             }
-            State::Ready(kernels) => return Ok(Some(kernels.clone())),
+            FilterCompileState::Ready(kernels) => return Ok(Some(kernels.clone())),
+            FilterCompileState::Failed(error) => return Err(error.clone()),
         };
-        *state = State::Empty;
-        let kernels = result?;
-        *state = State::Ready(kernels.clone());
+        let kernels = result.inspect_err(|error| {
+            *state = if crate::gpu_memory::is_out_of_memory(error) { FilterCompileState::Empty } else { FilterCompileState::Failed(error.clone()) };
+        })?;
+        *state = FilterCompileState::Ready(kernels.clone());
         Ok(Some(kernels))
     }
 }

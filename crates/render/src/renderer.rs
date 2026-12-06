@@ -2046,7 +2046,10 @@ impl Renderer {
         // A GPU error drops the compositor; a refusal keeps it
         let composed = result?;
         self.compositor = Some(compositor);
-        let texture = composed.map_err(|reason| (reason, false))?;
+        let texture = composed.map_err(|reason| {
+            let oom = crate::gpu_memory::is_out_of_memory(&reason);
+            (reason, oom)
+        })?;
         let read = crate::gpu_trace::scoped_memory(device, "GPU flatten readback", || {
             crate::readback::Readback::blocking_rows(device, queue, &texture, 0..band_height)
         });
