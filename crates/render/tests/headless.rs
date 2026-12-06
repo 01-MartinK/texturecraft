@@ -934,7 +934,16 @@ fn idle_accumulation_converges_then_stops() {
     let taa = shaded(&frame, |s| s.taa = true);
     let first = render(&mut h, &taa, "taa_first");
     assert_eq!(first.px, render(&mut h, &frame, "taa_off").px, "the first sample is the plain frame");
+
+    h.renderer.defer_temporal_samples(true);
+    render(&mut h, &taa, "taa_overview");
+    assert_eq!(render(&mut h, &taa, "taa_overview_idle").px, first.px, "an unchanged overview holds its sample");
+    let mut moved = taa.clone();
+    moved.camera.distance *= 1.2;
+    assert_ne!(render(&mut h, &moved, "taa_overview_zoom").px, first.px, "zoom still updates the overview");
     render(&mut h, &taa, "taa_first_again");
+
+    h.renderer.defer_temporal_samples(false);
     for _ in 1..TAA_SAMPLES {
         assert!(h.renderer.accumulating(1));
         render(&mut h, &taa, "taa_sample");

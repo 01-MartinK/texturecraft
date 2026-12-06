@@ -6,7 +6,7 @@ The browser file-open stall, CPU filter scheduling and native pickup-brush prepa
 
 The browser frame clock returned zero. The CPU compositor therefore kept taking dirty tiles after its frame budget had expired. In a symbol-bearing diagnostic build, Chromium attributed 6.15 s on WebGPU and 6.17 s on WebGL to tile compositing during open. The entire file handler accounted for roughly 0.13 s on each backend. These are inclusive samples from the diagnostic build. The release comparisons below time browser actions directly. [Viewport scheduling](../../crates/ui-egui/src/gpu.rs) · [Frame clock](../../crates/ui-egui/src/lib.rs)
 
-The frame scheduler now reads eframe's monotonic browser clock. During an unfocused project rebuild, the browser keeps displaying the material overview while the CPU prepares detail. When presentations are slow, it uses the measured interval between overview frames to allow a longer background slice, capped at 70 ms. A brush or focused region immediately restores the ordinary input budget and tile priority. A viewport with identical inputs can reuse its resolved image, and temporal anti-aliasing continues accumulating its requested samples. [Display scheduler](../../crates/ui-egui/src/gpu.rs) · [Renderer](../../crates/render/src/renderer.rs)
+The frame scheduler reads eframe's monotonic browser clock. During an unfocused project rebuild, the browser keeps displaying the material overview while the CPU prepares detail. When presentations are slow, it uses the measured interval between overview frames to allow a longer background slice, capped at 70 ms. A brush or focused region immediately restores the ordinary input budget and tile priority. [Display scheduler](../../crates/ui-egui/src/gpu.rs)
 
 The table gives medians from three fresh processes per build, backend and metric. The save probe queues a real Ctrl+S 250 ms after dropping the project. Every round trip preserved the texture sets, layer structure and the 14 binary archive entries. The frame, save and full-detail probes ran separately. The last column times all 256 tile positions reaching each of eight 1K display textures. A three-second quiet interval confirms completion and is excluded from the time.
 
@@ -19,6 +19,35 @@ The table gives medians from three fresh processes per build, backend and metric
 On software WebGL, the original blocking scheduler reached full detail in 11.04 s, the baseline in the table. The first responsive build used a fixed background slice and took 47.58 s. Adapting that slice to the interval between overview frames brought full-detail time to 30.83 s. Procedural noise accounted for about 3.8 s of the sampled CPU work and remains an application-side cost.
 
 The physical WebGL tests used NVIDIA's OpenGL driver through ANGLE. This host's Chromium offered SwiftShader or no adapter for WebGPU. With a forced Vulkan browser compositor, Chromium reported a surface initialization failure on both builds. The prior build still submitted all tile positions. A build containing only the clock fix and the final build lost their WebGL contexts during open. The final diagnostic save preserved all 14 binary entries. The cause of the context loss remains open. The timing harness rejects these runs.
+
+### WebGL overview and full-detail timing
+
+The WebGL trace exposed two bursts of temporal anti-aliasing while the CPU was still composing the two Material Ball texture sets. The renderer drew the same overview from the same camera as many as 15 extra times per burst. On SwiftShader those mesh draws occupied roughly half a second of frame time apiece. WebGL now reuses the last image while the overview is stationary and full-resolution work is pending. Camera motion, new material data and focused painting can still redraw. The final image receives the full 16 samples. [Renderer](../../crates/render/src/renderer.rs) · [Viewport scheduling](../../crates/ui-egui/src/gpu.rs) · [Accumulation regression](../../crates/render/tests/headless.rs)
+
+For a replay, serve each release build over loopback and open `/?webgl` in a fresh Chromium process. Record the reported ANGLE renderer. Drop the shipped Material Ball project into the same viewport with low-resolution material preview and temporal anti-aliasing enabled. Time three milestones from the drop.
+
+| Milestone | How to observe it |
+| --- | --- |
+| First material frame | In the WebGL trace, identify the Material Ball mesh draw with a 128 × 128 overview texture bound. Record the next animation-frame callback. This is a presentation opportunity. Physical display latency is outside this measurement. |
+| Verified save | In a separate process, queue Ctrl+S 250 ms after the drop and time the completed download. Compare the layer and texture-set structure and the SHA-256 of each binary archive entry. |
+| Full detail | Record the last level-zero 64 × 64 tile submission after all 256 positions have arrived on each of eight 1K display textures. Exclude the three-second quiet interval used to confirm completion. Reject any run that loses its WebGL context. |
+
+Each value below is the median of three fresh Linux Chromium 158 processes. The reviewed build (`2c9579f5`) and the fix alternated order. The archived blocking build from the original comparison then ran through the same probes. The 36 processes used the shipped Material Ball and eight pinned CPU cores. ANGLE identified SwiftShader on the software runs and an RTX 3070 on NVIDIA's OpenGL driver 620.73.04 on the hardware runs.
+
+| WebGL adapter | Build | First material frame | Verified save | Full detail |
+| --- | --- | ---: | ---: | ---: |
+| SwiftShader | Archived blocking | 1.52 s | 9.25 s | 10.58 s |
+| SwiftShader | Reviewed | 1.50 s | 2.67 s | 29.03 s |
+| SwiftShader | Defer overview samples | 1.50 s | 2.27 s | 18.10 s |
+| RTX 3070 | Archived blocking | 0.52 s | 7.38 s | 7.65 s |
+| RTX 3070 | Reviewed | 0.52 s | 0.78 s | 9.83 s |
+| RTX 3070 | Defer overview samples | 0.51 s | 0.79 s | 9.82 s |
+
+SwiftShader reached full detail 10.93 s sooner (37.7%). Its three trials spanned 28.52–29.68 s before and 18.08–18.88 s after. The RTX 3070 ranges overlapped (9.35–10.65 s before and 9.59–10.27 s after). The hardware timings establish no full-detail speedup on this workload.
+
+The first material frame appeared at similar times on all three builds. The blocking build could then stall before processing the save. Its SwiftShader saves took 2.20, 9.25 and 9.59 s, compared with 2.26–2.40 s on the fix. Against the blocking replay, full detail still took 7.52 s longer on SwiftShader and 2.17 s longer on the RTX 3070. Both builds with responsive input spread CPU tile preparation and uploads across frames.
+
+On each adapter, a trace through final convergence contained 55 frames that drew the mesh on the reviewed build and 25 after the change. Both builds drew all 16 final samples. The settled 1280 × 663 captures matched pixel for pixel within each adapter. Each saved archive retained the layer and texture-set structure and all 14 binary entries.
 
 ## CPU filter slices
 

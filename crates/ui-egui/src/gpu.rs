@@ -109,6 +109,8 @@ pub struct SceneSync {
     /// The overview was composited off the UI thread: it seeds the set only while nothing
     /// newer (a composite or a tile) has reached the set's textures
     late_overview: bool,
+    #[cfg(target_arch = "wasm32")]
+    defer_overview_samples: bool,
     cleared_overviews: Vec<usize>,
     cpu_texture_sets: Vec<usize>,
     composites: Vec<CompositeSubmission>,
@@ -172,6 +174,8 @@ impl SceneSync {
     fn apply_display(&self, renderer: &mut Renderer, device: &wgpu::Device, queue: &wgpu::Queue) -> (Vec<usize>, Vec<(usize, String)>, bool) {
         let mut reset = Vec::new();
         renderer.set_memory_budget(self.memory_budget);
+        #[cfg(target_arch = "wasm32")]
+        renderer.defer_temporal_samples(self.defer_overview_samples);
         if let Some((sets, material_count, shift)) = &self.sets {
             renderer.set_display_shift(*shift);
             reset = renderer.set_texture_sets(device, queue, sets, *material_count);
@@ -355,6 +359,8 @@ pub struct GpuLink {
     pending_overviews: BTreeSet<usize>,
     active_overviews: BTreeSet<usize>,
     #[cfg(target_arch = "wasm32")]
+    webgl: bool,
+    #[cfg(target_arch = "wasm32")]
     last_overview_frame_ms: Option<f64>,
     /// The material overview the composite device makes on a worker thread
     #[cfg(not(target_arch = "wasm32"))]
@@ -506,6 +512,8 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         upload_cursor: None,
         pending_overviews: BTreeSet::new(),
         active_overviews: BTreeSet::new(),
+        #[cfg(target_arch = "wasm32")]
+        webgl: info.backend == wgpu::Backend::Gl,
         #[cfg(target_arch = "wasm32")]
         last_overview_frame_ms: None,
         #[cfg(not(target_arch = "wasm32"))]
@@ -1173,6 +1181,13 @@ impl GpuLink {
         }
 
         self.active_overviews.retain(|&ts| session.caches.get(ts).is_some_and(|c| !c.dirty.is_empty() || !c.upload.is_empty()));
+
+        // Redrawing an unchanged overview for anti-aliasing can cost a full frame on software WebGL
+        #[cfg(target_arch = "wasm32")]
+        {
+            out.defer_overview_samples = self.webgl && finish_overviews && !self.active_overviews.is_empty();
+        }
+
         if !gpu_mask
             && !self.display_pending(session)
             && let Some(started) = self.cpu_composite_started.take()
@@ -1740,6 +1755,8 @@ pub(crate) mod tests {
             upload_cursor: None,
             pending_overviews: BTreeSet::new(),
             active_overviews: BTreeSet::new(),
+            #[cfg(target_arch = "wasm32")]
+            webgl: false,
             #[cfg(target_arch = "wasm32")]
             last_overview_frame_ms: None,
             #[cfg(not(target_arch = "wasm32"))]

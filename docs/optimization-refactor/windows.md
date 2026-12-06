@@ -10,3 +10,19 @@ The measurements in these reports came from Linux. A reviewer can inspect the co
 | Memory and fidelity | Compare peak process working set and GPU residency within the same Windows configuration. Check archive payloads, decoded PNG pixels and baked maps before attributing a timing change to the refactor. [Large-input results](optimization-performance-targets.md#larger-inputs-and-shared-code) · [Map fidelity](optimization-results.md#full-resolution-bake-fidelity) |
 
 The repository’s DX12/FXC parity check uses the Microsoft Basic Render Driver. It can verify shader output on a software adapter. A hardware crossover claim needs paired timings on the named physical adapter. [Parity check](../../.github/scripts/gpu-parity.sh) · [Repository checks](../testing-ci.md)
+
+## Low-memory desktop replay on DX12 and Metal
+
+The physical Windows DX12 and macOS Metal runs are open. Use the PR head being reviewed and record its commit, active backend, adapter, driver and display resolution. Enable **Low-resolution material preview**. Under **GPU memory budget**, disable **Auto** and enter **64 MB** for the cold-open and set-switch scenarios. This limits cached layer inputs. Record the actual composition route for each set, including any CPU fallback. [Settings](../../crates/ui-egui/src/settings_window.rs)
+
+| Scenario | What to record |
+| --- | --- |
+| Cold project open | Use two 4K texture sets with distinct triplanar fills. Time the first visible material frame that responds to a camera move, then the frame when both sets display full detail. Compare each final material with the same set opened alone. |
+| Switch sets during upload | Switch to the other set while the first overview is visible. Check that the selected material finishes, then return to the first set. Record any stale or neutral frames that persist, or a reported fallback. |
+| Material and mask recovery | Run the renderer regressions below and identify the adapter they used. They inject an allocation failure, recover the material and mask over several updates, compare both outputs with uninterrupted draws, and check how a second failure is reported. Record GPU recovery, a visible fallback or an error for each preview. |
+
+```sh
+cargo test --release --locked -p texturecraft-render --lib viewport_composite_tests -- --test-threads=1 --nocapture
+```
+
+Set `WGPU_BACKEND` to `dx12` on Windows or `metal` on macOS when running the regressions. The tests print the adapter name, the updates when each material completed, and the recovered upload sizes. Record a skipped GPU assertion as unverified. [Regression fixtures](../../crates/render/src/renderer/viewport_composite_tests.rs)

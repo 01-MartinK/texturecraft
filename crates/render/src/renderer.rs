@@ -743,6 +743,7 @@ pub struct Renderer {
     /// Bumped by every change of what the views show (uploads, mesh, environment): restarts
     /// accumulation.
     content_rev: u64,
+    defer_temporal_samples: bool,
     mesh: Option<MeshGpu>,
     bake_high: Option<HighPolyGpu>,
     /// Each texture set's cage, by set index
@@ -1416,6 +1417,7 @@ impl Renderer {
             env_is_imported: false,
             sh: [[0.0; 4]; 9],
             content_rev: 0,
+            defer_temporal_samples: false,
             mesh: None,
             bake_high: None,
             cages: Vec::new(),
@@ -3121,6 +3123,12 @@ impl Renderer {
         Some(vp)
     }
 
+    /// Keep drawing new content and camera changes, but reuse an unchanged view while its
+    /// temporary material overview is being replaced. Accumulation resumes from its last sample.
+    pub fn defer_temporal_samples(&mut self, defer: bool) {
+        self.defer_temporal_samples = defer;
+    }
+
     /// Whether view `id` is still accumulating anti-aliasing samples: the shell should draw it
     /// again even though nothing changed.
     pub fn accumulating(&self, id: u64) -> bool {
@@ -3150,7 +3158,7 @@ impl Renderer {
         let rev = self.content_rev;
         let sample = match self.views.get(&frame.view_id) {
             Some(view) if view.history.as_ref().is_some_and(|(previous, revision)| *revision == rev && previous == frame) => {
-                (frame.shade.taa && frame.kind == ViewKind::Scene && view.samples + 1 < TAA_SAMPLES).then_some(view.samples + 1)
+                (!self.defer_temporal_samples && frame.shade.taa && frame.kind == ViewKind::Scene && view.samples + 1 < TAA_SAMPLES).then_some(view.samples + 1)
             }
             _ => Some(0),
         };
