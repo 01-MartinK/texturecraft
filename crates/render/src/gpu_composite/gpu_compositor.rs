@@ -185,7 +185,7 @@ impl GpuCompositor {
         let default_brush_alpha =
             input_texture(device, "tc_composite_empty_brush_alpha", (1, 1), 1, wgpu::TextureFormat::R16Uint).create_view(&Default::default());
         Self {
-            pipelines: pipelines::shared(shared, supports_curvature, supports_id, supports_fields),
+            pipelines: pipelines::shared(shared, supports_curvature, supports_id, supports_fields, compiles.device_pipelines().variants.clone()),
             compiles,
             shared_test_kernels: shared,
             asynchronous: false,
@@ -887,8 +887,9 @@ impl GpuCompositor {
             if tile_work == 0 {
                 band_rows = height.min(256);
             }
-            let shared = self.shared_test_kernels;
-            self.filter_gpu.get_or_insert_with(|| NeighbourhoodGpu::for_device(device, shared));
+            if !self.filter_pipelines_ready(device)? {
+                return Err(super::GPU_PIPELINES_PENDING.into());
+            }
         }
         let (pipeline, prepare) =
             self.pipelines().get(device, &self.pipeline_layout, program, self.asynchronous, &self.compiles)?.ok_or(GPU_PIPELINES_PENDING)?;
@@ -1624,6 +1625,20 @@ impl GpuCompositor {
         Ok(())
     }
 
+    fn filter_pipelines_ready(&mut self, device: &wgpu::Device) -> Result<bool, String> {
+        if self.filter_gpu.is_none() {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.filter_gpu = self.compiles.device_pipelines().filters.get(device, &self.compiles, self.asynchronous, self.shared_test_kernels)?;
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.filter_gpu = Some(NeighbourhoodGpu::for_device(device, self.shared_test_kernels));
+            }
+        }
+        Ok(self.filter_gpu.is_some())
+    }
+
     /// Whether `program`'s pipelines are compiled; starts compiling them otherwise (on worker
     /// threads when [`Self::set_asynchronous_compile`] is on). An error when their compile failed.
     pub(crate) fn pipelines_ready(&mut self, device: &wgpu::Device, program: &CompositeProgram) -> Result<bool, String> {
@@ -1631,11 +1646,12 @@ impl GpuCompositor {
             return Err("The GPU cannot bind a CPU material underlay.".into());
         }
 
-        let poll = |compositor: &Self| {
+        let poll = |compositor: &mut Self| {
+            let filters_ready = program.filters.stages.is_empty() || compositor.filter_pipelines_ready(device)?;
             compositor
                 .pipelines()
                 .get(device, &compositor.pipeline_layout, program, compositor.asynchronous, &compositor.compiles)
-                .map(|pipelines| pipelines.is_some())
+                .map(|pipelines| pipelines.is_some() && filters_ready)
         };
         let result = poll(self);
         if !self.pipelines().retry_viewport_compile(program, &result) {

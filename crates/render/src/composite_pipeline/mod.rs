@@ -3,6 +3,7 @@ mod pipeline_features;
 mod pipeline_slot;
 mod pipeline_variants;
 
+pub(crate) use composite_pipelines::DeviceVariants;
 pub(super) use composite_pipelines::{CompositePipelines, shared};
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -191,6 +192,28 @@ mod tests {
             }
         }
 
+        // A newly created shelf renderer uses the same device handles, including the Blur passes.
+        let mut previews = crate::gpu_preview::PreviewCompositor::for_viewport(&gpu.renderer);
+        let sample = project(8.0);
+        let inputs = crate::gpu_preview::PreviewInputs {
+            project: &sample,
+            ts: 0,
+            pixels: &PixelStore::default(),
+            mesh: &mesh,
+            gbuf: &gbuf,
+            baked: &Default::default(),
+            images: &Default::default(),
+            shift: 0,
+            padding: None,
+        };
+        let prepared = crate::gpu_preview::PreparedPreview::maps(&inputs, &[texturecraft_compose::DisplayKind::BaseColor]).unwrap();
+        let result = previews.run(&gpu.device, &gpu.queue, &prepared).unwrap();
+        let Some(crate::gpu_preview::PreviewResult::Maps((extent, maps))) = result else { panic!("warm preview queued a duplicate compile") };
+        assert_eq!(extent, (64, 64));
+        let viewport = gpu.renderer.display_textures()[0][texturecraft_compose::DisplayKind::BaseColor as usize];
+        let reference = crate::readback::Readback::blocking(&gpu.device, &gpu.queue, viewport).unwrap().2;
+        assert!(maps[0] == reference, "sharing filter pipelines changed the preview pixels");
+
         // The same features again: ready at once
         assert_eq!(gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program(&project(16.0))), Ok(()));
     }
@@ -377,7 +400,7 @@ mod tests {
             assert!(error.is_none(), "{features:?} on {}: {error:?}", gpu.adapter_name);
         }
         let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let _neighbourhood = NeighbourhoodGpu::new(&gpu.device);
+        let _neighbourhood = NeighbourhoodGpu::new(&gpu.device, None);
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "neighbourhood on {}: {error:?}", gpu.adapter_name);
     }

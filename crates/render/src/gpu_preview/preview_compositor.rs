@@ -7,6 +7,7 @@ use super::{
 #[derive(Default)]
 pub struct PreviewCompositor {
     pub(super) renderer: Option<Renderer>,
+    compiles: std::sync::Arc<crate::PipelineCompiles>,
     pub(super) asynchronous: bool,
     /// The user's optional cap on cached layer inputs (Auto: none of its own)
     pub(super) budget: crate::gpu_memory::GpuMemoryBudget,
@@ -24,7 +25,12 @@ impl PreviewCompositor {
     /// A compositor whose new pipelines compile on worker threads ([`Self::run`] answers None
     /// meanwhile); synchronous on wasm
     pub fn asynchronous() -> PreviewCompositor {
-        PreviewCompositor { renderer: None, asynchronous: !cfg!(target_arch = "wasm32"), budget: Default::default() }
+        PreviewCompositor { asynchronous: !cfg!(target_arch = "wasm32"), ..Default::default() }
+    }
+
+    /// Previews for the viewport's device share its compiled pipelines and its on-disk cache.
+    pub fn for_viewport(viewport: &Renderer) -> Self {
+        Self { compiles: std::sync::Arc::new(viewport.pipeline_compiles().for_previews()), ..Self::asynchronous() }
     }
 
     /// The display maps `kinds` of `inputs` (row-major at the display size, packed as
@@ -117,11 +123,14 @@ impl PreviewCompositor {
         queue: &wgpu::Queue,
         prepared: &PreparedPreview,
     ) -> Result<Option<&mut Renderer>, PreviewFailure> {
+        if !self.compiles.accepts_device(device) {
+            return Err(refused("The preview pipelines belong to a different GPU device."));
+        }
         // Keep display textures at one texel until compositing and recreate the renderer after a setup error
         let (asynchronous, budget) = (self.asynchronous, self.budget);
         let setup = crate::gpu_trace::scoped(device, "preview renderer setup", || {
             let renderer = self.renderer.get_or_insert_with(|| {
-                let mut renderer = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
+                let mut renderer = Renderer::new_with_compiles(device, queue, wgpu::TextureFormat::Rgba8Unorm, self.compiles.clone());
                 renderer.set_asynchronous_compile(asynchronous);
                 renderer.set_memory_budget(budget);
                 renderer

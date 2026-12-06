@@ -460,6 +460,8 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
     // New composite pipelines compile on worker threads; the viewport keeps its last result
     renderer.set_asynchronous_compile(!cfg!(test));
     let compiles = renderer.pipeline_compiles();
+    #[cfg(not(target_arch = "wasm32"))]
+    let previews = texturecraft_render::gpu_preview::PreviewCompositor::for_viewport(&renderer);
     rs.renderer.write().callback_resources.insert(GpuState { renderer, recreated: recreated.clone(), reports: reports.clone(), ctx: ctx.clone() });
     let info = rs.adapter.get_info();
     let dx12_override = dx12_composite_allowed(std::env::var(DX12_OVERRIDE_ENV).ok().as_deref(), std::env::var(DX12_COMPILER_ENV).ok().as_deref());
@@ -502,7 +504,7 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         #[cfg(not(target_arch = "wasm32"))]
         depth_device: Some(Arc::new(ViewportDepthDevice { render_state: rs.clone(), passes: Default::default() })),
         #[cfg(not(target_arch = "wasm32"))]
-        composite_device: Some(Arc::new(PreviewCompositeDevice::new(rs.clone(), preview_memory_budget_mb.clone()))),
+        composite_device: Some(Arc::new(PreviewCompositeDevice::new(rs.clone(), preview_memory_budget_mb.clone(), previews))),
         #[cfg(not(target_arch = "wasm32"))]
         flatten_device: Some(Arc::new(ViewportFlattenDevice(rs.clone()))),
         prefer_gpu_layers: true,

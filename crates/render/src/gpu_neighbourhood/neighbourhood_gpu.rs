@@ -22,12 +22,12 @@ impl NeighbourhoodGpu {
         #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
         if shared {
             static SHARED: std::sync::OnceLock<NeighbourhoodGpu> = std::sync::OnceLock::new();
-            return SHARED.get_or_init(|| Self::new(device)).clone();
+            return SHARED.get_or_init(|| Self::new(device, None)).clone();
         }
 
         #[cfg(not(all(any(test, feature = "test-support"), not(target_arch = "wasm32"))))]
         let _ = shared;
-        Self::new(device)
+        Self::new(device, None)
     }
 
     /// The neighbourhood shader with the packages' files.
@@ -39,7 +39,7 @@ impl NeighbourhoodGpu {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) const ENTRY_POINTS: [&str; 5] = ["box_blur", "apply_neighbourhood", "average_cells", "interpolate_cells", "copy_field"];
 
-    pub(crate) fn new(device: &wgpu::Device) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let module = device
             .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tc_neighbourhood"), source: wgpu::ShaderSource::Wgsl(Self::source().into()) });
         let pipeline = |entry: &'static str| {
@@ -49,7 +49,7 @@ impl NeighbourhoodGpu {
                 module: &module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                cache: None,
+                cache,
             })
         };
         Self {

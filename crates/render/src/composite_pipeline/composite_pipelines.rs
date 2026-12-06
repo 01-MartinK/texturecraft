@@ -10,11 +10,20 @@ use super::pipeline_slot::PipelineSlot;
 use super::pipeline_variants::PipelineVariants;
 use crate::PipelineCompiles;
 
+#[derive(Default)]
+pub(crate) struct DeviceVariants(Mutex<BTreeMap<PipelineFeatures, PipelineVariants>>);
+
+impl DeviceVariants {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<PipelineFeatures, PipelineVariants>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 pub(in crate::gpu_composite) struct CompositePipelines {
     pub(super) supports_curvature: bool,
     pub(super) supports_id: bool,
     pub(super) supports_fields: bool,
-    variants: BTreeMap<PipelineFeatures, PipelineVariants>,
+    variants: Arc<DeviceVariants>,
     /// The features and grouping of each texture set's last viewport program
     composited: BTreeMap<usize, (PipelineFeatures, bool)>,
     /// Pickup variants whose pre-warm ran out of GPU memory: they are not pre-warmed again until
@@ -29,7 +38,13 @@ pub(in crate::gpu_composite) struct CompositePipelines {
 /// share, [`crate::headless::Headless::for_tests`]) one set for every such compositor, so a test
 /// does not compile the variants an earlier one compiled (llvmpipe keeps what it compiled until
 /// the process ends, and compiling dominates its tests' time).
-pub(in crate::gpu_composite) fn shared(shared: bool, supports_curvature: bool, supports_id: bool, supports_fields: bool) -> Arc<Mutex<CompositePipelines>> {
+pub(in crate::gpu_composite) fn shared(
+    shared: bool,
+    supports_curvature: bool,
+    supports_id: bool,
+    supports_fields: bool,
+    variants: Arc<DeviceVariants>,
+) -> Arc<Mutex<CompositePipelines>> {
     #[cfg(all(any(test, feature = "test-support"), not(target_arch = "wasm32")))]
     if shared {
         static SHARED: std::sync::OnceLock<Arc<Mutex<CompositePipelines>>> = std::sync::OnceLock::new();
@@ -38,7 +53,7 @@ pub(in crate::gpu_composite) fn shared(shared: bool, supports_curvature: bool, s
 
     #[cfg(not(all(any(test, feature = "test-support"), not(target_arch = "wasm32"))))]
     let _ = shared;
-    Arc::new(Mutex::new(CompositePipelines::new(supports_curvature, supports_id, supports_fields)))
+    Arc::new(Mutex::new(CompositePipelines { variants, ..CompositePipelines::new(supports_curvature, supports_id, supports_fields) }))
 }
 
 /// Run a pipeline compile on a worker thread and report how it went. wgpu keeps error scopes per
@@ -70,7 +85,7 @@ impl CompositePipelines {
             supports_curvature,
             supports_id,
             supports_fields,
-            variants: BTreeMap::new(),
+            variants: Arc::default(),
             composited: BTreeMap::new(),
             pickup_out_of_memory: BTreeSet::new(),
             viewport_oom_retries: BTreeSet::new(),
@@ -115,7 +130,7 @@ impl CompositePipelines {
 
         // Wait for a foreground compile of whichever pass ran out of memory
         let grouped_capture = grouped && key.0.material_anchors;
-        let started = self.variants.get(&key.0).is_some_and(|variants| {
+        let started = self.variants.lock().get(&key.0).is_some_and(|variants| {
             variants.render[usize::from(grouped)].is_some() && (!key.0.spatial || variants.prepare[usize::from(grouped_capture)].is_some())
         });
         if !started && self.pickup_out_of_memory.contains(&key) {
@@ -140,7 +155,7 @@ impl CompositePipelines {
     /// started compiling
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(in crate::gpu_composite) fn has_pickup_variant(&self, ts: usize) -> bool {
-        self.composited.get(&ts).is_some_and(|(features, _)| self.variants.contains_key(&features.with_brush()))
+        self.composited.get(&ts).is_some_and(|(features, _)| self.variants.lock().contains_key(&features.with_brush()))
     }
 
     /// The program's compose and prepare pipelines; None while one still compiles (new ones
@@ -175,7 +190,8 @@ impl CompositePipelines {
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(in crate::gpu_composite) fn simulate_viewport_compile_oom(&mut self, program: &CompositeProgram) -> Option<()> {
-        let variants = self.variants.get_mut(&PipelineFeatures::of(program))?;
+        let mut table = self.variants.lock();
+        let variants = table.get_mut(&PipelineFeatures::of(program))?;
         let (sender, compiled) = mpsc::sync_channel(1);
         let error = crate::gpu_memory::out_of_memory_error("viewport pipeline", "simulated");
         sender.send(Err(error)).ok()?;
@@ -195,7 +211,8 @@ impl CompositePipelines {
         let supports_curvature = self.supports_curvature;
         let supports_id = self.supports_id;
         let supports_fields = self.supports_fields;
-        let variants = self.variants.entry(features).or_insert_with(|| PipelineVariants {
+        let mut table = self.variants.lock();
+        let variants = table.entry(features).or_insert_with(|| PipelineVariants {
             module: device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("tc_gpu_composite"),
                 source: wgpu::ShaderSource::Wgsl(features.source(supports_curvature, supports_id, supports_fields).into()),
@@ -329,7 +346,7 @@ mod tests {
         let mut pipelines = CompositePipelines::new(false, false, false);
         pipelines.composited.insert(0, (features, false));
         let oom = crate::gpu_memory::out_of_memory_error("pickup prepare", "simulated");
-        pipelines.variants.insert(
+        pipelines.variants.lock().insert(
             pickup_features,
             PipelineVariants { module, render: [Some(PipelineSlot::Ready(ready.clone())), None], prepare: [Some(PipelineSlot::Failed(oom)), None] },
         );
@@ -337,10 +354,12 @@ mod tests {
 
         assert!(!pipelines.prewarm_pickup(device, &layout, 0, &compiles));
         assert!(!pipelines.prewarm_pickup(device, &layout, 0, &compiles));
-        let variant = pipelines.variants.get_mut(&pickup_features).unwrap();
+        let mut table = pipelines.variants.lock();
+        let variant = table.get_mut(&pickup_features).unwrap();
         assert!(variant.prepare[0].is_none(), "prewarm must leave the failed prepare slot to the foreground");
 
         variant.prepare[0] = Some(PipelineSlot::Ready(ready));
+        drop(table);
         assert!(pipelines.prewarm_pickup(device, &layout, 0, &compiles), "prewarm can observe the foreground retry");
     }
 

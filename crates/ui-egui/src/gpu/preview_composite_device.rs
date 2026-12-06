@@ -22,8 +22,8 @@ pub(super) struct PreviewCompositeDevice {
 }
 
 impl PreviewCompositeDevice {
-    pub(super) fn new(render_state: egui_wgpu::RenderState, memory_budget_mb: Arc<AtomicU32>) -> PreviewCompositeDevice {
-        PreviewCompositeDevice { render_state, compositor: Mutex::new(PreviewCompositor::asynchronous()), memory_budget_mb }
+    pub(super) fn new(render_state: egui_wgpu::RenderState, memory_budget_mb: Arc<AtomicU32>, compositor: PreviewCompositor) -> PreviewCompositeDevice {
+        PreviewCompositeDevice { render_state, compositor: Mutex::new(compositor), memory_budget_mb }
     }
 
     /// Apply the current budget setting before a preview composites

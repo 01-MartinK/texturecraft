@@ -1029,6 +1029,17 @@ const PLACEHOLDER_ENV_SIZE: [u32; 2] = [512, 256];
 impl Renderer {
     /// `target_format`: the format of the pass [`Renderer::blit`] draws into.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, target_format: wgpu::TextureFormat) -> Renderer {
+        let compiles = Arc::new(crate::PipelineCompiles::default());
+        compiles.accepts_device(device);
+        Self::new_with_compiles(device, queue, target_format, compiles)
+    }
+
+    pub(crate) fn new_with_compiles(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+        compiles: Arc<crate::PipelineCompiles>,
+    ) -> Renderer {
         let shader = |label: &str, source: &str| {
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source.into()) })
         };
@@ -1366,7 +1377,7 @@ impl Renderer {
             asynchronous_compile: false,
             shared_test_pipelines: false,
             capture_texture: None,
-            compiles: Arc::default(),
+            compiles,
             quick_mask: None,
             aux_view: None,
             #[cfg(not(target_arch = "wasm32"))]
