@@ -488,10 +488,14 @@ impl GpuCompositor {
     }
 
     /// Bytes all texture sets' cached inputs hold
+    fn cached_input_bytes(&self) -> u64 {
+        self.last_use.keys().map(|&set| self.cached_bytes(set)).sum::<u64>() + self.grid_bytes()
+    }
+
     fn held_bytes(&self) -> u64 {
-        let held = self.last_use.keys().map(|&set| self.cached_bytes(set)).sum::<u64>() + self.grid_bytes();
+        let held = self.cached_input_bytes();
         #[cfg(not(target_arch = "wasm32"))]
-        let held = held + self.warm_upload.as_ref().map_or_else(|| self.warm_slot.bytes(), WarmUpload::bytes);
+        let held = held + self.warm_slot.bytes();
         held
     }
 
@@ -692,7 +696,8 @@ impl GpuCompositor {
         upload: impl FnOnce(&wgpu::Device, &wgpu::Queue, &crate::gpu_memory::upload_budget::UploadBudget) -> Result<UploadedInput, String> + Send + 'static,
     ) -> Result<T, String> {
         if self.warm_upload.is_none() {
-            let available = self.memory_budget.saturating_sub(self.held_bytes());
+            // The slot deducts every staged upload from this headroom under its lock
+            let available = self.memory_budget.saturating_sub(self.cached_input_bytes());
             self.warm_upload = Some(WarmUpload::start(&self.warm_slot, queue, available, upload)?);
         }
         Err(GPU_PIPELINES_PENDING.into())
@@ -1051,18 +1056,19 @@ impl GpuCompositor {
         if self.below_cache.select(ts, &plan.identity, layout) {
             self.release_warm_inputs();
         }
+        if self.below_cache.reuse(view, job) {
+            if self.below_cache.occupied.is_none() {
+                self.below_cache.occupied = job.occupied.clone();
+            }
+            return Ok(());
+        }
+
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.finish_warm_upload()?;
             if self.warm_slot.busy() {
                 return Err(GPU_PIPELINES_PENDING.into());
             }
-        }
-        if self.below_cache.reuse(view, job) {
-            if self.below_cache.occupied.is_none() {
-                self.below_cache.occupied = job.occupied.clone();
-            }
-            return Ok(());
         }
 
         if !self.pipelines_ready(device, program)? {
