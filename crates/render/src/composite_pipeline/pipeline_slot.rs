@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 pub(super) enum PipelineSlot {
     Ready(wgpu::ComputePipeline),
     #[cfg(not(target_arch = "wasm32"))]
-    Compiling(Receiver<Result<wgpu::ComputePipeline, String>>),
+    Compiling(Receiver<Result<wgpu::ComputePipeline, String>>, crate::compile_queue::Ticket),
     #[cfg(not(target_arch = "wasm32"))]
     Failed(String),
 }
@@ -14,9 +14,12 @@ impl PipelineSlot {
     /// The pipeline once compiled (None while it compiles), or why it never will be; `wait`
     /// waits for a compile in flight (a caller that compiles in place, after a pre-warm started
     /// one on a worker thread)
-    pub(super) fn ready(&mut self, wait: bool) -> Result<Option<wgpu::ComputePipeline>, String> {
+    pub(super) fn ready(&mut self, wait: bool, priority: crate::compile_queue::Priority) -> Result<Option<wgpu::ComputePipeline>, String> {
         #[cfg(not(target_arch = "wasm32"))]
-        if let PipelineSlot::Compiling(compiled) = self {
+        if let PipelineSlot::Compiling(compiled, ticket) = self {
+            if priority == crate::compile_queue::Priority::Interactive {
+                ticket.promote();
+            }
             let result = if wait { compiled.recv().map_err(|_| TryRecvError::Disconnected) } else { compiled.try_recv() };
             *self = match result {
                 Ok(Ok(pipeline)) => PipelineSlot::Ready(pipeline),
@@ -27,11 +30,11 @@ impl PipelineSlot {
         }
 
         #[cfg(target_arch = "wasm32")]
-        let _ = wait;
+        let _ = (wait, priority);
         match self {
             PipelineSlot::Ready(pipeline) => Ok(Some(pipeline.clone())),
             #[cfg(not(target_arch = "wasm32"))]
-            PipelineSlot::Compiling(_) => Ok(None),
+            PipelineSlot::Compiling(..) => Ok(None),
             #[cfg(not(target_arch = "wasm32"))]
             PipelineSlot::Failed(error) => Err(error.clone()),
         }

@@ -1,4 +1,5 @@
 use crate::cached_pipelines::CachedPipelines as _;
+use crate::compile_queue::Priority;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -75,8 +76,9 @@ impl CompositePipelines {
         layout: &wgpu::PipelineLayout,
         program: &CompositeProgram,
         compiles: &Arc<PipelineCompiles>,
+        priority: Priority,
     ) {
-        let _ = self.get(device, layout, program, !cfg!(target_arch = "wasm32"), compiles);
+        let _ = self.variant(device, layout, PipelineFeatures::of(program), program.groups.depth != 0, Some(priority), compiles);
     }
 
     /// Remember the variant of texture set `ts`'s viewport program `program`
@@ -117,7 +119,7 @@ impl CompositePipelines {
 
         self.pickup_out_of_memory.remove(&key);
 
-        match self.variant(device, layout, key.0, grouped, !cfg!(target_arch = "wasm32"), compiles) {
+        match self.variant(device, layout, key.0, grouped, (!cfg!(target_arch = "wasm32")).then_some(Priority::Interactive), compiles) {
             Ok(Some(_)) => true,
             Ok(None) => false,
             Err(error) => {
@@ -147,7 +149,7 @@ impl CompositePipelines {
         asynchronous: bool,
         compiles: &Arc<PipelineCompiles>,
     ) -> Result<Option<(wgpu::ComputePipeline, Option<wgpu::ComputePipeline>)>, String> {
-        self.variant(device, layout, PipelineFeatures::of(program), program.groups.depth != 0, asynchronous, compiles)
+        self.variant(device, layout, PipelineFeatures::of(program), program.groups.depth != 0, asynchronous.then_some(Priority::Interactive), compiles)
     }
 
     /// Request one retry on a compile OOM and keep that decision while the worker compiles
@@ -173,7 +175,7 @@ impl CompositePipelines {
         let (sender, compiled) = mpsc::sync_channel(1);
         let error = crate::gpu_memory::out_of_memory_error("viewport pipeline", "simulated");
         sender.send(Err(error)).ok()?;
-        variants.render[usize::from(program.groups.depth != 0)] = Some(PipelineSlot::Compiling(compiled));
+        variants.render[usize::from(program.groups.depth != 0)] = Some(PipelineSlot::Compiling(compiled, Default::default()));
         Some(())
     }
 
@@ -183,27 +185,19 @@ impl CompositePipelines {
         layout: &wgpu::PipelineLayout,
         features: PipelineFeatures,
         grouped: bool,
-        asynchronous: bool,
+        queue_priority: Option<Priority>,
         compiles: &Arc<PipelineCompiles>,
     ) -> Result<Option<(wgpu::ComputePipeline, Option<wgpu::ComputePipeline>)>, String> {
         let supports_curvature = self.supports_curvature;
         let supports_id = self.supports_id;
         let supports_fields = self.supports_fields;
-        let mut table = if asynchronous {
+        let mut table = if queue_priority.is_some() {
             let Some(table) = self.variants.try_lock() else { return Ok(None) };
             table
         } else {
             self.variants.lock()
         };
-        let variants = table.entry(features).or_insert_with(|| PipelineVariants {
-            module: device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("tc_gpu_composite"),
-                source: wgpu::ShaderSource::Wgsl(features.source(supports_curvature, supports_id, supports_fields).into()),
-            }),
-            render: [None, None],
-            prepare: [None, None],
-        });
-
+        let variants = table.entry(features).or_default();
         let module = &variants.module;
         let pipeline = |entry: &'static str, label: &'static str, grouped: bool| {
             let compile = {
@@ -211,11 +205,22 @@ impl CompositePipelines {
                 move || {
                     #[cfg(not(target_arch = "wasm32"))]
                     let started = std::time::Instant::now();
+                    let shader = {
+                        let mut saved = module.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        saved
+                            .get_or_insert_with(|| {
+                                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                                    label: Some("tc_gpu_composite"),
+                                    source: wgpu::ShaderSource::Wgsl(features.source(supports_curvature, supports_id, supports_fields).into()),
+                                })
+                            })
+                            .clone()
+                    };
                     let pipeline = device.cached_compute_variant(
                         wgpu::ComputePipelineDescriptor {
                             label: Some(label),
                             layout: Some(&layout),
-                            module: &module,
+                            module: &shader,
                             entry_point: Some(entry),
                             compilation_options: wgpu::PipelineCompilationOptions { constants: &features.constants(grouped), ..Default::default() },
                             cache: compiles.cache(),
@@ -228,31 +233,44 @@ impl CompositePipelines {
                 }
             };
             #[cfg(not(target_arch = "wasm32"))]
-            if asynchronous {
+            if let Some(priority) = queue_priority {
                 let (sender, compiled) = mpsc::sync_channel(1);
-                let (device, compiles) = (device.clone(), compiles.clone());
+                let (device, owner, module) = (device.clone(), compiles.clone(), module.clone());
                 compiles.start();
-                rayon::spawn(move || {
+                let ticket = compiles.device_pipelines().queue.submit(priority, move || {
                     let compiled = compile_checked(&device, label, compile);
                     if compiled.is_ok() {
-                        compiles.compiled();
+                        owner.compiled();
+                    } else if compiled.as_ref().is_err_and(|error| crate::gpu_memory::is_out_of_memory(error)) {
+                        module.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
                     }
 
                     // The viewport can use the pipeline while the cache snapshot is written
-                    let round_finished = compiles.finish();
+                    let round_finished = owner.finish();
                     let _ = sender.send(compiled);
                     if round_finished {
-                        compiles.save();
+                        owner.save();
                     }
                 });
-                return PipelineSlot::Compiling(compiled);
+                return match ticket {
+                    Ok(ticket) => PipelineSlot::Compiling(compiled, ticket),
+                    Err(error) => {
+                        compiles.finish();
+                        PipelineSlot::Failed(error.to_string())
+                    }
+                };
             }
 
             // Cache a pipeline only after its validation and allocation scopes succeed
             #[cfg(not(target_arch = "wasm32"))]
             let pipeline = match compile_checked(device, label, compile) {
                 Ok(pipeline) => pipeline,
-                Err(error) => return PipelineSlot::Failed(error),
+                Err(error) => {
+                    if crate::gpu_memory::is_out_of_memory(&error) {
+                        module.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+                    }
+                    return PipelineSlot::Failed(error);
+                }
             };
             #[cfg(target_arch = "wasm32")]
             let pipeline = compile();
@@ -260,7 +278,7 @@ impl CompositePipelines {
             PipelineSlot::Ready(pipeline)
         };
 
-        let render = ready_slot(&mut variants.render[usize::from(grouped)], || pipeline("compose", "tc_gpu_composite", grouped), !asynchronous)?;
+        let render = ready_slot(&mut variants.render[usize::from(grouped)], || pipeline("compose", "tc_gpu_composite", grouped), queue_priority)?;
 
         // Only material anchors need the group structure in the prepare pass
         let grouped_capture = grouped && features.material_anchors;
@@ -268,7 +286,7 @@ impl CompositePipelines {
             true => match ready_slot(
                 &mut variants.prepare[usize::from(grouped_capture)],
                 || pipeline("prepare_filter", "tc_spatial_source", grouped_capture),
-                !asynchronous,
+                queue_priority,
             )? {
                 Some(prepare) => Some(prepare),
                 None => return Ok(None),
@@ -282,8 +300,12 @@ impl CompositePipelines {
 /// The pipeline of `slot`, compiling it with `compile` when it has none yet (see
 /// [`PipelineSlot::ready`]). A compile that ran out of GPU memory leaves the slot empty, so the
 /// retry after the caller freed its cached inputs compiles again; other failures stay.
-fn ready_slot(slot: &mut Option<PipelineSlot>, compile: impl FnOnce() -> PipelineSlot, wait: bool) -> Result<Option<wgpu::ComputePipeline>, String> {
-    let result = slot.get_or_insert_with(compile).ready(wait);
+fn ready_slot(
+    slot: &mut Option<PipelineSlot>,
+    compile: impl FnOnce() -> PipelineSlot,
+    priority: Option<Priority>,
+) -> Result<Option<wgpu::ComputePipeline>, String> {
+    let result = slot.get_or_insert_with(compile).ready(priority.is_none(), priority.unwrap_or(Priority::Interactive));
     if result.as_ref().is_err_and(|error| crate::gpu_memory::is_out_of_memory(error)) {
         *slot = None;
     }
@@ -302,11 +324,11 @@ mod tests {
     fn a_compile_out_of_memory_compiles_again_on_retry() {
         let oom = crate::gpu_memory::out_of_memory_error("tc_test_pipeline", "allocation failed");
         let mut slot = Some(PipelineSlot::Failed(oom));
-        assert!(ready_slot(&mut slot, || PipelineSlot::Failed("not compiled: the slot holds a failure".into()), true).is_err());
+        assert!(ready_slot(&mut slot, || PipelineSlot::Failed("not compiled: the slot holds a failure".into()), None).is_err());
         assert!(slot.is_none(), "the next request compiles again");
 
         let mut slot = Some(PipelineSlot::Failed("validation".into()));
-        assert!(ready_slot(&mut slot, || PipelineSlot::Failed("not compiled: the slot holds a failure".into()), true).is_err());
+        assert!(ready_slot(&mut slot, || PipelineSlot::Failed("not compiled: the slot holds a failure".into()), None).is_err());
         assert!(slot.is_some(), "a validation failure stays");
     }
 
@@ -334,7 +356,11 @@ mod tests {
         let oom = crate::gpu_memory::out_of_memory_error("pickup prepare", "simulated");
         pipelines.variants.lock().insert(
             pickup_features,
-            PipelineVariants { module, render: [Some(PipelineSlot::Ready(ready.clone())), None], prepare: [Some(PipelineSlot::Failed(oom)), None] },
+            PipelineVariants {
+                module: std::sync::Arc::new(std::sync::Mutex::new(Some(module))),
+                render: [Some(PipelineSlot::Ready(ready.clone())), None],
+                prepare: [Some(PipelineSlot::Failed(oom)), None],
+            },
         );
         let compiles = Default::default();
 

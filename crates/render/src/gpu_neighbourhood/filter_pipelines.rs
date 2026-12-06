@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex, PoisonError, TryLockError, mpsc};
 
 use super::{NeighbourhoodGpu, filter_compile_state::FilterCompileState};
-use crate::PipelineCompiles;
+use crate::{PipelineCompiles, compile_queue::Priority};
 
 /// One set of spatial filter kernels per live device, shared by its viewport and previews.
 #[derive(Default)]
@@ -14,6 +14,7 @@ impl FilterPipelines {
         compiles: &Arc<PipelineCompiles>,
         asynchronous: bool,
         shared_test_kernels: bool,
+        priority: Priority,
     ) -> Result<Option<NeighbourhoodGpu>, String> {
         let mut state = if asynchronous {
             match self.0.try_lock() {
@@ -29,12 +30,12 @@ impl FilterPipelines {
                 if shared_test_kernels { NeighbourhoodGpu::for_device(device, true) } else { NeighbourhoodGpu::new(device, compiles.cache()) }
             })
         };
-        let result = match &*state {
+        let result = match &mut *state {
             FilterCompileState::Empty if asynchronous => {
                 let (send, receive) = mpsc::sync_channel(1);
                 let (device, owner) = (device.clone(), compiles.clone());
                 compiles.start();
-                let worker = std::thread::Builder::new().name("gpu-filter-pipelines".into()).spawn(move || {
+                let ticket = compiles.device_pipelines().queue.submit(priority, move || {
                     let result = compile(&device, &owner);
                     if result.is_ok() {
                         owner.compiled();
@@ -45,15 +46,18 @@ impl FilterPipelines {
                         owner.save();
                     }
                 });
-                if let Err(error) = worker {
+                let ticket = ticket.map_err(|error| {
                     compiles.finish();
-                    return Err(error.to_string());
-                }
-                *state = FilterCompileState::Compiling(receive);
+                    error.to_string()
+                })?;
+                *state = FilterCompileState::Compiling(receive, ticket);
                 return Ok(None);
             }
             FilterCompileState::Empty => compile(device, compiles).inspect(|_| compiles.compiled()),
-            FilterCompileState::Compiling(worker) => {
+            FilterCompileState::Compiling(worker, ticket) => {
+                if priority == Priority::Interactive {
+                    ticket.promote();
+                }
                 let result = if asynchronous { worker.try_recv() } else { worker.recv().map_err(|_| mpsc::TryRecvError::Disconnected) };
                 match result {
                     Ok(result) => result,

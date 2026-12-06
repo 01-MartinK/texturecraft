@@ -1782,13 +1782,22 @@ impl Renderer {
     /// Start compiling `program`'s pipelines on worker threads (the current project's variants
     /// at load), so its first composite does not wait for them.
     pub fn prewarm_composite(&mut self, device: &wgpu::Device, program: &CompositeProgram) {
+        self.prewarm_program(device, program, crate::compile_queue::Priority::Background);
+    }
+
+    /// Start or promote the selected set's actual variants ahead of other sets in the project.
+    pub fn prewarm_interactive_composite(&mut self, device: &wgpu::Device, program: &CompositeProgram) {
+        self.prewarm_program(device, program, crate::compile_queue::Priority::Interactive);
+    }
+
+    fn prewarm_program(&mut self, device: &wgpu::Device, program: &CompositeProgram, priority: crate::compile_queue::Priority) {
         // Only with asynchronous compiles (the viewport): tests and wasm compile in place
         if !self.asynchronous_compile || cfg!(target_arch = "wasm32") || !GpuCompositor::supports(device) {
             return;
         }
 
         let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles);
-        self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile)).prewarm(device, program);
+        self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile)).prewarm(device, program, priority);
     }
 
     /// Start compiling, on worker threads, the pipelines a live clone or smudge stroke on texture

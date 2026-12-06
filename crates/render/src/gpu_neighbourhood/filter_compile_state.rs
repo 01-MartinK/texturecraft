@@ -5,7 +5,7 @@ use std::sync::mpsc;
 pub(super) enum FilterCompileState {
     #[default]
     Empty,
-    Compiling(mpsc::Receiver<Result<NeighbourhoodGpu, String>>),
+    Compiling(mpsc::Receiver<Result<NeighbourhoodGpu, String>>, crate::compile_queue::Ticket),
     Ready(NeighbourhoodGpu),
     Failed(String),
 }

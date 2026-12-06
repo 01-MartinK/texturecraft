@@ -887,7 +887,7 @@ impl GpuCompositor {
             if tile_work == 0 {
                 band_rows = height.min(256);
             }
-            if !self.filter_pipelines_ready(device)? {
+            if !self.filter_pipelines_ready(device, crate::compile_queue::Priority::Interactive)? {
                 return Err(super::GPU_PIPELINES_PENDING.into());
             }
         }
@@ -1625,14 +1625,16 @@ impl GpuCompositor {
         Ok(())
     }
 
-    fn filter_pipelines_ready(&mut self, device: &wgpu::Device) -> Result<bool, String> {
+    fn filter_pipelines_ready(&mut self, device: &wgpu::Device, priority: crate::compile_queue::Priority) -> Result<bool, String> {
         if self.filter_gpu.is_none() {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                self.filter_gpu = self.compiles.device_pipelines().filters.get(device, &self.compiles, self.asynchronous, self.shared_test_kernels)?;
+                self.filter_gpu =
+                    self.compiles.device_pipelines().filters.get(device, &self.compiles, self.asynchronous, self.shared_test_kernels, priority)?;
             }
             #[cfg(target_arch = "wasm32")]
             {
+                let _ = priority;
                 self.filter_gpu = Some(NeighbourhoodGpu::for_device(device, self.shared_test_kernels));
             }
         }
@@ -1647,7 +1649,7 @@ impl GpuCompositor {
         }
 
         let poll = |compositor: &mut Self| {
-            let filters_ready = program.filters.stages.is_empty() || compositor.filter_pipelines_ready(device)?;
+            let filters_ready = program.filters.stages.is_empty() || compositor.filter_pipelines_ready(device, crate::compile_queue::Priority::Interactive)?;
             compositor
                 .pipelines()
                 .get(device, &compositor.pipeline_layout, program, compositor.asynchronous, &compositor.compiles)
@@ -1671,8 +1673,11 @@ impl GpuCompositor {
     }
 
     /// Start compiling `program`'s pipelines on worker threads without compositing.
-    pub(crate) fn prewarm(&mut self, device: &wgpu::Device, program: &CompositeProgram) {
-        self.pipelines().prewarm(device, &self.pipeline_layout, program, &self.compiles);
+    pub(crate) fn prewarm(&mut self, device: &wgpu::Device, program: &CompositeProgram, priority: crate::compile_queue::Priority) {
+        if !program.filters.stages.is_empty() {
+            let _ = self.filter_pipelines_ready(device, priority);
+        }
+        self.pipelines().prewarm(device, &self.pipeline_layout, program, &self.compiles, priority);
     }
 
     /// Remember the pipeline variant of texture set `ts`'s viewport program

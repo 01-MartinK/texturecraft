@@ -10,6 +10,8 @@ pub(crate) struct DevicePipelines {
     pub(crate) owner: std::sync::OnceLock<wgpu::Device>,
     pub(crate) variants: Arc<crate::gpu_composite::DeviceVariants>,
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) queue: Arc<crate::compile_queue::CompileQueue>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) filters: crate::gpu_neighbourhood::FilterPipelines,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) disk: OnceLock<DiskPipelineCache>,
