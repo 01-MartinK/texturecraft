@@ -13,8 +13,6 @@ const NO_IMAGE: u32 = u32::MAX;
 // Keep uploads banded even for an image that fills an entire atlas slice
 const IMAGE_ROWS: usize = 64;
 
-const MAX_PENDING_UPLOAD_BYTES: u64 = 64 << 20;
-
 mod atlas_mips;
 mod image_region;
 mod raw_plane;
@@ -145,7 +143,7 @@ mod tests {
         let image = Arc::new(ImageRes::new(8, 4, (0..32).map(|i| [i as f32 / 31.0, 0.5, 0.25, 1.0]).collect(), true));
         let bytes = Arc::new(ImageRes::new(2, 2, vec![[1.0, 0.0, 0.0, 1.0]; 4], true));
         let plain = [(&image, AtlasMips::None), (&bytes, AtlasMips::None)];
-        let atlas = TileImageAtlas::new(&gpu.device, &gpu.queue, &[], &plain, &[], None, true).unwrap();
+        let atlas = TileImageAtlas::new(&gpu.device, &gpu.queue, &[], &plain, &[], None, None).unwrap();
         assert!(atlas.matches(&[], &plain, &[]));
         for (index, (image, _)) in plain.iter().enumerate() {
             let mut words = Vec::new();
@@ -159,7 +157,7 @@ mod tests {
         let with_mips = [(&image, AtlasMips::LinearColor), (&bytes, AtlasMips::None)];
         assert!(!atlas.matches(&[], &with_mips, &[]));
         let plane = RawPlane { size: [3, 2], texels: Arc::new(vec![0.5, -1.0, f32::NEG_INFINITY, 2.0, 3.0, 4.0]), raster: None };
-        let atlas = TileImageAtlas::new(&gpu.device, &gpu.queue, &[], &with_mips, std::slice::from_ref(&plane), None, true).unwrap();
+        let atlas = TileImageAtlas::new(&gpu.device, &gpu.queue, &[], &with_mips, std::slice::from_ref(&plane), None, None).unwrap();
         assert!(atlas.matches(&[], &with_mips, std::slice::from_ref(&plane)));
         assert!(!atlas.matches(&[], &with_mips, &[RawPlane { texels: Arc::new(plane.texels.to_vec()), ..plane.clone() }]));
         let mut words = Vec::new();

@@ -9,6 +9,7 @@
 //! recently used texture sets' inputs past [`GpuMemoryBudget::bytes`].
 
 mod gpu_memory_budget;
+pub(crate) mod upload_budget;
 
 pub use gpu_memory_budget::GpuMemoryBudget;
 

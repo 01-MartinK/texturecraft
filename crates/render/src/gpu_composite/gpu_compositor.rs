@@ -8,11 +8,11 @@ use super::{
     Arc, BTreeMap, BakeCache, BakedInputs, BandInputs, BandedInputs, COLOR_SELECTION_OPCODE, CompositePaintWindow, CompositePipelines, CompositeProgram,
     CompositeRegion, Cow, CurvatureCache, CurvatureGpu, CurvatureInput, CurvatureLevels, CurvatureResources, DECAL_PROJECTION, DeviceExt, DisplayKind,
     ENVIRONMENT_WORDS, FIELD_WORDS, GPU_PIPELINES_PENDING, GpuStencil, IMAGE_SOURCE_OPCODE, INPUT2, IdBake, IdBakeCache, IndexedParallelIterator,
-    IntoParallelIterator, IntoParallelRefIterator, LOOKUP_WORDS, LateEnvironment, MAX_ID_UPLOAD_BYTES, MAX_TILE_WORK_PER_SUBMISSION, Mesh, NeighbourhoodFilter,
-    NeighbourhoodGpu, NeighbourhoodRegion, Operation, ParallelIterator, ParallelSlice, ROWS, SEPARATE_MAPS, SurfaceCache, TILE_GENERATOR_OPCODE,
-    TileImageAtlas, UvGBuffer, Vec3, WORKGROUP, Weak, WholeSetPass, Zeroable, channel_slot, check_texel_work, chunk_paint, composite_band_size, coverage_word,
-    field_bounds, input_rows, input_texture, max_paint_words, packages, paint_windows, pipelines, pre_pass_budget, pre_pass_paint_words, scratch_limit, udim,
-    validate_triangle_grid, write_input, write_separate_bakes,
+    IntoParallelIterator, IntoParallelRefIterator, LOOKUP_WORDS, LateEnvironment, MAX_TILE_WORK_PER_SUBMISSION, Mesh, NeighbourhoodFilter, NeighbourhoodGpu,
+    NeighbourhoodRegion, Operation, ParallelIterator, ParallelSlice, ROWS, SEPARATE_MAPS, SurfaceCache, TILE_GENERATOR_OPCODE, TileImageAtlas, UvGBuffer, Vec3,
+    WORKGROUP, Weak, WholeSetPass, Zeroable, channel_slot, check_texel_work, chunk_paint, composite_band_size, coverage_word, field_bounds, input_rows,
+    input_texture, max_paint_words, packages, paint_windows, pipelines, pre_pass_budget, pre_pass_paint_words, scratch_limit, udim, validate_triangle_grid,
+    write_input, write_separate_bakes,
 };
 
 /// Bytes per texel a flatten capture writes: four f32 ([`super::FlattenCapture`])
@@ -20,6 +20,14 @@ const CAPTURE_BYTES_PER_TEXEL: u32 = 16;
 // Keep the prefix's input atlases and maps separate from the live stack and its anchor captures.
 const WARM_SET: usize = 1 << (usize::BITS - 2);
 const SUFFIX_SET: usize = 1 << (usize::BITS - 3);
+
+#[cfg(not(target_arch = "wasm32"))]
+use super::{uploaded_input::UploadedInput, warm_upload::WarmUpload};
+
+#[cfg(not(target_arch = "wasm32"))]
+fn is_warm_set(ts: usize) -> bool {
+    ts == WARM_SET || ts == usize::MAX - WARM_SET
+}
 
 type PendingCodec = Mutex<mpsc::Receiver<Result<PageCodec, String>>>;
 
@@ -134,6 +142,8 @@ pub(crate) struct GpuCompositor {
 }
 
 impl GpuCompositor {
+    #[cfg(not(target_arch = "wasm32"))]
+    warm_upload: Option<WarmUpload>,
     pub(crate) fn supports(device: &wgpu::Device) -> bool {
         let limits = device.limits();
         limits.max_storage_buffers_per_shader_stage >= 6
@@ -293,6 +303,8 @@ impl GpuCompositor {
     }
 
     pub(super) fn surface_inputs(
+            #[cfg(not(target_arch = "wasm32"))]
+            warm_upload: None,
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -456,7 +468,10 @@ impl GpuCompositor {
 
     /// Bytes all texture sets' cached inputs hold
     fn held_bytes(&self) -> u64 {
-        self.last_use.keys().map(|&set| self.cached_bytes(set)).sum::<u64>() + self.grid_bytes()
+        let held = self.last_use.keys().map(|&set| self.cached_bytes(set)).sum::<u64>() + self.grid_bytes();
+        #[cfg(not(target_arch = "wasm32"))]
+        let held = held + self.warm_upload.as_ref().map_or(0, WarmUpload::bytes);
+        held
     }
 
     /// Free the UV surfaces and coverage buffers of `grids` that no texture set's last composite
@@ -613,6 +628,10 @@ impl GpuCompositor {
         }
     }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(upload) = &mut self.warm_upload {
+            upload.cancel();
+        }
     pub(crate) fn release_inputs(&mut self, ts: usize) {
         self.release_input_key(ts);
         if self.below_cache.release_if(|set| set == ts) {
@@ -652,7 +671,49 @@ impl GpuCompositor {
         for key in [WARM_SET, usize::MAX - WARM_SET, SUFFIX_SET, usize::MAX - SUFFIX_SET] {
             self.release_input_key(key);
             let grids = self.grids.remove(&key).unwrap_or_default();
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_warm_upload<T>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        upload: impl FnOnce(&wgpu::Device, &wgpu::Queue, &crate::gpu_memory::upload_budget::UploadBudget) -> Result<UploadedInput, String> + Send + 'static,
+    ) -> Result<T, String> {
+        if self.warm_upload.is_none() {
+            let available = self.memory_budget.saturating_sub(self.held_bytes());
+            self.warm_upload = Some(WarmUpload::start(device, queue, available, upload)?);
+        }
+        Err(GPU_PIPELINES_PENDING.into())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn finish_warm_upload(&mut self) -> Result<(), String> {
+        let Some(upload) = self.warm_upload.as_mut() else { return Ok(()) };
+        let result = upload.poll();
+        if result.as_ref().is_err_and(|error| error == GPU_PIPELINES_PENDING) {
+            return Err(GPU_PIPELINES_PENDING.into());
+        }
+
+        self.warm_upload = None;
+        match result? {
+            Some(UploadedInput::IdBake(ts, cache)) => {
+                self.id_bakes.insert(ts, cache);
+            }
+            Some(UploadedInput::Atlas(ts, atlas, depth)) => {
+                self.tile_images.insert(ts, *atlas);
+                if self.projector_depth.is_none() {
+                    self.projector_depth = depth;
+                }
+            }
+            None => {}
+        }
+        Ok(())
+    }
+
             self.release_unread_grids(&grids);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(upload) = &mut self.warm_upload {
+            upload.cancel();
+        }
         }
     }
 
@@ -674,7 +735,6 @@ impl GpuCompositor {
         queue: &wgpu::Queue,
         ts: usize,
         id_bake: Option<&IdBake>,
-        wait_uploads: bool,
     ) -> Result<Option<wgpu::TextureView>, String> {
         let Some(id_bake) = id_bake else {
             self.id_bakes.remove(&ts);
@@ -690,50 +750,18 @@ impl GpuCompositor {
             return Ok(Some(cache.view.clone()));
         }
 
-        let [width, height] = id_bake.size;
-
-        // Pack four RGB words per texel so complete bake rows can upload directly
-        let packed_height = (u64::from(height) * 3).div_ceil(4) as u32;
-        let dimensions = device.limits().max_texture_dimension_2d;
-        if width.max(packed_height) > dimensions {
-            return Err("The ID map exceeds the adapter's GPU texture dimensions.".into());
-        }
-
         self.id_bakes.remove(&ts);
-        let texture = input_texture(device, "tc_composite_id_bake", (width, packed_height), 1, wgpu::TextureFormat::Rgba32Uint);
-        let row_words = width as usize * 4;
-        let word_count = width as usize * height as usize * 3;
-        let mut tail_row = Vec::new();
-        let mut pending = 0;
-        for (band, source) in id_bake.data[..word_count].chunks(row_words * ROWS as usize).enumerate() {
-            let rows = source.len() / row_words;
-            let top = band as u32 * ROWS;
-            let (full, tail) = source.split_at(rows * row_words);
-            if rows > 0 {
-                let full: &[[f32; 4]] = bytemuck::cast_slice(full);
-                write_input(queue, &texture, (width, rows as u32), (top, 0), full);
-            }
-            if !tail.is_empty() {
-                tail_row.extend_from_slice(tail);
-                tail_row.resize(row_words, 0.0);
-                let padded: &[[f32; 4]] = bytemuck::cast_slice(&tail_row);
-                write_input(queue, &texture, (width, 1), (top + rows as u32, 0), padded);
-            }
-            pending += std::mem::size_of_val(source);
-            if pending >= MAX_ID_UPLOAD_BYTES {
-                let submission = queue.submit([]);
-                #[cfg(not(target_arch = "wasm32"))]
-                if wait_uploads {
-                    device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).map_err(|error| error.to_string())?;
-                }
-                #[cfg(target_arch = "wasm32")]
-                let _ = (submission, wait_uploads);
-                pending = 0;
-            }
+        #[cfg(not(target_arch = "wasm32"))]
+        if is_warm_set(ts) {
+            let id_bake = id_bake.clone();
+            return self.start_warm_upload(device, queue, move |device, queue, budget| {
+                Ok(UploadedInput::IdBake(ts, IdBakeCache::upload(device, queue, &id_bake, Some(budget))?))
+            });
         }
-        let view = texture.create_view(&Default::default());
-        let bytes = u64::from(width) * u64::from(packed_height) * size_of::<[u32; 4]>() as u64;
-        self.id_bakes.insert(ts, IdBakeCache { size: id_bake.size, data, view: view.clone(), bytes });
+
+        let cache = IdBakeCache::upload(device, queue, id_bake, None)?;
+        let view = cache.view.clone();
+        self.id_bakes.insert(ts, cache);
         Ok(Some(view))
     }
 
@@ -920,10 +948,28 @@ impl GpuCompositor {
             if self.projector_depth.is_none() && raw.iter().any(|plane| plane.raster.is_some()) {
                 self.projector_depth = Some(crate::gpu_image_source::GpuProjectorDepth::new(device)?);
             }
-            let atlas = TileImageAtlas::new(device, queue, &gray, &color, raw, self.projector_depth.as_ref(), ts != WARM_SET && ts != usize::MAX - WARM_SET)?;
+            let atlas = TileImageAtlas::new(device, queue, &gray, &color, raw, self.projector_depth.as_ref(), None)?;
             self.tile_images.insert(ts, atlas);
         }
         Ok(self.tile_images.get(&ts))
+            #[cfg(not(target_arch = "wasm32"))]
+            if is_warm_set(ts) {
+                let gray: Vec<_> = gray.into_iter().cloned().collect();
+                let color: Vec<_> = color.into_iter().map(|(image, mips)| (Arc::clone(image), mips)).collect();
+                let raw = raw.to_vec();
+                let mut depth = self.projector_depth.clone();
+                return self.start_warm_upload(device, queue, move |device, queue, budget| {
+                    budget.check()?;
+                    if depth.is_none() && raw.iter().any(|plane| plane.raster.is_some()) {
+                        depth = Some(crate::gpu_image_source::GpuProjectorDepth::new(device)?);
+                    }
+                    let gray: Vec<_> = gray.iter().collect();
+                    let color: Vec<_> = color.iter().map(|(image, mips)| (image, *mips)).collect();
+                    let atlas = TileImageAtlas::new(device, queue, &gray, &color, &raw, depth.as_ref(), Some(budget))?;
+                    Ok(UploadedInput::Atlas(ts, Box::new(atlas), depth))
+                });
+            }
+
     }
 
     /// Compose bands into reusable GPU scratch space, then copy them into display textures.
@@ -988,6 +1034,8 @@ impl GpuCompositor {
             return Ok(());
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        self.finish_warm_upload()?;
         if !self.pipelines_ready(device, program)? {
             return Err(GPU_PIPELINES_PENDING.into());
         }
@@ -1253,7 +1301,7 @@ impl GpuCompositor {
         let micro_maps = micro.as_ref().map(|maps| maps.maps.clone()).or_else(|| self.default_micro_maps.clone());
         let micro_levels =
             micro.as_ref().and_then(|maps| maps.levels().cloned()).or_else(|| self.curvature.as_ref().map(|curvature| curvature.empty.image.clone()));
-        let id_bake = self.id_bake_input(device, queue, ts, program.id_bake.as_ref(), cache_target.is_none())?;
+        let id_bake = self.id_bake_input(device, queue, ts, program.id_bake.as_ref())?;
 
         // P3b: the whole-map generator fields, one array layer each
         let generator_fields = match &mut self.generator_fields {

@@ -111,7 +111,6 @@ const BAKE_MAPS: [BakedMap; 4] = [BakedMap::AmbientOcclusion, BakedMap::Normal, 
 const BAKE_ROW_MAPS: [BakedMap; 2] = [BakedMap::Height, BakedMap::WorldNormal];
 /// Side-table words of the environment's diffuse light (`ProceduralInputs::reserve_environment`)
 const ENVIRONMENT_WORDS: usize = 28;
-const MAX_ID_UPLOAD_BYTES: usize = 64 << 20;
 
 mod anchor_inputs;
 mod bake_cache;
@@ -137,6 +136,10 @@ mod operation;
 mod paint_inputs;
 mod procedural_inputs;
 mod surface_cache;
+#[cfg(not(target_arch = "wasm32"))]
+mod uploaded_input;
+#[cfg(not(target_arch = "wasm32"))]
+mod warm_upload;
 mod whole_pass;
 mod whole_set;
 mod whole_set_pass;

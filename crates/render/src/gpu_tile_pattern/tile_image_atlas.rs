@@ -1,7 +1,8 @@
 use super::{
-    Arc, AtlasMips, ColorPart, IMAGE_ROWS, ImageRegion, ImageRes, MAX_PENDING_UPLOAD_BYTES, RawPlane, RgbaEncoding, RgbaLevel, RgbaRegion, Weak,
-    arrange_images, atlas_texture, levels_of,
+    Arc, AtlasMips, ColorPart, IMAGE_ROWS, ImageRegion, ImageRes, RawPlane, RgbaEncoding, RgbaLevel, RgbaRegion, Weak, arrange_images, atlas_texture, levels_of,
 };
+
+use crate::gpu_memory::upload_budget::{UploadBudget, begin_band};
 
 pub(crate) struct TileImageAtlas {
     pub(super) images: Vec<Weak<ImageRes>>,
@@ -83,7 +84,7 @@ impl TileImageAtlas {
         color: &[(&Arc<ImageRes>, AtlasMips)],
         raw: &[RawPlane],
         depth: Option<&crate::gpu_image_source::GpuProjectorDepth>,
-        wait_uploads: bool,
+        budget: Option<&UploadBudget>,
     ) -> Result<Self, String> {
         let limits = device.limits();
         let size = |image: &Arc<ImageRes>| [image.width.max(1), image.height.max(1)];
@@ -105,6 +106,10 @@ impl TileImageAtlas {
             .chain(raw.iter().map(|plane| plane.size.map(|side| side.max(1))))
             .collect();
         let (extent, regions) = arrange_images(&sizes, limits.max_texture_dimension_2d, limits.max_texture_array_layers, device.adapter_info().backend)?;
+        let bytes = extent.into_iter().map(u64::from).product::<u64>() * size_of::<u32>() as u64;
+        if let Some(budget) = budget {
+            budget.reserve(bytes)?;
+        }
         let texture = atlas_texture(device, extent[0], extent[1], extent[2]);
         let mut pixels = Vec::new();
         let mut pending = 0;
@@ -114,6 +119,7 @@ impl TileImageAtlas {
                 let rows = (height - top).min(IMAGE_ROWS as u32);
                 let first = top as usize * width as usize;
                 let n = rows as usize * width as usize;
+                begin_band(device, queue, budget, &mut pending, n as u64 * 4)?;
                 pixels.clear();
                 pixels.extend((first..first + n).map(word));
                 queue.write_texture(
@@ -125,14 +131,6 @@ impl TileImageAtlas {
                     wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: None },
                     wgpu::Extent3d { width, height: rows, depth_or_array_layers: 1 },
                 );
-                pending += u64::from(width) * u64::from(rows) * 4;
-                if pending >= MAX_PENDING_UPLOAD_BYTES {
-                    let submission = queue.submit([]);
-                    if wait_uploads {
-                        device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).map_err(|error| error.to_string())?;
-                    }
-                    pending = 0;
-                }
             }
             Ok(())
         };
@@ -162,8 +160,14 @@ impl TileImageAtlas {
         for (plane, region) in raw.iter().zip(remaining) {
             match &plane.raster {
                 Some(grid) => {
+                    if let Some(budget) = budget {
+                        budget.check()?;
+                    }
                     let depth = depth.ok_or("The GPU projector depth passes are missing.")?;
                     depth.raster_into((device, queue), &grid.pack()?, &texture, region.origin)?;
+                    if budget.is_some() {
+                        crate::gpu_memory::upload_budget::drain(device, queue)?;
+                    }
                 }
                 None => upload(region, &|index| plane.texels.get(index).copied().unwrap_or_default().to_bits())?,
             }
@@ -178,7 +182,7 @@ impl TileImageAtlas {
             raw: raw_layout,
             projector_mesh: raw.iter().find_map(|plane| plane.raster.as_ref()).map(|grid| grid.mesh.clone()),
             view,
-            bytes: extent.into_iter().map(u64::from).product::<u64>() * size_of::<u32>() as u64,
+            bytes,
         })
     }
 }
