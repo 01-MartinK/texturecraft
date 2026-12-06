@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use super::{
     ANCHOR_PUBLISH_LAYER, ANCHOR_PUBLISH_MASK, Arc, BEGIN_GROUP, BTreeMap, BakedInputs, BakedMaps, BlendMode, COLOR_SELECTION_OPCODE, Channel, CompositeRegion,
     ContentsOffset, DisplayKind, END_GROUP, Effect, EffectKind, EnvironmentSh, FilterPlan, GeometryMasks, GpuStencil, GroupPlan, IdBake, ImageStore,
-    LOOKUP_WORDS, LateEnvironment, LayerId, LayerKind, LiveBrush, MaterialImages, Mesh, NO_TRI, NOOP_EFFECT_OPCODE, Operation, PaintInputs, PixelStore,
+    LOOKUP_WORDS, LateEnvironment, LayerId, LayerKind, LiveBrush, MaterialImages, Mesh, NOOP_EFFECT_OPCODE, Operation, PaintInputs, PixelStore,
     ProceduralInputs, Project, Source, StackWork, TILE, TILE_GENERATOR_OPCODE, TileImage, TilePatterns, UvGBuffer, Zeroable, bind_generator_sources,
     bind_input_sources, bind_tile_source, blend_code, blends_per_channel, channel_filter, channel_slot, compile_mask, content_depends_on_channel,
     content_deposit, content_filter, content_paint, display_bit, fill_projection, fill_source_operation, groups, needs_surface, packages, placed,
@@ -452,7 +452,7 @@ impl CompositeProgram {
         self.micro.set_surface_inputs(mesh, gbuf, baked)?;
 
         // Texels no triangle covers keep the channels' defaults, as the CPU leaves them
-        let partly_covered = gbuf.tri.contains(&NO_TRI);
+        let partly_covered = super::uv_coverage::partly_covered(gbuf);
         if self.mask_preview
             || self.is_thumbnail()
             || ((partly_covered || !self.filters.stages.is_empty() || !self.geometry.parts.is_empty()) && self.coverage.is_none())

@@ -1,6 +1,7 @@
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use super::PRE_PASS_CHUNK_WINDOWS;
 use super::below_cache::{BelowCache, CacheLayout, MATERIAL_CACHE_BATCH, MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState, PageCodec, RestoreRegion};
+use super::paint_tile_cache::{PaintTileCache, PaintTilePlan};
 use super::{FIRST_GENERATOR, MaterialCacheUse, MaterialUnderlay, generator_p2, generator_p3a, p3b};
 use crate::gpu_memory::StagingBudget;
 use crate::mips_dirty::MipsDirty;
@@ -154,6 +155,8 @@ pub(crate) struct GpuCompositor {
     /// The projector depth raster's passes, compiled when a program first culls by depth
     pub(super) projector_depth: Option<crate::gpu_image_source::GpuProjectorDepth>,
     pub(super) paint_upload: Option<wgpu::Buffer>,
+    /// Paint tiles kept between the composites of a moving region
+    paint_tiles: Option<super::paint_tile_cache::PaintTileCache>,
     /// The memory retry's paint window is half the largest window the failed attempt uploaded.
     /// None uses what the device binds.
     pub(crate) paint_word_limit: Option<usize>,
@@ -324,6 +327,7 @@ impl GpuCompositor {
             tile_images: BTreeMap::new(),
             projector_depth: None,
             paint_upload: None,
+            paint_tiles: None,
             paint_word_limit: None,
             largest_paint_words: 0,
             underlay_binding,
@@ -700,6 +704,7 @@ impl GpuCompositor {
         self.orphan_grids.clear();
         self.scratch = None;
         self.paint_upload = None;
+        self.paint_tiles = None;
         self.warm_capture = None;
         self.warm_scratch = None;
         self.warm_paint_upload = None;
@@ -748,6 +753,8 @@ impl GpuCompositor {
     }
 
     pub(crate) fn retain_texture_sets(&mut self, count: usize) {
+        // Its tiles may belong to a removed set
+        self.paint_tiles = None;
         self.last_use.retain(|&ts, _| ts < count);
         self.warming_surfaces.retain(|&(ts, _), _| ts < count);
         self.discard_unclaimed_uploads();
@@ -1903,7 +1910,7 @@ impl GpuCompositor {
                         mapped_at_creation: false,
                     })),
                 };
-                crate::gpu_memory::upload_budget::write_words(device, queue, None, staged, paint, packed)
+                crate::gpu_memory::upload_budget::write_words(device, queue, None, staged, paint, 0, packed)
             };
 
             // Bound the uploads still in flight by the windows' limit, as the windows below do. Background
@@ -2127,10 +2134,21 @@ impl GpuCompositor {
             cursor.whole_unit = 0;
         }
         let start_window = warm_window.as_deref().filter(|cursor| cursor.paint_words == max_words).map_or(0, |cursor| cursor.next);
+
+        // A regional draw (a stroke's frames) keeps its paint tiles on the device for the next
+        // overlapping window, within the device's paint limit and any set memory budget
+        let tile_limit = (self.paint_word_limit.is_none() && warm_window.is_none() && program.region.is_some()).then(|| {
+            let budget = if self.memory_budget == u64::MAX { u64::MAX } else { self.memory_budget.saturating_sub(self.held_bytes()) / 4 };
+            (max_words as u64).min(budget)
+        });
         for (index, (chunk, window, words)) in windows.into_iter().enumerate().skip(start_window) {
             // The chunk's paint and banded inputs stay resident until its submission runs
             let input_band = input_rows(chunk, shift, reach, source_size.1);
-            let paint_bytes = (words * 4) as u64;
+            let tiles = match (&window, tile_limit) {
+                (CompositePaintWindow::Uniform(tiles), Some(limit)) => PaintTileCache::plan(self.paint_tiles.as_ref(), &program.paint, *tiles, limit),
+                _ => None,
+            };
+            let paint_bytes = tiles.as_ref().map_or((words * 4) as u64, PaintTilePlan::bytes);
             let bytes = paint_bytes + if banded.any() { banded.bytes(program, source_size.1, input_band) } else { 0 };
             if pending_bytes + bytes > (max_words * 4) as u64 && last_submission.is_some() {
                 if let Some(cursor) = &mut warm_window {
@@ -2159,21 +2177,30 @@ impl GpuCompositor {
                 return Err(GPU_PIPELINES_PENDING.into());
             }
 
-            window.pack(&program.paint, words, &mut packed);
             let [paint_x, paint_y, paint_columns, paint_rows] = window.params();
+            let paint = match tiles {
+                Some(plan) => {
+                    PaintTileCache::upload(&mut self.paint_tiles, device, queue, plan, &mut staged)?;
+                    self.paint_tiles.as_ref().ok_or("The paint tile cache is missing.")?.buffer()
+                }
+                None => {
+                    window.pack(&program.paint, words, &mut packed);
 
-            // The paint buffer holds the paint alone; the banded inputs have buffers of their own
-            let upload_size = paint_bytes.max(4).next_power_of_two().min((max_words * 4) as u64);
-            if self.paint_upload.as_ref().is_none_or(|buffer| buffer.size() < paint_bytes) {
-                self.paint_upload = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("tc_composite_paint"),
-                    size: upload_size,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-            }
-            let paint = self.paint_upload.as_ref().ok_or("paint upload buffer is missing")?;
-            crate::gpu_memory::upload_budget::write_words(device, queue, None, &mut staged, paint, &packed)?;
+                    // The paint buffer holds the paint alone; the banded inputs have buffers of their own
+                    let upload_size = paint_bytes.max(4).next_power_of_two().min((max_words * 4) as u64);
+                    if self.paint_upload.as_ref().is_none_or(|buffer| buffer.size() < paint_bytes) {
+                        self.paint_upload = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("tc_composite_paint"),
+                            size: upload_size,
+                            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        }));
+                    }
+                    let paint = self.paint_upload.as_ref().ok_or("paint upload buffer is missing")?;
+                    crate::gpu_memory::upload_budget::write_words(device, queue, None, &mut staged, paint, 0, &packed)?;
+                    paint
+                }
+            };
 
             // Tiling: this chunk's rows of the inputs the device cannot hold whole
             let band_inputs = if banded.any() { Some(banded.upload(gpu, program, source_size.1, input_band)?) } else { None };
