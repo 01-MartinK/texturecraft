@@ -1356,6 +1356,7 @@ impl GpuLink {
                     && !self.display_pending(session)
                     && !self.gpu_composite_pending(),
                 frame_has_time: time_left_ms(queued) >= MIN_SLICE_MS,
+                time_left: std::time::Duration::from_secs_f64(time_left_ms(queued).max(0.0) / 1000.0),
                 paused,
             };
             out.reclaim_warm_storage = demand.foreground_idle && !paused && !session.stroke_active();
@@ -1679,7 +1680,7 @@ impl CallbackTrait for ViewCallback {
             if let Some(warmup) = &sync.warm_material
                 && warmup.begin()
             {
-                gpu.renderer.warm_material_below(device, queue, warmup.ts, &warmup.program, &warmup.job);
+                gpu.renderer.warm_material_below(device, queue, warmup.ts, &warmup.program, &warmup.job, Some(warmup.deadline));
                 warmup.submitted(queue, Some(&gpu.ctx));
             }
             #[cfg(not(target_arch = "wasm32"))]

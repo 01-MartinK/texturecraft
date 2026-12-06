@@ -131,6 +131,8 @@ pub(super) struct WarmSubmission {
     pub(super) ts: usize,
     pub(super) program: Arc<CompositeProgram>,
     pub(super) job: MaterialCacheJob,
+    /// The end of the frame's time: the step may prepare further windows until then
+    pub(super) deadline: Instant,
     dispatch: Arc<AtomicU8>,
     gpu_busy: Arc<AtomicBool>,
 }
@@ -140,8 +142,15 @@ const SUBMITTED: u8 = 1;
 const RETIRED: u8 = 2;
 
 impl InFlight {
-    fn submission(&self, gpu_busy: &Arc<AtomicBool>) -> WarmSubmission {
-        WarmSubmission { ts: self.scope.ts, program: self.program.clone(), job: self.job.clone(), dispatch: self.dispatch.clone(), gpu_busy: gpu_busy.clone() }
+    fn submission(&self, gpu_busy: &Arc<AtomicBool>, deadline: Instant) -> WarmSubmission {
+        WarmSubmission {
+            ts: self.scope.ts,
+            program: self.program.clone(),
+            job: self.job.clone(),
+            deadline,
+            dispatch: self.dispatch.clone(),
+            gpu_busy: gpu_busy.clone(),
+        }
     }
 
     fn retire(&self) {
@@ -366,7 +375,7 @@ impl MaterialWarmup {
                 return None;
             }
             flight.dispatch = Arc::default();
-            return Some(flight.submission(&self.gpu_busy));
+            return Some(flight.submission(&self.gpu_busy, now + demand.time_left));
         }
         let preparation = self.preparation.as_mut()?;
         if preparation.memory_budget_mb != selection.memory_budget_mb {
@@ -411,7 +420,7 @@ impl MaterialWarmup {
         self.idle_deadline = None;
         let job = MaterialCacheJob::new(block.region(prepared.extent, prepared.shift)).with_occupied_pages(prepared.occupied.clone());
         let flight = self.flight.insert(InFlight { scope, block, program: prepared.program.clone(), job, dispatch: Arc::default(), started: now });
-        Some(flight.submission(&self.gpu_busy))
+        Some(flight.submission(&self.gpu_busy, now + demand.time_left))
     }
 }
 
@@ -429,6 +438,8 @@ pub(super) struct WarmDemand<'a> {
     pub(super) visible_uv: Option<[Vec2; 2]>,
     pub(super) foreground_idle: bool,
     pub(super) frame_has_time: bool,
+    /// What the frame's time budget has left
+    pub(super) time_left: Duration,
     pub(super) paused: bool,
 }
 
@@ -618,7 +629,14 @@ mod tests {
         let program = Arc::new(CompositeProgram::try_compile_region(&session.doc.project, &session.doc.pixels, 0, None).unwrap());
         let selection = WarmSelection { ts: 0, layer: LayerId(0), identity: &Arc::new(()), shift: 0, memory_budget_mb: 0 };
         let priority = MaterialPriority::default();
-        let demand = |foreground_idle| WarmDemand { priority: &priority, visible_uv: None, foreground_idle, frame_has_time: false, paused: false };
+        let demand = |foreground_idle| WarmDemand {
+            priority: &priority,
+            visible_uv: None,
+            foreground_idle,
+            frame_has_time: false,
+            time_left: Duration::ZERO,
+            paused: false,
+        };
         let original_pages = BTreeSet::from([(0, 0), (1, 0), (0, 1), (1, 1)]);
         let mut warmup = MaterialWarmup {
             preparation: Some(Preparation {
@@ -676,7 +694,8 @@ mod tests {
         let selection = WarmSelection { ts: 0, layer: LayerId(0), identity: &Arc::new(()), shift: 0, memory_budget_mb: 0 };
         let changed_identity = WarmSelection { identity: &Arc::new(()), ..selection };
         let priority = MaterialPriority::default();
-        let paused = || WarmDemand { priority: &priority, visible_uv: None, foreground_idle: true, frame_has_time: true, paused: true };
+        let paused =
+            || WarmDemand { priority: &priority, visible_uv: None, foreground_idle: true, frame_has_time: true, time_left: Duration::ZERO, paused: true };
         for replacement in [WarmSelection { ts: 1, ..selection }, changed_identity] {
             let job = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [128, 128]));
             let flight = InFlight {
@@ -688,7 +707,7 @@ mod tests {
                 started: Instant::now(),
             };
             let gpu_busy = Arc::default();
-            let queued = flight.submission(&gpu_busy);
+            let queued = flight.submission(&gpu_busy, Instant::now());
             let mut warmup = MaterialWarmup {
                 preparation: Some(Preparation {
                     scope: WarmScope::of(selection),
@@ -718,7 +737,8 @@ mod tests {
         let priority = MaterialPriority::default();
         let selection = WarmSelection { ts: 0, layer: LayerId(0), identity: &Arc::new(()), shift: 0, memory_budget_mb: 0 };
         let second = WarmSelection { identity: &Arc::new(()), ..selection };
-        let demand = || WarmDemand { priority: &priority, visible_uv: None, foreground_idle: true, frame_has_time: true, paused: false };
+        let demand =
+            || WarmDemand { priority: &priority, visible_uv: None, foreground_idle: true, frame_has_time: true, time_left: Duration::ZERO, paused: false };
         warmup.plan(&session, Some(selection), demand());
         warmup.plan(&session, Some(second), demand());
         assert!(active.load(Ordering::Acquire));
