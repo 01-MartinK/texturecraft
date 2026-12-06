@@ -59,11 +59,18 @@ pub(crate) fn drain(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), St
 pub(crate) fn settle(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String> {
     let submission = queue.submit([]);
     #[cfg(not(target_arch = "wasm32"))]
-    loop {
-        match device.poll(wgpu::PollType::Wait { submission_index: Some(submission.clone()), timeout: Some(std::time::Duration::ZERO) }) {
-            Ok(_) => return Ok(()),
-            Err(wgpu::PollError::Timeout) => std::thread::sleep(std::time::Duration::from_micros(200)),
-            Err(error) => return Err(error.to_string()),
+    {
+        // Short sleeps for quick writes, backing off to about 2 ms for long ones
+        let mut sleep = std::time::Duration::from_micros(200);
+        loop {
+            match device.poll(wgpu::PollType::Wait { submission_index: Some(submission.clone()), timeout: Some(std::time::Duration::ZERO) }) {
+                Ok(_) => return Ok(()),
+                Err(wgpu::PollError::Timeout) => {
+                    std::thread::sleep(sleep);
+                    sleep = (sleep * 2).min(std::time::Duration::from_millis(2));
+                }
+                Err(error) => return Err(error.to_string()),
+            }
         }
     }
     #[cfg(target_arch = "wasm32")]

@@ -121,6 +121,8 @@ pub struct SceneSync {
     keep_material_on_resize: bool,
     keep_overview: bool,
     cleared_overviews: Vec<usize>,
+    /// A stroke ended: after its last composite, the GPU keeps none of its paint tiles
+    release_paint_tiles: bool,
     cpu_texture_sets: Vec<usize>,
     composites: Vec<CompositeSubmission>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -282,6 +284,9 @@ impl SceneSync {
                     }
                 }
             }
+        }
+        if self.release_paint_tiles {
+            renderer.release_paint_tiles();
         }
         if let Some((ts, overview)) = &self.overview {
             if self.late_overview {
@@ -857,6 +862,7 @@ impl GpuLink {
         let overview_device = false;
         for (ts, state) in self.compositors.iter_mut().enumerate() {
             let release = state.stroke.is_some() && !session.stroke_active();
+            out.release_paint_tiles |= release;
             let reason = match state.plan(session, ts, shift, availability, None, self.underlay_budget) {
                 Ok(program) => {
                     if release && texturecraft_engine::log::gpu_diagnostics_enabled() {

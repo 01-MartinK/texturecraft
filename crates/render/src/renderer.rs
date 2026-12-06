@@ -1957,6 +1957,13 @@ impl Renderer {
 
     /// Free every texture set's cached compositor inputs, keeping the compiled pipelines: room
     /// for other GPU work that ran out of memory.
+    /// Free the paint tiles the GPU kept for a stroke that has ended
+    pub fn release_paint_tiles(&mut self) {
+        if let Some(compositor) = &mut self.compositor {
+            compositor.release_paint_tiles();
+        }
+    }
+
     pub fn release_all_composite_inputs(&mut self) {
         if let Some(compositor) = &mut self.compositor {
             compositor.release_all_inputs();

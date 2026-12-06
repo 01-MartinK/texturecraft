@@ -47,6 +47,10 @@ impl PaintTileCache {
         &self.buffer
     }
 
+    pub(super) fn bytes(&self) -> u64 {
+        self.buffer.size()
+    }
+
     /// The upload of `window` over `images`, or `None` when the window does not fit the cache:
     /// the caller then uploads the window directly, without starting the cache over, and lets
     /// the next window build a cache of its own size
@@ -94,10 +98,10 @@ impl PaintTileCache {
         let alone = needed(None, base);
         let Some(cache) = cache else {
             // A new cache, with room for the tiles of later overlapping windows
-            let capacity = alone.saturating_mul(2).next_power_of_two().min(limit);
-            if alone > capacity {
+            if alone > limit {
                 return None;
             }
+            let capacity = alone.saturating_mul(2).min(limit);
             let mut plan = fill(None, base)?;
             plan.restart = Some(Some(capacity));
             return Some(plan);

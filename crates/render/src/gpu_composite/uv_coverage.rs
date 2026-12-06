@@ -6,14 +6,18 @@ use super::{NO_TRI, UvGBuffer};
 /// scanned once instead of on every composite (an 8K map holds 67 million entries).
 pub(super) fn partly_covered(gbuf: &Arc<UvGBuffer>) -> bool {
     static SCANNED: Mutex<Vec<(Weak<UvGBuffer>, bool)>> = Mutex::new(Vec::new());
-    let mut scanned = SCANNED.lock().unwrap_or_else(PoisonError::into_inner);
-    scanned.retain(|(map, _)| map.strong_count() > 0);
-    if let Some(&(_, partly)) = scanned.iter().find(|(map, _)| std::ptr::eq(map.as_ptr(), Arc::as_ptr(gbuf))) {
+    let find = |scanned: &[(Weak<UvGBuffer>, bool)]| scanned.iter().find(|(map, _)| std::ptr::eq(map.as_ptr(), Arc::as_ptr(gbuf))).map(|&(_, partly)| partly);
+    if let Some(partly) = find(&SCANNED.lock().unwrap_or_else(PoisonError::into_inner)) {
         return partly;
     }
 
+    // Scan without the lock; another thread may scan the same map meanwhile
     let partly = gbuf.tri.contains(&NO_TRI);
-    scanned.push((Arc::downgrade(gbuf), partly));
+    let mut scanned = SCANNED.lock().unwrap_or_else(PoisonError::into_inner);
+    scanned.retain(|(map, _)| map.strong_count() > 0);
+    if find(&scanned).is_none() {
+        scanned.push((Arc::downgrade(gbuf), partly));
+    }
     partly
 }
 
