@@ -125,7 +125,7 @@ pub struct SceneSync {
     keep_material_on_resize: bool,
     keep_overview: bool,
     cleared_overviews: Vec<usize>,
-    /// A stroke ended: after its last composite, the GPU keeps none of its paint tiles
+    /// No stroke is active: once this frame's composites all completed, the GPU keeps no paint tiles
     release_paint_tiles: bool,
     cpu_texture_sets: Vec<usize>,
     composites: Vec<CompositeSubmission>,
@@ -310,7 +310,8 @@ impl SceneSync {
                 renderer.prewarm_composite(device, program);
             }
         }
-        if self.release_paint_tiles {
+        // A deferred final redraw resumes on a later frame with the tiles it uploaded
+        if self.release_paint_tiles && !waiting {
             renderer.release_paint_tiles();
         }
         if let Some((ts, overview)) = &self.overview {
@@ -964,7 +965,6 @@ impl GpuLink {
         let overview_device = false;
         for (ts, state) in self.compositors.iter_mut().enumerate() {
             let release = state.stroke.is_some() && !session.stroke_active();
-            out.release_paint_tiles |= release;
             let reason = match state.plan(session, ts, shift, availability, None, self.underlay_budget) {
                 Ok(program) => {
                     if release && texturecraft_engine::log::gpu_diagnostics_enabled() {
@@ -1274,6 +1274,10 @@ impl GpuLink {
             && !self.quick_mask_failed.load(Ordering::Acquire);
         out.release_quick_mask = !gpu_quick_mask;
         let interactive = (aux_map.is_some() && !gpu_quick_mask) || bake.is_some();
+        // Without a stroke, no draw keeps paint tiles: the first frame whose composites all
+        // completed frees them, after a material or mask view stroke's final redraw (nothing to
+        // free costs nothing)
+        out.release_paint_tiles = !session.stroke_active();
         let gpu_mask = self.plan_gpu_mask(session, aux_map, shift, bake.is_some(), &mut out);
         if !gpu_mask {
             self.plan_gpu_composites(session, shift, interactive, gpu_quick_mask, &mut out, start_ms);
@@ -2887,6 +2891,7 @@ pub(crate) mod tests {
             let mask = link.sync(&mut session, Some(AuxView::Mask(layer)), None, 0, 0.0);
 
             assert!(mask.composites.iter().any(|submission| submission.program.is_mask_preview()));
+            assert!(mask.release_paint_tiles, "the mask view frees the tiles of a finished stroke");
             assert!(!link.display_pending(&session), "material work cannot keep the mask display pending");
         });
     }

@@ -548,6 +548,9 @@ struct SetGpu {
     /// The last complete material was the neutral one. A first local edit can grow
     /// its one-texel maps by clearing them on the GPU and drawing just the dirty region.
     neutral_material: bool,
+    /// The maps are the previous size's material kept across a resize: even a one-texel map
+    /// can hold a color other than the default texel
+    retained_overview: bool,
 }
 
 /// A full-size texture waiting for WebGPU's verdict on its allocation.
@@ -599,6 +602,7 @@ fn resize_overview(device: &wgpu::Device, queue: &wgpu::Queue, old: &SetGpu, tar
 /// Replace the material's textures while leaving its aux view in place.
 fn install_display_seed(set: &mut SetGpu, textures: Vec<Tex>, device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler) {
     set.neutral_material = false;
+    set.retained_overview = false;
     for (i, texture) in textures.into_iter().enumerate() {
         set.mips_dirty[i] = if texture.mips > 1 { MipsDirty::All } else { MipsDirty::Clean };
         set.tex[i] = texture;
@@ -1654,6 +1658,7 @@ impl Renderer {
             set.pending_seed = None;
             set.written = false;
             set.neutral_material = false;
+            set.retained_overview = false;
             set.pending.iter_mut().take(DisplayKind::ALL.len()).for_each(|slot| *slot = None);
         }
         if let Some(compositor) = &mut self.compositor {
@@ -1868,6 +1873,7 @@ impl Renderer {
                 pending_seed: None,
                 written: retained,
                 neutral_material: false,
+                retained_overview: retained,
             };
             if i < self.sets.len() {
                 self.sets[i] = gpu;
@@ -2001,8 +2007,6 @@ impl Renderer {
         }
     }
 
-    /// Free every texture set's cached compositor inputs, keeping the compiled pipelines: room
-    /// for other GPU work that ran out of memory.
     /// Free the paint tiles the GPU kept for a stroke that has ended
     pub fn release_paint_tiles(&mut self) {
         if let Some(compositor) = &mut self.compositor {
@@ -2010,6 +2014,13 @@ impl Renderer {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn paint_tile_buffer(&self) -> Option<wgpu::Buffer> {
+        self.compositor.as_ref().and_then(|compositor| compositor.paint_tile_buffer().cloned())
+    }
+
+    /// Free every texture set's cached compositor inputs, keeping the compiled pipelines: room
+    /// for other GPU work that ran out of memory.
     pub fn release_all_composite_inputs(&mut self) {
         if let Some(compositor) = &mut self.compositor {
             compositor.release_all_inputs();
@@ -2195,6 +2206,11 @@ impl Renderer {
         }
         let output = program.output();
         let mut retry = self.paint_retries.remove(&(ts, output)).filter(|retry| retry.matches(program));
+
+        // A whole-set material draw or a retry with smaller windows ends a stroke's moving region
+        if output == CompositeOutput::Material && (program.region.is_none() || retry.is_some()) {
+            self.release_paint_tiles();
+        }
         let result = self.composite_with_retry((device, queue), ts, program, &mut retry, redraw, wake);
 
         // A staged redraw keeps its retry and its surface upload until the last strip
@@ -2253,6 +2269,7 @@ impl Renderer {
             set.pending_seed = None;
             set.written = true;
             set.neutral_material = true;
+            set.retained_overview = false;
 
             // A replaced slot's earlier allocation failure no longer holds: later tiles may grow it
             for (i, texture) in textures.into_iter().enumerate() {
@@ -2365,6 +2382,9 @@ impl Renderer {
                     job.next_row = 0;
                     job.submission = None;
                     job.in_place = !resized;
+
+                    // No strip is in flight to request the frame that runs the retry
+                    wake();
                     return Err(MATERIAL_REDRAW_PENDING.into());
                 }
                 in_place = [false; DisplayKind::ALL.len()];
@@ -2414,6 +2434,7 @@ impl Renderer {
             set.pending_seed = None;
             set.written = true;
             set.neutral_material = false;
+            set.retained_overview = false;
             set.bind_group = set_bind_group(device, &self.set_bgl, &self.sampler, &set.tex);
             self.content_rev += 1;
         }
@@ -2544,6 +2565,10 @@ impl Renderer {
             let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
             compositor.memory_budget = budget;
             compositor.paint_word_limit = retry.as_ref().and_then(|retry| retry.word_limit);
+            // A retry after running out of memory keeps no paint tiles
+            if retry.is_some() {
+                compositor.release_paint_tiles();
+            }
             compositor.largest_paint_words = 0;
             compositor.make_room(ts);
             let result = crate::gpu_trace::scoped(device, "viewport GPU mask preview", || {
@@ -2802,7 +2827,7 @@ impl Renderer {
         let allocation_pending = set.pending.get(kind_index).is_some_and(Option::is_some);
         if !allocation_pending && (texture.texture.width() < display_size.0 || texture.texture.height() < display_size.1) {
             // A neutral tile can still replace non-neutral pixels from the overview
-            let has_overview = texture.texture.width() > 1 || texture.texture.height() > 1;
+            let has_overview = texture.texture.width() > 1 || texture.texture.height() > 1 || set.retained_overview;
             if set.failed.get(kind_index).copied().unwrap_or(true) || (!has_overview && bytes.chunks_exact(texel.len()).all(|px| px == texel.as_slice())) {
                 return;
             }
@@ -2878,6 +2903,7 @@ impl Renderer {
         self.content_rev += 1;
         set.written = true;
         set.neutral_material = false;
+        set.retained_overview = false;
         if let Some(d) = set.mips_dirty.get_mut(kind_index) {
             d.include(CompositeRegion { min: [origin_x, origin_y], max: [origin_x + w, origin_y + h] });
         }
@@ -4720,28 +4746,37 @@ mod tests {
             gpu: &mut Headless,
             program: &CompositeProgram,
             mut job: Option<&mut MaterialRedraw>,
-            mut frame: impl FnMut(&mut Renderer, Option<&MaterialRedraw>),
+            mut frame: impl FnMut(&mut Renderer, Option<&MaterialRedraw>, bool),
         ) {
             for _ in 0..10_000 {
-                match gpu.renderer.composite_step(&gpu.device, &gpu.queue, 0, program, job.as_deref_mut(), || {}) {
+                // Whether the step itself asked for a frame (a strip's wake comes with its fence)
+                let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let wake = woken.clone();
+                let wake = move || wake.store(true, std::sync::atomic::Ordering::Relaxed);
+                match gpu.renderer.composite_step(&gpu.device, &gpu.queue, 0, program, job.as_deref_mut(), wake) {
                     Ok(()) => return,
                     Err(error) => assert!(matches!(error.as_str(), GPU_PIPELINES_PENDING | GPU_SURFACE_PENDING | MATERIAL_REDRAW_PENDING), "{error}"),
                 }
-                frame(&mut gpu.renderer, job.as_deref());
+                frame(&mut gpu.renderer, job.as_deref(), woken.load(std::sync::atomic::Ordering::Relaxed));
                 gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
             }
             panic!("the composite never finished");
         }
-        draw(&mut gpu, &program(&[0, 0, 60_000, u16::MAX]), None, |_, _| {});
+        draw(&mut gpu, &program(&[0, 0, 60_000, u16::MAX]), None, |_, _, _| {});
         gpu.renderer.set_asynchronous_compile(true);
         let displayed = gpu.renderer.display_textures()[0][0].clone();
 
         let mut job = MaterialRedraw::default();
         let mut failed = false;
-        draw(&mut gpu, &program(&[60_000, 0, 0, u16::MAX]), Some(&mut job), |renderer, job| {
+        let mut retried = false;
+        draw(&mut gpu, &program(&[60_000, 0, 0, u16::MAX]), Some(&mut job), |renderer, job, woken| {
             let job = job.unwrap();
             if failed {
                 assert!(job.maps.is_empty(), "no second set of maps after running out of memory");
+                if !retried {
+                    assert!(woken, "the reset redraw requests the frame that retries it");
+                    retried = true;
+                }
             } else if job.completed_rows() > 0 {
                 renderer.failing_gpu_attempts = 1;
                 failed = true;
@@ -4755,6 +4790,35 @@ mod tests {
         let (width, _, bytes) = crate::readback::Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][0]).unwrap();
         let row_bytes = width as usize * 4;
         assert!(bytes.chunks(row_bytes).all(|row| row[0] > row[2].saturating_add(64)), "every row of the published map is drawn");
+    }
+
+    /// A one-texel map kept across a resize holds the old material, not the default texel: a
+    /// neutral tile still replaces it
+    #[test]
+    fn a_neutral_tile_replaces_a_retained_one_texel_overview() {
+        use texturecraft_core::{Channel, Fill, Layer, LayerKind, Project, Source, TextureSet};
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let mut project = Project::new("Retained overview", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, 64));
+        let id = project.alloc_id();
+        let fill = Fill { sources: BTreeMap::from([(Channel::BaseColor, Source::Uniform([0.9, 0.1, 0.1]))]), ..Fill::default() };
+        project.insert_layer(0, Layer::new(id, "Red", LayerKind::Fill(fill), &[Channel::BaseColor]), None, false).unwrap();
+        let program = CompositeProgram::try_compile_region(&project, &texturecraft_compose::PixelStore::default(), 0, None).unwrap();
+
+        // At display shift 6 the 64 x 64 set shows as one texel, which a compatible resize keeps
+        gpu.renderer.set_display_shift(6);
+        gpu.renderer.update_texture_sets(device, queue, &[((64, 64), 0)], 1, false);
+        gpu.renderer.composite_on_gpu(device, queue, 0, &program).unwrap();
+        gpu.renderer.update_texture_sets(device, queue, &[((128, 128), 0)], 1, true);
+        assert_eq!(gpu.renderer.display_textures()[0][0].width(), 1);
+
+        let kind = DisplayKind::BaseColor;
+        let texel = gpu.renderer.default_texels[kind as usize].clone();
+        let tile = texel.repeat((TILE * TILE) as usize);
+        gpu.renderer.upload_display_tile(device, queue, 0, kind, 0, 0, &tile, 0);
+
+        assert_eq!(gpu.renderer.display_textures()[0][0].width(), 2, "the neutral tile replaced the retained red texel");
     }
 
     #[test]

@@ -56,7 +56,8 @@ impl PaintTileCache {
     /// the next window build a cache of its own size
     pub(super) fn plan(cache: Option<&Self>, images: &[TileImage], window: TileWindow, limit: u64) -> Option<PaintTilePlan> {
         let base = base_words(images);
-        let cache = cache.filter(|cache| cache.base == base);
+        // A buffer above the current limit (a lowered budget) is not reused
+        let cache = cache.filter(|cache| cache.base == base && cache.capacity <= limit);
         let tiles = || images.iter().flat_map(move |image| (0..window.size[1]).flat_map(move |y| (0..window.size[0]).map(move |x| (image, x, y))));
         // The words the window's tiles reach to, from `start`, besides those `known` holds
         let needed = |known: Option<&HashMap<usize, (TileData, u32)>>, start: u64| {
@@ -110,8 +111,8 @@ impl PaintTileCache {
             return fill(Some(&cache.tiles), cache.next);
         }
 
-        // Start over in the same buffer when the window takes at most half of it
-        if alone.saturating_mul(2) > cache.capacity {
+        // Start over in the same buffer when the window alone fits it
+        if alone > cache.capacity {
             return None;
         }
         let mut plan = fill(None, base)?;
@@ -150,9 +151,9 @@ impl PaintTileCache {
             }
         }
         let cache = cache.as_mut().ok_or("The paint tile cache is missing.")?;
-        crate::gpu_memory::upload_budget::write_words(device, queue, None, staged, (&cache.buffer, 0, &plan.header), preview)?;
+        crate::gpu_memory::upload_budget::write_words(device, queue, false, staged, (&cache.buffer, 0, &plan.header), preview)?;
         if !plan.fresh.is_empty() {
-            crate::gpu_memory::upload_budget::write_words(device, queue, None, staged, (&cache.buffer, plan.start * 4, &plan.fresh), preview)?;
+            crate::gpu_memory::upload_budget::write_words(device, queue, false, staged, (&cache.buffer, plan.start * 4, &plan.fresh), preview)?;
         }
         cache.tiles.extend(plan.added.into_iter().map(|(tile, offset)| (std::sync::Arc::as_ptr(&tile) as usize, (tile, offset))));
         cache.next = plan.next;
@@ -214,5 +215,8 @@ mod tests {
         let whole = TileWindow { origin: [0, 0], size: [8, 8] };
         assert!(PaintTileCache::plan(cache.as_ref(), &images, whole, u64::MAX >> 32).is_none());
         assert!(PaintTileCache::plan(None, &images, whole, u64::MAX >> 32).is_some(), "without a cache it builds one of its size");
+        // A 5 x 5 window fits the cache alone, not beside the tiles it holds: it starts over in place
+        let wide = TileWindow { origin: [3, 3], size: [5, 5] };
+        assert_eq!(PaintTileCache::plan(cache.as_ref(), &images, wide, u64::MAX >> 32).unwrap().restart, Some(None));
     }
 }

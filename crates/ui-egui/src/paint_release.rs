@@ -14,12 +14,16 @@ pub(super) struct PaintRelease {
     job: Option<ReleaseJob>,
     input: HashMap<egui::ViewportId, VecDeque<InputFrame>>,
     navigation: HashMap<egui::ViewportId, u8>,
+    /// The last replayed click per viewport: when it happened, and when egui saw it.
+    clicks: HashMap<egui::ViewportId, (f64, f64)>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) replayed_shortcuts: Option<(Vec<Event>, egui::Modifiers)>,
 }
 
 enum InputFrame {
-    Raw(Vec<Event>, Vec<egui::DroppedFileHandle>),
+    /// Events, files, and the time of the frame that brought them. Held modifiers replay as
+    /// their `ModifiersChanged` events, in order.
+    Raw(Vec<Event>, Vec<egui::DroppedFileHandle>, Option<f64>),
     #[cfg(not(target_arch = "wasm32"))]
     Shortcuts(Vec<Event>, egui::Modifiers),
 }
@@ -85,22 +89,35 @@ impl PaintRelease {
     pub(super) fn order_input(&mut self, raw: &mut RawInput, ctx: &Context) {
         let pending = self.pending();
         let viewport = raw.viewport_id;
-        if !self.input.contains_key(&viewport) && self.admit_input(raw, ctx, pending) {
+        if !self.input.contains_key(&viewport)
+            && click_wait(&mut self.clicks, viewport, raw.time, &raw.events, raw.time, ctx).is_none()
+            && self.admit_input(raw, ctx, pending)
+        {
             return;
         }
 
         let frames = self.input.entry(viewport).or_default();
         if !raw.events.is_empty() || !raw.dropped_files.is_empty() {
-            frames.push_back(InputFrame::Raw(std::mem::take(&mut raw.events), std::mem::take(&mut raw.dropped_files)));
+            frames.push_back(InputFrame::Raw(std::mem::take(&mut raw.events), std::mem::take(&mut raw.dropped_files), raw.time));
         }
-        if !pending && let Some(frame) = frames.pop_front() {
+        let wait = match frames.front() {
+            Some(InputFrame::Raw(events, _, time)) if !pending => click_wait(&mut self.clicks, viewport, *time, events, raw.time, ctx),
+            _ => None,
+        };
+        if let Some(wait) = wait {
+            ctx.request_repaint_after_for(std::time::Duration::from_secs_f64(wait), viewport);
+        } else if !pending && let Some(frame) = frames.pop_front() {
             if frames.is_empty() {
                 self.input.remove(&viewport);
             } else {
                 ctx.request_repaint_of(viewport);
             }
             match frame {
-                InputFrame::Raw(events, files) => {
+                InputFrame::Raw(events, files, time) => {
+                    let click = events.iter().any(|event| matches!(event, Event::PointerButton { pressed: false, .. }));
+                    if click && let (Some(time), Some(now)) = (time, raw.time) {
+                        self.clicks.insert(viewport, (time, now));
+                    }
                     raw.events = events;
                     raw.dropped_files = files;
                     self.admit_input(raw, ctx, false);
@@ -134,6 +151,27 @@ impl PaintRelease {
         }
         true
     }
+}
+
+/// Seconds to hold a button frame so a replayed click that came long after the
+/// last replayed one is not read as a double-click. The clock never goes back.
+fn click_wait(
+    clicks: &mut HashMap<egui::ViewportId, (f64, f64)>,
+    viewport: egui::ViewportId,
+    time: Option<f64>,
+    events: &[Event],
+    now: Option<f64>,
+    ctx: &Context,
+) -> Option<f64> {
+    let (last, replayed) = *clicks.get(&viewport)?;
+    let (Some(time), Some(now)) = (time, now) else { return None };
+    let delay = ctx.options(|options| options.input_options.max_double_click_delay);
+    if now - replayed >= delay {
+        clicks.remove(&viewport);
+        return None;
+    }
+    let button = events.iter().any(|event| matches!(event, Event::PointerButton { .. }));
+    (button && time - last >= delay).then_some(replayed + delay - now)
 }
 
 fn navigation(event: &Event, ctx: &Context, viewport: egui::ViewportId, owned: &mut u8) -> bool {
@@ -340,6 +378,34 @@ pub(crate) mod tests {
                 assert_eq!(release.replayed_shortcuts.take(), Some((vec![Event::Cut], Modifiers::SHIFT)));
             }
         }
+    }
+
+    #[test]
+    fn replayed_clicks_stay_single_or_double() {
+        let ctx = Context::default();
+        let button = |pressed| Event::PointerButton { pos: pos2(20.0, 30.0), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        // Two clicks one second apart, then a double-click, all queued behind the release.
+        let frames = [(0.0, true), (0.05, false), (1.0, true), (1.05, false), (2.0, true), (2.05, false), (2.15, true), (2.2, false)];
+        let (mut release, _hold) = held(1);
+        for (time, pressed) in frames {
+            let mut input = RawInput { events: vec![button(pressed)], time: Some(time), ..Default::default() };
+            release.order_input(&mut input, &ctx);
+            assert!(input.events.is_empty());
+        }
+        release.job = None;
+        let mut now = 3.0;
+        let mut replayed = Vec::new();
+        while replayed.len() < frames.len() {
+            let mut input = RawInput { time: Some(now), ..Default::default() };
+            release.order_input(&mut input, &ctx);
+            if !input.events.is_empty() {
+                replayed.push(now);
+            }
+            now += 0.01;
+        }
+        let gap = |i: usize| replayed[i] - replayed[i - 1];
+        assert!(gap(2) >= 0.3 - 1e-9, "the second click must not read as a double-click");
+        assert!(gap(4) >= 0.3 - 1e-9 && gap(6) < 0.3, "only the real double-click replays inside the double-click delay");
     }
 
     #[test]

@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn a_background_upload_over_the_pending_limit_never_blocks_the_device() {
         let Some(gpu) = oracle::headless() else { return };
-        let (width, height) = (2048, 1500);
+        let (width, height) = (2048, 3000);
         let input = IdBake { size: [width, height], data: Arc::new(vec![0.5; (width * height * 3) as usize]) };
         let budget = UploadBudget::new(u64::MAX);
         crate::gpu_composite::UPLOAD_WAITS.set(0);
@@ -207,7 +207,7 @@ mod tests {
         IdBakeCache::upload(&gpu.device, &gpu.queue, &input, Some(&budget), false).unwrap();
         settle(&gpu.device, &gpu.queue).unwrap();
 
-        assert!(budget.bytes() > crate::gpu_memory::upload_budget::MAX_PENDING_BYTES);
+        assert!(budget.bytes() > crate::gpu_memory::upload_budget::INPUT_PENDING_BYTES);
         assert_eq!(crate::gpu_composite::UPLOAD_WAITS.get(), 0);
     }
 }
