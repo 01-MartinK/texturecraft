@@ -143,6 +143,9 @@ mod native {
         /// so work submitted meanwhile stays queued
         #[cfg(test)]
         pub(crate) fn occupy_workers(self: &Arc<Self>) -> Vec<std::sync::mpsc::Sender<()>> {
+            // Bounds only a failure: earlier work holding a worker this long has hung
+            const START_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
             let workers = 1 + self.0.lock().unwrap_or_else(PoisonError::into_inner).background_workers;
             let (started, running) = std::sync::mpsc::channel();
             let release = (0..workers)
@@ -158,7 +161,7 @@ mod native {
                 })
                 .collect();
             for _ in 0..workers {
-                running.recv().expect("every worker took a blocking job");
+                running.recv_timeout(START_WAIT).expect("every compile worker takes a blocking job within the wait; one stays busy with earlier work");
             }
             release
         }

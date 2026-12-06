@@ -17,19 +17,10 @@ fn cli_binary() -> OsString {
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_texturecraft-cli").into())
 }
 
-/// The binary, with its user cache folder (where the GPU pipeline cache goes) in a folder of this
-/// test run, so the tests never read or write the cache of the person running them.
+/// The binary under test. Built for the tests, it links the renderer with `test-support` (a
+/// dev-dependency), so it never opens the user's GPU pipeline cache.
 fn cli_command() -> std::process::Command {
-    let cache = std::env::temp_dir().join(format!("texturecraft-cli-cache-{}", std::process::id()));
-    let mut command = std::process::Command::new(cli_binary());
-    // Where `dirs::cache_dir` looks: macOS takes the home folder's Library/Caches, Windows a
-    // known folder that no variable overrides
-    if cfg!(target_os = "macos") {
-        command.env("HOME", cache);
-    } else {
-        command.env("XDG_CACHE_HOME", cache);
-    }
-    command
+    std::process::Command::new(cli_binary())
 }
 
 /// What `run` returned and wrote.

@@ -163,6 +163,7 @@ mod tests {
         }
 
         const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
+        const POLL_INTERVAL: Duration = Duration::from_millis(5);
         let mesh = Arc::new(primitives::plane(1.0, 1));
         let uv = Arc::new(UvGBuffer::new(&mesh, 0, 64, 64));
         let bvh = Arc::new(Bvh::new(&mesh));
@@ -210,7 +211,7 @@ mod tests {
         let waiting_since = std::time::Instant::now();
         while !gpu.renderer.prewarm_gpu_brush(&gpu.device, key(BrushAlpha::Round), true) {
             assert!(waiting_since.elapsed() < WAIT_TIMEOUT, "the worker prepared the selected brush before queued warmup");
-            std::thread::yield_now();
+            std::thread::sleep(POLL_INTERVAL);
         }
         release_speculation.send(()).unwrap();
         let warm = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input(BrushAlpha::Round)).unwrap();

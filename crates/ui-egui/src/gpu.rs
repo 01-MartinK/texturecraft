@@ -444,6 +444,9 @@ pub struct GpuLink {
     /// The active set whose overview input put off, queued again once the user is idle unless its
     /// composite lands or the set resets first
     deferred_overview: Option<usize>,
+    /// The set whose put-off overview is queued again: tiles uploaded since are newer, so the
+    /// overview seeds only a set nothing has written (`late_overview`)
+    resumed_overview: Option<usize>,
     active_overviews: BTreeSet<usize>,
     #[cfg(target_arch = "wasm32")]
     webgl: bool,
@@ -625,6 +628,7 @@ pub(crate) fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context, activity: A
         upload_cursor: None,
         pending_overviews: BTreeSet::new(),
         deferred_overview: None,
+        resumed_overview: None,
         active_overviews: BTreeSet::new(),
         #[cfg(target_arch = "wasm32")]
         webgl: info.backend == wgpu::Backend::Gl,
@@ -974,6 +978,7 @@ impl GpuLink {
                     if !first_composite {
                         self.pending_overviews.remove(&ts);
                         self.deferred_overview.take_if(|deferred| *deferred == ts);
+                        self.resumed_overview.take_if(|resumed| *resumed == ts);
                         #[cfg(not(target_arch = "wasm32"))]
                         if self.overview_job.as_ref().is_some_and(|job| job.ts == ts) {
                             self.overview_job = None;
@@ -1180,6 +1185,7 @@ impl GpuLink {
             self.compositors.resize_with(sets.len(), SetCompositor::default);
             self.pending_overviews.retain(|&ts| ts < sets.len());
             self.deferred_overview.take_if(|deferred| *deferred >= sets.len());
+            self.resumed_overview.take_if(|resumed| *resumed >= sets.len());
             for (ts, layout) in sets.iter().enumerate() {
                 if resend || out.mesh.is_some() || self.shift != shift || self.sets.get(ts) != Some(layout) {
                     self.compositors[ts].reset_display();
@@ -1189,6 +1195,7 @@ impl GpuLink {
                     cache.queue_ready_uploads();
                     self.pending_overviews.remove(&ts);
                     self.deferred_overview.take_if(|deferred| *deferred == ts);
+                    self.resumed_overview.take_if(|resumed| *resumed == ts);
                     #[cfg(not(target_arch = "wasm32"))]
                     if self.overview_job.as_ref().is_some_and(|job| job.ts == ts) {
                         self.overview_job = None;
@@ -1236,6 +1243,7 @@ impl GpuLink {
         if !self.material_start_preview {
             self.pending_overviews.clear();
             self.deferred_overview = None;
+            self.resumed_overview = None;
             #[cfg(not(target_arch = "wasm32"))]
             {
                 self.overview_job = None;
@@ -1307,11 +1315,13 @@ impl GpuLink {
             not_ready
         };
 
-        // Idle again, the active set's overview that input put off waits like any other
+        // Idle again, the active set's overview that input put off waits like any other. Tiles
+        // uploaded meanwhile are newer, so it seeds only a set nothing has written yet
         if !self.activity.is_active()
             && let Some(ts) = self.deferred_overview.take()
         {
             self.pending_overviews.insert(ts);
+            self.resumed_overview = Some(ts);
         }
 
         // At most one small full-atlas evaluation per frame, active material first
@@ -1378,6 +1388,7 @@ impl GpuLink {
         {
             self.sent.entry(ts).or_default().extend(overview.maps.iter().map(|(kind, _)| *kind));
             self.active_overviews.insert(ts);
+            out.late_overview |= self.resumed_overview.take_if(|resumed| *resumed == ts).is_some();
             out.overview = Some((ts, overview));
         }
 
@@ -2109,6 +2120,7 @@ pub(crate) mod tests {
             upload_cursor: None,
             pending_overviews: BTreeSet::new(),
             deferred_overview: None,
+            resumed_overview: None,
             active_overviews: BTreeSet::new(),
             #[cfg(target_arch = "wasm32")]
             webgl: false,
@@ -3761,23 +3773,34 @@ pub(crate) mod tests {
     }
 
     /// While the user works, the active set's overview waits apart from the pending ones (which
-    /// hold back their set's uploads) and runs once the user is idle
+    /// hold back their set's uploads). Once the user is idle it runs, without blurring the tiles
+    /// uploaded meanwhile.
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn the_active_sets_overview_waits_for_idle_without_holding_back_its_uploads() {
-        let mut session = Session::new_project("deferred", primitives::plane(1.0, 1), "builtin:plane", None, 64).unwrap();
+    fn the_active_sets_overview_waits_for_idle_and_keeps_the_tiles_uploaded_meanwhile() {
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let size = 512;
+        let mut session = Session::new_project("deferred", primitives::plane(1.0, 1), "builtin:plane", None, size).unwrap();
         execute(&mut session, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
         let mut link = link();
-        link.sync(&mut session, None, None, 0, 0.0);
-
         link.activity.set_active(true);
-        link.pending_overviews.insert(0);
-        let scene = link.sync(&mut session, None, None, 0, 0.0);
-        assert!(scene.overview.is_none() && !link.pending_overviews.contains(&0), "the overview waits apart, so the set's uploads go on");
+        let first = link.sync(&mut session, None, None, 0, 0.0);
+        assert!(!first.tiles.is_empty(), "the set's tiles upload while the user works");
+        first.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
 
+        link.pending_overviews.insert(0);
+        let active = link.sync(&mut session, None, None, 0, 0.0);
+        assert!(active.overview.is_none() && !link.pending_overviews.contains(&0), "the overview waits apart, so the set's uploads go on");
+        active.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
+
+        // An edit leaves tiles to show, as painting does, then the user is idle
+        execute(&mut session, "layer.add.fill", &json!({"color": [0.0, 1.0, 0.0]})).unwrap();
         link.activity.set_active(false);
-        session.caches[0].invalidate_all();
-        let scene = link.sync(&mut session, None, None, 0, 0.0);
-        assert!(scene.overview.is_some_and(|(ts, _)| ts == 0), "the overview runs once the user is idle");
+        let idle = link.sync(&mut session, None, None, 0, 0.0);
+        assert!(idle.overview.as_ref().is_some_and(|(ts, _)| *ts == 0) && idle.late_overview, "the overview runs once the user is idle");
+        idle.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
+        let base = &gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize];
+        assert_eq!(base.width(), size, "the overview does not replace the tiles uploaded meanwhile");
     }
 
     /// A set the GPU composites shows its material overview from the composite device while its
