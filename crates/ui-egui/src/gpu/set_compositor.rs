@@ -233,6 +233,10 @@ impl SetCompositor {
         self.gpu_below.as_ref().map(|cache| (cache.layer, &cache.identity))
     }
 
+    fn partial_redraw(&self) -> bool {
+        self.redraw.as_ref().is_some_and(|redraw| redraw.job.lock().unwrap_or_else(std::sync::PoisonError::into_inner).shows_partial_rows())
+    }
+
     pub(super) fn uses_underlay(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -285,6 +289,11 @@ impl SetCompositor {
             }
             #[cfg(target_arch = "wasm32")]
             let _ = availability.temporarily_hidden;
+
+            // Older rows below a redraw drawn in place are redrawn when the set returns
+            if self.partial_redraw() {
+                self.current = None;
+            }
             self.redraw = None;
             return Err(availability.reason);
         }
@@ -361,7 +370,10 @@ impl SetCompositor {
         let dropped = self.underlay_drawn.as_ref().is_some_and(|drawn| Arc::strong_count(drawn) == 1 && !drawn.load(Ordering::Acquire));
         let same_inputs = self.current == Some(key) && same_underlay && self.environment.as_ref().is_none_or(|lit| lit.matches(session));
         let same_material = same_inputs && !dropped;
-        let current = same_material && !waited;
+
+        // A redraw drawn in place is either resumed below or replaced by a whole new one
+        let partial_redraw = self.partial_redraw();
+        let current = same_material && !waited && !partial_redraw;
         let unchanged_stroke = self.stroke == stroke_id;
         let settled = unchanged_stroke && stroke.is_none_or(|(_, tiles)| tiles.is_empty());
 
@@ -405,7 +417,7 @@ impl SetCompositor {
         }
 
         // A composite that failed on the device left its tiles off the display texture
-        let missed = self.missed.swap(false, Ordering::AcqRel) || interrupted;
+        let missed = self.missed.swap(false, Ordering::AcqRel) || interrupted || partial_redraw;
         let rejected = self.rejected.filter(|(rejected, _)| *rejected == key).map(|(_, reason)| reason);
         #[cfg(not(target_arch = "wasm32"))]
         let can_try_underlay = underlay_layer.is_some();
@@ -680,6 +692,25 @@ mod tests {
         session.caches[0].upload.clear();
         assert!(plan(&mut link, &mut session).is_empty());
         assert!(session.caches[0].upload.is_empty(), "a settled refusal replays the CPU tiles only once");
+    }
+
+    #[test]
+    fn a_dropped_redraw_drawn_in_place_is_replaced_by_a_whole_redraw() {
+        let mut session = Session::new_project("Partial redraw", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        let mut link = crate::gpu::tests::link();
+        link.gpu_composite_enabled = true;
+        link.compositors.push(SetCompositor::default());
+        let mut out = crate::gpu::SceneSync::default();
+        link.plan_gpu_composites(&mut session, 0, false, false, &mut out, 0.0);
+        let program = out.composites.remove(0).program;
+        let job = Arc::new(std::sync::Mutex::new(texturecraft_render::renderer::MaterialRedraw::drawn_in_place(64)));
+        link.compositors[0].redraw = Some(FullRedraw { selection: session.selected_layer(), program, job });
+
+        // The frame that would have resumed it was dropped: the display holds new and older rows
+        let mut out = crate::gpu::SceneSync::default();
+        link.plan_gpu_composites(&mut session, 0, false, false, &mut out, 0.0);
+
+        assert_eq!(out.composites.len(), 1, "an unchanged material must not keep a half-drawn display");
     }
 
     #[test]

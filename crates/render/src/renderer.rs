@@ -407,7 +407,8 @@ pub const MATERIAL_REDRAW_PENDING: &str = "The GPU material update is still in p
 
 /// Destination maps for an interactive full redraw. The previous material remains
 /// visible until every strip of this revision is ready. Dropping the job cancels it.
-/// After running out of GPU memory, the strips draw into the displayed maps instead.
+/// After running out of GPU memory, the strips draw into the displayed maps instead:
+/// dropping it then leaves older rows below the drawn ones ([`Self::shows_partial_rows`]).
 #[derive(Default)]
 pub struct MaterialRedraw {
     maps: Vec<Tex>,
@@ -421,6 +422,17 @@ impl MaterialRedraw {
     /// or shows each strip at once when it draws into the displayed maps.
     pub fn completed_rows(&self) -> u32 {
         self.next_row
+    }
+
+    /// Whether the displayed maps hold some rows of this redraw next to older ones.
+    pub fn shows_partial_rows(&self) -> bool {
+        self.in_place && self.next_row > 0
+    }
+
+    /// A redraw that has drawn its first `rows` into the displayed maps.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn drawn_in_place(rows: u32) -> Self {
+        Self { in_place: true, next_row: rows, ..Self::default() }
     }
 }
 
@@ -2311,6 +2323,7 @@ impl Renderer {
             unfinished = true;
         } else if let Some(job) = redraw {
             job.next_row = size.1;
+            job.in_place = false;
         }
         if let Some(set) = self.sets.get_mut(ts) {
             for ((mips, old), new) in set.mips_dirty.iter_mut().zip(&set.tex).zip(&textures).take(DisplayKind::ALL.len()) {
@@ -4659,7 +4672,8 @@ mod tests {
             }
         });
         assert!(failed, "the redraw ran out of memory after its first strip");
-        assert!(job.in_place && job.completed_rows() == size);
+        assert_eq!(job.completed_rows(), size);
+        assert!(!job.shows_partial_rows());
         assert_eq!(&displayed, gpu.renderer.display_textures()[0][0], "the strips drew into the displayed maps");
 
         let (width, _, bytes) = crate::readback::Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][0]).unwrap();
