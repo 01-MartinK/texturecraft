@@ -1,5 +1,5 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use crate::PipelineCompiles;
 use crate::compile_queue::{Priority, Ticket};
@@ -9,17 +9,13 @@ pub(super) fn compile_brush_pipeline<T>(device: &wgpu::Device, label: &str, buil
         .map_err(|error| if crate::gpu_memory::is_device_error(&error) { error } else { crate::gpu_memory::device_error(label, &error) })
 }
 
+#[derive(Default)]
 pub(super) enum BrushCompile<T> {
+    #[default]
     Empty,
-    Pending(mpsc::Receiver<Result<T, String>>, Ticket),
+    Pending(Mutex<mpsc::Receiver<Result<T, String>>>, Ticket),
     Ready(T),
     Failed(String),
-}
-
-impl<T> Default for BrushCompile<T> {
-    fn default() -> Self {
-        Self::Empty
-    }
 }
 
 impl<T: Clone + Send + 'static> BrushCompile<T> {
@@ -34,6 +30,7 @@ impl<T: Clone + Send + 'static> BrushCompile<T> {
             Self::Ready(pipeline) => return Ok(Some(pipeline.clone())),
             Self::Failed(error) => Err(error.clone()),
             Self::Pending(receiver, ticket) => {
+                let receiver = receiver.get_mut().unwrap_or_else(PoisonError::into_inner);
                 let result = if foreground {
                     // A cold stroke already compiles in place. Take its queued work, or wait
                     // for just this variant if a worker has started it.
@@ -72,7 +69,7 @@ impl<T: Clone + Send + 'static> BrushCompile<T> {
                     }
                 });
                 match queued {
-                    Ok(ticket) => *self = Self::Pending(receive, ticket),
+                    Ok(ticket) => *self = Self::Pending(Mutex::new(receive), ticket),
                     Err(error) => {
                         compiles.finish();
                         *self = Self::Empty;
@@ -106,7 +103,7 @@ mod tests {
         let compiles = gpu.renderer.pipeline_compiles();
         let (sender, receiver) = mpsc::channel();
         drop(sender);
-        let mut slot = BrushCompile::Pending(receiver, Ticket::default());
+        let mut slot = BrushCompile::Pending(Mutex::new(receiver), Ticket::default());
         assert_eq!(slot.get(&gpu.device, &compiles, true, |_| Ok(7)), Ok(Some(7)));
 
         let error = compile_brush_pipeline::<()>(&gpu.device, "test brush pipeline", || panic!("driver panic")).unwrap_err();
