@@ -67,11 +67,7 @@ impl PipelineCompiles {
             return false;
         }
         let Some(cache) = DiskPipelineCache::open(device, folder, app_version) else { return false };
-        if self.device.disk.set(cache).is_err() {
-            return false;
-        }
-        crate::cached_pipelines::register(&self.device);
-        true
+        crate::cached_pipelines::register(&self.device, cache)
     }
 
     /// Write the cache file when pipelines compiled since it was last written (after a round,

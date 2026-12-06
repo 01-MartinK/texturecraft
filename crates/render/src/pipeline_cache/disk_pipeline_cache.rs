@@ -14,6 +14,8 @@ pub(crate) struct DiskPipelineCache {
     /// Pipelines compiled since the file was last written
     unsaved: AtomicBool,
     save_lock: Mutex<()>,
+    /// Only the holder may replace the aggregate snapshot. Overlapping sessions use per-pass files.
+    writer: Option<std::fs::File>,
 }
 
 impl DiskPipelineCache {
@@ -26,18 +28,58 @@ impl DiskPipelineCache {
         }
 
         let path = folder.join(file_name(&device.adapter_info(), app_version)?);
+        let writer = std::fs::create_dir_all(folder).ok().and_then(|()| Self::lock_file(&path).ok()).filter(|file| file.try_lock().is_ok());
         let file = std::fs::read(&path).ok();
-        let snapshot = file.as_deref().and_then(Self::snapshot_payload);
+        let cache = Self::load(device, &path, file.as_deref());
+        Some(Self { cache, path, unsaved: AtomicBool::new(false), save_lock: Mutex::new(()), writer })
+    }
+
+    fn lock_file(path: &Path) -> io::Result<std::fs::File> {
+        std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path.with_extension("lock"))
+    }
+
+    fn load(device: &wgpu::Device, path: &Path, file: Option<&[u8]>) -> wgpu::PipelineCache {
+        let snapshot = file.and_then(Self::snapshot_payload);
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let cache = create(device, snapshot);
-        let cache = match pollster::block_on(scope.pop()) {
+        match pollster::block_on(scope.pop()) {
             None => cache,
             Some(error) => {
                 log::info!("the pipeline cache {} does not fit this GPU and starts empty: {error}", path.display());
                 create(device, None)
             }
-        };
-        Some(Self { cache, path, unsaved: AtomicBool::new(false), save_lock: Mutex::new(()) })
+        }
+    }
+
+    /// Keep a second process from overwriting pipelines learned by the first. Concurrent writers
+    /// update a separate snapshot per pass under a file lock. Later sessions consult those files too.
+    pub(crate) fn build<T>(&self, device: &wgpu::Device, pass: (&str, Option<&str>, Option<&str>), create: impl FnOnce(&wgpu::PipelineCache) -> T) -> T {
+        let parts = self.path.with_extension("parts");
+        let mut key = DefaultHasher::new();
+        std::hash::Hash::hash(&pass, &mut key);
+        let path = parts.join(format!("{:016x}.bin", key.finish()));
+        if self.writer.is_some() && !path.exists() {
+            let pipeline = create(&self.cache);
+            self.mark_changed();
+            return pipeline;
+        }
+
+        // Only writers of this same pass serialize. Keep its file lock across load, compile and atomic publication.
+        let locked = std::fs::create_dir_all(&parts).and_then(|()| Self::lock_file(&path)).and_then(|file| {
+            file.lock()?;
+            Ok(file)
+        });
+        let Ok(_lock) = locked else { return create(&self.cache) };
+        let previous = std::fs::read(&path).ok();
+        let cache = Self::load(device, &path, previous.as_deref());
+        let pipeline = create(&cache);
+        if let Some(data) = cache.get_data()
+            && previous.as_deref().and_then(Self::snapshot_payload) != Some(&data)
+            && let Err(error) = Self::write_snapshot(&path, &data)
+        {
+            log::warn!("the GPU pass cache could not be saved: {error}");
+        }
+        pipeline
     }
 
     /// A pipeline compiled with the cache: the next save writes the file
@@ -50,7 +92,7 @@ impl DiskPipelineCache {
     pub(crate) fn save(&self) -> io::Result<()> {
         // Keep publication ordered with snapshots when workers and shutdown save concurrently
         let _saving = self.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if !self.unsaved.swap(false, Ordering::AcqRel) {
+        if self.writer.is_none() || !self.unsaved.swap(false, Ordering::AcqRel) {
             return Ok(());
         }
 
