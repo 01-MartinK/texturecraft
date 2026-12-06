@@ -1,13 +1,13 @@
 //! Optional catalog embedding must work without network or application dependencies.
-#[path = "../i18n_build.rs"]
+#[path = "../../i18n_build.rs"]
 // The tests call catalog collection directly
 #[allow(dead_code)]
-mod i18n_build;
+mod catalogs;
 
 /// The catalogs' Rust includes alone, which is what these tests assert on; the build itself asks
-/// [`i18n_build::collect`] for the characters its web font cut needs as well.
+/// [`catalogs::collect`] for the characters its web font cut needs as well.
 fn generate(dir: Option<&std::path::Path>, required: bool) -> Result<String, String> {
-    i18n_build::collect(dir, required).map(|(source, _)| source)
+    catalogs::collect(dir, required).map(|(source, _)| source)
 }
 
 use std::path::PathBuf;
@@ -141,7 +141,7 @@ fn the_catalog_characters_are_the_ones_the_web_font_keeps() {
     std::fs::create_dir_all(fixture.0.join("locales/de")).unwrap();
     std::fs::write(fixture.0.join("locales/de/common.tsv"), "\tSave\tSpeichern \u{fc}\n").unwrap();
 
-    let (source, characters) = i18n_build::collect(Some(&fixture.0), true).unwrap();
+    let (source, characters) = catalogs::collect(Some(&fixture.0), true).unwrap();
 
     assert!(source.contains("texturecraft.tsv"));
     for used in ['L', 'a', 'y', 'e', 'r', 's', 'C', 'p', 'G', 'u', 'd', '\u{30ec}', '\u{30a4}', '\u{30e4}', '\u{30fc}'] {
@@ -154,6 +154,6 @@ fn the_catalog_characters_are_the_ones_the_web_font_keeps() {
     assert_eq!(sorted, characters, "sorted and distinct");
 
     // With no catalog checkout the web build keeps the full font
-    assert_eq!(i18n_build::collect(None, false).unwrap().1, Vec::<char>::new());
-    assert!(i18n_build::collect(None, true).is_err());
+    assert_eq!(catalogs::collect(None, false).unwrap().1, Vec::<char>::new());
+    assert!(catalogs::collect(None, true).is_err());
 }

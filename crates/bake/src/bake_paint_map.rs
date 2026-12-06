@@ -161,6 +161,7 @@ impl BakePaintMap {
         if !uv.is_finite() {
             return 0.0;
         }
+
         let x = (uv.x.clamp(0.0, 1.0) * w as f32 - 0.5).clamp(0.0, w as f32 - 1.0);
         let y = (uv.y.clamp(0.0, 1.0) * h as f32 - 0.5).clamp(0.0, h as f32 - 1.0);
         let (x0, y0) = (x.floor() as usize, y.floor() as usize);

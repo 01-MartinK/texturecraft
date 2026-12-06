@@ -139,6 +139,7 @@ pub fn respond(h: &Mutex<Headless>, line: &str) -> Value {
     let Some(method) = req.get("method").and_then(Value::as_str) else {
         return json!({"id": id, "ok": false, "error": "`method` is required"});
     };
+
     let params = req.get("params").cloned().unwrap_or(Value::Null);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.lock().unwrap_or_else(PoisonError::into_inner).handle(method, &params)))
         .unwrap_or_else(|_| Err(AutomationError::Other(format!("internal error in `{method}`"))));
@@ -229,6 +230,7 @@ pub fn serve_listener(listener: TcpListener, h: Arc<Mutex<Headless>>, token: Str
             let _ = writeln!(stream, "{}", json!({"id": null, "ok": false, "error": "too many connections"}));
             continue;
         };
+
         let (h, token) = (h.clone(), token.clone());
         std::thread::spawn(move || {
             let _permit = permit;

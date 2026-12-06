@@ -122,12 +122,9 @@ impl PreviewCompositor {
         let setup = crate::gpu_trace::scoped(device, "preview renderer setup", || {
             let renderer = self.renderer.get_or_insert_with(|| {
                 let mut renderer = Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm);
-                renderer.set_asynchronous_compile(asynchronous);
                 renderer.set_memory_budget(budget);
                 renderer
             });
-            renderer.set_display_shift(prepared.shift);
-            renderer.set_texture_sets(device, queue, &prepared.sets, prepared.materials);
             #[cfg(test)]
             if super::FAIL_SETUP.replace(false) {
                 // An invalid texture stands for an allocation the GPU refuses
@@ -143,10 +140,24 @@ impl PreviewCompositor {
                     view_formats: &[],
                 });
             }
+
+            if asynchronous && !renderer.composite_pipelines_ready(device, &prepared.program)? {
+                return Ok(false);
+            }
+
+            // One worker owns the display layout through its fenced upload slices and readback
+            renderer.set_display_shift(prepared.shift);
+            renderer.set_texture_sets(device, queue, &prepared.sets, prepared.materials);
+            Ok::<_, String>(true)
         });
-        if let Err(error) = setup {
-            self.renderer = None;
-            return Err(PreviewFailure::Device(error));
+        match setup {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return Ok(None),
+            Ok(Err(error)) => return Err(preview_failure(error)),
+            Err(error) => {
+                self.renderer = None;
+                return Err(PreviewFailure::Device(error));
+            }
         }
 
         let renderer = self.renderer.as_mut().ok_or_else(|| refused("the preview renderer is missing"))?;
@@ -154,9 +165,8 @@ impl PreviewCompositor {
         // The composite frees its cached inputs and retries once when the GPU runs out of memory
         match renderer.composite_on_gpu(device, queue, prepared.ts, &prepared.program) {
             Ok(()) => Ok(Some(renderer)),
-            Err(error) if error == GPU_PIPELINES_PENDING => Ok(None),
-            Err(error) if crate::gpu_memory::is_device_error(&error) => Err(PreviewFailure::Device(error)),
-            Err(error) => Err(PreviewFailure::Refused(error)),
+            Err(error) if matches!(error.as_str(), GPU_PIPELINES_PENDING | crate::gpu_composite::GPU_SURFACE_PENDING) => Ok(None),
+            Err(error) => Err(preview_failure(error)),
         }
     }
 
@@ -165,4 +175,8 @@ impl PreviewCompositor {
     pub fn fail_next_gpu_attempts(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, attempts: u32) {
         self.renderer.get_or_insert_with(|| Renderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm)).fail_next_gpu_attempts(attempts);
     }
+}
+
+fn preview_failure(error: String) -> PreviewFailure {
+    if crate::gpu_memory::is_device_error(&error) { PreviewFailure::Device(error) } else { PreviewFailure::Refused(error) }
 }

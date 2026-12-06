@@ -21,9 +21,8 @@ pub(super) struct SetCompositor {
     /// The environment the current program lights with, when it reads it (P6's Baked Lighting
     /// Environment): a turned or changed environment compiles the program again
     pub(super) environment: Option<LitEnvironment>,
-    /// The GPU reported the program's pipelines still compiling: keep the last result (no CPU
-    /// fallback) and plan the program again
-    pub(super) pending: Arc<AtomicBool>,
+    /// The renderer needs another frame to finish this submission
+    pending: super::composite_submission::PendingComposite,
     /// The GPU reported a device error for the last composite, whose dirty tiles were already taken: the next
     /// composite redraws the whole set (no CPU fallback) so what that one missed shows with it
     pub(super) missed: Arc<AtomicBool>,
@@ -32,7 +31,7 @@ pub(super) struct SetCompositor {
 }
 
 impl SetCompositor {
-    pub(super) fn submission(&self, ts: usize, program: CompositeProgram) -> CompositeSubmission {
+    pub(super) fn submission(&self, ts: usize, program: Arc<CompositeProgram>) -> CompositeSubmission {
         CompositeSubmission {
             ts,
             program,
@@ -76,7 +75,13 @@ impl SetCompositor {
         global_reason: &'static str,
         mask: Option<LayerId>,
         underlay_budget: u64,
-    ) -> Result<Option<CompositeProgram>, &'static str> {
+    ) -> Result<Option<Arc<CompositeProgram>>, &'static str> {
+        let submitted = self.pending.get().cloned();
+        let waited = submitted.is_some();
+        if waited {
+            self.pending = Arc::default();
+        }
+
         let cache = session.caches.get(ts).ok_or(n_("The texture set is missing."))?;
         let key = CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift };
         if self.failed.load(Ordering::Acquire) {
@@ -158,15 +163,23 @@ impl SetCompositor {
         };
 
         // A program lit by the environment is current only while the environment stays as it was
-        let waited = self.pending.swap(false, Ordering::AcqRel);
         let underlay_drawn = self.underlay_drawn.as_ref().is_none_or(|drawn| drawn.load(Ordering::Acquire));
 
         // If the frame was dropped before drawing, its acknowledgement has only this owner
         let dropped = self.underlay_drawn.as_ref().is_some_and(|drawn| Arc::strong_count(drawn) == 1 && !drawn.load(Ordering::Acquire));
-        let current = self.current == Some(key) && !waited && !dropped && same_underlay && self.environment.as_ref().is_none_or(|lit| lit.matches(session));
+        let same_inputs = self.current == Some(key) && same_underlay && self.environment.as_ref().is_none_or(|lit| lit.matches(session));
+        let current = same_inputs && !waited && !dropped;
         let unchanged_stroke = self.stroke == stroke_id;
-        if current && unchanged_stroke && stroke.is_none_or(|(_, tiles)| tiles.is_empty()) {
-            return Ok(None);
+        if same_inputs && unchanged_stroke && stroke.is_none_or(|(_, tiles)| tiles.is_empty()) {
+            if !self.missed.load(Ordering::Acquire)
+                && let Some(program) = submitted
+            {
+                return Ok(Some(program));
+            }
+
+            if current {
+                return Ok(None);
+            }
         }
 
         // A composite that failed on the device left its tiles off the display texture
@@ -293,6 +306,10 @@ impl SetCompositor {
                 return Err(reason);
             }
         };
+        if let Some(tiles) = changed_tiles {
+            let margin = if padding.is_some() { texturecraft_engine::texel::TILE } else { 0 };
+            program.separate_dirty_tiles(tiles, key.size, shift, margin);
+        }
         if let Some(padding) = padding {
             program.set_coverage(padding, texturecraft_engine::session::DISPLAY_PADDING);
         }
@@ -315,6 +332,7 @@ impl SetCompositor {
         }
         self.current = Some(key);
         self.stroke = stroke_id;
-        Ok(Some(program))
+        self.pending = Arc::default();
+        Ok(Some(Arc::new(program)))
     }
 }

@@ -6,7 +6,7 @@ use std::net::TcpListener;
 use std::process::{Command, Output, Stdio};
 
 fn binary() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_texturecraft-cli"));
+    let mut command = Command::new(super::cli_binary());
     command.env("TEXTURECRAFT_NO_PREFS", "1").env_remove("TEXTURECRAFT_CONTROL_TOKEN");
     command
 }

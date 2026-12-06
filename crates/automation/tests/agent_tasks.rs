@@ -420,6 +420,7 @@ async fn every_tool_rejects_junk_without_panicking() {
             if n == 0 && ["project_new", "bake", "viewport_render"].contains(&t.as_str()) {
                 continue;
             }
+
             // The reads that take no arguments ignore them.
             let may_succeed = ["session_inspect", "agent_folders"].contains(&t.as_str()) || (t == "command_list" && n != 1);
             let r = call(&c, t, junk.clone()).await;

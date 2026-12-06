@@ -51,6 +51,7 @@ pub fn settings_dir() -> Option<PathBuf> {
     if std::env::var_os(NO_PREFS_ENV).is_some() {
         return None;
     }
+
     std::env::var_os(DATA_DIR_ENV).filter(|v| !v.is_empty()).map(PathBuf::from).or_else(stable_settings_dir)
 }
 
@@ -105,6 +106,7 @@ pub fn write_settings(dir: &Path, settings: &AgentSettings) -> Result<(), String
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("{}: {e}", file.display()));
     }
+
     Ok(())
 }
 

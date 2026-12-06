@@ -9,6 +9,8 @@
 //! recently used texture sets' inputs past [`GpuMemoryBudget::bytes`].
 
 mod gpu_memory_budget;
+mod upload_budget;
+pub(crate) use upload_budget::UploadBudget;
 
 pub use gpu_memory_budget::GpuMemoryBudget;
 
@@ -22,6 +24,14 @@ const OUT_OF_MEMORY: &str = "Not enough GPU memory";
 /// The thresholds an instance gives wgpu, so allocations past the system's budget fail cleanly
 pub fn instance_thresholds() -> wgpu::MemoryBudgetThresholds {
     wgpu::MemoryBudgetThresholds { for_resource_creation: Some(OS_BUDGET_PERCENT), for_device_loss: None }
+}
+
+/// Discrete Vulkan adapters can have a small host-visible heap even with plenty of free VRAM.
+pub fn configure_device_memory(adapter: &wgpu::Adapter, descriptor: &mut wgpu::DeviceDescriptor<'_>) {
+    let info = adapter.get_info();
+    if info.backend == wgpu::Backend::Vulkan && info.device_type == wgpu::DeviceType::DiscreteGpu {
+        descriptor.memory_hints = wgpu::MemoryHints::MemoryUsage;
+    }
 }
 
 /// The error for a lack of GPU memory while doing `what`

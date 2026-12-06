@@ -264,12 +264,14 @@ impl BrushPipeline {
     pub(super) fn visibility(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, input: &BrushInput) -> Result<Visibility, String> {
         let key = Arc::downgrade(&input.bvh);
         if self.rays.as_ref().is_none_or(|(last, ..)| !last.ptr_eq(&key)) {
-            let (nodes, triangles) = crate::gpu_trace::bvh_rows(&input.bvh, (0, 0), |_| ([0; 3], [0; 4]));
-            let bytes = (nodes.len().max(triangles.len()) * 16) as u64;
+            let (node_rows, triangle_rows) = crate::gpu_trace::bvh_row_counts(&input.bvh);
+            let bytes = (node_rows.max(triangle_rows) as u64).saturating_mul(size_of::<[u32; 4]>() as u64);
             if bytes > device.limits().max_storage_buffer_binding_size.min(device.limits().max_buffer_size) {
                 return Err("mesh visibility buffers exceed this adapter's limits".into());
             }
 
+            let (mut nodes, mut triangles) = (Vec::new(), Vec::new());
+            crate::gpu_trace::append_bvh_rows(&input.bvh, &mut nodes, &mut triangles, |_| ([0; 3], [0; 4]));
             self.rays = Some((key, storage(device, "tc_brush_nodes", &nodes), storage(device, "tc_brush_triangles", &triangles)));
         }
         let (_, nodes, triangles) = self.rays.as_ref().ok_or("brush meshes are missing")?;
@@ -299,6 +301,7 @@ impl BrushPipeline {
         queue: &wgpu::Queue,
         input: BrushInput,
         surface: (wgpu::TextureView, wgpu::Buffer),
+        coverage: Option<wgpu::Buffer>,
         mut source_maps: Option<super::smudge::SourceMaps>,
     ) -> Result<GpuBrushStroke, String> {
         let size = [input.uv.width, input.uv.height];
@@ -315,7 +318,16 @@ impl BrushPipeline {
             return Err("The clone source does not match the GPU brush texture size.".into());
         }
 
-        let visibility = self.visibility(device, queue, &input)?;
+        let uv_coverage_only = coverage.is_some();
+        let visibility = if uv_coverage_only {
+            Visibility {
+                nodes: surface.1.clone(),
+                triangles: surface.1.clone(),
+                depth: texture(device, [1, 1], wgpu::TextureFormat::R32Float).create_view(&Default::default()),
+            }
+        } else {
+            self.visibility(device, queue, &input)?
+        };
         let spare = self.spare_alpha.lock().ok().and_then(|mut spare| spare.take());
         let alpha = match spare {
             Some((alpha, written)) if [alpha.width(), alpha.height()] == size => {
@@ -345,14 +357,18 @@ impl BrushPipeline {
         };
         let settings = &input.settings;
         let (tip, kind) = self.brush_tip(device, queue, &input)?;
-        let covers = self.surface_covers(device, queue, &input)?;
-        let pipeline = self.pipeline(device, kind, input.uv.shared_surfaces);
+        let covers = match coverage {
+            Some(entries) => SurfaceCovers { first: self.no_covers.first.clone(), entries },
+            None => self.surface_covers(device, queue, &input)?,
+        };
+        let shared_surfaces = !uv_coverage_only && input.uv.shared_surfaces;
+        let pipeline = self.pipeline(device, kind, shared_surfaces);
         let smudge = match &input.smudge {
             Some(source) => {
                 let pipelines = self
                     .smudge
-                    .entry((kind, input.uv.shared_surfaces))
-                    .or_insert_with(|| SmudgePipelines::new(device, &self.shader, &self.inputs, kind, input.uv.shared_surfaces))
+                    .entry((kind, shared_surfaces))
+                    .or_insert_with(|| SmudgePipelines::new(device, &self.shader, &self.inputs, kind, shared_surfaces))
                     .clone();
                 Some(GpuSmudge::new(device, queue, pipelines, size, source, source_maps.take())?)
             }
@@ -370,7 +386,8 @@ impl BrushPipeline {
             mesh: center.extend(radius).to_array(),
             ortho: [0.0; 4],
             shape: [settings.alpha_params.size_x, settings.alpha_params.size_y, settings.alpha_params.roundness, settings.alpha_params.contrast],
-            alpha_rotation: [sin, cos, 0.0, 0.0],
+            alpha_rotation: [sin, cos],
+            surface_size: size,
             flags: [
                 0,
                 u32::from(settings.backface_culling),
@@ -405,6 +422,7 @@ impl BrushPipeline {
             #[cfg(test)]
             failing_scratch_allocations: 0,
             projection,
+            uv_coverage_only,
             covers,
             written: Tiles::new(),
             spare_alpha: self.spare_alpha.clone(),

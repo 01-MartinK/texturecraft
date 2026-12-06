@@ -4,10 +4,18 @@
 
 mod cli;
 mod man_and_completions;
+mod process;
 mod protocol;
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+
+/// Nextest supplies the runtime path when a test archive runs on another machine.
+fn cli_binary() -> OsString {
+    std::env::var_os("CARGO_BIN_EXE_texturecraft-cli")
+        .or_else(|| std::env::var_os("NEXTEST_BIN_EXE_texturecraft-cli"))
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_texturecraft-cli").into())
+}
 
 /// What `run` returned and wrote.
 pub struct Outcome {

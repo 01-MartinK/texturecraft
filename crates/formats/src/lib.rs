@@ -286,9 +286,11 @@ impl BatchRoot<'_> {
                     if meta.file_type().is_symlink() {
                         return std::fs::read_link(target_path).map(|t| Some(RollbackBackup::Symlink(t)));
                     }
+
                     if !meta.file_type().is_file() {
                         return Err(std::io::Error::other(format!("{} is not a regular file", target_path.display())));
                     }
+
                     let (backup_path, backup_file) =
                         create_temp_with_mode(self, target_path, reserved, Some(0o600)).map_err(|e| std::io::Error::other(e.to_string()))?;
                     reserved.insert(backup_path.clone());
@@ -297,6 +299,7 @@ impl BatchRoot<'_> {
                         let BatchFile::Std(mut dst) = backup_file else {
                             return Err(std::io::Error::other("unexpected capability handle"));
                         };
+
                         std::io::copy(&mut src, &mut dst)?;
                         dst.set_permissions(meta.permissions())?;
                         dst.sync_all()?;
@@ -306,6 +309,7 @@ impl BatchRoot<'_> {
                         let _ = std::fs::remove_file(&backup_path);
                         return Err(error);
                     }
+
                     Ok(Some(RollbackBackup::File(backup_path)))
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -317,9 +321,11 @@ impl BatchRoot<'_> {
                     if meta.file_type().is_symlink() {
                         return dir.read_link_contents(target_path).map(|t| Some(RollbackBackup::Symlink(t)));
                     }
+
                     if !meta.file_type().is_file() {
                         return Err(std::io::Error::other(format!("{} is not a regular file", target_path.display())));
                     }
+
                     let (backup_path, backup_file) =
                         create_temp_with_mode(self, target_path, reserved, Some(0o600)).map_err(|e| std::io::Error::other(e.to_string()))?;
                     reserved.insert(backup_path.clone());
@@ -328,6 +334,7 @@ impl BatchRoot<'_> {
                         let BatchFile::Cap(mut dst) = backup_file else {
                             return Err(std::io::Error::other("unexpected std file handle"));
                         };
+
                         std::io::copy(&mut src, &mut dst)?;
                         dst.set_permissions(meta.permissions())?;
                         dst.sync_all()?;
@@ -337,6 +344,7 @@ impl BatchRoot<'_> {
                         let _ = dir.remove_file(&backup_path);
                         return Err(error);
                     }
+
                     Ok(Some(RollbackBackup::File(backup_path)))
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),

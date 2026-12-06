@@ -207,6 +207,7 @@ fn apply_agent_settings(app: &mut TextureCraftApp, draft: &SettingsDraft) {
     if &next == agents.settings() {
         return;
     }
+
     if let Err(error) = agents.set(next) {
         app.toast(trf("The AI agent settings were not saved: {error}", &[("error", &error)]), true);
     }
@@ -704,18 +705,22 @@ fn general(
 /// The built-in library locations as (name, path): the user's assets in the data folder, the
 /// assets built into TextureCraft, and the font folders text alphas read.
 pub fn built_in_locations() -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    #[cfg(not(target_arch = "wasm32"))]
-    out.push(("your_assets".to_owned(), crate::data_dir().display().to_string()));
-    out.push(("starter_assets".to_owned(), tr("(built in)").to_owned()));
+    let starter = ("starter_assets".to_owned(), tr("(built in)").to_owned());
+    #[cfg(target_arch = "wasm32")]
+    {
+        vec![starter]
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let (system, user) = texturecraft_engine::formats::fonts::font_folders();
         let joined = |dirs: Vec<std::path::PathBuf>| dirs.iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>().join("; ");
-        out.push(("system_fonts".to_owned(), joined(system)));
-        out.push(("user_fonts".to_owned(), joined(user)));
+        vec![
+            ("your_assets".to_owned(), crate::data_dir().display().to_string()),
+            starter,
+            ("system_fonts".to_owned(), joined(system)),
+            ("user_fonts".to_owned(), joined(user)),
+        ]
     }
-    out
 }
 
 /// `text` cut at its start with "…" to fit `width` points in `font`.

@@ -38,15 +38,19 @@ impl TileImage {
     pub fn width(&self) -> u32 {
         self.width
     }
+
     pub fn height(&self) -> u32 {
         self.height
     }
+
     pub fn comps(&self) -> usize {
         self.comps
     }
+
     pub fn tiles_x(&self) -> u32 {
         self.tiles_x
     }
+
     pub fn tiles_y(&self) -> u32 {
         self.tiles_y
     }
@@ -133,6 +137,7 @@ impl TileImage {
         if x >= self.width || y >= self.height {
             return out;
         }
+
         if let Some(t) = self.tile(x / TILE, y / TILE) {
             let o = (((y % TILE) * TILE + x % TILE) as usize) * self.comps;
             for (c, v) in out.iter_mut().take(self.comps).enumerate() {
@@ -147,6 +152,7 @@ impl TileImage {
         if x >= self.width || y >= self.height {
             return;
         }
+
         let comps = self.comps;
         if let Some(t) = self.tile_mut(x / TILE, y / TILE, &[]) {
             let o = (((y % TILE) * TILE + x % TILE) as usize) * comps;
@@ -167,6 +173,29 @@ impl TileImage {
     /// even if the caller leaves the texels unchanged.
     pub fn same_tiles(&self, other: &TileImage) -> bool {
         Arc::ptr_eq(&self.tiles, &other.tiles)
+    }
+
+    /// Tiles on this grid whose backing allocation differs from `other`. An absent image has no allocated tiles.
+    pub fn changed_tiles<'a>(&'a self, other: Option<&'a TileImage>) -> impl Iterator<Item = (u32, u32)> + 'a {
+        let slots = if other.is_some_and(|image| self.same_tiles(image)) { &[] } else { self.tiles.as_slice() };
+        slots.iter().enumerate().filter_map(move |(index, tile)| {
+            let coordinates = || (index as u32 % self.tiles_x, index as u32 / self.tiles_x);
+            let previous = other.and_then(|image| {
+                if image.tiles_x == self.tiles_x {
+                    image.tiles.get(index).and_then(Option::as_ref)
+                } else {
+                    let (x, y) = coordinates();
+                    image.tile_handle(x, y)
+                }
+            });
+            let same = match (tile.as_ref(), previous) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            };
+
+            (!same).then(coordinates)
+        })
     }
 
     /// Identity of the current raster. Editing any tile invalidates previously issued identities.
@@ -503,6 +532,7 @@ impl TileImage {
         if self.allocated_count() == 0 || self.width == 0 || self.height == 0 {
             return None;
         }
+
         let comps = self.comps;
         let mut data = vec![0u16; TILE_AREA * comps];
         let mut any = false;

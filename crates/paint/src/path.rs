@@ -135,6 +135,7 @@ impl Lasso {
         if !(p.x >= self.lo.x && p.y >= self.lo.y && p.x <= self.hi.x && p.y <= self.hi.y) {
             return 0.0;
         }
+
         let mut inside = false;
         let mut d2 = f32::MAX;
         for (a, b) in self.poly.iter().zip(self.poly.iter().cycle().skip(1)) {

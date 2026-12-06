@@ -86,7 +86,7 @@ js-sys = "0.3"
 web-sys = { version = "0.3", features = ["Window", "Document", "HtmlElement", "HtmlAnchorElement", "Blob", "BlobPropertyBag", "Url", "CssStyleDeclaration", "Navigator"] }
 
 [dev-dependencies]
-# build.rs's `i18n_build.rs`, which tests/i18n_build.rs includes.
+# build.rs's `i18n_build.rs`, which tests/it/i18n_build.rs includes.
 flate2 = { workspace = true }
 craft-zip = { workspace = true }
 # GPU tests share one device and its compiled pipelines on software adapters (llvmpipe, lavapipe)

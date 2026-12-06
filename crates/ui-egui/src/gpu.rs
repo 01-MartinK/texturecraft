@@ -20,7 +20,7 @@ use texturecraft_engine::{
     paint::{Stamp, UvStamp},
     texel::TileImage,
 };
-use texturecraft_render::gpu_composite::{CompositeProgram, CompositeRegion, GPU_PIPELINES_PENDING};
+use texturecraft_render::gpu_composite::{CompositeProgram, CompositeRegion, GPU_PIPELINES_PENDING, GPU_SURFACE_PENDING};
 use texturecraft_render::{BakeVisualization, CageGeometry, Frame, Renderer, wgpu};
 #[cfg(not(target_arch = "wasm32"))]
 use texturecraft_render::{
@@ -39,6 +39,8 @@ mod composite_submission;
 mod underlay;
 
 use composite_submission::CompositeSubmission;
+#[cfg(not(target_arch = "wasm32"))]
+mod environment_job;
 
 /// Content shown through the aux texture.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -107,6 +109,7 @@ pub struct SceneSync {
     /// The overview was composited off the UI thread: it seeds the set only while nothing
     /// newer (a composite or a tile) has reached the set's textures
     late_overview: bool,
+    keep_overview: bool,
     cleared_overviews: Vec<usize>,
     cpu_texture_sets: Vec<usize>,
     composites: Vec<CompositeSubmission>,
@@ -189,11 +192,13 @@ impl SceneSync {
         }
         let mut errors = Vec::new();
         let mut waiting = false;
-        for CompositeSubmission { ts, program, failed, pending, missed, underlay_drawn, written } in &self.composites {
+        renderer.retain_pending_composites(self.composites.iter().map(|job| (job.ts, job.program.as_ref())));
+        for submission in &self.composites {
+            let CompositeSubmission { ts, program, failed, missed, underlay_drawn, written, .. } = submission;
             match renderer.composite_on_gpu(device, queue, *ts, program) {
-                // Its pipelines still compile: the set keeps its last result, and plans again
-                Err(error) if error == GPU_PIPELINES_PENDING => {
-                    pending.store(true, Ordering::Release);
+                // The viewport keeps its last result while pipelines compile or UV rows upload
+                Err(error) if matches!(error.as_str(), GPU_PIPELINES_PENDING | GPU_SURFACE_PENDING) => {
+                    submission.defer();
                     waiting = true;
                 }
 
@@ -224,9 +229,7 @@ impl SceneSync {
                 renderer.seed_display(device, queue, *ts, overview.size, &overview.maps);
             }
         }
-        for (texture_set, kind, tile_x, tile_y, bytes) in &self.tiles {
-            renderer.upload_display_tile(device, queue, *texture_set, *kind, *tile_x, *tile_y, bytes, self.tile_shift);
-        }
+        renderer.upload_display_tiles(device, queue, &self.tiles, self.tile_shift, self.keep_overview);
         if self.release_quick_mask {
             renderer.release_quick_mask_inputs();
         }
@@ -271,6 +274,8 @@ impl SceneSync {
 
 /// Lives in egui's callback resources.
 pub struct GpuState {
+    #[cfg(not(target_arch = "wasm32"))]
+    environment_job: Mutex<environment_job::EnvironmentJob>,
     pub renderer: Renderer,
     /// Recreated sets and the display kinds uploaded since recreation, for [`GpuLink`].
     pub recreated: Arc<Mutex<BTreeMap<usize, BTreeSet<DisplayKind>>>>,
@@ -349,6 +354,10 @@ pub struct GpuLink {
     upload_cursor: Option<usize>,
     pending_overviews: BTreeSet<usize>,
     active_overviews: BTreeSet<usize>,
+    #[cfg(target_arch = "wasm32")]
+    webgl: bool,
+    #[cfg(target_arch = "wasm32")]
+    last_overview_frame_ms: Option<f64>,
     /// The material overview the composite device makes on a worker thread
     #[cfg(not(target_arch = "wasm32"))]
     overview_job: Option<OverviewJob>,
@@ -396,6 +405,8 @@ const FRAME_BUDGET_MS: f64 = 35.0;
 const MIN_SLICE_MS: f64 = 4.0;
 /// Display tiles converted between budget checks.
 const UPLOAD_CHUNK: usize = 64;
+/// Limit host-visible texture writes between viewport submissions on a fast CPU.
+const UPLOAD_FRAME_BYTES: usize = 16 << 20;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod overview_job;
@@ -460,7 +471,14 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
     // New composite pipelines compile on worker threads; the viewport keeps its last result
     renderer.set_asynchronous_compile(!cfg!(test));
     let compiles = renderer.pipeline_compiles();
-    rs.renderer.write().callback_resources.insert(GpuState { renderer, recreated: recreated.clone(), reports: reports.clone(), ctx: ctx.clone() });
+    rs.renderer.write().callback_resources.insert(GpuState {
+        renderer,
+        #[cfg(not(target_arch = "wasm32"))]
+        environment_job: Default::default(),
+        recreated: recreated.clone(),
+        reports: reports.clone(),
+        ctx: ctx.clone(),
+    });
     let info = rs.adapter.get_info();
     let dx12_override = dx12_composite_allowed(std::env::var(DX12_OVERRIDE_ENV).ok().as_deref(), std::env::var(DX12_COMPILER_ENV).ok().as_deref());
     let composite_refusal = gpu_composite_refusal(info.backend, info.device_type, dx12_override);
@@ -490,6 +508,10 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         upload_cursor: None,
         pending_overviews: BTreeSet::new(),
         active_overviews: BTreeSet::new(),
+        #[cfg(target_arch = "wasm32")]
+        webgl: info.backend == wgpu::Backend::Gl,
+        #[cfg(target_arch = "wasm32")]
+        last_overview_frame_ms: None,
         #[cfg(not(target_arch = "wasm32"))]
         overview_job: None,
         gpu_composite_enabled: !cfg!(target_arch = "wasm32")
@@ -869,6 +891,7 @@ impl GpuLink {
     ) -> SceneSync {
         let start_ms = crate::now_ms();
         let mut queued = 0usize;
+        let mut queued_bytes = 0usize;
         let time_left_ms = |queued: usize| FRAME_BUDGET_MS - spent_ms - (crate::now_ms() - start_ms) - queued as f64 * UPLOAD_MS_PER_TILE;
         let demand = session.tile_demand(visible_uv);
 
@@ -1075,10 +1098,21 @@ impl GpuLink {
             self.active_overviews.insert(ts);
             out.overview = Some((ts, overview));
         }
+
+        // Small uploads repeatedly rebuild mips and redraw the scene on software WebGL
+        let finish_overviews = cfg!(target_arch = "wasm32") && !session.stroke_active() && !demand.focused();
+        let budget_ms = COMPOSITE_BUDGET_MS.min(time_left_ms(0)).max(MIN_SLICE_MS);
+        #[cfg(target_arch = "wasm32")]
+        let budget_ms = {
+            const MAX_OVERVIEW_SLICE_MS: f64 = 2.0 * FRAME_BUDGET_MS;
+            let preparing = finish_overviews && out.mesh.is_none() && !self.active_overviews.is_empty() && pending > 0;
+            let previous = std::mem::replace(&mut self.last_overview_frame_ms, preparing.then_some(start_ms));
+
+            // A slow presentation leaves more time between input frames to prepare background detail
+            previous.filter(|_| preparing).map_or(budget_ms, |previous| budget_ms.max((start_ms - previous - COMPOSITE_BUDGET_MS).min(MAX_OVERVIEW_SLICE_MS)))
+        };
         if pending > 0 && (out.overview.is_none() || demand.has_brush()) {
-            session.update_for_view_where(COMPOSITE_BUDGET_MS.min(time_left_ms(0)).max(MIN_SLICE_MS), crate::now_ms, demand, |ts| {
-                uses_cpu(ts) && !padding_pending.contains(&ts)
-            });
+            session.update_for_view_where(budget_ms, crate::now_ms, demand, |ts| uses_cpu(ts) && !padding_pending.contains(&ts));
         }
         let first = self.upload_cursor.take().filter(|&set| set < count && out.mesh.is_none()).unwrap_or(active);
         let rotation = (first..count).chain(0..first.min(count));
@@ -1092,7 +1126,11 @@ impl GpuLink {
         let order = boost.then_some((active, true)).into_iter().chain(rotation.map(|set| (set, false)));
         'uploads: for (texture_set, boosted) in order.filter(|(ts, _)| uses_cpu(*ts)) {
             let cache = &mut session.caches[texture_set];
-            if cache.upload.is_empty() || self.pending_overviews.contains(&texture_set) || self.overview_pending_for(texture_set) {
+            if cache.upload.is_empty()
+                || self.pending_overviews.contains(&texture_set)
+                || self.overview_pending_for(texture_set)
+                || (finish_overviews && self.active_overviews.contains(&texture_set) && !cache.dirty.is_empty())
+            {
                 continue;
             }
 
@@ -1105,8 +1143,18 @@ impl GpuLink {
                 DisplayKind::ALL.into_iter().filter(|kind| sent.contains(kind) || kinds_for(&channels).any(|needed| needed == *kind)).collect();
             sent.extend(kinds.iter().copied());
 
+            let side = (texturecraft_engine::texel::TILE >> out.tile_shift) as usize;
+            let tile_bytes: usize =
+                kinds.iter().map(|kind| (side * kind.bytes_per_texel()).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize) * side).sum();
             while !cache.upload.is_empty() {
-                let chunk = cache.take_upload_batch(chunk_size, if texture_set == active { demand } else { Default::default() });
+                let fitting = UPLOAD_FRAME_BYTES.saturating_sub(queued_bytes) / tile_bytes.max(1);
+                if fitting == 0 {
+                    self.upload_cursor = Some(texture_set);
+                    break 'uploads;
+                }
+
+                let chunk = cache.take_upload_batch(chunk_size.min(fitting), if texture_set == active { demand } else { Default::default() });
+                queued_bytes += tile_bytes * chunk.len();
                 if !kinds.is_empty() {
                     out.released_dabs.extend(cache.released_dab_in(&chunk));
                 }
@@ -1123,7 +1171,7 @@ impl GpuLink {
                 }
 
                 chunk_size = UPLOAD_CHUNK;
-                if time_left_ms(queued) < MIN_SLICE_MS {
+                if time_left_ms(queued) < MIN_SLICE_MS || UPLOAD_FRAME_BYTES.saturating_sub(queued_bytes) < tile_bytes {
                     self.upload_cursor = Some((texture_set + 1) % count);
                     break 'uploads;
                 }
@@ -1131,6 +1179,17 @@ impl GpuLink {
         }
 
         self.active_overviews.retain(|&ts| session.caches.get(ts).is_some_and(|c| !c.dirty.is_empty() || !c.upload.is_empty()));
+
+        // Keep the overview until a set finishes, unless the user requests a focused tile or another view
+        #[cfg(target_arch = "wasm32")]
+        {
+            out.keep_overview = self.webgl
+                && finish_overviews
+                && !interactive
+                && !self.active_overviews.is_empty()
+                && out.tiles.iter().all(|(ts, ..)| self.active_overviews.contains(ts));
+        }
+
         if !gpu_mask
             && !self.display_pending(session)
             && let Some(started) = self.cpu_composite_started.take()
@@ -1402,19 +1461,25 @@ impl CallbackTrait for ViewCallback {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         screen: &ScreenDescriptor,
-        encoder: &mut wgpu::CommandEncoder,
+        _encoder: &mut wgpu::CommandEncoder,
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let Some(gpu) = resources.get_mut::<GpuState>() else { return Vec::new() };
-        let sync = self.sync.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let mut sync = self.sync.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let environment = sync.as_mut().and_then(|sync| sync.env.take());
+        #[cfg(not(target_arch = "wasm32"))]
+        gpu.environment_job.get_mut().unwrap_or_else(PoisonError::into_inner).update(&mut gpu.renderer, device, queue, &gpu.ctx, environment);
+        #[cfg(target_arch = "wasm32")]
+        if let Some((name, image)) = environment {
+            gpu.renderer.set_environment(device, queue, &name, image.as_deref());
+        }
+        let mut composite_waiting = false;
         if let Some(mut sync) = sync {
-            if let Some((env, image)) = &sync.env {
-                gpu.renderer.set_environment(device, queue, env, image.as_deref());
-            }
             if let Some((mesh, id)) = &sync.mesh {
                 gpu.renderer.set_mesh(device, queue, mesh, *id);
             }
             let (reset, errors, waiting) = sync.apply_display(&mut gpu.renderer, device, queue);
+            composite_waiting = waiting;
             if waiting {
                 gpu.ctx.request_repaint_after(PIPELINE_POLL);
             }
@@ -1488,8 +1553,21 @@ impl CallbackTrait for ViewCallback {
             }
         }
 
+        if !composite_waiting {
+            match gpu.renderer.advance_pending_surface(device, queue) {
+                Ok(true) => gpu.ctx.request_repaint_after(PIPELINE_POLL),
+                Ok(false) => {}
+                Err(error) => {
+                    let mut reports = gpu.reports.lock().unwrap_or_else(PoisonError::into_inner);
+                    if reports.errors.len() < MAX_GPU_ERRORS && !reports.errors.contains(&error) {
+                        reports.errors.push(error);
+                    }
+                    gpu.ctx.request_repaint();
+                }
+            }
+        }
         // Also installs (or rejects) full-size textures WebGPU answered for since last frame
-        gpu.renderer.prepare(device, queue, encoder, &self.frame);
+        gpu.renderer.submit_view(device, queue, &self.frame);
         let failed = gpu.renderer.take_memory_failures();
         if !failed.is_empty() {
             let mut reports = gpu.reports.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1520,6 +1598,7 @@ impl CallbackTrait for ViewCallback {
         if clip.width_px <= 0 || clip.height_px <= 0 || sw == 0 || sh == 0 {
             return;
         }
+
         pass.set_viewport(0.0, 0.0, sw as f32, sh as f32, 0.0, 1.0);
         pass.set_scissor_rect(clip.left_px.max(0) as u32, clip.top_px.max(0) as u32, clip.width_px as u32, clip.height_px as u32);
         gpu.renderer.blit_prepared(pass, self.frame.view_id);
@@ -1550,6 +1629,8 @@ pub(crate) mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     mod headless_brush;
+    #[cfg(not(target_arch = "wasm32"))]
+    mod pickup_benchmark;
     #[cfg(not(target_arch = "wasm32"))]
     use headless_brush::HeadlessBrush;
 
@@ -1676,6 +1757,10 @@ pub(crate) mod tests {
             upload_cursor: None,
             pending_overviews: BTreeSet::new(),
             active_overviews: BTreeSet::new(),
+            #[cfg(target_arch = "wasm32")]
+            webgl: false,
+            #[cfg(target_arch = "wasm32")]
+            last_overview_frame_ms: None,
             #[cfg(not(target_arch = "wasm32"))]
             overview_job: None,
             gpu_composite_enabled: false,
@@ -1922,6 +2007,31 @@ pub(crate) mod tests {
         let out = gpu.sync(&mut plain, None, None, 0, 0.0);
         assert!(!out.tiles.is_empty());
         assert!(!kinds(&out).contains(&DisplayKind::Emissive), "nothing to overwrite in a neutral texture");
+    }
+
+    #[test]
+    fn a_fast_cpu_splits_a_large_display_upload_and_delivers_every_tile() {
+        let mut gpu = link();
+        gpu.material_start_preview = false;
+        let mut session = Session::new_project("display uploads", primitives::plane(1.0, 1), "builtin:plane", None, 2048).unwrap();
+        session.update();
+        let pending = session.caches[0].upload.clone();
+        let mut delivered = BTreeSet::new();
+        let mut frames = 0;
+        while !session.caches[0].upload.is_empty() {
+            // Give conversion ample time: only the upload size should interrupt this batch
+            let scene = gpu.sync(&mut session, None, None, 0, -1_000_000.0);
+            assert!(!scene.tiles.is_empty());
+            assert!(scene.tiles.iter().map(|tile| tile.4.len()).sum::<usize>() <= UPLOAD_FRAME_BYTES);
+            for (_, kind, x, y, _) in scene.tiles {
+                if kind == DisplayKind::BaseColor {
+                    assert!(delivered.insert((x, y)));
+                }
+            }
+            frames += 1;
+        }
+        assert!(frames > 1);
+        assert_eq!(delivered, pending);
     }
 
     #[test]
@@ -2315,6 +2425,27 @@ pub(crate) mod tests {
         assert_eq!(link.compositor_status().0, "Layers: CPU");
         assert!(session.log.iter().any(|entry| entry.message.contains(GPU_COMPOSITE_REFUSED)));
         assert!(session.memory().geometry > geometry_bytes, "only the CPU path allocates the dense padding map");
+    }
+
+    #[test]
+    fn a_pending_composite_resumes_until_its_material_changes() {
+        let mut session = Session::new_project("Pending", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+        let mut state = SetCompositor::default();
+        let first = state.plan(&session, 0, 0, "", None, 0).unwrap().unwrap();
+
+        state.submission(0, first.clone()).defer();
+        let resumed = state.plan(&session, 0, 0, "", None, 0).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first, &resumed));
+
+        execute(&mut session, "layer.add.fill", &json!({"color": [0.0, 0.0, 1.0]})).unwrap();
+        state.submission(0, resumed).defer();
+        let replacement = state.plan(&session, 0, 0, "", None, 0).unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&first, &replacement));
+
+        let completed = Arc::downgrade(&replacement);
+        drop(state.submission(0, replacement));
+        assert!(completed.upgrade().is_none(), "the planner retained a program whose frame did not defer it");
     }
 
     #[test]
@@ -3243,7 +3374,7 @@ pub(crate) mod tests {
             let mut scene = link.sync(session, None, None, 0, 0.0);
             assert!(scene.composites.iter().all(|submission| submission.ts == 0 && !submission.program.is_neutral()));
             for submission in std::mem::take(&mut scene.composites) {
-                submission.pending.store(true, Ordering::Release);
+                submission.defer();
             }
             scene.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
             scene.overview.is_some()

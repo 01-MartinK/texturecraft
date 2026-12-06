@@ -131,6 +131,7 @@ impl Session {
             if let Some(id) = below(&layer.content_effects, at) {
                 return Ok(PaintTarget::Layer(id));
             }
+
             return if matches!(layer.kind, LayerKind::Paint) {
                 Ok(PaintTarget::Layer(owner))
             } else {
@@ -141,11 +142,13 @@ impl Session {
                 )))
             };
         }
+
         let mask = layer.mask.as_mut().ok_or_else(|| EngineError::Other("the selected effect is not a paint effect".into()))?;
         let at = mask.effects.iter().position(|x| x.id == effect).ok_or_else(|| EngineError::Other("the selected effect is not a paint effect".into()))?;
         if let Some(id) = below(&mask.effects, at) {
             return Ok(PaintTarget::Mask(id));
         }
+
         mask.effects.insert(at, Effect::new(eid, EffectKind::Paint));
         Ok(PaintTarget::Mask(eid))
     }
@@ -421,7 +424,7 @@ impl Session {
             let brush = backend.device.clone();
             let composited = surface.smudge.as_ref().is_some_and(|source| source.composited.is_some())
                 || surface.clone.as_ref().is_some_and(|source| source.composited.is_some());
-            let mut started = brush.start(surface.clone());
+            let mut started = brush.start_for_view(surface.clone(), uv_mode);
 
             // The GPU brush can still paint when the CPU supplies an unsupported pickup source
             if composited
@@ -437,7 +440,7 @@ impl Session {
                 started = if smudge.is_none() && clone.is_none() {
                     Err(crate::gpu_failure::GpuFailure::Refused("the evaluated source's channels differ in coverage".into()))
                 } else {
-                    brush.start(crate::brush_device::BrushSurface { smudge, clone, ..surface })
+                    brush.start_for_view(crate::brush_device::BrushSurface { smudge, clone, ..surface }, uv_mode)
                 };
             }
             match started {

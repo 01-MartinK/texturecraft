@@ -286,11 +286,8 @@ impl PolygonSink {
     }
 }
 
-pub(crate) fn check_vertices(n: usize) -> Result<()> {
-    if n > MAX_VERTICES {
-        return Err(FormatError::TooLarge(format!("mesh has more than {MAX_VERTICES} vertices")));
-    }
-    Ok(())
+pub(crate) fn check_vertices(count: usize) -> Result<()> {
+    u32::try_from(count).map(|_| ()).map_err(|_| FormatError::TooLarge(format!("mesh has more than {MAX_VERTICES} vertices")))
 }
 
 fn extension(file_name: &str) -> String {
@@ -433,6 +430,7 @@ fn decode_base_color(bytes: &[u8], budget: &mut u64) -> Result<(u32, u32, Vec<[u
     if texels > *budget {
         return Err(FormatError::TooLarge(format!("the base color textures exceed {} megatexels", BASE_COLOR_TEXELS >> 20)));
     }
+
     *budget -= texels;
     Ok((w, h, rgba))
 }
