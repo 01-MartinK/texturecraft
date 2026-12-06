@@ -14,6 +14,14 @@ use crate::PipelineCompiles;
 pub(crate) struct DeviceVariants(Mutex<BTreeMap<PipelineFeatures, PipelineVariants>>);
 
 impl DeviceVariants {
+    fn try_lock(&self) -> Option<std::sync::MutexGuard<'_, BTreeMap<PipelineFeatures, PipelineVariants>>> {
+        match self.0.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+            Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<PipelineFeatures, PipelineVariants>> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -130,9 +138,11 @@ impl CompositePipelines {
 
         // Wait for a foreground compile of whichever pass ran out of memory
         let grouped_capture = grouped && key.0.material_anchors;
-        let started = self.variants.lock().get(&key.0).is_some_and(|variants| {
+        let Some(table) = self.variants.try_lock() else { return false };
+        let started = table.get(&key.0).is_some_and(|variants| {
             variants.render[usize::from(grouped)].is_some() && (!key.0.spatial || variants.prepare[usize::from(grouped_capture)].is_some())
         });
+        drop(table);
         if !started && self.pickup_out_of_memory.contains(&key) {
             return false;
         }
@@ -155,7 +165,7 @@ impl CompositePipelines {
     /// started compiling
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(in crate::gpu_composite) fn has_pickup_variant(&self, ts: usize) -> bool {
-        self.composited.get(&ts).is_some_and(|(features, _)| self.variants.lock().contains_key(&features.with_brush()))
+        self.composited.get(&ts).is_some_and(|(features, _)| self.variants.try_lock().is_some_and(|table| table.contains_key(&features.with_brush())))
     }
 
     /// The program's compose and prepare pipelines; None while one still compiles (new ones
@@ -211,7 +221,12 @@ impl CompositePipelines {
         let supports_curvature = self.supports_curvature;
         let supports_id = self.supports_id;
         let supports_fields = self.supports_fields;
-        let mut table = self.variants.lock();
+        let mut table = if asynchronous {
+            let Some(table) = self.variants.try_lock() else { return Ok(None) };
+            table
+        } else {
+            self.variants.lock()
+        };
         let variants = table.entry(features).or_insert_with(|| PipelineVariants {
             module: device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("tc_gpu_composite"),

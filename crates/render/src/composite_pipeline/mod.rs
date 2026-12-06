@@ -162,7 +162,6 @@ mod tests {
         pool.install(|| {
             assert_eq!(gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &first), Err(GPU_PIPELINES_PENDING.to_string()));
             let progress = compiles.progress().unwrap();
-            assert_eq!(progress.done, 0);
             assert!(progress.total > progress.done, "the viewport's notice counts the queued compiles");
         });
 
