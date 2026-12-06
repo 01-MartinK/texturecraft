@@ -31,8 +31,12 @@ impl HistogramRequest {
         }
     }
 
-    /// A bounded overview and the identity of its inputs, only for a visible, enabled effect.
-    pub fn snapshot(self, session: &Session) -> Option<(HistogramInput, OverviewSnapshot)> {
+    /// Whether this effect can supply the visible panel or an explicit Auto action.
+    pub fn is_visible(self, session: &Session) -> bool {
+        self.visible_owner(session).is_some()
+    }
+
+    fn visible_owner(self, session: &Session) -> Option<(LayerId, usize, bool)> {
         let project = &session.doc.project;
         let (owner, effect) = project.effect(self.effect())?;
         let (ts, mut parent, _) = project.locate(owner)?;
@@ -52,6 +56,14 @@ impl HistogramRequest {
         if !in_solo || (mask.is_some() && session.solo.is_some_and(|s| s.layer == owner && s.ignore_mask)) {
             return None;
         }
+        Some((owner, ts, mask.is_some()))
+    }
+
+    /// A bounded overview and the identity of its inputs, only for a visible, enabled effect.
+    pub fn snapshot(self, session: &Session) -> Option<(HistogramInput, OverviewSnapshot)> {
+        let project = &session.doc.project;
+        let (owner, ts, mask) = self.visible_owner(session)?;
+        let (_, effect) = project.effect(self.effect())?;
         let compare = match effect.kind {
             EffectKind::Compare { left, right, channel, value, .. } => {
                 Some((left, right, channel, if [left, right].contains(&CompareSource::Constant) { value.to_bits() } else { 0 }))
@@ -59,13 +71,15 @@ impl HistogramRequest {
             EffectKind::Levels(_) => None,
             _ => return None,
         };
-        let snap = session.overview_snapshot(ts, 128)?;
+        // Single-threaded web builds count between frames on the smaller overview.
+        let max_edge = if cfg!(target_arch = "wasm32") { 64 } else { 128 };
+        let snap = session.overview_snapshot(ts, max_edge)?;
         let mut cut = snap.project.clone();
         let owner_layer = cut.layers.get_mut(&owner)?;
-        let stages = if mask.is_some() { &mut owner_layer.mask.as_mut()?.effects } else { &mut owner_layer.content_effects };
+        let stages = if mask { &mut owner_layer.mask.as_mut()?.effects } else { &mut owner_layer.content_effects };
         stages.truncate(stages.iter().position(|e| e.id == effect.id)?);
         stages.retain(|e| e.visible);
-        let independent_mask = mask.is_some()
+        let independent_mask = mask
             && stages.iter().all(|e| !e.kind.reads_stack() && !e.reads(None))
             && compare.is_none_or(|(a, b, _, _)| [a, b].iter().all(|s| matches!(s, CompareSource::ThisMask | CompareSource::Constant)));
         if independent_mask {
@@ -74,7 +88,7 @@ impl HistogramRequest {
             owner_layer.channels.clear();
         }
         let independent = independent_mask
-            || (mask.is_none()
+            || (!mask
                 && !owner_layer.reads_stack()
                 && !owner_layer.content_effects.iter().any(|e| matches!(e.kind, EffectKind::Filter(texturecraft_core::Filter::EnvironmentLighting { .. }))));
         // The parent placement is a separate input even when surrounding material is irrelevant.

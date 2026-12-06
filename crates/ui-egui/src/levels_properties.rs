@@ -41,7 +41,8 @@ pub(crate) fn levels_properties(app: &mut TextureCraftApp, ui: &mut Ui, layer: &
             app.run("effect.set", json!({"effect": effect_id.0, "affects": picked.id()}));
         }
 
-        let histogram = match app.histograms.show(&app.session, sheet.ui, HistogramRequest::Levels(effect_id, channel)) {
+        let request = HistogramRequest::Levels(effect_id, channel);
+        let histogram = match app.histograms.show(&app.session, sheet.ui, request) {
             Some(PanelHistogram::Levels(histogram)) => Some(histogram),
             _ => None,
         };
@@ -57,19 +58,26 @@ pub(crate) fn levels_properties(app: &mut TextureCraftApp, ui: &mut Ui, layer: &
         }
 
         let auto_range = histogram.as_ref().and_then(|histogram| auto_input_range(display.auto_counts(histogram)));
+        let counts_pending = histogram.is_none() && request.is_visible(&app.session);
+        let apply_auto = app.histograms.take_auto(display);
         let mut clamp = levels.clamp;
         let (reset, auto, invert) = (tr("Reset"), tr("Auto"), tr("Invert"));
 
         // In RESET_ACTION, AUTO_ACTION, INVERT_ACTION order
-        let buttons = [(reset, edited != edited.reset()), (auto, auto_range.is_some()), (invert, true)];
+        let buttons = [(reset, edited != edited.reset()), (auto, auto_range.is_some() || counts_pending), (invert, true)];
         let actions = sheet.action_row(&buttons, tr("Clamp"), &mut clamp);
-        match (actions.clicked, auto_range) {
+        let action = actions.clicked.or(apply_auto.then_some(AUTO_ACTION));
+        match (action, auto_range) {
+            (Some(AUTO_ACTION), None) if counts_pending => {
+                app.histograms.request_auto(&app.session, request, display);
+                sheet.ui.ctx().request_repaint();
+            }
             (Some(RESET_ACTION), _) => edited = edited.reset(),
             (Some(AUTO_ACTION), Some((low, high))) => (edited.in_low, edited.in_high) = (low, high),
             (Some(INVERT_ACTION), _) => std::mem::swap(&mut edited.out_low, &mut edited.out_high),
             _ => {}
         }
-        if actions.clicked.is_some() {
+        if action.is_some() {
             edit = Some(false);
         }
         if actions.toggled {

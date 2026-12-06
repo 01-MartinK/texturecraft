@@ -9,6 +9,23 @@ use texturecraft_engine::{HistogramInput, HistogramRequest, OverviewSnapshot, Pa
 #[cfg(test)]
 pub(crate) const HISTOGRAM_BUCKETS: usize = 64;
 
+use crate::levels_display::LevelsDisplay;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HistogramStamp {
+    project: u64,
+    mesh: u64,
+    revision: u64,
+    request: HistogramRequest,
+    solo: Option<texturecraft_engine::Solo>,
+}
+
+impl HistogramStamp {
+    fn new(session: &Session, request: HistogramRequest) -> Self {
+        Self { project: session.project_id, mesh: session.mesh_id, revision: session.revision, request, solo: session.solo }
+    }
+}
+
 struct Job {
     cancel: Arc<AtomicBool>,
     result: mpsc::Receiver<Result<Option<PanelHistogram>, String>>,
@@ -23,7 +40,8 @@ impl Drop for Job {
 #[derive(Default)]
 pub(crate) struct Histograms {
     pub(crate) shown: bool,
-    checked: Option<(u64, u64, u64, HistogramRequest)>,
+    checked: Option<HistogramStamp>,
+    auto: Option<(HistogramStamp, LevelsDisplay)>,
     input: Option<HistogramInput>,
     next: Option<OverviewSnapshot>,
     job: Option<Job>,
@@ -33,6 +51,7 @@ pub(crate) struct Histograms {
 impl Histograms {
     pub(crate) fn hide(&mut self) {
         self.checked = None;
+        self.auto = None;
         self.input = None;
         self.next = None;
         self.counts = None;
@@ -40,6 +59,18 @@ impl Histograms {
             job.cancel.store(true, Ordering::Release);
         }
         self.collect();
+    }
+
+    pub(crate) fn request_auto(&mut self, session: &Session, request: HistogramRequest, display: LevelsDisplay) {
+        self.auto = Some((HistogramStamp::new(session, request), display));
+        self.shown = true;
+    }
+
+    pub(crate) fn take_auto(&mut self, display: LevelsDisplay) -> bool {
+        if self.auto.is_some_and(|(_, wanted)| wanted != display) {
+            self.auto = None;
+        }
+        self.counts.is_some() && self.auto.take().is_some()
     }
 
     fn collect(&mut self) {
@@ -66,17 +97,25 @@ impl Histograms {
             HistogramRequest::Compare(_) => crate::levels_editor::HISTOGRAM_HEIGHT,
         };
         let graph = egui::Rect::from_min_size(ui.next_widget_position(), egui::vec2(ui.available_width(), height));
-        if !ui.is_rect_visible(graph) || !ui.is_enabled() {
+        let stamp = HistogramStamp::new(session, request);
+        if self.auto.is_some_and(|(wanted, _)| wanted != stamp) {
+            self.auto = None;
+        }
+        if !ui.is_enabled() {
             return None;
         }
-        if cfg!(target_arch = "wasm32") {
-            ui.weak(crate::i18n::tr("Live histogram unavailable without a background worker."));
+        if !ui.is_rect_visible(graph) && self.auto.is_none() {
+            // Auto stays usable below a clipped chart. Only an explicit click starts
+            // new work in this case, and an edit cannot reuse stale counts.
+            if self.checked == Some(stamp) && self.counts.is_some() {
+                self.shown = true;
+                return self.counts.as_ref();
+            }
             return None;
         }
         self.shown = true;
-        let stamp = (session.project_id, session.mesh_id, session.revision, request);
         if self.checked != Some(stamp) {
-            let same_target = self.checked.is_some_and(|(project, mesh, _, effect)| (project, mesh, effect) == (stamp.0, stamp.1, request));
+            let same_target = self.checked.is_some_and(|old| HistogramStamp { revision: stamp.revision, ..old } == stamp);
             let snapshot = request.snapshot(session);
             if !same_target || snapshot.as_ref().map(|(key, _)| key) != self.input.as_ref() {
                 if let Some(job) = &self.job {
@@ -97,18 +136,38 @@ impl Histograms {
             let cancelled = cancel.clone();
             let (send, result) = mpsc::channel();
             let ctx = ui.ctx().clone();
-            let spawn = std::thread::Builder::new().name("texturecraft-histogram".into()).spawn(move || {
+            let count = move || {
                 let counted = request.count(&snap, device.as_deref(), &cancelled);
                 let _ = send.send(counted);
                 ctx.request_repaint();
-            });
+            };
+            let spawn = schedule_count(count);
             match spawn {
                 Ok(_) => self.job = Some(Job { cancel, result }),
                 Err(error) => {
-                    crate::preview_device::show_error(error.to_string());
+                    crate::preview_device::show_error(error);
                 }
             }
         }
         self.counts.as_ref()
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn schedule_count(count: impl FnOnce() + Send + 'static) -> Result<(), String> {
+    std::thread::Builder::new().name("texturecraft-histogram".into()).spawn(count).map(|_| ()).map_err(|error| error.to_string())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn schedule_count(count: impl FnOnce() + 'static) -> Result<(), String> {
+    use wasm_bindgen::{JsCast, closure::Closure};
+    // Single-threaded browsers sample the reduced overview between UI updates.
+    let window = web_sys::window().ok_or("Histogram scheduling requires a browser window")?;
+    let callback = Closure::once_into_js(count);
+    let callback = callback.unchecked_ref();
+    window
+        .request_idle_callback(callback)
+        .or_else(|_| window.set_timeout_with_callback_and_timeout_and_arguments_0(callback, 0).map(|_| 0))
+        .map(|_| ())
+        .map_err(|_| "Could not schedule the effect histogram".into())
 }
