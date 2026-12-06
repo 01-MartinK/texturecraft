@@ -1204,7 +1204,7 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
                 }
             }
             if response.clicked_by(PointerButton::Primary)
-                && let Err(error) = app.release_paint(ui.ctx())
+                && let Err(error) = app.release_paint(ui.ctx(), crate::paint_release::AfterPaintCommit::None)
             {
                 app.toast(error.to_string(), true);
             }
@@ -1220,7 +1220,7 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
     // Finish a stroke even if a later keypress blocks painting
     if response.drag_stopped_by(PointerButton::Primary)
         && app.session.stroke_active()
-        && let Err(error) = app.release_paint(ui.ctx())
+        && let Err(error) = app.release_paint(ui.ctx(), crate::paint_release::AfterPaintCommit::None)
     {
         app.toast(error.to_string(), true);
     }
@@ -2695,17 +2695,16 @@ fn paint_2d_input(
 
     // Escape cancels the stroke and ends the drag without a primary release, so a cancelled stroke never gets here
     if response.clicked_by(PointerButton::Primary) || response.drag_stopped_by(PointerButton::Primary) {
-        let finishing = app.session.stroke_active();
-        match app.release_paint(ui.ctx()) {
-            Ok(()) if finishing => {
-                app.last_paint_uv = ui.data_mut(|data| {
-                    let endpoint = data.get_temp(stroke_end);
-                    data.remove::<crate::uv_paint_point::UvPaintPoint>(stroke_end);
-                    endpoint
-                });
-            }
-            Ok(()) => {}
-            Err(error) => app.toast(error.to_string(), true),
+        let endpoint = ui.data_mut(|data| {
+            let endpoint = data.get_temp(stroke_end);
+            data.remove::<crate::uv_paint_point::UvPaintPoint>(stroke_end);
+            endpoint
+        });
+        if app.session.stroke_active()
+            && let Err(error) =
+                app.release_paint(ui.ctx(), endpoint.map_or(crate::paint_release::AfterPaintCommit::None, crate::paint_release::AfterPaintCommit::UvAnchor))
+        {
+            app.toast(error.to_string(), true);
         }
     }
 }

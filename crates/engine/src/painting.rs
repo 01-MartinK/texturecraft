@@ -594,11 +594,24 @@ impl Session {
         }
     }
 
+    fn prepare_stroke_start(&mut self) -> Result<()> {
+        self.check_stroke_release()?;
+        self.refuse_while_baking()?;
+        self.cancel_stroke();
+        Ok(())
+    }
+
+    fn check_stroke_release(&self) -> Result<()> {
+        if self.releasing_stroke().is_some() {
+            return Err(EngineError::Other("The released paint stroke is still being recorded.".into()));
+        }
+        Ok(())
+    }
+
     /// Start a stroke at `screen` (viewport pixels). Returns false when the cursor misses the
     /// mesh (the stroke starts anyway and resumes when the cursor enters the mesh).
     pub fn begin_stroke(&mut self, screen: Vec2, viewport: Vec2, pressure: f32) -> Result<bool> {
-        self.refuse_while_baking()?;
-        self.cancel_stroke();
+        self.prepare_stroke_start()?;
         match self.tool.tool {
             Tool::PolygonFill => return self.polygon_fill(screen, viewport).map(|_| true),
             Tool::ColorPicker => return self.color_pick(screen, viewport).map(|_| true),
@@ -612,8 +625,7 @@ impl Session {
 
     /// Start a stroke in the 2D view at texture coordinate `uv` (polygon fill fills there).
     pub fn begin_stroke_uv(&mut self, uv: Vec2, pressure: f32) -> Result<()> {
-        self.refuse_while_baking()?;
-        self.cancel_stroke();
+        self.prepare_stroke_start()?;
         match self.tool.tool {
             Tool::PolygonFill => return self.polygon_fill_uv(uv).map(|_| ()),
             Tool::ColorPicker | Tool::GeometryMask => return Err(EngineError::Other("use this tool in the 3D view".into())),
@@ -947,9 +959,7 @@ impl Session {
 
     /// Commit the active stroke (one undo step).
     pub fn end_stroke(&mut self) -> Result<()> {
-        if self.releasing_stroke().is_some() {
-            return Err(EngineError::Other("The released paint stroke is still being recorded.".into()));
-        }
+        self.check_stroke_release()?;
         #[cfg(not(target_arch = "wasm32"))]
         let timing = (crate::log::gpu_diagnostics_enabled() && self.stroke_active())
             .then(|| (std::time::Instant::now(), self.stroke_tiles(), self.device_stroke().is_some()));
@@ -1198,7 +1208,7 @@ impl Session {
 
     /// Paint a 3D path in one stroke, using camera visibility only for screen-space samples.
     pub(crate) fn stroke_surface_points(&mut self, samples: impl Iterator<Item = SurfaceSample>, viewport: Vec2) -> Result<usize> {
-        self.cancel_stroke();
+        self.prepare_stroke_start()?;
 
         // Surface samples may be hidden from the camera
         self.start_stroke(viewport, false, None, true)?;

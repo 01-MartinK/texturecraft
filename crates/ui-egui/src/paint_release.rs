@@ -1,6 +1,6 @@
 //! Mouse-up hands the document readback to a worker. The scene keeps drawing the
 //! device stroke. Dependent input frames retain their order, including pen pressure.
-use crate::TextureCraftApp;
+use crate::{TextureCraftApp, uv_paint_point::UvPaintPoint};
 use egui::{Context, Event, RawInput};
 use std::collections::{HashMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
@@ -20,8 +20,15 @@ struct InputFrame {
     files: Vec<egui::DroppedFileHandle>,
 }
 
+pub(super) enum AfterPaintCommit {
+    None,
+    Scripted,
+    UvAnchor(UvPaintPoint),
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 struct ReleaseJob {
+    after_commit: AfterPaintCommit,
     project: u64,
     stroke: u64,
     result: mpsc::Receiver<Result<PreparedPaint, String>>,
@@ -63,7 +70,9 @@ impl PaintRelease {
     pub(super) fn order_input(&mut self, raw: &mut RawInput, ctx: &Context) {
         let pending = self.pending();
         let viewport = raw.viewport_id;
-        if !self.input.contains_key(&viewport) && (!pending || (raw.dropped_files.is_empty() && raw.events.iter().all(navigation))) {
+        if !self.input.contains_key(&viewport)
+            && (!pending || (raw.dropped_files.is_empty() && raw.events.iter().all(|event| navigation(event, ctx, viewport))))
+        {
             return;
         }
         let frames = self.input.entry(viewport).or_default();
@@ -82,7 +91,7 @@ impl PaintRelease {
     }
 }
 
-fn navigation(event: &Event) -> bool {
+fn navigation(event: &Event, ctx: &Context, viewport: egui::ViewportId) -> bool {
     match event {
         Event::PointerMoved(_)
         | Event::MouseMoved(_)
@@ -91,13 +100,27 @@ fn navigation(event: &Event) -> bool {
         | Event::Rotate(_)
         | Event::ModifiersChanged(_)
         | Event::MouseWheel { .. } => true,
-        Event::PointerButton { button, modifiers, .. } => *button != egui::PointerButton::Primary || modifiers.alt,
+        Event::PointerButton { pos, button, modifiers, .. } => {
+            let navigation_button = match button {
+                egui::PointerButton::Middle | egui::PointerButton::Secondary => true,
+                egui::PointerButton::Primary => modifiers.alt,
+                _ => false,
+            };
+            navigation_button
+                && viewport == ctx.viewport_id()
+                && [crate::viewport::view_3d_id(), crate::viewport::view_2d_id()].into_iter().any(|id| {
+                    ctx.widget_rect_last_pass(id).is_some_and(|view| {
+                        let local = ctx.layer_transform_from_global(view.layer_id).map_or(*pos, |transform| transform * *pos);
+                        view.enabled && view.sense.senses_drag() && view.interact_rect.contains(local) && ctx.layer_id_at(*pos) == Some(view.layer_id)
+                    })
+                })
+        }
         _ => false,
     }
 }
 
 impl TextureCraftApp {
-    pub(super) fn release_paint(&mut self, ctx: &Context) -> texturecraft_engine::Result<()> {
+    pub(super) fn release_paint(&mut self, ctx: &Context, after_commit: AfterPaintCommit) -> texturecraft_engine::Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             if self.paint_release.pending() {
@@ -118,7 +141,7 @@ impl TextureCraftApp {
                     return Err(texturecraft_engine::EngineError::Other(format!("Could not record the paint stroke: {error}")));
                 }
                 let tiles = self.session.stroke_tiles();
-                self.paint_release.job = Some(ReleaseJob { result, project: self.session.project_id, stroke, started, tiles, save: None });
+                self.paint_release.job = Some(ReleaseJob { after_commit, result, project: self.session.project_id, stroke, started, tiles, save: None });
                 if texturecraft_engine::log::gpu_diagnostics_enabled() {
                     self.session
                         .log
@@ -129,7 +152,17 @@ impl TextureCraftApp {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = ctx;
-        self.session.end_stroke()
+        self.session.end_stroke()?;
+        self.after_paint_commit(after_commit);
+        Ok(())
+    }
+
+    fn after_paint_commit(&mut self, after_commit: AfterPaintCommit) {
+        match after_commit {
+            AfterPaintCommit::None => {}
+            AfterPaintCommit::Scripted => self.profiler.stroke_end = true,
+            AfterPaintCommit::UvAnchor(point) => self.last_paint_uv = Some(point),
+        }
     }
 
     pub(super) fn poll_paint_release(&mut self) {
@@ -174,6 +207,7 @@ impl TextureCraftApp {
                     self.toast(error.to_string(), true);
                 }
                 Ok(()) => {
+                    self.after_paint_commit(job.after_commit);
                     if let Some(save) = job.save {
                         self.start_save(&save.path, save.adopt, save.for_prompt, save.remember);
                     }
@@ -191,14 +225,22 @@ mod tests {
     #[test]
     fn orbit_is_live_and_a_following_drag_and_shortcut_keep_frame_order() {
         let (_hold, result) = mpsc::channel();
-        let mut release =
-            PaintRelease { job: Some(ReleaseJob { result, project: 1, stroke: 1, started: Instant::now(), tiles: 1, save: None }), ..Default::default() };
+        let mut release = PaintRelease {
+            job: Some(ReleaseJob { after_commit: AfterPaintCommit::None, result, project: 1, stroke: 1, started: Instant::now(), tiles: 1, save: None }),
+            ..Default::default()
+        };
         let ctx = Context::default();
+        let canvas = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0));
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let _ = ui.interact(canvas, crate::viewport::view_3d_id(), egui::Sense::click_and_drag());
+        });
         let button = |button, pressed| Event::PointerButton { pos: pos2(20.0, 30.0), button, pressed, modifiers: Modifiers::NONE };
         let mut input = RawInput { events: vec![button(PointerButton::Secondary, true)], ..Default::default() };
         release.order_input(&mut input, &ctx);
         assert_eq!(input.events.len(), 1);
+        let panel_click = Event::PointerButton { pos: pos2(120.0, 30.0), button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE };
         let frames = [
+            vec![panel_click],
             vec![button(PointerButton::Primary, true)],
             vec![Event::PointerMoved(pos2(34.0, 45.0))],
             vec![button(PointerButton::Primary, false)],
