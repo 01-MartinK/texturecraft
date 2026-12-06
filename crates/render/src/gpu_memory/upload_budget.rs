@@ -44,20 +44,54 @@ impl UploadBudget {
 
 /// Submit the staged writes and retire their staging memory before starting the next window.
 pub(crate) fn drain(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String> {
+    drain_for(device, queue, false)
+}
+
+/// [`drain`]; a `preview` waits without holding the device ([`wait_for_submission`])
+fn drain_for(device: &wgpu::Device, queue: &wgpu::Queue, preview: bool) -> Result<(), String> {
     let submission = queue.submit([]);
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    crate::gpu_composite::UPLOAD_WAITS.set(crate::gpu_composite::UPLOAD_WAITS.get() + 1);
     #[cfg(not(target_arch = "wasm32"))]
-    device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).map_err(|error| error.to_string())?;
+    wait_for_submission(device, queue, Some(submission), preview)?;
     #[cfg(target_arch = "wasm32")]
-    let _ = (device, submission);
+    let _ = (device, submission, preview);
     Ok(())
 }
 
-// Limit live staging allocations independently of the size of the persistent texture
-const MAX_PENDING_BYTES: u64 = 64 << 20;
+/// Wait for `submission`. A preview waits for the completion callback and polls without blocking,
+/// so it never holds the device (which presenting a frame needs) during the GPU work.
+pub(crate) fn wait_for_submission(device: &wgpu::Device, queue: &wgpu::Queue, submission: Option<wgpu::SubmissionIndex>, preview: bool) -> Result<(), String> {
+    // Browser callbacks need the event loop to continue, so the web keeps the device's own wait
+    if !preview || cfg!(target_arch = "wasm32") {
+        return device.poll(wgpu::PollType::Wait { submission_index: submission, timeout: None }).map(drop).map_err(|e| e.to_string());
+    }
+
+    let (send, done) = std::sync::mpsc::channel();
+    queue.on_submitted_work_done(move || {
+        let _ = send.send(());
+    });
+    loop {
+        device.poll(wgpu::PollType::Poll).map_err(|e| e.to_string())?;
+        match done.recv_timeout(std::time::Duration::from_millis(1)) {
+            Ok(()) => return Ok(()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("The GPU stopped reporting finished work.".into()),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+/// Limit live staging allocations independently of the size of the persistent texture.
+/// Paint windows are also written in pieces of this size.
+pub(crate) const MAX_PENDING_BYTES: u64 = 32 << 20;
 
 pub(crate) fn begin_band(device: &wgpu::Device, queue: &wgpu::Queue, budget: Option<&UploadBudget>, pending: &mut u64, bytes: u64) -> Result<(), String> {
+    begin_piece(device, queue, budget, pending, bytes, false)
+}
+
+fn begin_piece(device: &wgpu::Device, queue: &wgpu::Queue, budget: Option<&UploadBudget>, pending: &mut u64, bytes: u64, preview: bool) -> Result<(), String> {
     if *pending + bytes > MAX_PENDING_BYTES {
-        drain(device, queue)?;
+        drain_for(device, queue, preview)?;
         *pending = 0;
     }
     if let Some(budget) = budget {
@@ -68,18 +102,19 @@ pub(crate) fn begin_band(device: &wgpu::Device, queue: &wgpu::Queue, budget: Opt
 }
 
 /// Write `words` to `buffer` in pieces of at most the pending limit, each counted against it,
-/// so a window larger than the limit never goes through staging at once.
+/// so a window larger than the limit never goes through staging at once. A `preview` waits
+/// for earlier pieces without holding the device.
 pub(crate) fn write_words(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     budget: Option<&UploadBudget>,
     pending: &mut u64,
-    buffer: &wgpu::Buffer,
-    words: &[u32],
+    (buffer, words): (&wgpu::Buffer, &[u32]),
+    preview: bool,
 ) -> Result<(), String> {
     let piece = MAX_PENDING_BYTES as usize;
     for (i, bytes) in bytemuck::cast_slice::<u32, u8>(words).chunks(piece).enumerate() {
-        begin_band(device, queue, budget, pending, bytes.len() as u64)?;
+        begin_piece(device, queue, budget, pending, bytes.len() as u64, preview)?;
         queue.write_buffer(buffer, (i * piece) as u64, bytes);
     }
     Ok(())
