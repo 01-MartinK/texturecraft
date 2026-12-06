@@ -106,6 +106,8 @@ pub(crate) struct GpuCompositor {
     pub(super) asynchronous: bool,
     /// Bound each viewport upload even when a brush compiles its pickup pipeline inline.
     viewport_uploads: bool,
+    /// Whether asynchronous compiling also spreads cold uploads over viewport frames (off for previews)
+    uploads_over_frames: bool,
     pub(super) bindings: wgpu::BindGroupLayout,
     pub(super) pipeline_layout: wgpu::PipelineLayout,
     pub(super) filter_gpu: Option<NeighbourhoodGpu>,
@@ -290,6 +292,7 @@ impl GpuCompositor {
             shared_test_kernels: shared,
             asynchronous: false,
             viewport_uploads: false,
+            uploads_over_frames: true,
             bindings,
             pipeline_layout,
             filter_gpu: None,
@@ -2356,9 +2359,10 @@ impl GpuCompositor {
         Ok(self.filter_gpu.is_some())
     }
 
-    /// Whether the background compile of `program`'s pipelines finished, starting it on first use
+    /// Whether `program`'s pipelines are compiled; starts compiling them otherwise (on worker
+    /// threads when [`Self::set_asynchronous_compile`] is on). An error when their compile failed.
     pub(crate) fn pipelines_ready(&mut self, device: &wgpu::Device, program: &CompositeProgram) -> Result<bool, String> {
-        self.pipelines_compiled(device, program, true)
+        self.pipelines_compiled(device, program, self.asynchronous)
     }
 
     /// Like [`Self::pipelines_ready`], but compiles in place when `asynchronous` is off
@@ -2440,7 +2444,13 @@ impl GpuCompositor {
     /// Compile new pipelines on worker threads (the app's viewport) or in place (tests, wasm).
     pub(crate) fn set_asynchronous_compile(&mut self, asynchronous: bool) {
         self.asynchronous = asynchronous && !cfg!(target_arch = "wasm32");
-        self.viewport_uploads = self.asynchronous;
+        self.viewport_uploads = self.asynchronous && self.uploads_over_frames;
+    }
+
+    /// Previews compile on worker threads but keep their surface uploads out of the viewport's frame pacing.
+    pub(crate) fn set_uploads_over_frames(&mut self, uploads_over_frames: bool) {
+        self.uploads_over_frames = uploads_over_frames;
+        self.viewport_uploads = self.asynchronous && uploads_over_frames;
     }
 
     pub(super) fn pipelines(&self) -> std::sync::MutexGuard<'_, CompositePipelines> {

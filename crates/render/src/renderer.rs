@@ -791,6 +791,8 @@ pub struct Renderer {
     failing_gpu_attempts: u32,
     /// The compositor compiles new pipelines on worker threads (`set_asynchronous_compile`)
     asynchronous_compile: bool,
+    /// An asynchronous compositor also spreads cold uploads over viewport frames (`set_uploads_over_frames`)
+    uploads_over_frames: bool,
     /// The compositor takes the pipelines the tests on the shared device share
     /// (`Renderer::share_test_pipelines`)
     shared_test_pipelines: bool,
@@ -1498,6 +1500,7 @@ impl Renderer {
             #[cfg(any(test, feature = "test-support"))]
             failing_gpu_attempts: 0,
             asynchronous_compile: false,
+            uploads_over_frames: true,
             shared_test_pipelines: false,
             capture_texture: None,
             compiles,
@@ -1872,7 +1875,7 @@ impl Renderer {
         let shared_surfaces = !uv_coverage_only && input.uv.shared_surfaces;
         let key = crate::gpu_brush::BrushPipelineKey::from_settings(&input.settings, input.alpha_image.is_some(), shared_surfaces, input.smudge.is_some());
         let pipelines = self.brush_compiles.get(device, &self.compiles, key, true)?.ok_or("The GPU brush pipelines are unavailable.")?;
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles);
+        let compile = (self.asynchronous_compile, self.uploads_over_frames, self.shared_test_pipelines, &self.compiles);
         let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
         compositor.memory_budget = self.memory_budget.bytes();
         let mut brush = self.brush.take().unwrap_or_else(|| crate::gpu_brush::BrushPipeline::new(device));
@@ -1962,7 +1965,7 @@ impl Renderer {
             return;
         }
 
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles);
+        let compile = (self.asynchronous_compile, self.uploads_over_frames, self.shared_test_pipelines, &self.compiles);
         let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
         compositor.memory_budget = self.memory_budget.bytes();
         compositor.make_room(ts);
@@ -2000,8 +2003,12 @@ impl Renderer {
 
     /// A compositor compiling on worker threads when `asynchronous`, and taking the tests' shared
     /// pipelines when `shared`
-    fn new_compositor(device: &wgpu::Device, (asynchronous, shared, compiles): (bool, bool, &Arc<crate::PipelineCompiles>)) -> GpuCompositor {
+    fn new_compositor(
+        device: &wgpu::Device,
+        (asynchronous, uploads_over_frames, shared, compiles): (bool, bool, bool, &Arc<crate::PipelineCompiles>),
+    ) -> GpuCompositor {
         let mut compositor = GpuCompositor::new_with(device, shared, compiles.clone());
+        compositor.set_uploads_over_frames(uploads_over_frames);
         compositor.set_asynchronous_compile(asynchronous);
         compositor
     }
@@ -2036,6 +2043,15 @@ impl Renderer {
         }
     }
 
+    /// Whether an asynchronous compositor spreads cold surface uploads over viewport frames (on by
+    /// default). Previews compile on worker threads but upload without the viewport's pacing.
+    pub fn set_uploads_over_frames(&mut self, uploads_over_frames: bool) {
+        self.uploads_over_frames = uploads_over_frames;
+        if let Some(compositor) = &mut self.compositor {
+            compositor.set_uploads_over_frames(uploads_over_frames);
+        }
+    }
+
     /// Start compiling `program`'s pipelines on worker threads (the current project's variants
     /// at load), so its first composite does not wait for them.
     pub fn prewarm_composite(&mut self, device: &wgpu::Device, program: &CompositeProgram) {
@@ -2053,7 +2069,7 @@ impl Renderer {
             return;
         }
 
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles);
+        let compile = (self.asynchronous_compile, self.uploads_over_frames, self.shared_test_pipelines, &self.compiles);
         self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile)).prewarm(device, program, priority);
     }
 
@@ -2074,7 +2090,7 @@ impl Renderer {
             return Ok(true);
         }
 
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles);
+        let compile = (self.asynchronous_compile, self.uploads_over_frames, self.shared_test_pipelines, &self.compiles);
         self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile)).pipelines_ready(device, program)
     }
 
@@ -2209,7 +2225,7 @@ impl Renderer {
 
         // Owned, so the retry below can borrow the renderer mutably
         let compiles = self.compiles.clone();
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &compiles);
+        let compile = (self.asynchronous_compile, self.uploads_over_frames, self.shared_test_pipelines, &compiles);
         let budget = self.memory_budget.bytes();
         let textures = loop {
             let set = self.sets.get(ts).ok_or("texture set does not exist")?;
@@ -2371,7 +2387,7 @@ impl Renderer {
         rows: std::ops::Range<u32>,
         program: &CompositeProgram,
     ) -> Result<Vec<f32>, (String, bool)> {
-        let compile = (false, self.shared_test_pipelines, &self.compiles);
+        let compile = (false, self.uploads_over_frames, self.shared_test_pipelines, &self.compiles);
         let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
         compositor.set_asynchronous_compile(false);
         let band_height = rows.end - rows.start;
@@ -2439,7 +2455,7 @@ impl Renderer {
 
         // Owned, so the retry below can borrow the renderer mutably
         let compiles = self.compiles.clone();
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &compiles);
+        let compile = (self.asynchronous_compile, self.uploads_over_frames, self.shared_test_pipelines, &compiles);
         let budget = self.memory_budget.bytes();
 
         // Budget eviction spares the active set but an allocation retry releases all cached inputs

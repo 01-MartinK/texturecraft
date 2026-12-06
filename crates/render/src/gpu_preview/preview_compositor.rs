@@ -136,6 +136,8 @@ impl PreviewCompositor {
         let setup = crate::gpu_trace::scoped(device, "preview renderer setup", || {
             let renderer = self.renderer.get_or_insert_with(|| {
                 let mut renderer = Renderer::new_with_compiles(device, queue, wgpu::TextureFormat::Rgba8Unorm, self.compiles.clone());
+                renderer.set_uploads_over_frames(false);
+                renderer.set_asynchronous_compile(asynchronous);
                 renderer.set_memory_budget(budget);
                 renderer
             });
