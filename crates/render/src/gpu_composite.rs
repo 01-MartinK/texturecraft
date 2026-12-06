@@ -1134,6 +1134,8 @@ thread_local! {
     pub(crate) static PRE_PASS_TEST_BUDGET: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// Test seam: a smaller paint upload for the pre-pass (its per-chunk windows)
     pub(crate) static PRE_PASS_TEST_PAINT_WORDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Test seam: shorter whole-set pre-pass stripes
+    pub(crate) static PRE_PASS_TEST_STRIPE_ROWS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// Tests: the per-chunk paint windows the pre-pass uploaded
     pub(crate) static PRE_PASS_CHUNK_WINDOWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: the chunks that uploaded banded inputs (`BandedInputs::upload`)
