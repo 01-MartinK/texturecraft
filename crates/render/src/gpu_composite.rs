@@ -1144,8 +1144,6 @@ thread_local! {
     pub(crate) static BANDED_UPLOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: the waits for earlier chunks before a chunk's paint and banded inputs upload
     pub(crate) static UPLOAD_WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Test seam: background preparation finds each earlier submission finished on the GPU
-    pub(crate) static WARM_GPU_FINISHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Bound scratch by the adapter limits and the shader's 32-bit word addressing.

@@ -101,7 +101,7 @@ impl PaintTileCache {
             if alone > limit {
                 return None;
             }
-            let capacity = alone.saturating_mul(2).min(limit);
+            let capacity = alone.saturating_mul(2).next_power_of_two().min(limit);
             let mut plan = fill(None, base)?;
             plan.restart = Some(Some(capacity));
             return Some(plan);

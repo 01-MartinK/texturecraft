@@ -1971,17 +1971,7 @@ impl Renderer {
     }
 
     /// Prepare a batch of committed lower material without modifying the display textures.
-    /// One step of preparing `job`; further windows may run in it until `deadline`, the frame's
-    /// remaining time, while the GPU has finished the earlier ones
-    pub fn warm_material_below(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        ts: usize,
-        program: &Arc<CompositeProgram>,
-        job: &MaterialCacheJob,
-        deadline: Option<std::time::Instant>,
-    ) {
+    pub fn warm_material_below(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ts: usize, program: &Arc<CompositeProgram>, job: &MaterialCacheJob) {
         let Some(set) = self.sets.get(ts) else {
             job.set(MaterialCacheState::Retry);
             return;
@@ -1997,7 +1987,6 @@ impl Renderer {
         let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles);
         let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
         compositor.memory_budget = self.memory_budget.bytes();
-        compositor.warm_deadline = deadline;
         compositor.make_room(ts);
         let result = crate::gpu_trace::scoped(device, "GPU paint cache preparation", || {
             compositor.prepare_material_below((device, queue), program, (ts, set.size, set.shift), job)

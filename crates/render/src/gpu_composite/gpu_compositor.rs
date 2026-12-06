@@ -18,20 +18,6 @@ use super::{
     paint_windows, pipelines, pre_pass_budget, pre_pass_paint_words, scratch_limit, udim, validate_triangle_grid, write_input, write_separate_bakes,
 };
 
-/// Whether background preparation may start another window in this step: the frame has time
-/// left, and the GPU already finished `last`, which also retired the staging of its writes
-fn background_may_continue(device: &wgpu::Device, deadline: Option<std::time::Instant>, last: Option<&wgpu::SubmissionIndex>) -> bool {
-    if !deadline.is_some_and(|deadline| std::time::Instant::now() < deadline) {
-        return false;
-    }
-    let Some(last) = last else { return false };
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    if super::WARM_GPU_FINISHED.get() {
-        let _ = device.poll(wgpu::PollType::Wait { submission_index: Some(last.clone()), timeout: None });
-    }
-    device.poll(wgpu::PollType::Wait { submission_index: Some(last.clone()), timeout: Some(std::time::Duration::ZERO) }).is_ok()
-}
-
 /// Bytes per texel a flatten capture writes: four f32 ([`super::FlattenCapture`])
 const CAPTURE_BYTES_PER_TEXEL: u32 = 16;
 // Keep the prefix's input atlases and maps separate from the live stack and its anchor captures.
@@ -192,9 +178,6 @@ pub(crate) struct GpuCompositor {
     #[cfg(not(target_arch = "wasm32"))]
     warm_slot: Arc<WarmSlot>,
     warm_fence: Option<wgpu::SubmissionIndex>,
-    /// Background preparation may start further windows in its step until then (the frame's
-    /// remaining time); without it, one window per step
-    pub(crate) warm_deadline: Option<std::time::Instant>,
     warm_paint_upload: Option<wgpu::Buffer>,
     /// Bytes of the last update's working space and paint upload (tests report them)
     pub(super) update_bytes: [u64; 2],
@@ -362,7 +345,6 @@ impl GpuCompositor {
             #[cfg(not(target_arch = "wasm32"))]
             warm_slot: WarmSlot::for_device(device),
             warm_fence: None,
-            warm_deadline: None,
             warm_paint_upload: None,
             update_bytes: [0; 2],
         }
@@ -2186,40 +2168,29 @@ impl GpuCompositor {
             let bytes = paint_bytes + if banded.any() { banded.bytes(program, source_size.1, input_band) } else { 0 };
             if pending_bytes + bytes > (max_words * 4) as u64 && last_submission.is_some() {
                 if let Some(cursor) = &mut warm_window {
-                    // Continue only on time left and a finished GPU, never with a wait
-                    if !background_may_continue(device, self.warm_deadline, last_submission.as_ref()) {
-                        cursor.paint_words = max_words;
-                        cursor.next = index;
-                        self.warm_fence = last_submission;
-                        return Err(GPU_PIPELINES_PENDING.into());
-                    }
-                    last_submission = None;
-                } else {
-                    #[cfg(all(test, not(target_arch = "wasm32")))]
-                    super::UPLOAD_WAITS.set(super::UPLOAD_WAITS.get() + 1);
-                    device.poll(wgpu::PollType::Wait { submission_index: last_submission.take(), timeout: None }).map_err(|e| e.to_string())?;
+                    cursor.paint_words = max_words;
+                    cursor.next = index;
+                    self.warm_fence = last_submission;
+                    return Err(GPU_PIPELINES_PENDING.into());
                 }
+                #[cfg(all(test, not(target_arch = "wasm32")))]
+                super::UPLOAD_WAITS.set(super::UPLOAD_WAITS.get() + 1);
+                device.poll(wgpu::PollType::Wait { submission_index: last_submission.take(), timeout: None }).map_err(|e| e.to_string())?;
                 pending_bytes = 0;
 
                 // The wait also retired the staged paint
                 staged = 0;
             }
 
-            // A background window would drain the staged paint first: continue once the GPU
-            // retired it, or on a later frame
+            // A background window would drain the staged paint first: continue on a later frame instead
             if staged > 0
                 && staged + paint_bytes > crate::gpu_memory::upload_budget::MAX_PENDING_BYTES
                 && let Some(cursor) = &mut warm_window
             {
-                if !background_may_continue(device, self.warm_deadline, last_submission.as_ref()) {
-                    cursor.paint_words = max_words;
-                    cursor.next = index;
-                    self.warm_fence = Some(queue.submit([]));
-                    return Err(GPU_PIPELINES_PENDING.into());
-                }
-                last_submission = None;
-                pending_bytes = 0;
-                staged = 0;
+                cursor.paint_words = max_words;
+                cursor.next = index;
+                self.warm_fence = Some(queue.submit([]));
+                return Err(GPU_PIPELINES_PENDING.into());
             }
 
             let [paint_x, paint_y, paint_columns, paint_rows] = window.params();
@@ -2728,52 +2699,6 @@ mod tests {
         assert!(compositor.paint_tiles.is_none());
     }
 
-    /// A background block of many small windows prepares further windows in one step while the
-    /// frame has time and the GPU finished the earlier ones, and stops at one without time
-    #[test]
-    fn background_windows_continue_in_one_step_only_while_the_frame_has_time() {
-        use texturecraft_core::Layer;
-
-        let Some(gpu) = Headless::for_required_tests() else { return };
-        let (device, queue) = (&gpu.device, &gpu.queue);
-        let size = (256, 256);
-        let color = Channel::BaseColor;
-        let mut project = Project::new("Windows", "builtin:plane");
-        project.texture_sets.push(TextureSet::new("Plane", 0, size.0));
-        let lower = project.alloc_id();
-        project.insert_layer(0, Layer::new(lower, "Lower", LayerKind::Paint, &[color]), None, false).unwrap();
-        let upper = project.alloc_id();
-        project.insert_layer(0, Layer::new(upper, "Active", LayerKind::Paint, &[color]), None, false).unwrap();
-        let mut pixels = PixelStore::default();
-        for (x, y) in (0..4).flat_map(|y| (0..4).map(move |x| (x * 64, y * 64))) {
-            pixels.layer_mut(lower, color, size).set(x, y, &[40_000, 0, 0, u16::MAX]);
-        }
-        let mut program = CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
-        program.cache_material_below(upper, Arc::new(()), 0, None);
-        let program = Arc::new(program);
-
-        let step = |deadline: Option<std::time::Instant>| {
-            let mut compositor = GpuCompositor::new(device);
-            compositor.make_room(0);
-            // One horizontal pair of 64-pixel paint tiles fits in an upload
-            compositor.paint_word_limit = Some(2 * 64 * 64 * 2 + 32);
-            compositor.warm_deadline = deadline;
-            let job = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [size.0, size.1]));
-            let result = compositor.prepare_material_below((device, queue), &program, (0, size, 0), &job);
-            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-            let next = compositor.warm_capture.as_ref().map_or(0, |capture| capture.window.next);
-            (result.is_ok() && job.state() == MaterialCacheState::Ready, next)
-        };
-        let later = || Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
-
-        WARM_GPU_FINISHED.set(true);
-        assert_eq!(step(None), (false, 1), "without the frame's time, one window per step");
-        assert_eq!(step(Some(std::time::Instant::now())), (false, 1), "no time left");
-        let (ready, next) = step(later());
-        WARM_GPU_FINISHED.set(false);
-        assert!(ready || next > 1, "a finished GPU and time left continue the block");
-    }
-
     #[test]
     fn warm_paint_windows_resume_without_waiting_or_repeating_the_whole_set_filter() {
         use crate::gpu_neighbourhood::WHOLE_SET_TEST_REACH;
@@ -2961,7 +2886,7 @@ mod tests {
         let job = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [128, 128]));
         let (device, queue) = (&gpu.device, &gpu.queue);
         gpu.renderer.set_texture_sets(device, queue, &[(size, 0)], 1);
-        gpu.renderer.warm_material_below(device, queue, 0, &cached, &job, None);
+        gpu.renderer.warm_material_below(device, queue, 0, &cached, &job);
         assert_eq!(job.state(), MaterialCacheState::Ready);
         let mut draw = |program: &CompositeProgram| {
             gpu.renderer.composite_on_gpu(device, queue, 0, program).unwrap();

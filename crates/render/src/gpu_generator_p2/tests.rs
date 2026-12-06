@@ -431,7 +431,7 @@ fn warm_micro_anchor_readers_with_different_bake_inputs_finish_their_page() {
     gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((TILE, TILE), 0)], 1);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while job.state() == MaterialCacheState::Pending {
-        gpu.renderer.warm_material_below(&gpu.device, &gpu.queue, 0, &program, &job, None);
+        gpu.renderer.warm_material_below(&gpu.device, &gpu.queue, 0, &program, &job);
         assert!(std::time::Instant::now() < deadline, "the second reader's upload never finished");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
