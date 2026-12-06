@@ -1329,6 +1329,8 @@ impl GpuCompositor {
                 Err(mpsc::TryRecvError::Empty) => return Err(GPU_PIPELINES_PENDING.into()),
             }
         }
+        // A browser device cannot move to a worker thread, so wasm builds the codec in place
+        #[cfg(not(target_arch = "wasm32"))]
         if self.asynchronous {
             let (send, receive) = mpsc::sync_channel(1);
             let device = device.clone();
