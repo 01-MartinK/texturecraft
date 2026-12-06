@@ -255,11 +255,11 @@ impl CompositePipelines {
                         module.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
                     }
 
-                    // The viewport can use the pipeline while the cache snapshot is written
+                    // The viewport can use the pipeline before the cache snapshot is written
                     let round_finished = owner.finish();
                     let _ = sender.send(compiled);
                     if round_finished {
-                        owner.save();
+                        owner.schedule_save();
                     }
                 });
                 // A worker that could not start compiled nothing, so the next request queues it again

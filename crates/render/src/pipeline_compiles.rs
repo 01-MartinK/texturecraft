@@ -71,8 +71,9 @@ impl PipelineCompiles {
         crate::cached_pipelines::register(&self.device, cache)
     }
 
-    /// Write the cache file when pipelines compiled since it was last written (after a round,
-    /// and at exit). A failed write is logged: the next start compiles as without it.
+    /// Write the cache file now when pipelines compiled since it was last written (at exit; the
+    /// compile queue saves in the background). A failed write is logged: the next start compiles
+    /// as without it.
     pub fn save(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(disk) = self.device.disk.get()
@@ -80,6 +81,12 @@ impl PipelineCompiles {
         {
             log::warn!("the GPU pipeline cache could not be saved: {error}");
         }
+    }
+
+    /// Write the cache file in the background once no compile is queued
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn schedule_save(&self) {
+        self.device.schedule_save();
     }
 
     /// The cache new pipelines compile with

@@ -43,7 +43,7 @@ impl FilterPipelines {
                     let last = owner.finish();
                     let _ = send.send(result);
                     if last {
-                        owner.save();
+                        owner.schedule_save();
                     }
                 });
                 let ticket = ticket.map_err(|error| {

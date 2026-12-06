@@ -77,7 +77,7 @@ impl WarmUpload {
                 let result = crate::gpu_trace::scoped(device, "background material input", || {
                     let input = upload(device, &queue, &control);
                     // Even cancellation or a partial final window can leave writes on the queue
-                    drain(device, &queue)?;
+                    drain(device, &queue, false)?;
                     input
                 })
                 .and_then(|input| input);
@@ -128,7 +128,7 @@ mod tests {
         let upload = |budget_bytes| {
             WarmUpload::start(&slot, &gpu.queue, budget_bytes, |device, queue, budget| {
                 let input = IdBake { size: [2, 1], data: Arc::new(vec![1.0; 6]) };
-                Ok(UploadedInput::IdBake(0, IdBakeCache::upload(device, queue, &input, Some(budget))?))
+                Ok(UploadedInput::IdBake(0, IdBakeCache::upload(device, queue, &input, Some(budget), false)?))
             })
             .unwrap()
         };
@@ -165,7 +165,7 @@ mod tests {
         let slot = WarmSlot::for_device(&gpu.device);
         let mut upload = WarmUpload::start(&slot, &gpu.queue, 64, move |device, queue, budget| {
             let input = IdBake { size: [2, 1], data: Arc::new(vec![1.0; 6]) };
-            let cache = IdBakeCache::upload(device, queue, &input, Some(budget))?;
+            let cache = IdBakeCache::upload(device, queue, &input, Some(budget), false)?;
             ready.send(()).unwrap();
             next.recv().unwrap();
             Ok(UploadedInput::IdBake(0, cache))

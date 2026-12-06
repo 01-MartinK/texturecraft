@@ -1,16 +1,16 @@
 //! Drives the `texturecraft-cli` binary.
 
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 use serde_json::Value;
 
-use super::{cli_binary, workdir};
+use super::{cli_command, workdir};
 
 fn cli(args: &[&str]) -> Output {
     // A settings folder without saved settings keeps the machine's desktop settings out of the tests
     let no_settings = std::env::temp_dir().join(format!("tc-cli-no-settings-{}", std::process::id()));
-    Command::new(cli_binary()).args(args).env("TEXTURECRAFT_DATA_DIR", no_settings).output().unwrap()
+    cli_command().args(args).env("TEXTURECRAFT_DATA_DIR", no_settings).output().unwrap()
 }
 
 fn ok(args: &[&str]) -> String {
@@ -130,7 +130,7 @@ fn info_on_a_mesh_reports_uvs() {
 fn serve_takes_the_automation_root_spelling_too() {
     use std::io::Write as _;
     let d = workdir("process-automation-root");
-    let mut child = Command::new(cli_binary())
+    let mut child = cli_command()
         .args(["serve", "--automation-write-root", p(&d)])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -180,7 +180,7 @@ fn render_without_a_gpu_points_to_path_tracing() {
     let out = d.join("cube.png");
     let absent = if cfg!(target_os = "macos") { "dx12" } else { "metal" };
     let render = |extra: &[&str]| {
-        Command::new(cli_binary())
+        cli_command()
             .env("WGPU_BACKEND", absent)
             .env_remove("WGPU_ADAPTER_NAME")
             .env_remove("WGPU_POWER_PREF")

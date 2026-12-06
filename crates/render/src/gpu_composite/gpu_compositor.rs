@@ -939,15 +939,16 @@ impl GpuCompositor {
         }
 
         self.id_bakes.remove(&ts);
+        let preview = self.preview;
         #[cfg(not(target_arch = "wasm32"))]
         if is_warm_set(ts) {
             let id_bake = id_bake.clone();
             return self.start_warm_upload(queue, move |device, queue, budget| {
-                Ok(UploadedInput::IdBake(ts, IdBakeCache::upload(device, queue, &id_bake, Some(budget))?))
+                Ok(UploadedInput::IdBake(ts, IdBakeCache::upload(device, queue, &id_bake, Some(budget), preview)?))
             });
         }
 
-        let cache = IdBakeCache::upload(device, queue, id_bake, None)?;
+        let cache = IdBakeCache::upload(device, queue, id_bake, None, preview)?;
         let view = cache.view.clone();
         self.id_bakes.insert(ts, cache);
         Ok(Some(view))
@@ -1133,6 +1134,7 @@ impl GpuCompositor {
 
         if self.tile_images.get(&ts).is_none_or(|atlas| !atlas.matches(&gray, &color, raw)) {
             self.tile_images.remove(&ts);
+            let preview = self.preview;
             #[cfg(not(target_arch = "wasm32"))]
             if is_warm_set(ts) {
                 let gray: Vec<_> = gray.into_iter().cloned().collect();
@@ -1146,7 +1148,7 @@ impl GpuCompositor {
                     }
                     let gray: Vec<_> = gray.iter().collect();
                     let color: Vec<_> = color.iter().map(|(image, mips)| (image, *mips)).collect();
-                    let atlas = TileImageAtlas::new(device, queue, &gray, &color, &raw, depth.as_ref(), Some(budget))?;
+                    let atlas = TileImageAtlas::new((device, queue), &gray, &color, &raw, depth.as_ref(), Some(budget), preview)?;
                     Ok(UploadedInput::Atlas(ts, Box::new(atlas), depth))
                 });
             }
@@ -1154,7 +1156,7 @@ impl GpuCompositor {
             if self.projector_depth.is_none() && raw.iter().any(|plane| plane.raster.is_some()) {
                 self.projector_depth = Some(crate::gpu_image_source::GpuProjectorDepth::new(device)?);
             }
-            let atlas = TileImageAtlas::new(device, queue, &gray, &color, raw, self.projector_depth.as_ref(), None)?;
+            let atlas = TileImageAtlas::new((device, queue), &gray, &color, raw, self.projector_depth.as_ref(), None, preview)?;
             self.tile_images.insert(ts, atlas);
         }
         Ok(self.tile_images.get(&ts))
@@ -1343,7 +1345,7 @@ impl GpuCompositor {
         }
         // A browser device cannot move to a worker thread, so wasm builds the codec in place
         // On native, the device's pipeline worker compiles it like the other requested pipelines
-        // and saves the pipeline cache after its round
+        // and queues the pipeline cache's save after its round
         #[cfg(not(target_arch = "wasm32"))]
         if self.asynchronous {
             let (send, receive) = mpsc::sync_channel(1);
@@ -1362,7 +1364,7 @@ impl GpuCompositor {
                 let last = owner.finish();
                 let _ = send.send(result);
                 if last {
-                    owner.save();
+                    owner.schedule_save();
                 }
             });
             if let Err(error) = queued {

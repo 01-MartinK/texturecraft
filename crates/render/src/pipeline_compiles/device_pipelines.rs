@@ -4,7 +4,7 @@ use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::OnceLock;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 /// Compiled handles and driver data belong to a device. Each renderer keeps its own progress and inputs.
 #[derive(Default)]
@@ -19,31 +19,30 @@ pub(crate) struct DevicePipelines {
     pub(crate) disk: OnceLock<DiskPipelineCache>,
     /// A background save of the disk cache is queued
     #[cfg(not(target_arch = "wasm32"))]
-    save_queued: AtomicBool,
+    save_queued: Arc<AtomicBool>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl DevicePipelines {
     /// Write newly compiled driver data soon, so a process that ends without closing (headless
-    /// rendering, automation) keeps it. One background save is queued at a time and writes
-    /// everything compiled until it runs.
+    /// rendering, automation) keeps it. One background save waits at a time, until no compile is
+    /// queued, and writes everything compiled until it runs.
     pub(crate) fn schedule_save(self: &Arc<Self>) {
-        if !self.disk.get().is_some_and(DiskPipelineCache::unsaved) || self.save_queued.swap(true, Ordering::AcqRel) {
+        if !self.disk.get().is_some_and(DiskPipelineCache::unsaved) {
             return;
         }
 
-        let owner = self.clone();
-        let queued = self.queue.submit(crate::compile_queue::Priority::Background, move || {
-            owner.save_queued.store(false, Ordering::Release);
-            if let Some(cache) = owner.disk.get()
+        // A waiting save does not keep the pipelines alive, so closing still saves them in Drop
+        // A save that cannot be queued is retried by the next compile and made at exit
+        let owner = Arc::downgrade(self);
+        let _ = self.queue.submit_when_idle(&self.save_queued, move || {
+            if let Some(owner) = owner.upgrade()
+                && let Some(cache) = owner.disk.get()
                 && let Err(error) = cache.save()
             {
                 log::warn!("the GPU pipeline cache could not be saved: {error}");
             }
         });
-        if queued.is_err() {
-            self.save_queued.store(false, Ordering::Release);
-        }
     }
 }
 

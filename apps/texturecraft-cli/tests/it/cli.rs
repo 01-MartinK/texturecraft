@@ -38,11 +38,7 @@ fn relative_data_folder_in_a_non_unicode_working_directory_reports_a_usage_error
     let cwd = root.join(std::ffi::OsStr::from_bytes(b"cwd-\xff"));
     std::fs::create_dir(&cwd).unwrap();
 
-    let output = std::process::Command::new(super::cli_binary())
-        .current_dir(cwd)
-        .args(["--no-prefs", "--data-folder", "studio", "info", "builtin:cube"])
-        .output()
-        .unwrap();
+    let output = super::cli_command().current_dir(cwd).args(["--no-prefs", "--data-folder", "studio", "info", "builtin:cube"]).output().unwrap();
 
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("--data-folder"));

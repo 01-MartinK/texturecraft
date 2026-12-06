@@ -9,6 +9,7 @@ pub(crate) enum Priority {
 mod native {
     use super::Priority;
     use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError, Weak};
 
     type Work = Box<dyn FnOnce() + Send>;
@@ -25,8 +26,8 @@ mod native {
     }
 
     /// One interactive lane per device for the viewport and the brush, and a pool for background
-    /// and preview compiles. A running background job never holds up interactive work. Driver work
-    /// and disk I/O run outside the queue lock.
+    /// and preview compiles that takes waiting interactive work first. A running background job
+    /// never holds up interactive work. Driver work and disk I/O run outside the queue lock.
     pub(crate) struct CompileQueue(Mutex<Pending>);
 
     impl Default for CompileQueue {
@@ -107,16 +108,85 @@ mod native {
             Ok(Ticket { queue: Arc::downgrade(self), id, interactive: priority == Priority::Interactive })
         }
 
-        /// Make sure a worker will take the next job of `lane`
-        fn start_worker(self: &Arc<Self>, pending: &mut Pending, lane: Priority) -> std::io::Result<()> {
-            let needed = match lane {
-                Priority::Interactive => !pending.interactive_worker,
-                Priority::Background => pending.background_running < pending.background_workers,
-            };
-            if !needed {
+        /// Run `job` once no work waits in either lane, so one run covers what the queued work adds.
+        /// While `queued` is set a run already waits and this call adds none.
+        pub(crate) fn submit_when_idle(self: &Arc<Self>, queued: &Arc<AtomicBool>, job: impl Fn() + Send + Sync + 'static) -> std::io::Result<()> {
+            if queued.swap(true, Ordering::AcqRel) {
                 return Ok(());
             }
 
+            let submitted = self.queue_when_idle(queued.clone(), Arc::new(job));
+            if submitted.is_err() {
+                queued.store(false, Ordering::Release);
+            }
+            submitted
+        }
+
+        fn queue_when_idle(self: &Arc<Self>, queued: Arc<AtomicBool>, job: Arc<dyn Fn() + Send + Sync>) -> std::io::Result<()> {
+            let queue = Arc::downgrade(self);
+            let ticket = self.submit(Priority::Background, move || {
+                // Popped, the job is no longer queued itself. Queued again behind waiting work, it
+                // checks next only after that work was taken, so it never spins on its own
+                if let Some(queue) = queue.upgrade()
+                    && queue.has_waiting_work()
+                    && queue.queue_when_idle(queued.clone(), job.clone()).is_ok()
+                {
+                    return;
+                }
+                queued.store(false, Ordering::Release);
+                job();
+            });
+            ticket.map(|_ticket| ())
+        }
+
+        /// Keep the interactive worker and every pool thread busy until the returned senders drop,
+        /// so work submitted meanwhile stays queued
+        #[cfg(test)]
+        pub(crate) fn occupy_workers(self: &Arc<Self>) -> Vec<std::sync::mpsc::Sender<()>> {
+            let workers = 1 + self.0.lock().unwrap_or_else(PoisonError::into_inner).background_workers;
+            let (started, running) = std::sync::mpsc::channel();
+            let release = (0..workers)
+                .map(|_| {
+                    let (release, blocked) = std::sync::mpsc::channel::<()>();
+                    let started = started.clone();
+                    self.submit(Priority::Interactive, move || {
+                        let _ = started.send(());
+                        let _ = blocked.recv();
+                    })
+                    .expect("a compile worker starts");
+                    release
+                })
+                .collect();
+            for _ in 0..workers {
+                running.recv().expect("every worker took a blocking job");
+            }
+            release
+        }
+
+        fn has_waiting_work(&self) -> bool {
+            let pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            !pending.interactive.is_empty() || !pending.background.is_empty()
+        }
+
+        /// Make sure a worker will take the next job of `lane`. Interactive work beside a busy
+        /// interactive worker also starts a free pool thread, so a burst gets the pool's cores.
+        fn start_worker(self: &Arc<Self>, pending: &mut Pending, lane: Priority) -> std::io::Result<()> {
+            let pool_free = pending.background_running < pending.background_workers;
+            match lane {
+                Priority::Interactive if !pending.interactive_worker => self.spawn(pending, Priority::Interactive),
+                Priority::Interactive => {
+                    // Without a pool thread the interactive worker still takes the job after its current one
+                    if pool_free && let Err(error) = self.spawn(pending, Priority::Background) {
+                        log::debug!("no pool thread could start for interactive GPU pipeline work: {error}");
+                    }
+                    Ok(())
+                }
+                Priority::Background if pool_free => self.spawn(pending, Priority::Background),
+                Priority::Background => Ok(()),
+            }
+        }
+
+        fn spawn(self: &Arc<Self>, pending: &mut Pending, lane: Priority) -> std::io::Result<()> {
             let name = match lane {
                 Priority::Interactive => "gpu-pipeline-compiler",
                 Priority::Background => "gpu-pipeline-background",
@@ -136,7 +206,8 @@ mod native {
                     let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
                     let next = match lane {
                         Priority::Interactive => pending.interactive.pop_front(),
-                        Priority::Background => pending.background.pop_front(),
+                        // A pool thread takes waiting interactive work first
+                        Priority::Background => pending.interactive.pop_front().or_else(|| pending.background.pop_front()),
                     };
                     let Some((_, job)) = next else {
                         match lane {
@@ -198,6 +269,56 @@ mod native {
             drop(send);
             drop(background);
             assert_eq!(results.into_iter().collect::<Vec<_>>(), ["other set"]);
+        }
+
+        #[test]
+        fn an_interactive_burst_also_runs_on_a_pool_thread() {
+            // Bounds only a failure: without a pool thread the second job waits for the first
+            const FAILURE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+            let queue = Arc::new(CompileQueue::with_background_workers(1));
+            let (unblock, blocked) = mpsc::channel::<()>();
+            let (started, running) = mpsc::channel();
+            queue
+                .submit(Priority::Interactive, move || {
+                    started.send(()).unwrap();
+                    let _ = blocked.recv();
+                })
+                .unwrap();
+            running.recv().unwrap();
+
+            let (send, ran) = mpsc::channel();
+            queue.submit(Priority::Interactive, move || send.send(()).unwrap()).unwrap();
+            let beside_busy_worker = ran.recv_timeout(FAILURE_WAIT).is_ok();
+            drop(unblock);
+            assert!(beside_busy_worker, "the second interactive job waited for the busy interactive worker");
+        }
+
+        #[test]
+        fn a_job_waiting_for_idle_runs_once_after_the_queued_work() {
+            let queue = Arc::new(CompileQueue::with_background_workers(1));
+            let (unblock, blocked) = mpsc::channel::<()>();
+            let (started, running) = mpsc::channel();
+            queue
+                .submit(Priority::Background, move || {
+                    started.send(()).unwrap();
+                    let _ = blocked.recv();
+                })
+                .unwrap();
+            running.recv().unwrap();
+
+            let (send, results) = mpsc::channel();
+            let queued = Arc::new(AtomicBool::new(false));
+            for name in ["first compile", "second compile"] {
+                let compiled = send.clone();
+                queue.submit(Priority::Background, move || compiled.send(name).unwrap()).unwrap();
+                let save = send.clone();
+                queue.submit_when_idle(&queued, move || save.send("save").unwrap()).unwrap();
+            }
+            drop(send);
+            drop(unblock);
+
+            assert_eq!(results.into_iter().collect::<Vec<_>>(), ["first compile", "second compile", "save"]);
         }
     }
 }

@@ -42,13 +42,9 @@ impl UploadBudget {
     }
 }
 
-/// Submit the staged writes and retire their staging memory before starting the next window.
-pub(crate) fn drain(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String> {
-    drain_for(device, queue, false)
-}
-
-/// [`drain`]; a `preview` waits without holding the device ([`wait_for_submission`])
-fn drain_for(device: &wgpu::Device, queue: &wgpu::Queue, preview: bool) -> Result<(), String> {
+/// Submit the staged writes and retire their staging memory before starting the next window. A
+/// `preview` waits without holding the device ([`wait_for_submission`]).
+pub(crate) fn drain(device: &wgpu::Device, queue: &wgpu::Queue, preview: bool) -> Result<(), String> {
     let submission = queue.submit([]);
     #[cfg(all(test, not(target_arch = "wasm32")))]
     crate::gpu_composite::UPLOAD_WAITS.set(crate::gpu_composite::UPLOAD_WAITS.get() + 1);
@@ -85,13 +81,18 @@ pub(crate) fn wait_for_submission(device: &wgpu::Device, queue: &wgpu::Queue, su
 /// Paint windows are also written in pieces of this size.
 pub(crate) const MAX_PENDING_BYTES: u64 = 32 << 20;
 
-pub(crate) fn begin_band(device: &wgpu::Device, queue: &wgpu::Queue, budget: Option<&UploadBudget>, pending: &mut u64, bytes: u64) -> Result<(), String> {
-    begin_piece(device, queue, budget, pending, bytes, false)
-}
-
-fn begin_piece(device: &wgpu::Device, queue: &wgpu::Queue, budget: Option<&UploadBudget>, pending: &mut u64, bytes: u64, preview: bool) -> Result<(), String> {
+/// Count `bytes` more of staged writes, first draining the earlier ones when they would pass the
+/// pending limit. A `preview` waits for them without holding the device.
+pub(crate) fn begin_band(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    budget: Option<&UploadBudget>,
+    pending: &mut u64,
+    bytes: u64,
+    preview: bool,
+) -> Result<(), String> {
     if *pending + bytes > MAX_PENDING_BYTES {
-        drain_for(device, queue, preview)?;
+        drain(device, queue, preview)?;
         *pending = 0;
     }
     if let Some(budget) = budget {
@@ -114,7 +115,7 @@ pub(crate) fn write_words(
 ) -> Result<(), String> {
     let piece = MAX_PENDING_BYTES as usize;
     for (i, bytes) in bytemuck::cast_slice::<u32, u8>(words).chunks(piece).enumerate() {
-        begin_piece(device, queue, budget, pending, bytes.len() as u64, preview)?;
+        begin_band(device, queue, budget, pending, bytes.len() as u64, preview)?;
         queue.write_buffer(buffer, (i * piece) as u64, bytes);
     }
     Ok(())

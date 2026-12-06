@@ -64,8 +64,7 @@ impl<T: Clone + Send + 'static> BrushCompile<T> {
                     let _ = send.send(result);
                     if last {
                         // A foreground handoff only takes the compile. Publish the disk snapshot on the worker.
-                        let queue = owner.device_pipelines().queue.clone();
-                        let _ = queue.submit(Priority::Background, move || owner.save());
+                        owner.schedule_save();
                     }
                 });
                 match queued {

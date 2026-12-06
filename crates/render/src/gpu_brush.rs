@@ -203,12 +203,15 @@ mod tests {
             })
             .unwrap();
 
-        let (ready, done) = mpsc::channel();
         assert!(!gpu.renderer.prewarm_gpu_brush(&gpu.device, key(BrushAlpha::Round)));
-        queue.submit(Priority::Interactive, move || ready.send(()).unwrap()).unwrap();
         unblock.send(()).unwrap();
-        done.recv_timeout(WAIT_TIMEOUT).unwrap();
-        assert!(gpu.renderer.prewarm_gpu_brush(&gpu.device, key(BrushAlpha::Round)), "the worker prepared the selected brush before queued warmup");
+
+        // A pool thread may run later interactive work beside the compile, so wait for the compile itself
+        let waiting_since = std::time::Instant::now();
+        while !gpu.renderer.prewarm_gpu_brush(&gpu.device, key(BrushAlpha::Round)) {
+            assert!(waiting_since.elapsed() < WAIT_TIMEOUT, "the worker prepared the selected brush before queued warmup");
+            std::thread::yield_now();
+        }
         release_speculation.send(()).unwrap();
         let warm = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input(BrushAlpha::Round)).unwrap();
         let round = warm.pipeline.clone();
