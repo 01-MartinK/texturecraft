@@ -185,12 +185,16 @@ paths of folders that exist. It refuses to start without both, and reaches no fi
 claude mcp add texturecraft -- /abs/path/to/texturecraft-cli mcp --headless --read-root /work/project --write-root /work/project
 ```
 
-**In the open window**: register plain `texturecraft-cli mcp` (no `--headless`, no roots). While
-agents may use TextureCraft, each tool call goes to the open window, which `mcp` finds by itself
-(no port or token to configure), with files in `Documents/ArtCraft/Agents/TextureCraft`
-(**Edit ▸ Settings ▸ AI Agents** sets other folders and what happens while TextureCraft is closed).
-Today that permission is the *AI agents* switch in the ArtCraft settings, which needs the suite's
-`AI-MCP` flag; without it, `mcp` works without a window and needs both roots, as above.
+**In the open window**: turn agents on in TextureCraft, under **Edit ▸ Settings ▸ AI Agents**: set a
+**Control Port** (1 to 65535; 0, the default, keeps agents out, and **Allow Agent Control** off
+refuses them). Then register plain `texturecraft-cli mcp` (no `--headless`, no roots): each tool
+call goes to the open window, which `mcp` finds by itself through the connection file the window
+publishes in its settings folder (no port or token in the client's configuration), with files in
+`Documents/ArtCraft/Agents/TextureCraft`. With the suite's `AI-MCP` flag, the *AI agents* switch in
+the ArtCraft settings decides instead, and the page also sets the folders and what happens while
+TextureCraft is closed. While agents are off, plain `mcp` works without a window and needs both
+roots, as above. (`texturecraft --control <port>` with `mcp --bridge <port>` still works for now,
+but is deprecated.)
 
 ```sh
 claude mcp add texturecraft -- /abs/path/to/texturecraft-cli mcp

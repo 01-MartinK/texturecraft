@@ -272,8 +272,9 @@ impl eframe::App for Shell {
     }
 }
 
-/// Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI agents) names
-/// TextureCraft, the agent link serves the control channel for `texturecraft-cli mcp` and publishes
+/// Agents in the open window: while agents may use TextureCraft (with the suite's `AI-MCP` flag the
+/// ArtCraft Launcher's switch, Settings › AI agents; without it a Control Port set in Edit › Settings ›
+/// AI Agents), the agent link serves the control channel for `texturecraft-cli mcp` and publishes
 /// `agent-connection.json` in the settings folder `dir` (`texturecraft_ui_egui::agents`), with the
 /// agent settings Edit › Settings › AI Agents saves there. `--control` manages its own server for the
 /// whole run instead.

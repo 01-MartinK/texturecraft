@@ -75,8 +75,7 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
     let frame_width = egui::Frame::window(&ctx.global_style()).total_margin().sum().x;
     let content_width = (viewport.width() - frame_width).clamp(0.0, PAGE_BUTTON.x + PAGE_WIDTH + CONTENT_WIDTH_ALLOWANCE_POINTS);
 
-    // The AI Agents page: on the desktop, with the suite's `AI-MCP` flag (TextureCraft had no agent settings before the
-    // ArtCraft Launcher's switch, so without the flag there is nothing to set)
+    // The AI Agents page: on the desktop, where the window can take agents
     let agents_page = agents_page_shown(app);
     if draft.page == SettingsPage::Agents && !agents_page {
         draft.page = SettingsPage::General;
@@ -148,7 +147,11 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
                                             #[cfg(not(target_arch = "wasm32"))]
                                             if let Some(agents) = &app.agents {
                                                 let status = agents.status().clone();
-                                                craft_automation::ui::agents::AgentsPage::new(AGENTS, &mut draft.agents, &status).mcp_flag(true).show(ui);
+                                                let mcp_flag = agents.mcp_flag();
+                                                craft_automation::ui::agents::AgentsPage::new(AGENTS, &mut draft.agents, &status).mcp_flag(mcp_flag).show(ui);
+                                                if !mcp_flag {
+                                                    own_consent_note(ui, &status);
+                                                }
                                             }
                                         }
                                         SettingsPage::Libraries => {
@@ -187,10 +190,31 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
     }
 }
 
-/// Whether Edit > Settings shows the AI Agents page: on the desktop with the suite's `AI-MCP` flag.
+/// Whether Edit > Settings shows the AI Agents page: on the desktop, where the window can take agents (not a Nightly
+/// profile or a run without saved settings).
 #[cfg(not(target_arch = "wasm32"))]
 fn agents_page_shown(app: &TextureCraftApp) -> bool {
-    app.agents.as_ref().is_some_and(crate::agents::Agents::mcp_flag)
+    app.agents.is_some()
+}
+
+/// Under the AI Agents page without the suite's `AI-MCP` flag: what the Control Port does there, and where the link
+/// stands (the shared page shows its status only with the flag).
+#[cfg(not(target_arch = "wasm32"))]
+fn own_consent_note(ui: &mut Ui, status: &craft_automation::agents::AgentLinkStatus) {
+    ui.add_space(6.0);
+    ui.label(tr("Set a Control Port to let AI agents use this window: texturecraft-cli mcp then finds it by itself. 0 keeps agents out."));
+    let env = craft_ui::runtime::env::Env::of(ui);
+    let words = env.words::<craft_automation::ui::agents::AgentsWords>();
+    let line = if status.launch_flags {
+        words.managed.as_str().to_owned()
+    } else if let Some(problem) = &status.problem {
+        words.problem(problem, texturecraft_automation::agents::APP_NAME)
+    } else if let Some(port) = status.port {
+        words.listening.fill(&[("port", &port.to_string())])
+    } else {
+        tr("Agents can't connect now.").to_owned()
+    };
+    ui.label(line);
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -1,7 +1,8 @@
 //! Agents in the open window: TextureCraft's side of the ArtCraft Launcher's switch.
 //!
-//! While the launcher's *Settings › AI agents* switch names TextureCraft (behind the suite's
-//! `AI-MCP` flag), the desktop app serves agents on loopback and publishes where in its settings
+//! While agents may use TextureCraft ([`allowed_now`]: with the suite's `AI-MCP` flag the
+//! launcher's *Settings › AI agents* switch names it, without the flag a Control Port is set in Edit
+//! › Settings › AI Agents), the desktop app serves agents on loopback and publishes where in its settings
 //! folder (`craft_automation::agents::AgentLink`, in `texturecraft-ui-egui`). Plain
 //! `texturecraft-cli mcp` reads that file before every tool call ([`crate::live`], over the shared
 //! `craft_control::agents::Live`), so an MCP client's configuration holds no port and no token, and
@@ -110,11 +111,19 @@ pub fn write_settings(dir: &Path, settings: &AgentSettings) -> Result<(), String
     Ok(())
 }
 
-/// Whether the person lets agents use TextureCraft now: with the suite's `AI-MCP` flag, the
-/// launcher's switch. TextureCraft had no agent consent of its own before the switch, so without
-/// the flag agents get a session without a window, as `mcp` always gave them.
-pub fn allowed_now() -> bool {
-    shared::agents_allowed(shared::mcp_flag(), shared::launcher_allows(LAUNCHER_APP_ID), false)
+/// TextureCraft's own consent, which decides without the suite's `AI-MCP` flag: a Control Port set
+/// in Edit › Settings › AI Agents (1 to 65535) lets agents use the open window, as in PhotoCraft;
+/// 0, the default, keeps them out. Allow Agent Control off still refuses them
+/// ([`AgentSettings::allow_agent_control`], which the agent link and the CLI check either way).
+pub fn own_consent(settings: &AgentSettings) -> bool {
+    (1..=u32::from(u16::MAX)).contains(&settings.control_port)
+}
+
+/// Whether the person lets agents use TextureCraft now ([`shared::agents_allowed`]): with the
+/// suite's `AI-MCP` flag, the launcher's switch; without it, the app's own consent in `settings`
+/// ([`own_consent`]).
+pub fn allowed_now(settings: &AgentSettings) -> bool {
+    shared::agents_allowed(shared::mcp_flag(), shared::launcher_allows(LAUNCHER_APP_ID), own_consent(settings))
 }
 
 /// The file access of an agent session with these folders: paths relative to the read folder

@@ -1,5 +1,6 @@
-//! Agents in the open window. While the ArtCraft Launcher's switch (Settings › AI agents) lets agents
-//! use TextureCraft, the window serves its control channel on loopback for them, with a token kept in
+//! Agents in the open window. While agents may use TextureCraft (with the suite's `AI-MCP` flag the
+//! ArtCraft Launcher's switch, Settings › AI agents; without it a Control Port set in Edit › Settings
+//! › AI Agents, [`texturecraft_automation::agents::own_consent`]), the window serves its control channel on loopback for them, with a token kept in
 //! its settings folder, and publishes where in `agent-connection.json` beside it; `texturecraft-cli
 //! mcp` reads that file on every tool call. When the switch turns off, the server stops and the file
 //! goes, without a restart. The link, the switch and the Agents page are the framework's
@@ -92,15 +93,16 @@ impl Agents {
         self.link.as_ref().map_or(&self.launch, AgentLink::status)
     }
 
-    /// The suite's `AI-MCP` flag: the launcher's switch decides, and Settings shows the Agents page.
+    /// The suite's `AI-MCP` flag: the launcher's switch decides, and the Agents page shows the folders
+    /// and the closed-app choice.
     pub fn mcp_flag(&self) -> bool {
         self.switch.mcp_flag()
     }
 
-    /// Whether the launcher's switch lets agents use TextureCraft now.
+    /// Whether agents may use TextureCraft now: with the `AI-MCP` flag the launcher's switch, without
+    /// it the app's own consent (a Control Port set on the Agents page).
     pub fn allowed(&self) -> bool {
-        // TextureCraft had no agent consent of its own before the switch.
-        self.switch.allows(false)
+        self.switch.allows(texturecraft_automation::agents::own_consent(&self.settings))
     }
 
     /// Saves `settings` and applies them on the next [`Self::sync`].
@@ -238,8 +240,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// Without the suite's `AI-MCP` flag TextureCraft takes no agents this way: it had no consent of
-    /// its own before the launcher's switch. With `--control` the launch options manage the channel.
+    /// Without the suite's `AI-MCP` flag and with no Control Port set, TextureCraft takes no agents
+    /// this way. With `--control` the launch options manage the channel.
     #[test]
     fn without_the_flag_or_with_control_nothing_listens() {
         let dir = folder("flag");
@@ -252,6 +254,43 @@ mod tests {
         control.sync(&ctx);
         assert!(control.status().launch_flags);
         assert!(!dir.join(CONNECTION_FILE).exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Without the suite's `AI-MCP` flag the app's own consent lets agents into the open window, as
+    /// in PhotoCraft: a Control Port set on the Agents page starts the link and
+    /// publishes the connection `texturecraft-cli mcp` finds; Allow Agent Control off, or the port
+    /// back at 0, stops it again without a restart. The launcher's list means nothing then.
+    #[test]
+    fn without_the_flag_a_control_port_lets_agents_in() {
+        let dir = folder("own-consent");
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut own = agents(&dir, AgentSwitch::fixed(false, false));
+        let mut settings = AgentSettings::default();
+        own.sync(&ctx);
+        assert_eq!(own.status().port, None, "no consent, no listener");
+
+        let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        settings.control_port = u32::from(free);
+        own.set(settings.clone()).unwrap();
+        own.sync(&ctx);
+        assert!(own.allowed(), "a Control Port is the app's own consent without the flag");
+        let port = own.status().port.expect("listening once a Control Port is set");
+        assert!(read_connection(&dir).unwrap().is_some_and(|c| c.port == port), "the CLI finds the window through the connection file");
+
+        settings.allow_agent_control = false;
+        own.set(settings.clone()).unwrap();
+        own.sync(&ctx);
+        assert_eq!(own.status().port, None, "Allow Agent Control off refuses agents");
+        assert!(!dir.join(CONNECTION_FILE).exists());
+
+        settings.allow_agent_control = true;
+        settings.control_port = 0;
+        own.set(settings).unwrap();
+        own.sync(&ctx);
+        assert!(!own.allowed());
+        assert_eq!(own.status().port, None, "the port back at 0 keeps agents out");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -70,8 +70,9 @@ pub(crate) enum Command {
     New(NewArgs),
     /// MCP server on stdio: the open window, or a session without one
     ///
-    /// While ArtCraft Launcher › Settings › AI agents lets agents use TextureCraft (the suite's AI-MCP
-    /// flag), each tool call goes to the open window, found by itself: no port or token to configure.
+    /// While agents may use TextureCraft (a Control Port set in Edit › Settings › AI Agents, or with the
+    /// suite's AI-MCP flag ArtCraft Launcher › Settings › AI agents), each tool call goes to the open
+    /// window, found by itself: no port or token to configure.
     /// Its files are opened and saved only in the agent folders of Edit › Settings › AI Agents
     /// (Documents/ArtCraft/Agents/TextureCraft by default; the roots, when given, replace them).
     /// Otherwise, and with --headless, a session without a window, with file access only below the
@@ -332,7 +333,7 @@ pub(crate) enum UsageError {
     #[error("--bridge drives one app started with --control; it takes neither --headless nor --when-closed")]
     WindowFlagsWithBridge,
     #[error(
-        "--when-closed decides what happens while TextureCraft is closed, and this session works without a window (--headless, or no AI-MCP flag in ArtCraft's flags)"
+        "--when-closed decides what happens while TextureCraft is closed, and this session works without a window (--headless, or agents aren't turned on for TextureCraft)"
     )]
     WhenClosedWithoutWindow,
 }
