@@ -253,11 +253,12 @@ impl CompositePipelines {
                         owner.save();
                     }
                 });
+                // A worker that could not start compiled nothing, so the next request queues it again
                 return match ticket {
-                    Ok(ticket) => PipelineSlot::Compiling(compiled, ticket),
+                    Ok(ticket) => Ok(PipelineSlot::Compiling(compiled, ticket)),
                     Err(error) => {
                         compiles.finish();
-                        PipelineSlot::Failed(error.to_string())
+                        Err(error.to_string())
                     }
                 };
             }
@@ -270,13 +271,13 @@ impl CompositePipelines {
                     if crate::gpu_memory::is_out_of_memory(&error) {
                         module.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
                     }
-                    return PipelineSlot::Failed(error);
+                    return Ok(PipelineSlot::Failed(error));
                 }
             };
             #[cfg(target_arch = "wasm32")]
             let pipeline = compile();
             compiles.compiled();
-            PipelineSlot::Ready(pipeline)
+            Ok(PipelineSlot::Ready(pipeline))
         };
 
         let render = ready_slot(&mut variants.render[usize::from(grouped)], || pipeline("compose", "tc_gpu_composite", grouped), queue_priority)?;
@@ -300,13 +301,18 @@ impl CompositePipelines {
 
 /// The pipeline of `slot`, compiling it with `compile` when it has none yet (see
 /// [`PipelineSlot::ready`]). A compile that ran out of GPU memory leaves the slot empty, so the
-/// retry after the caller freed its cached inputs compiles again; other failures stay.
+/// retry after the caller freed its cached inputs compiles again; other failures stay. A compile
+/// that could not be queued (`compile` returns an error) leaves the slot empty as well.
 fn ready_slot(
     slot: &mut Option<PipelineSlot>,
-    compile: impl FnOnce() -> PipelineSlot,
+    compile: impl FnOnce() -> Result<PipelineSlot, String>,
     priority: Option<Priority>,
 ) -> Result<Option<wgpu::ComputePipeline>, String> {
-    let result = slot.get_or_insert_with(compile).ready(priority.is_none(), priority.unwrap_or(Priority::Interactive));
+    let pending = match slot.take() {
+        Some(pending) => pending,
+        None => compile()?,
+    };
+    let result = slot.insert(pending).ready(priority.is_none(), priority.unwrap_or(Priority::Interactive));
     if result.as_ref().is_err_and(|error| crate::gpu_memory::is_out_of_memory(error)) {
         *slot = None;
     }
@@ -325,12 +331,20 @@ mod tests {
     fn a_compile_out_of_memory_compiles_again_on_retry() {
         let oom = crate::gpu_memory::out_of_memory_error("tc_test_pipeline", "allocation failed");
         let mut slot = Some(PipelineSlot::Failed(oom));
-        assert!(ready_slot(&mut slot, || PipelineSlot::Failed("not compiled: the slot holds a failure".into()), None).is_err());
+        assert!(ready_slot(&mut slot, || Ok(PipelineSlot::Failed("not compiled: the slot holds a failure".into())), None).is_err());
         assert!(slot.is_none(), "the next request compiles again");
 
         let mut slot = Some(PipelineSlot::Failed("validation".into()));
-        assert!(ready_slot(&mut slot, || PipelineSlot::Failed("not compiled: the slot holds a failure".into()), None).is_err());
+        assert!(ready_slot(&mut slot, || Ok(PipelineSlot::Failed("not compiled: the slot holds a failure".into())), None).is_err());
         assert!(slot.is_some(), "a validation failure stays");
+    }
+
+    /// A compile whose worker could not start is queued again on the next request
+    #[test]
+    fn a_compile_that_could_not_be_queued_is_queued_again() {
+        let mut slot = None;
+        let queued = ready_slot(&mut slot, || Err("no compile worker".into()), Some(super::Priority::Background));
+        assert!(queued.is_err() && slot.is_none(), "the failed submission leaves no permanent failure");
     }
 
     #[test]
