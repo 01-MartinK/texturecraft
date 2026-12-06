@@ -9,9 +9,9 @@ struct WebAssets {
 
 static ASSETS: OnceLock<WebAssets> = OnceLock::new();
 
-/// Installs the icon face and the HDR used to light material previews before egui creates its first frame.
-pub fn install(icon_font: Vec<u8>, studio_hdr: Vec<u8>) {
-    ASSETS.get_or_init(|| WebAssets { icon_font, studio_hdr: Mutex::new(Some(studio_hdr)) });
+/// Installs the icon face and any available studio HDR before egui creates its first frame.
+pub fn install(icon_font: Vec<u8>, studio_hdr: Option<Vec<u8>>) {
+    ASSETS.get_or_init(|| WebAssets { icon_font, studio_hdr: Mutex::new(studio_hdr) });
 }
 
 pub(crate) fn icon_font() -> Option<&'static [u8]> {

@@ -15,18 +15,6 @@ const LEVELS: u32 = 6;
 /// How far the studio is turned about the vertical axis (radians) so its key soft box lights the orb from the upper left
 const TURN: f32 = 4.4;
 
-/// The bundled file's bytes
-#[cfg(not(target_arch = "wasm32"))]
-fn studio_hdr() -> std::borrow::Cow<'static, [u8]> {
-    std::borrow::Cow::Borrowed(STUDIO_HDR)
-}
-
-/// Take the preloaded browser file so its raw bytes can be released after prefiltering.
-#[cfg(target_arch = "wasm32")]
-fn studio_hdr() -> std::borrow::Cow<'static, [u8]> {
-    std::borrow::Cow::Owned(crate::web_assets::take_studio().unwrap_or_default())
-}
-
 /// The prefiltered studio
 pub(crate) struct OrbEnvironment {
     /// Level `l` holds reflections for roughness `l / (LEVELS - 1)`
@@ -39,7 +27,14 @@ impl OrbEnvironment {
     /// The studio, decoded and prefiltered by the first caller (about a tenth of a second in release)
     pub(crate) fn get() -> &'static OrbEnvironment {
         static STUDIO: OnceLock<OrbEnvironment> = OnceLock::new();
-        STUDIO.get_or_init(|| OrbEnvironment::from_hdr(&studio_hdr()).unwrap_or_else(OrbEnvironment::fallback))
+        STUDIO.get_or_init(|| {
+            #[cfg(not(target_arch = "wasm32"))]
+            let studio = Self::from_hdr(STUDIO_HDR);
+            #[cfg(target_arch = "wasm32")]
+            let studio = crate::web_assets::take_studio().as_deref().and_then(Self::from_hdr);
+
+            studio.unwrap_or_else(Self::fallback)
+        })
     }
 
     fn from_hdr(bytes: &[u8]) -> Option<OrbEnvironment> {

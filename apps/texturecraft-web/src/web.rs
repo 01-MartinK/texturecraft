@@ -45,7 +45,10 @@ async fn run(canvas: web_sys::HtmlCanvasElement) -> Result<(), String> {
     step(0.5, "Preparing the app…").await;
 
     let icon_font = bundle_asset("Phosphor.ttf", include_bytes!("../../../vendor/egui-phosphor/res/Phosphor.ttf").len()).await?;
-    let studio = bundle_asset("studio_small_09_512.hdr", include_bytes!("../../../assets/hdr/studio_small_09_512.hdr").len()).await?;
+    let studio = bundle_asset("studio_small_09_512.hdr", include_bytes!("../../../assets/hdr/studio_small_09_512.hdr").len())
+        .await
+        .inspect_err(|error| log::warn!("{error}. Using procedural studio lighting"))
+        .ok();
     texturecraft_ui_egui::web_assets::install(icon_font, studio);
 
     // The app starts with no project, like File > Close

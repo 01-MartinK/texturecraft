@@ -16,7 +16,7 @@ The table gives medians from three fresh processes per build, backend and metric
 | WebGL, SwiftShader | 7.17 → 0.73 s | 9.08 → 2.57 s | 11.04 → 30.83 s |
 | WebGL, RTX 3070 | 6.30 → 0.35 s | 7.26 → 0.76 s | 7.19 → 8.95 s |
 
-Adapting background work to the measured frame interval cut software WebGL full-detail time from 47.58 to 30.83 s. The responsive path still trades time to full detail for time to input. Procedural noise accounted for about 3.8 s of the sampled CPU work and remains an application-side cost.
+On software WebGL, the original blocking scheduler reached full detail in 11.04 s, the baseline in the table. The first responsive build used a fixed background slice and took 47.58 s. Adapting that slice to the interval between overview frames brought full-detail time to 30.83 s. Procedural noise accounted for about 3.8 s of the sampled CPU work and remains an application-side cost.
 
 The physical WebGL tests used NVIDIA's OpenGL driver through ANGLE. This host's Chromium offered SwiftShader or no adapter for WebGPU. With a forced Vulkan browser compositor, Chromium reported a surface initialization failure on both builds. The prior build still submitted all tile positions. A build containing only the clock fix and the final build lost their WebGL contexts during open. The final diagnostic save preserved all 14 binary entries. The cause of the context loss remains open. The timing harness rejects these runs.
 
@@ -132,5 +132,5 @@ The native benchmarks use release builds, eight pinned CPU workers and a physica
 | Release suites | Formats, bake, compose, engine, render, UI, automation and CLI suites passed. The final compose, engine, render and UI library binaries also passed on software Vulkan. |
 | Physical Vulkan | All 22 selected renderer checks and seven UI checks passed, including packed UV coverage, clone, smudge, stencils, symmetry, failure handling and regional repaint fidelity. |
 | Concurrent material tests | The release linked-material group passed 20 consecutive times with eight test threads. Optional external authoring checks require a configured MaterialCraft CLI. |
-| Web distribution | 25,044,229 Wasm bytes against a 25,165,824-byte budget. |
+| Web distribution | 25,044,229 Wasm bytes on the performance build and 25,044,477 after the browser startup fix. The budget is 25,165,824 bytes. |
 | Calibration | Seven calibration-tool tests passed. All four profiles rebuilt from their paired CSVs and environment metadata. The 34 local lookups used the recorded executable identities. |

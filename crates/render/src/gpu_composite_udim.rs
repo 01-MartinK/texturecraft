@@ -1115,50 +1115,72 @@ mod tests {
         let blur = [(Filter::Blur { radius: 8.0, wrap: false }, 1.0, BlendMode::Normal)];
         let (project, mesh, original, owner, _) = painted_of((side / 2, [256, 128, 256, 64]), &channels, &blur);
         let gbuf = Arc::new(UvGBuffer::new(&mesh, 0, side, side));
-        let mut painted = original.clone();
-        let edits = [(0, 0), (7, 7)].into_iter().collect::<std::collections::BTreeSet<_>>();
-        for &(tx, ty) in &edits {
-            for y in ty * TILE..(ty + 1) * TILE {
-                for x in tx * TILE..(tx + 1) * TILE {
-                    painted.layer_mut(owner, Channel::BaseColor, (side, side)).set(x, y, &[u16::MAX, 0, 0, u16::MAX]);
-                }
-            }
-        }
         gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((side, side), 0)], 1);
-        let mut draw = |pixels: &PixelStore, regional: bool| {
-            let region = regional.then(|| CompositeRegion::from_tiles(edits.iter().copied()).unwrap());
+
+        let draw = |gpu: &mut Headless, pixels: &PixelStore, tiles: &[(u32, u32)]| {
+            let region = CompositeRegion::from_tiles(tiles.iter().copied());
             let mut program = CompositeProgram::try_compile_region(&project, pixels, 0, region).unwrap();
             program.set_surface_inputs(&mesh, &gbuf, None).unwrap();
-            if regional {
-                program.separate_dirty_tiles(&edits, (side, side), 0, 0);
-                assert!(program.separate_regions.is_some());
+            if tiles.len() == 2 {
+                program.separate_dirty_tiles(&tiles.iter().copied().collect(), (side, side), 0, 0);
             }
             gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+            program.separate_regions
+        };
+        let read = |gpu: &Headless| {
             gpu.renderer.display_textures()[0].iter().map(|tex| Readback::blocking_level(&gpu.device, &gpu.queue, tex, 0).unwrap().2).collect::<Vec<_>>()
         };
-        let before = draw(&original, false);
-        let split = draw(&painted, true);
-        let full = draw(&painted, false);
-        assert!(before != full, "the two edits must change displayed pixels");
-        // A full blur can round a prefix sum differently outside the edited neighbourhood
-        // The regional oracle is exact everywhere it writes and preserves the previous display elsewhere
-        let joined = CompositeRegion::from_tiles(edits.iter().copied());
-        let mut plan = CompositeProgram::try_compile_region(&project, &painted, 0, joined).unwrap();
-        plan.separate_dirty_tiles(&edits, (side, side), 0, 0);
-        let regions = plan.separate_regions.unwrap();
-        for ((prior, partial), all) in before.iter().zip(&split).zip(&full) {
-            if prior.len() < (side * side) as usize {
-                assert_eq!(partial, all);
-                continue;
+
+        let tiles_per_block = side / 2 / TILE;
+        let last_tile = side / TILE - 1;
+        for (second, second_covered) in [((last_tile, last_tile), false), ((tiles_per_block, tiles_per_block), true)] {
+            let edits = [(0, 0), second];
+            let mut painted = original.clone();
+            for (tx, ty) in edits {
+                for y in ty * TILE..(ty + 1) * TILE {
+                    for x in tx * TILE..(tx + 1) * TILE {
+                        painted.layer_mut(owner, Channel::BaseColor, (side, side)).set(x, y, &[u16::MAX, 0, 0, u16::MAX]);
+                    }
+                }
             }
 
-            let stride = prior.len() / (side * side) as usize;
-            for (index, ((&old, &new), &reference)) in prior.iter().zip(partial).zip(all).enumerate() {
-                let texel = (index / stride) as u32;
-                let (x, y) = (texel % side, texel / side);
-                let changed = regions.iter().any(|r| x >= r.min[0] && x < r.max[0] && y >= r.min[1] && y < r.max[1]);
-                assert_eq!(new, if changed { reference } else { old }, "texel {x},{y}");
-                assert!(new.abs_diff(reference) <= 1, "full composite at {x},{y}");
+            draw(&mut gpu, &original, &[]);
+            let before = read(&gpu);
+            let regions = draw(&mut gpu, &painted, &edits).expect("distant tiles must split");
+            let split = read(&gpu);
+            draw(&mut gpu, &painted, &[]);
+            let full = read(&gpu);
+            for (tx, ty) in edits {
+                let center = (ty * TILE + TILE / 2) * side + tx * TILE + TILE / 2;
+                let color = |display: &[Vec<u8>]| display[DisplayKind::BaseColor as usize].as_chunks::<4>().0[center as usize];
+                let covered = (tx, ty) != second || second_covered;
+                assert_eq!(color(&before) != color(&full), covered, "full update in tile {tx},{ty}");
+                assert_eq!(color(&before) != color(&split), covered, "split update in tile {tx},{ty}");
+            }
+
+            // At the second covered block, regional and full blur prefix sums can round differently
+            let independent = second_covered.then(|| {
+                draw(&mut gpu, &original, &[]);
+                for tile in edits {
+                    draw(&mut gpu, &painted, &[tile]);
+                }
+                read(&gpu)
+            });
+            let expected_writes = independent.as_ref().unwrap_or(&full);
+            for (map, ((prior, partial), all)) in before.iter().zip(&split).zip(&full).enumerate() {
+                if prior.len() < (side * side) as usize {
+                    assert_eq!(partial, all);
+                    continue;
+                }
+
+                let stride = prior.len() / (side * side) as usize;
+                for (index, ((&old, &new), &reference)) in prior.iter().zip(partial).zip(all).enumerate() {
+                    let texel = (index / stride) as u32;
+                    let (x, y) = (texel % side, texel / side);
+                    let changed = regions.iter().any(|r| x >= r.min[0] && x < r.max[0] && y >= r.min[1] && y < r.max[1]);
+                    assert_eq!(new, if changed { expected_writes[map][index] } else { old }, "texel {x},{y}");
+                    assert!(new.abs_diff(reference) <= 1, "full composite at {x},{y}");
+                }
             }
         }
     }

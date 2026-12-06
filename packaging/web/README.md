@@ -21,8 +21,11 @@ Pages and Workers reject any file over 25 MiB.
 
 All URLs in `index.html` are relative (`public_url = "./"` in `apps/texturecraft-web/Trunk.toml`),
 so the site works at a domain root (`https://example.com/`), under a prefix
-(`https://example.com/tools/texturecraft/`) and from a CDN bucket. The asset names carry a content
-hash, so they can be cached forever. Only `index.html` needs revalidation.
+(`https://example.com/tools/texturecraft/`) and from a CDN bucket. Trunk includes a content hash
+in the JavaScript and Wasm filenames. The page, icon font and studio HDR keep their filenames
+across releases. Revalidate all three so a returning browser gets assets that match the page.
+The font is required at startup. If the HDR is unavailable, material previews use procedural
+studio lighting.
 
 ## Required server settings
 
@@ -32,8 +35,11 @@ hash, so they can be cached forever. Only `index.html` needs revalidation.
 - **Compression:** turn on gzip or Brotli for `.wasm`, `.js` and `.html` (a wasm file typically
   shrinks to well under half). You can also precompress (`brotli -k *.wasm`) and let the server
   send `Content-Encoding: br`.
-- **Caching:** `Cache-Control: public, max-age=31536000, immutable` on the hashed `.wasm` and
-  `.js` files, and `no-cache` on `index.html`.
+- **Caching.** Serve the hashed JavaScript and Wasm files with
+  `Cache-Control: public, max-age=31536000, immutable`. Serve `index.html`, `Phosphor.ttf` and
+  `studio_small_09_512.hdr` with `Cache-Control: no-cache`. Browsers can reuse their cached
+  bytes when the server confirms they are current. The Netlify and Cloudflare Pages `_headers`
+  example uses site-root paths. For a deployment under a prefix, add that prefix to its rules.
 - **HTTPS:** WebGPU (and the clipboard) only work in a secure context, which means `https://`
   or `http://localhost`. Over plain HTTP elsewhere, the app falls back to WebGL2.
 - **No special isolation headers:** the app doesn't use `SharedArrayBuffer`, so it doesn't need
@@ -49,7 +55,7 @@ location /texturecraft/ {
     gzip on;
     gzip_types application/wasm text/javascript text/html;
     location ~* \.(wasm|js)$ { add_header Cache-Control "public, max-age=31536000, immutable"; }
-    location ~* index\.html$ { add_header Cache-Control "no-cache"; }
+    location ~* /(index\.html|Phosphor\.ttf|studio_small_09_512\.hdr)$ { add_header Cache-Control "no-cache"; }
 }
 ```
 

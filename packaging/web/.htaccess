@@ -10,7 +10,7 @@ AddType text/javascript .js
   <FilesMatch "\.(wasm|js)$">
     Header set Cache-Control "public, max-age=31536000, immutable"
   </FilesMatch>
-  <FilesMatch "^index\.html$">
+  <FilesMatch "^(index\.html|Phosphor\.ttf|studio_small_09_512\.hdr)$">
     Header set Cache-Control "no-cache"
   </FilesMatch>
 </IfModule>
