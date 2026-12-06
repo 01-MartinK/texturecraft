@@ -9,6 +9,7 @@ use std::sync::mpsc;
 use super::super::CompositeProgram;
 use super::pipeline_features::PipelineFeatures;
 use super::pipeline_slot::PipelineSlot;
+#[cfg(all(test, not(target_arch = "wasm32")))]
 use super::pipeline_variants::PipelineVariants;
 use crate::PipelineCompiles;
 
