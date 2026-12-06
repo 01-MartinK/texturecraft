@@ -508,6 +508,7 @@ impl Session {
             stencil,
             before,
             start_revision: self.revision,
+            start_save_revision: self.save_revision,
             label,
             staging: Staging::default(),
             device,
@@ -1478,6 +1479,83 @@ mod tests {
 
     use crate::{Session, StackTarget, execute};
 
+    fn released_stroke_with_finished_bake(release_ink: bool) -> (Session, super::PreparePaint) {
+        use texturecraft_core::{BakeResolution, BakedMap};
+
+        let mut session = Session::new_project("Paint and bake", texturecraft_geom::primitives::plane(1.0, 1), "builtin:plane", None, 256).unwrap();
+        session.doc.project.texture_sets[0].bake.common.resolution = BakeResolution::R16;
+        let task = session.bake_task_only(0, BakedMap::Normal).unwrap();
+        let baked = task.run_streaming(&crate::bake::Progress::new(), &mut |_| {}).unwrap();
+        let device = std::sync::Arc::new(CountingBrush { release_ink, ..Default::default() });
+        session.brush_device = Some(crate::brush_device::BrushBackend { device, surface: std::sync::Arc::downgrade(&session.caches[0].gbuf) });
+
+        session.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
+        let release = session.prepare_paint_release().unwrap();
+        session.apply_streamed_bake(0, baked).unwrap();
+
+        assert!(session.baked(0).is_some_and(|map| map.maps.contains_key(&BakedMap::Normal)));
+        (session, release)
+    }
+
+    #[test]
+    fn a_released_stroke_does_not_retain_unrelated_paint_after_closing() {
+        use std::sync::Arc;
+
+        let mut session = Session::new_project("Release after close", texturecraft_geom::primitives::plane(1.0, 1), "builtin:plane", None, 256).unwrap();
+        let other_layer = session.selected_layer().unwrap();
+        let image = session.doc.pixels.layer_mut(other_layer, Channel::BaseColor, (256, 256));
+        image.set(1, 1, &[0, 0, 0, u16::MAX]);
+        let other_tile = Arc::downgrade(image.tile_handle(0, 0).unwrap());
+        execute(&mut session, "layer.add.paint", &Value::Null).unwrap();
+        let device = Arc::new(CountingBrush { release_ink: true, ..Default::default() });
+        session.brush_device = Some(crate::brush_device::BrushBackend { device, surface: Arc::downgrade(&session.caches[0].gbuf) });
+
+        session.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
+        let release = session.prepare_paint_release().unwrap();
+        session.cancel_stroke();
+        drop(session);
+
+        assert!(other_tile.upgrade().is_none());
+        assert!(release.run().is_ok());
+    }
+
+    #[test]
+    fn an_empty_released_stroke_preserves_a_finished_bake() {
+        use texturecraft_core::BakedMap;
+
+        let (mut session, release) = released_stroke_with_finished_bake(false);
+
+        session.finish_paint_release(release.run().unwrap()).unwrap();
+
+        assert!(session.baked(0).is_some_and(|map| map.maps.contains_key(&BakedMap::Normal)), "empty paint discarded the completed bake");
+        assert!(!session.stroke_active());
+    }
+
+    #[test]
+    fn a_stale_released_stroke_leaves_the_edit_and_its_undo_step_intact() {
+        use texturecraft_core::BakedMap;
+
+        let (mut session, release) = released_stroke_with_finished_bake(true);
+        let bake_step = session.undo_label().unwrap().to_owned();
+
+        let result = session.finish_paint_release(release.run().unwrap());
+
+        assert!(result.is_err(), "paint prepared before the edit was committed");
+        assert_eq!(session.undo_label(), Some(bake_step.as_str()));
+        assert!(session.baked(0).is_some_and(|map| map.maps.contains_key(&BakedMap::Normal)));
+        assert!(!session.stroke_active());
+
+        session.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
+        let retry = session.prepare_paint_release().unwrap();
+        execute(&mut session, "tool.brush", &json!({"size": 30.0})).unwrap();
+        session.finish_paint_release(retry.run().unwrap()).unwrap();
+
+        assert_ne!(session.undo_label(), Some(bake_step.as_str()));
+        session.undo().unwrap();
+
+        assert!(session.baked(0).is_some_and(|map| map.maps.contains_key(&BakedMap::Normal)));
+    }
+
     /// A GPU smudge or clone leaves its source to the GPU compositor (the CPU composites none of
     /// it): a smudge on a Pass through layer (it smears the stack) and on a mask, a clone of the
     /// composite and a brush material's pattern; when the device refuses to composite the
@@ -1550,7 +1628,8 @@ mod tests {
             s.tool.clone_source = Some(crate::session::CloneSource { uv: [0.3, 0.5], offset: None });
             s.update();
             let (appends, reads) = (std::sync::Arc::default(), std::sync::Arc::<std::sync::atomic::AtomicUsize>::default());
-            let device = std::sync::Arc::new(CountingBrush(std::sync::Arc::clone(&appends), std::sync::Arc::clone(&reads)));
+            let device =
+                std::sync::Arc::new(CountingBrush { appends: std::sync::Arc::clone(&appends), reads: std::sync::Arc::clone(&reads), ..Default::default() });
             s.brush_device = Some(crate::brush_device::BrushBackend { device, surface: std::sync::Arc::downgrade(&s.caches[0].gbuf) });
             s.begin_stroke_uv(Vec2::new(0.5, 0.5), 1.0).unwrap();
             for step in 1..8 {

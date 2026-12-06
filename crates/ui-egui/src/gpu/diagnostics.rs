@@ -3,6 +3,9 @@ use texturecraft_render::renderer::ViewDraw;
 
 use super::material_warmup::MaterialWarmup;
 
+mod diagnostic_sample;
+use diagnostic_sample::DiagnosticSample;
+
 mod viewport_wake;
 pub(crate) use viewport_wake::ViewportWake;
 
@@ -11,11 +14,8 @@ pub(super) struct Diagnostics {
     last_report_ms: Option<f64>,
     last_frame: Option<(f64, bool)>,
     was_pending: bool,
-    window: Sample,
+    window: DiagnosticSample,
 }
-
-mod sample;
-use sample::Sample;
 
 impl Diagnostics {
     pub(super) fn record_draw(&mut self, draw: ViewDraw, cpu_ms: f64, cache_bytes: u64) {

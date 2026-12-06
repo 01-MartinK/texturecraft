@@ -1,4 +1,4 @@
-use super::*;
+use super::{MATERIAL_CACHE_PAGE, Pod, Zeroable, upload_composite_buffer};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]

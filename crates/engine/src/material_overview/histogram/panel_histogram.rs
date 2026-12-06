@@ -1,4 +1,4 @@
-use super::*;
+use super::EffectHistogram;
 
 pub enum PanelHistogram {
     Levels(EffectHistogram),

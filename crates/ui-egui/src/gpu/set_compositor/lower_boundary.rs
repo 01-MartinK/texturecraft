@@ -1,4 +1,4 @@
-use super::*;
+use super::LayerId;
 
 /// The same draw order is used for warming, foreground draws and a hybrid underlay.
 /// Plain folders pass their children straight through. A masked or transformed
@@ -30,14 +30,18 @@ impl LowerBoundary {
             if owner != ts {
                 return None;
             }
+
             at = parent?;
             path.push(at);
         }
+
         let mut expanded = None;
         for &id in path.iter().rev() {
             let stack = expanded.as_deref().unwrap_or(&set.stack[..]);
             let first = stack.iter().position(|&layer| layer == id)?;
             let layer = project.layers.get(&id)?;
+
+            // Folder compositing uses mask and opacity, with Disable contributing no children
             if id != selected
                 && let LayerKind::Group { children, contents, .. } = &layer.kind
                 && layer.visible
@@ -52,6 +56,7 @@ impl LowerBoundary {
                 return (first > 0).then_some(Self { layer: id, first, expanded });
             }
         }
+
         None
     }
 }

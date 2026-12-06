@@ -1,4 +1,4 @@
-use super::*;
+use super::{Channel, CompareSource, ContentsOffset, StackKey};
 
 /// What the selected effect actually reads, excluding its own remap and the stages above it.
 #[derive(PartialEq)]

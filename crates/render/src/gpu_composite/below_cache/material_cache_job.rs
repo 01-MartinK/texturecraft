@@ -1,4 +1,4 @@
-use super::*;
+use super::{Arc, AtomicU8, BTreeSet, CompositeRegion, MaterialCacheState, Ordering};
 
 /// A request for a rectangle of viewport pages of the committed lower material.
 #[derive(Clone, Debug)]

@@ -1,4 +1,4 @@
-use super::*;
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub(in super::super) struct BelowPlan {

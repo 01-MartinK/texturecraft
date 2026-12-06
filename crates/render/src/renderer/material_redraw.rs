@@ -1,4 +1,4 @@
-use super::*;
+use super::Tex;
 
 /// Destination maps for an interactive full redraw. The previous material remains
 /// visible until every strip of this revision is ready. Dropping the job cancels it.

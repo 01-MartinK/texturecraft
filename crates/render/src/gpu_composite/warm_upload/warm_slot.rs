@@ -1,10 +1,10 @@
-use super::*;
+use super::{Arc, GPU_PIPELINES_PENDING, Mutex, PoisonError, UploadBudget, Weak};
 
 /// A replacement compositor on the same device must wait for an old worker's final fence.
 pub(in super::super) struct WarmSlot {
     pub(super) device: wgpu::Device,
     // A worker holds its lease through the fence; a queued result holds its budget through publication
-    pub(super) reservations: Mutex<Vec<(Weak<UploadBudget>, Weak<()>)>>,
+    reservations: Mutex<Vec<(Weak<UploadBudget>, Weak<()>)>>,
 }
 
 impl WarmSlot {

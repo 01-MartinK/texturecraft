@@ -1,6 +1,6 @@
-use super::*;
+use crate::uv_paint_point::UvPaintPoint;
 
-pub(in super::super) enum AfterPaintCommit {
+pub(crate) enum AfterPaintCommit {
     None,
     Scripted,
     UvAnchor(UvPaintPoint),

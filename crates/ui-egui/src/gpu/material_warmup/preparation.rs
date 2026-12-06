@@ -1,4 +1,4 @@
-use super::*;
+use super::{RetryBackoff, WarmProgram, WarmScope};
 
 pub(super) struct Preparation {
     pub(super) scope: WarmScope,

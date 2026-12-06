@@ -1,6 +1,9 @@
-use super::*;
+use std::{sync::mpsc, time::Instant};
 
-#[cfg(not(target_arch = "wasm32"))]
+use texturecraft_engine::painting::PreparedPaint;
+
+use super::{AfterPaintCommit, DeferredSave};
+
 pub(super) struct ReleaseJob {
     pub(super) after_commit: AfterPaintCommit,
     pub(super) project: u64,

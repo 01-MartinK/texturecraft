@@ -4,14 +4,14 @@ use texturecraft_core::{Channel, ChannelKind, CompareSource, ContentsOffset, Eff
 
 use super::{CompositeDevice, CompositeJob, GpuFailure, OverviewSnapshot, Session};
 
+mod histogram_input;
+pub use histogram_input::HistogramInput;
+
 mod histogram_request;
 pub use histogram_request::HistogramRequest;
 
 mod panel_histogram;
 pub use panel_histogram::PanelHistogram;
-
-mod histogram_input;
-pub use histogram_input::HistogramInput;
 
 #[cfg(test)]
 mod tests {
@@ -31,9 +31,13 @@ mod tests {
         let (initial, _) = request.snapshot(&s).unwrap();
         crate::execute(&mut s, "effect.set", &json!({"effect":levels,"gamma":1.5})).unwrap();
         crate::execute(&mut s, "layer.visible", &json!({"layer":lower,"visible":false})).unwrap();
-        assert!(request.snapshot(&s).unwrap().0 == initial);
+        let (same_input, snapshot) = request.snapshot_if_changed(&s, Some(&initial)).unwrap();
+
+        assert!(same_input == initial && snapshot.is_none());
         crate::execute(&mut s, "effect.set", &json!({"effect":source,"offset":0.45})).unwrap();
-        assert!(request.snapshot(&s).unwrap().0 != initial);
+        let (changed_input, snapshot) = request.snapshot_if_changed(&s, Some(&initial)).unwrap();
+
+        assert!(changed_input != initial && snapshot.is_some());
         for (command, id, field) in [("effect.set", levels, "visible"), ("layer.visible", owner, "visible"), ("mask.toggle", owner, "enabled")] {
             let param = if command == "effect.set" { "effect" } else { "layer" };
             crate::execute(&mut s, command, &json!({(param):id,(field):false})).unwrap();
@@ -43,8 +47,10 @@ mod tests {
         }
         crate::execute(&mut s, "layer.visible", &json!({"layer":owner,"visible":false})).unwrap();
         crate::execute(&mut s, "view.solo", &json!({"layer":owner})).unwrap();
+
         assert!(request.snapshot(&s).is_some(), "solo shows a layer even when its eye is off");
         crate::execute(&mut s, "view.solo", &json!({"layer":owner,"ignoreMask":true})).unwrap();
+
         assert!(request.snapshot(&s).is_none(), "solo's ignored mask has no histogram");
     }
 }

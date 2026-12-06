@@ -393,6 +393,19 @@ fn successive_micro_anchor_readers_limit_whole_set_captures() {
     assert_eq!(result.err(), Some("The micro height captures exceed the whole-set pass budget."));
 }
 
+fn advance_warm_page(job: &crate::gpu_composite::MaterialCacheJob, mut step: impl FnMut()) {
+    // Bound idle retries independently of the time a cold driver spends compiling a step
+    const MAX_POLLS: usize = 12_000;
+    for _ in 0..MAX_POLLS {
+        step();
+        if job.state() != crate::gpu_composite::MaterialCacheState::Pending {
+            return;
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn warm_micro_anchor_readers_with_different_bake_inputs_finish_their_page() {
     use crate::gpu_composite::{CompositeRegion, MaterialCacheJob, MaterialCacheState};
@@ -427,6 +440,7 @@ fn warm_micro_anchor_readers_with_different_bake_inputs_finish_their_page() {
     program.set_tile_images(&ImageStore::from([("height".into(), noise((TILE, TILE), 3))]));
 
     let captures: Vec<_> = program.micro.captures.iter().map(|capture| capture.program.id_bake.is_some()).collect();
+
     assert_eq!(captures, [false, true], "only the second anchored stack includes Color Selection");
 
     program.cache_material_below(active, Arc::default(), 0, None);
@@ -435,12 +449,7 @@ fn warm_micro_anchor_readers_with_different_bake_inputs_finish_their_page() {
     let program = Arc::new(program);
     let job = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [TILE, TILE]));
     gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((TILE, TILE), 0)], 1);
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while job.state() == MaterialCacheState::Pending && std::time::Instant::now() < deadline {
-        gpu.renderer.warm_material_below(&gpu.device, &gpu.queue, 0, &program, &job);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    advance_warm_page(&job, || gpu.renderer.warm_material_below(&gpu.device, &gpu.queue, 0, &program, &job));
 
     assert_eq!(job.state(), MaterialCacheState::Ready, "the second reader's upload never finished");
 }
@@ -494,6 +503,7 @@ fn a_micro_anchor_stack_keeps_stroke_tiles_and_resumes_its_warm_pre_pass() {
     gpu.renderer.composite_on_gpu(device, queue, 0, &stroke).unwrap();
     let tiles = gpu.renderer.paint_tile_buffer().expect("a regional draw keeps its tiles");
     gpu.renderer.composite_on_gpu(device, queue, 0, &stroke).unwrap();
+
     assert_eq!(gpu.renderer.paint_tile_buffer(), Some(tiles), "the capture's own draws leave the stroke's tiles");
 
     let mut program = compile(None);
@@ -509,16 +519,15 @@ fn a_micro_anchor_stack_keeps_stroke_tiles_and_resumes_its_warm_pre_pass() {
     PRE_PASS_TEST_STRIPE_ROWS.set(Some(32));
 
     // The input uploads finish on a worker; the pre-pass then yields at each upload limit
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while job.state() == MaterialCacheState::Pending && std::time::Instant::now() < deadline {
+    advance_warm_page(&job, || {
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let step = compositor.prepare_material_below((device, queue), &program, (0, (size, size), 0), &job);
         if let Err(error) = step {
             assert_eq!(error, crate::gpu_composite::GPU_PIPELINES_PENDING);
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    });
     PRE_PASS_TEST_STRIPE_ROWS.set(None);
+
     assert_eq!(job.state(), MaterialCacheState::Ready, "each step starts the pre-pass over at its first stripe");
 }
 

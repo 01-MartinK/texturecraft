@@ -14,6 +14,16 @@ pub(super) use composite_availability::CompositeAvailability;
 mod full_redraw;
 use full_redraw::FullRedraw;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod gpu_below;
+#[cfg(not(target_arch = "wasm32"))]
+use gpu_below::GpuBelow;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod lower_boundary;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use lower_boundary::LowerBoundary;
+
 #[derive(Default)]
 pub(super) struct SetCompositor {
     redraw: Option<FullRedraw>,
@@ -43,16 +53,6 @@ pub(super) struct SetCompositor {
     /// Whether the renderer has drawn the current hybrid material.
     pub(super) underlay_drawn: Option<Arc<AtomicBool>>,
 }
-
-#[cfg(not(target_arch = "wasm32"))]
-mod lower_boundary;
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) use lower_boundary::LowerBoundary;
-
-#[cfg(not(target_arch = "wasm32"))]
-mod gpu_below;
-#[cfg(not(target_arch = "wasm32"))]
-use gpu_below::GpuBelow;
 
 /// A solid top fill replaces every enabled channel. Draw it alone while the original
 /// lower stack warms for the first mask stroke. Partial coverage must keep the stack.
@@ -513,9 +513,10 @@ impl SetCompositor {
             }
         }
         let program = Arc::new(program);
+        const STAGED_REDRAW_MIN_TEXELS: u64 = 4096 * 4096;
         let display_texels = u64::from((key.size.0 >> shift).max(1)) * u64::from((key.size.1 >> shift).max(1));
         if !cfg!(target_arch = "wasm32")
-            && display_texels >= 4096 * 4096
+            && display_texels >= STAGED_REDRAW_MIN_TEXELS
             && mask.is_none()
             && self.stroke.is_none()
             && stroke.is_none()
@@ -554,6 +555,7 @@ mod tests {
             (below.identity.clone(), below.boundary.layer, program.is_some_and(|p| p.has_material_below()))
         };
         let (original, cut, _) = plan(&session);
+
         assert_eq!(cut, upper);
         for (command, args) in [
             ("effect.add.filter", json!({"target":"content","filter":"blur","intensity":0.3})),
@@ -565,9 +567,11 @@ mod tests {
             assert!(Arc::ptr_eq(&original, &after) && cut == upper && attached, "{command}");
         }
         execute(&mut session, "effect.add.filter", &json!({"layer":lower.0,"target":"content","filter":"blur","intensity":0.4})).unwrap();
+
         assert!(!Arc::ptr_eq(&original, &plan(&session).0), "editing a lower sibling must invalidate its cached pixels");
         execute(&mut session, "mask.add.black", &json!({"layer":folder.0})).unwrap();
         let cut = LowerBoundary::for_layer(&session.doc.project, 0, upper).unwrap();
+
         assert_eq!(cut.layer, folder, "a masked folder needs its own complete blend");
     }
 
@@ -599,6 +603,7 @@ mod tests {
             }
         }
         session.caches[0].upload.clear();
+
         assert!(plan(&mut link, &mut session).is_empty());
         assert!(session.caches[0].upload.is_empty(), "a settled refusal replays the CPU tiles only once");
     }
@@ -651,21 +656,26 @@ mod tests {
         let paint = session.selected_layer().unwrap();
         execute(&mut session, "layer.select", &json!({"layer":bottom.0})).unwrap();
         let mut compositor = SetCompositor::default();
+
         assert!(compositor.plan(&session, 0, 0, CompositeAvailability::default(), None, 0).unwrap().is_some());
         assert!(compositor.gpu_below().is_none());
 
         execute(&mut session, "layer.select", &json!({"layer":paint.0})).unwrap();
+
         assert!(compositor.plan(&session, 0, 0, CompositeAvailability::default(), None, 0).unwrap().is_none(), "selection alone does not redraw the display");
         assert_eq!(compositor.gpu_below().map(|(layer, _)| layer), Some(paint), "the settled display still needs the selected layer's cache");
 
         let (_, before) = compositor.gpu_below().unwrap();
         let before = before.clone();
         compositor.reset_display();
+
         assert!(compositor.plan(&session, 0, 0, CompositeAvailability::default(), None, 0).unwrap().is_some());
         assert!(Arc::ptr_eq(&before, compositor.gpu_below().unwrap().1));
         let auxiliary = CompositeAvailability { reason: "Auxiliary view", temporarily_hidden: true };
+
         assert!(compositor.plan(&session, 0, 0, auxiliary, None, 0).is_err());
         let (_, after) = compositor.gpu_below().unwrap();
+
         assert!(Arc::ptr_eq(&before, after), "a temporary auxiliary view leaves the prepared material's identity intact");
     }
 }

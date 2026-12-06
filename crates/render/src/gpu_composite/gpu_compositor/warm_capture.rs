@@ -1,4 +1,4 @@
-use super::*;
+use super::{CompositeProgram, CompositeRegion, WarmWindow, Weak};
 
 /// Retain the completed parts of one cache capture across frame boundaries.
 pub(super) struct WarmCapture {

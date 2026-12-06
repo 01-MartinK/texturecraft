@@ -1,18 +1,18 @@
-use super::*;
+use super::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct RetryBackoff {
-    pub(super) delay: Duration,
+    delay: Duration,
     pub(super) deadline: Option<Instant>,
 }
 
 impl RetryBackoff {
-    const INITIAL_DELAY: Duration = Duration::from_millis(100);
-    const MAX_DELAY: Duration = Duration::from_secs(2);
-
     pub(super) fn failed(&mut self, now: Instant) {
-        // Allow other renderers time to release allocations before retrying
-        self.delay = (self.delay * 2).clamp(Self::INITIAL_DELAY, Self::MAX_DELAY);
+        const MIN_RETRY_DELAY: Duration = Duration::from_millis(100);
+        const MAX_RETRY_DELAY: Duration = Duration::from_secs(2);
+
+        // Keep the retry delayed even when an interaction wakes the UI
+        self.delay = (self.delay * 2).clamp(MIN_RETRY_DELAY, MAX_RETRY_DELAY);
         self.deadline = Some(now + self.delay);
     }
 

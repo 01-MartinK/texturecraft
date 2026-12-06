@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    AtomicBool, Channel, ChannelKind, CompareSource, CompositeDevice, CompositeJob, ContentsOffset, EffectKind, GpuFailure, HistogramInput, LayerId, LayerKind,
+    Ordering, OverviewSnapshot, PanelHistogram, Project, Session, StackKey, ThumbOutput, ThumbPlan, ThumbTarget,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 /// Sampled properties previews. Explicit engine histogram commands retain their original semantics.
@@ -19,7 +22,7 @@ impl HistogramRequest {
         self.visible_owner(session.solo_view().as_ref().unwrap_or(&session.doc.project)).is_some()
     }
 
-    pub(super) fn visible_owner(self, project: &Project) -> Option<(LayerId, usize, bool)> {
+    fn visible_owner(self, project: &Project) -> Option<(LayerId, usize, bool)> {
         let (owner, effect) = project.effect(self.effect())?;
         let (ts, mut parent, _) = project.locate(owner)?;
         let layer = project.layers.get(&owner)?;
@@ -32,6 +35,7 @@ impl HistogramRequest {
             if !project.layers.get(&id)?.visible {
                 return None;
             }
+
             parent = project.locate(id)?.1;
         }
         Some((owner, ts, mask.is_some()))
@@ -39,9 +43,17 @@ impl HistogramRequest {
 
     /// A bounded overview and the identity of its inputs, only for a visible, enabled effect.
     pub fn snapshot(self, session: &Session) -> Option<(HistogramInput, OverviewSnapshot)> {
+        let (input, snapshot) = self.snapshot_if_changed(session, None)?;
+        Some((input, snapshot?))
+    }
+
+    /// Compare the sampled inputs before retaining the document data needed by a worker.
+    pub fn snapshot_if_changed(self, session: &Session, previous: Option<&HistogramInput>) -> Option<(HistogramInput, Option<OverviewSnapshot>)> {
         let solo = session.solo_view();
         let project = solo.as_ref().unwrap_or(&session.doc.project);
         let (owner, ts, mask) = self.visible_owner(project)?;
+        session.caches.get(ts)?;
+
         let (_, effect) = project.effect(self.effect())?;
         let compare = match effect.kind {
             EffectKind::Compare { left, right, channel, value, .. } => {
@@ -51,10 +63,7 @@ impl HistogramRequest {
             _ => return None,
         };
 
-        // Single-threaded web builds count between frames on the smaller overview
-        let max_edge = if cfg!(target_arch = "wasm32") { 64 } else { 128 };
-        let snap = session.overview_snapshot_with_project(ts, max_edge, solo.unwrap_or_else(|| session.doc.project.clone()))?;
-        let mut cut = snap.project.clone();
+        let mut cut = project.clone();
         let owner_layer = cut.layers.get_mut(&owner)?;
         let stages = if mask { &mut owner_layer.mask.as_mut()?.effects } else { &mut owner_layer.content_effects };
         stages.truncate(stages.iter().position(|e| e.id == self.effect())?);
@@ -72,7 +81,7 @@ impl HistogramRequest {
                 && !owner_layer.reads_stack()
                 && !owner_layer.content_effects.iter().any(|e| matches!(e.kind, EffectKind::Filter(texturecraft_core::Filter::EnvironmentLighting { .. }))));
 
-        // The parent placement is a separate input even when surrounding material is irrelevant
+        // Parent placement still affects isolated inputs
         let placement = cut.contents_around(owner);
         let mut top = owner;
         while let Some((_, Some(group), i)) = cut.locate(top) {
@@ -84,8 +93,20 @@ impl HistogramRequest {
         let (_, _, i) = cut.locate(top)?;
         cut.texture_sets[ts].stack.truncate(i + 1);
         let roots = if independent { std::slice::from_ref(&owner) } else { &cut.texture_sets[ts].stack };
-        let stack = StackKey::new(&cut, &snap.pixels, &snap.baked, &snap.images, ts, roots)?;
-        Some((HistogramInput { stack, placement, compare }, snap))
+        let empty_bakes = Default::default();
+        let baked = session.baked(ts).unwrap_or(&empty_bakes);
+        let stack = StackKey::new(&cut, &session.doc.pixels, baked, &session.images, ts, roots)?;
+        let input = HistogramInput { stack, placement, compare };
+        drop(cut);
+
+        if previous == Some(&input) {
+            return Some((input, None));
+        }
+
+        // Single-threaded web builds sample a smaller overview between frames
+        const SAMPLE_EDGE_TEXELS: u32 = if cfg!(target_arch = "wasm32") { 64 } else { 128 };
+        let snapshot = session.overview_snapshot_with_project(ts, SAMPLE_EDGE_TEXELS, solo.unwrap_or_else(|| session.doc.project.clone()))?;
+        Some((input, Some(snapshot)))
     }
 
     pub fn count(self, snap: &OverviewSnapshot, device: Option<&dyn CompositeDevice>, cancel: &AtomicBool) -> Result<Option<PanelHistogram>, String> {
@@ -138,7 +159,6 @@ impl HistogramRequest {
                         }
                         return Ok(Some(PanelHistogram::Levels(h)));
                     }
-
                     Err(GpuFailure::Device(e)) => return Err(e),
                     Err(GpuFailure::Refused(_)) => {}
                 }

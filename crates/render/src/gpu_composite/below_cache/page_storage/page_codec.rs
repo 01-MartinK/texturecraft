@@ -1,9 +1,18 @@
-use super::*;
+use std::sync::{Mutex, mpsc};
+
+use bytemuck::Zeroable;
+
+use crate::cached_pipelines::CachedPipelines as _;
+
+use super::{
+    MATERIAL_CACHE_PAGE, PageLayout, PageParams, PendingPackedSize, RANGE_GROUPS, RestoreRegion, StoredPage, WORKGROUP, binding, dispatch, encoder, page_count,
+    page_size, plane_formats, raw_view,
+};
 
 pub(in super::super::super) struct PageCodec {
-    pub(super) classify: wgpu::ComputePipeline,
+    classify: wgpu::ComputePipeline,
     pub(super) layout: wgpu::ComputePipeline,
-    pub(super) pack: wgpu::ComputePipeline,
+    pack: wgpu::ComputePipeline,
     pub(super) restore: wgpu::ComputePipeline,
 }
 
@@ -49,6 +58,7 @@ impl PageCodec {
         raw: &wgpu::Texture,
         size: [u32; 2],
         channels: u32,
+        cache_bytes: &std::sync::Arc<std::sync::atomic::AtomicU64>,
     ) -> Result<(Vec<StoredPage>, PendingPackedSize), String> {
         let (planes, allow_8_bits) = plane_formats(channels);
         if planes == 0 || raw.width() != size[0] || raw.height() != size[1] || raw.depth_or_array_layers() != planes {
@@ -88,7 +98,20 @@ impl PageCodec {
             Ok::<_, String>((packed, readback))
         })??;
 
-        let pending = PendingPackedSize::new(packed.clone(), readback, u64::from(pages * planes) * 8);
+        let (send, mapped) = mpsc::channel();
+        readback.slice(..).map_async(wgpu::MapMode::Read, move |result| drop(send.send(result)));
+        let charge = super::super::CacheBufferCharge::new(cache_bytes, packed.size());
+        let submission_charge = charge.clone();
+        queue.on_submitted_work_done(move || drop(submission_charge));
+
+        let pending = PendingPackedSize {
+            charge,
+            packed_bytes: None,
+            allocation: packed.clone(),
+            header_bytes: u64::from(pages * planes) * 8,
+            readback,
+            mapped: Mutex::new(mapped),
+        };
         let columns = size[0].div_ceil(MATERIAL_CACHE_PAGE);
         let stored = (0..pages)
             .map(|page| StoredPage { packed: packed.clone(), layout: PageLayout { size: page_size(page, columns, size), header: page * planes * 2 }, planes })

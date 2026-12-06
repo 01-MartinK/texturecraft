@@ -1,4 +1,4 @@
-use super::*;
+use super::PageLayout;
 
 pub(in super::super::super) struct StoredPage {
     // The compressed pages prepared together share one allocation

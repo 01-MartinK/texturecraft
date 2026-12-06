@@ -71,6 +71,7 @@ const LOOKUP_WORDS: u32 = 4096;
 
 mod material_cache_use;
 pub use material_cache_use::MaterialCacheUse;
+
 const NO_PAINT_IMAGE: u32 = u32::MAX;
 const BAKED_LIGHTING_OPCODE: u32 = 35;
 const NEIGHBOURHOOD_OPCODE: u32 = 36;
@@ -130,6 +131,7 @@ mod live_brush_target;
 mod operation;
 mod paint_inputs;
 mod paint_tile_cache;
+mod paint_tile_plan;
 mod procedural_inputs;
 mod surface_cache;
 #[cfg(not(target_arch = "wasm32"))]

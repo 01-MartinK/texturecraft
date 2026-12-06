@@ -4,26 +4,27 @@ use texturecraft_core::Channel;
 use super::super::channel_slot;
 use super::super::gpu_compositor::upload_composite_buffer;
 use super::MATERIAL_CACHE_PAGE;
-use super::pending_packed_size::PendingPackedSize;
-use crate::cached_pipelines::CachedPipelines as _;
 
 const RANGE_GROUPS: u32 = 4;
 const WORKGROUP: u32 = 64;
 
-mod page_params;
-use page_params::PageParams;
-
 mod page_codec;
 pub(in super::super) use page_codec::PageCodec;
-
-mod stored_page;
-pub(in super::super) use stored_page::StoredPage;
 
 mod page_layout;
 use page_layout::PageLayout;
 
+mod page_params;
+use page_params::PageParams;
+
+mod pending_packed_size;
+pub(in super::super) use pending_packed_size::PendingPackedSize;
+
 mod restore_region;
 pub(in super::super) use restore_region::RestoreRegion;
+
+mod stored_page;
+pub(in super::super) use stored_page::StoredPage;
 
 fn page_count(size: [u32; 2]) -> u32 {
     size.into_iter().map(|side| side.div_ceil(MATERIAL_CACHE_PAGE)).product()
@@ -118,7 +119,8 @@ mod tests {
             raw.size(),
         );
         let codec = PageCodec::new(device);
-        let (pages, allocation) = codec.store(device, queue, &raw, size, channels).unwrap();
+        let (pages, allocation) = codec.store(device, queue, &raw, size, channels, &Default::default()).unwrap();
+
         assert_eq!(pages.len(), 4);
         assert!(pages.iter().all(|page| page.allocation() == pages[0].allocation()));
 
@@ -167,6 +169,7 @@ mod tests {
             assert_eq!(offset, next, "the GPU packs varying planes without gaps or overlap");
             next += words;
         }
+
         assert!(u64::from(next) * 4 < pages[0].allocation().size(), "constant and 8-bit planes occupy fewer words than the reservation");
         let tolerances = [0.0, 1.0 / 65535.0, 0.0, 512.0, 0.5 / 255.0 + f32::EPSILON, 0.5 / 255.0 + f32::EPSILON, 1.0 / 32767.0];
         for page in 0..4 {
@@ -184,17 +187,8 @@ mod tests {
         let mut cache = BelowCache::default();
         let region = CompositeRegion::from_pixels([0, 0], size);
         cache.insert(region, (pages, allocation), MaterialCacheJob::new(region)).unwrap();
-        let reserved = cache.stored_bytes();
-        let retiring = std::sync::Arc::default();
-        cache.reclaim_unused_capacity(device, queue, 0, &retiring);
-        assert_eq!(cache.stored_bytes(), reserved, "compaction needs room for both buffers during the copy");
+        cache.reclaim_unused_capacity(device, queue, u64::MAX);
 
-        cache.reclaim_unused_capacity(device, queue, u64::MAX, &retiring);
-        let old_bytes = retiring.load(std::sync::atomic::Ordering::Acquire);
-        assert_eq!(old_bytes, reserved, "the old allocation still occupies the submission's copy source");
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        assert_eq!(retiring.load(std::sync::atomic::Ordering::Acquire), 0, "the completed copy releases its reservation");
-        eprintln!("material cache page bytes: reserved={reserved} after_retry={} payload={}", cache.stored_bytes(), u64::from(next) * 4);
         assert_eq!(cache.stored_bytes(), u64::from(next) * 4, "idle reclamation keeps only the bytes the GPU wrote");
     }
 }

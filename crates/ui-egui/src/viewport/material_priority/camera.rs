@@ -45,7 +45,7 @@ pub(in crate::viewport) fn camera_tiles(ctx: &Context, session: &Session, viewpo
             return (pages.clone(), false, None);
         }
 
-        // When a slot opens the next worker samples the current view
+        // An available worker samples the current view without queuing old views
         let start = if state.running.is_none() {
             let result = Arc::default();
             state.running = Some((key.clone(), Arc::clone(&result)));
@@ -115,7 +115,6 @@ mod tests {
             positions: triangle.into_iter().chain(triangle.map(|point| point + Vec3::Z)).collect(),
             normals: vec![Vec3::Z; 6],
             tangents: vec![Vec4::X; 6],
-
             // The back triangle maps to the right half of the set's atlas
             uvs: vec![Vec2::new(0.5, 1.0), Vec2::ONE, Vec2::new(0.75, 0.0), Vec2::ZERO, Vec2::X, Vec2::Y],
             indices: vec![0, 1, 2, 3, 4, 5],
@@ -137,10 +136,12 @@ mod tests {
             material: 0,
             visible: BTreeMap::from([(0, true), (1, true)]),
         };
+
         assert!(sample(&key, &mesh, &bvh).is_empty());
 
         key.visible.insert(1, false);
         let pages = sample(&key, &mesh, &bvh);
+
         assert!(!pages.is_empty(), "hiding the front surface reveals the active material");
         assert!(pages.iter().all(|&(column, _)| column >= 2), "visible samples map into the right atlas block");
     }

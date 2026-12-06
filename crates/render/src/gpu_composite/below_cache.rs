@@ -1,25 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Weak};
 
 use super::CompositeRegion;
 
-mod page_storage;
-mod pending_packed_size;
+mod cache_buffer_charge;
+use cache_buffer_charge::CacheBufferCharge;
 
+mod page_storage;
+use page_storage::PendingPackedSize;
 pub(super) use page_storage::{PageCodec, RestoreRegion, StoredPage};
-use pending_packed_size::PendingPackedSize;
 
 /// The size of one cache page in viewport pixels.
 pub const MATERIAL_CACHE_PAGE: u32 = 128;
 /// Maximum width and height of a background capture in pages.
 pub const MATERIAL_CACHE_BATCH: [u32; 2] = [32, 8];
-
-mod material_cache_state;
-pub use material_cache_state::MaterialCacheState;
-
-mod material_cache_job;
-pub use material_cache_job::MaterialCacheJob;
 
 mod below_plan;
 pub(super) use below_plan::BelowPlan;
@@ -27,13 +22,19 @@ pub(super) use below_plan::BelowPlan;
 mod cache_layout;
 pub(super) use cache_layout::CacheLayout;
 
+mod material_cache_job;
+pub use material_cache_job::MaterialCacheJob;
+
+mod material_cache_state;
+pub use material_cache_state::MaterialCacheState;
+
 #[derive(Default)]
 pub(super) struct BelowCache {
     owner: Option<(usize, Weak<()>, CacheLayout)>,
     pages: BTreeMap<[u32; 2], StoredPage>,
     ready_jobs: Vec<Weak<AtomicU8>>,
     pub(super) occupied: Option<Arc<BTreeSet<(u32, u32)>>>,
-    allocations: BTreeMap<wgpu::Buffer, BTreeSet<[u32; 2]>>,
+    allocations: BTreeMap<wgpu::Buffer, (BTreeSet<[u32; 2]>, Arc<CacheBufferCharge>)>,
     reclaim: Vec<PendingPackedSize>,
     bytes: u64,
     #[cfg(test)]
@@ -48,6 +49,7 @@ impl BelowCache {
             self.owner = Some((ts, identity, layout));
             return true;
         }
+
         false
     }
 
@@ -59,6 +61,7 @@ impl BelowCache {
         self.owner.is_some()
     }
 
+    #[cfg(test)]
     pub(super) fn bytes(&self, ts: usize) -> u64 {
         if self.owned_by(ts) { self.bytes } else { 0 }
     }
@@ -72,6 +75,7 @@ impl BelowCache {
             *self = Self::default();
             return true;
         }
+
         false
     }
 
@@ -179,16 +183,15 @@ impl BelowCache {
 
         for (at, pixels) in page_coordinates(region).zip(pages) {
             let allocation = pixels.allocation();
-            self.allocations
-                .entry(allocation.clone())
-                .or_insert_with(|| {
-                    self.bytes += allocation.size();
-                    BTreeSet::new()
-                })
-                .insert(at);
+            let (locations, _) = self.allocations.entry(allocation.clone()).or_insert_with(|| {
+                self.bytes += allocation.size();
+                (BTreeSet::new(), pending.charge.clone())
+            });
+            locations.insert(at);
+
             if let Some(old) = self.pages.insert(at, pixels) {
                 let allocation = old.allocation();
-                if let Some(pages) = self.allocations.get_mut(allocation) {
+                if let Some((pages, _)) = self.allocations.get_mut(allocation) {
                     pages.remove(&at);
                     if pages.is_empty() {
                         self.allocations.remove(allocation);
@@ -203,30 +206,24 @@ impl BelowCache {
     }
 
     /// Trim completed allocations on the same queue as the pack and restore passes.
-    /// The foreground can read the original allocation while the counter or budget is pending.
-    pub(super) fn reclaim_unused_capacity(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mut available: u64, retiring: &Arc<AtomicU64>) {
-        let mut copy_source_bytes = 0;
-        for mut pending in std::mem::take(&mut self.reclaim) {
+    /// While a counter is pending, the foreground may read the original allocation.
+    pub(super) fn reclaim_unused_capacity(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mut available: u64) {
+        self.reclaim.retain_mut(|pending| {
             if !self.allocations.contains_key(&pending.allocation) {
-                continue;
+                return false;
             }
 
-            let Some(size) = pending.size_bytes() else {
-                self.reclaim.push(pending);
-                continue;
-            };
-
-            let Ok(size) = size else { continue };
-            if size >= pending.allocation.size() {
-                continue;
+            let Some(size) = pending.size() else { return true };
+            let Ok(size) = size else { return false };
+            let old = &pending.allocation;
+            if size >= old.size() {
+                return false;
             }
 
             if size > available {
-                self.reclaim.push(pending);
-                continue;
+                return true;
             }
 
-            let old = pending.allocation;
             let new = crate::gpu_trace::scoped(device, "compacting GPU material cache storage", || {
                 let new = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("tc_material_cache_compact_batch"),
@@ -235,31 +232,30 @@ impl BelowCache {
                     mapped_at_creation: false,
                 });
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_material_cache_trim") });
-                encoder.copy_buffer_to_buffer(&old, 0, &new, 0, size);
+                encoder.copy_buffer_to_buffer(old, 0, &new, 0, size);
                 queue.submit([encoder.finish()]);
                 new
             });
-            let Ok(new) = new else { continue };
-            let Some(pages) = self.allocations.remove(&old) else { continue };
+            let Ok(new) = new else { return false };
+            let Some((pages, source_charge)) = self.allocations.remove(old) else { return false };
+            let destination_charge = CacheBufferCharge::new(&source_charge.total, size);
+            let copy_charge = destination_charge.clone();
+
+            // The copy can outlive eviction of both buffers
+            queue.on_submitted_work_done(move || drop((source_charge, copy_charge)));
+
             for at in &pages {
                 if let Some(page) = self.pages.get_mut(at) {
                     page.use_allocation(new.clone());
                 }
             }
-            self.allocations.insert(new, pages);
+            self.allocations.insert(new, (pages, destination_charge));
             self.bytes -= old.size() - size;
-            copy_source_bytes += old.size();
-            available -= size;
-        }
 
-        // Submitted copies retain their source buffers across frames and cache replacements
-        if copy_source_bytes != 0 {
-            retiring.fetch_add(copy_source_bytes, Ordering::AcqRel);
-            let retiring = retiring.clone();
-            queue.on_submitted_work_done(move || {
-                retiring.fetch_sub(copy_source_bytes, Ordering::AcqRel);
-            });
-        }
+            // Earlier copies in this pass can still occupy their destination buffers
+            available -= size;
+            false
+        });
     }
 }
 

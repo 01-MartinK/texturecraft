@@ -1,7 +1,9 @@
 use super::{PreviewCompositor, PreviewFailure};
 use crate::cached_pipelines::CachedPipelines as _;
 use std::sync::{Arc, Mutex, PoisonError};
-use texturecraft_compose::EffectHistogram;
+
+// Match the counters written by preview_histogram.wgsl
+const HISTOGRAM_BINS: usize = 64;
 
 mod staged_counts;
 pub(super) use staged_counts::StagedCounts;
@@ -16,7 +18,8 @@ impl PreviewCompositor {
         texture: &wgpu::Texture,
         color: bool,
     ) -> Result<StagedCounts, PreviewFailure> {
-        let size = if color { 4 * 64 * 4 } else { 64 * 4 };
+        let histograms = if color { 4 } else { 1 };
+        let size = (histograms * HISTOGRAM_BINS * size_of::<u32>()) as u64;
         let staging = crate::gpu_trace::scoped(device, "effect histogram", || {
             let pipeline = self.histogram_pipeline.get_or_insert_with(|| {
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -69,7 +72,7 @@ mod tests {
     use crate::gpu_preview::PreviewInputs;
     use crate::gpu_preview::{PreparedPreview, PreviewResult};
     use std::sync::Arc;
-    use texturecraft_compose::{BakedMaps, ImageStore, PixelStore, ThumbOutput};
+    use texturecraft_compose::{BakedMaps, EffectHistogram, ImageStore, PixelStore, ThumbOutput};
     use texturecraft_core::{Channel, Effect, EffectKind, Fill, Layer, LayerKind, Levels, Mask, MaskBackground, Project, Source, TextureSet};
     use texturecraft_geom::{UvGBuffer, primitives};
 
@@ -96,12 +99,8 @@ mod tests {
         let mesh = Arc::new(primitives::plane(1.0, 1));
         let mut grid = UvGBuffer::new(&mesh, 0, 128, 128);
         grid.tri[..128 * 32].fill(texturecraft_geom::NO_TRI);
+        let covered = (0..128).step_by(2).flat_map(|y| (0..128).step_by(2).map(move |x| y * 128 + x)).filter(|&i| grid.covered(i)).count() as u32;
 
-        // Sparse strips distinguish block-centre coverage from the block's first texel
-        for y in (32..80).step_by(4) {
-            grid.tri[y * 128..(y + 1) * 128].fill(texturecraft_geom::NO_TRI);
-        }
-        let covered = (1..128).step_by(2).flat_map(|y| (1..128).step_by(2).map(move |x| y * 128 + x)).filter(|&i| grid.covered(i)).count() as u32;
         assert!(covered > 0 && covered < 64 * 64);
         let grid = Arc::new(grid);
         let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());

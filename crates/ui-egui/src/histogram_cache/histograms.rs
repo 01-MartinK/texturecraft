@@ -1,14 +1,17 @@
-use super::*;
+use super::{
+    Arc, AtomicBool, HistogramInput, HistogramJob, HistogramRequest, HistogramStamp, LevelsDisplay, Ordering, OverviewSnapshot, PanelHistogram, Session, mpsc,
+    schedule_count,
+};
 
 #[derive(Default)]
 pub(crate) struct Histograms {
     pub(crate) shown: bool,
     pub(super) checked: Option<HistogramStamp>,
-    pub(super) auto: Option<(HistogramStamp, LevelsDisplay)>,
-    pub(super) visibility: Option<(HistogramStamp, bool)>,
+    auto: Option<(HistogramStamp, LevelsDisplay)>,
+    visibility: Option<(HistogramStamp, bool)>,
     pub(super) input: Option<HistogramInput>,
-    pub(super) next: Option<OverviewSnapshot>,
-    pub(super) job: Option<Job>,
+    next: Option<OverviewSnapshot>,
+    pub(super) job: Option<HistogramJob>,
     pub(super) counts: Option<PanelHistogram>,
 }
 
@@ -19,10 +22,20 @@ impl Histograms {
         self.input = None;
         self.next = None;
         self.counts = None;
+        self.cancel_job();
+        self.collect();
+    }
+
+    fn cancel_job(&mut self) {
+        // The browser can discard its scheduled snapshot immediately on this thread
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.job = None;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(job) = &self.job {
             job.cancel.store(true, Ordering::Release);
         }
-        self.collect();
     }
 
     pub(crate) fn request_auto(&mut self, session: &Session, request: HistogramRequest, display: LevelsDisplay) {
@@ -30,30 +43,8 @@ impl Histograms {
             // An explicit retry may start a fresh snapshot after a failed count or worker launch
             self.checked = None;
         }
-        let stamp = HistogramStamp::new(session, request);
-        self.refresh_input(session, stamp);
-        self.auto = Some((stamp, display));
+        self.auto = Some((HistogramStamp::new(session, request), display));
         self.shown = true;
-    }
-
-    pub(super) fn refresh_input(&mut self, session: &Session, stamp: HistogramStamp) {
-        if self.checked == Some(stamp) {
-            return;
-        }
-
-        let same_target = self.checked.is_some_and(|old| HistogramStamp { revision: stamp.revision, ..old } == stamp);
-        let snapshot = stamp.request.snapshot(session);
-        if !same_target || snapshot.as_ref().map(|(input, _)| input) != self.input.as_ref() {
-            if let Some(job) = &self.job {
-                job.cancel.store(true, Ordering::Release);
-            }
-
-            (self.input, self.next) = snapshot.unzip();
-            self.counts = None;
-            self.auto = None;
-        }
-
-        self.checked = Some(stamp);
     }
 
     pub(crate) fn can_request_auto(&mut self, session: &Session, request: HistogramRequest) -> bool {
@@ -106,7 +97,7 @@ impl Histograms {
         };
         let graph = egui::Rect::from_min_size(ui.next_widget_position(), egui::vec2(ui.available_width(), height));
         let stamp = HistogramStamp::new(session, request);
-        if self.auto.is_some_and(|(wanted, _)| HistogramStamp { revision: stamp.revision, ..wanted } != stamp) {
+        if self.auto.is_some_and(|(wanted, _)| wanted != stamp) {
             self.auto = None;
         }
         if !ui.is_enabled() {
@@ -114,16 +105,30 @@ impl Histograms {
         }
 
         if !ui.is_rect_visible(graph) && self.auto.is_none() {
-            // Only an explicit Auto click requests fresh counts for a clipped chart
+            // A clipped chart reuses current counts but starts work only on explicit Auto
             if self.checked == Some(stamp) && self.counts.is_some() {
                 self.shown = true;
                 return self.counts.as_ref();
             }
+
             return None;
         }
 
         self.shown = true;
-        self.refresh_input(session, stamp);
+        if self.checked != Some(stamp) {
+            let same_target = self.checked.is_some_and(|old| old.same_target(stamp));
+            let previous = if same_target { self.input.as_ref() } else { None };
+            match request.snapshot_if_changed(session, previous) {
+                Some((_, None)) => {}
+                None if same_target && self.input.is_none() => {}
+                refresh => {
+                    self.cancel_job();
+                    (self.input, self.next) = refresh.map_or((None, None), |(input, snapshot)| (Some(input), snapshot));
+                    self.counts = None;
+                }
+            }
+            self.checked = Some(stamp);
+        }
         self.collect();
         if self.job.is_none()
             && !ui.input(|i| i.pointer.any_down())
@@ -139,9 +144,8 @@ impl Histograms {
                 let _ = send.send(counted);
                 ctx.request_repaint();
             };
-            let spawn = schedule_count(count);
-            match spawn {
-                Ok(_) => self.job = Some(Job { cancel, result }),
+            match schedule_count(count) {
+                Ok(schedule) => self.job = Some(HistogramJob::new(cancel, result, schedule)),
                 Err(error) => {
                     crate::preview_device::show_error(error);
                 }

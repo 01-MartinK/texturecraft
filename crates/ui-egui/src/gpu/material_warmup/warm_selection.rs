@@ -1,4 +1,4 @@
-use super::*;
+use super::{Arc, LayerId};
 
 #[derive(Clone, Copy)]
 pub(in super::super) struct WarmSelection<'a> {

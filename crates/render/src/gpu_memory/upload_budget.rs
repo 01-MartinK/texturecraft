@@ -188,10 +188,13 @@ mod tests {
         for _ in 0..3 {
             begin_band(&gpu.device, &gpu.queue, None, &mut pending, 16 << 20, false).unwrap();
         }
+
         assert_eq!(UPLOAD_WAITS.get(), 0, "48 MiB of a foreground input");
         write_words(&gpu.device, &gpu.queue, true, &mut 0, (&buffer, 0, &words), false).unwrap();
+
         assert_eq!(UPLOAD_WAITS.get(), 0, "a background window");
         write_words(&gpu.device, &gpu.queue, false, &mut 0, (&buffer, 0, &words), false).unwrap();
+
         assert_eq!(UPLOAD_WAITS.get(), 1, "a foreground window");
         settle(&gpu.device, &gpu.queue).unwrap();
     }

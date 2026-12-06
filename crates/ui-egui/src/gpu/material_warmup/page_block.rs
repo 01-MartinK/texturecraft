@@ -1,4 +1,4 @@
-use super::*;
+use super::{CompositeRegion, Extent, MATERIAL_CACHE_PAGE, Page};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PageBlock {
@@ -30,6 +30,7 @@ impl PageBlock {
         if size[axis] == 1 {
             return None;
         }
+
         size[axis] = size[axis].div_ceil(2);
         Some(size)
     }

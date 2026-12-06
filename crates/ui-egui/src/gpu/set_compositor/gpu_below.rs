@@ -1,4 +1,4 @@
-use super::*;
+use super::{Arc, CompositeKey, LayerId, LitEnvironment, LowerBoundary, Session, StackKey};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct GpuBelow {

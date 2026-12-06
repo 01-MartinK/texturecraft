@@ -92,7 +92,7 @@ fn agent_folder(dir: &Path) -> PathBuf {
 
 /// A live session over the settings folder `dir`, with the launcher's switch given by `allowed`
 /// and no app to start.
-fn live(dir: &Path, allowed: fn() -> bool) -> TexturecraftMcp {
+fn live(dir: &Path, allowed: fn(bool) -> bool) -> TexturecraftMcp {
     let mut config = LiveConfig::new(dir.to_path_buf());
     config.allowed = allowed;
     config.default_folder = Some(agent_folder(dir));
@@ -110,7 +110,7 @@ async fn live_calls_go_to_the_open_window_while_the_switch_allows() {
     let dir = folder("window");
     let (port, seen) = agent_server(TOKEN);
     publish(&dir, port);
-    let m = live(&dir, || true);
+    let m = live(&dir, |_| true);
     let r = m.ui_inspect().await.unwrap();
     assert_ne!(r.is_error, Some(true), "{r:?}");
     // The window, not the CLI, decides about paths: the file tools reach it.
@@ -140,7 +140,7 @@ async fn a_server_without_the_token_gets_no_proof() {
 async fn live_without_the_switch_works_without_a_window() {
     let dir = folder("off");
     save_agent_settings(&dir, json!({"whenAppClosed": "error"}));
-    let m = live(&dir, || false);
+    let m = live(&dir, |_| false);
     let list = m.command_list(Parameters(FilterParams::default())).await.unwrap();
     assert_ne!(list.is_error, Some(true), "{list:?}");
     let r = m.ui_inspect().await.unwrap();
@@ -156,7 +156,7 @@ async fn a_session_without_a_window_uses_the_saved_settings() {
     let dir = folder("prefs");
     save_agent_settings(&dir, json!({"whenAppClosed": "error"}));
     let mut config = LiveConfig::new(dir.to_path_buf());
-    config.allowed = || false;
+    config.allowed = |_| false;
     config.default_folder = Some(agent_folder(&dir));
     config.prefs.background = SAVED_BACKGROUND;
 
@@ -175,12 +175,12 @@ async fn live_with_the_app_closed_follows_the_saved_choice() {
     publish(&dir, gone);
 
     save_agent_settings(&dir, json!({"whenAppClosed": "error"}));
-    let r = live(&dir, || true).command_list(Parameters(FilterParams::default())).await.unwrap();
+    let r = live(&dir, |_| true).command_list(Parameters(FilterParams::default())).await.unwrap();
     assert_eq!(r.is_error, Some(true), "{r:?}");
     assert!(text(&r).contains("TextureCraft isn't running"), "{r:?}");
 
     save_agent_settings(&dir, json!({"whenAppClosed": "headless"}));
-    let r = live(&dir, || true).command_list(Parameters(FilterParams::default())).await.unwrap();
+    let r = live(&dir, |_| true).command_list(Parameters(FilterParams::default())).await.unwrap();
     assert_ne!(r.is_error, Some(true), "{r:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -192,7 +192,7 @@ async fn closed_window_session_keeps_the_effective_render_background() {
     let dir = folder("closed-background");
     save_agent_settings(&dir, json!({"whenAppClosed": "headless"}));
     let mut config = LiveConfig::new(dir.clone());
-    config.allowed = || true;
+    config.allowed = |_| true;
     config.default_folder = Some(agent_folder(&dir));
     config.prefs.background = [[0.25; 3], [0.75; 3]];
     let expected = config.prefs.background;
@@ -209,7 +209,7 @@ async fn closed_window_session_keeps_the_effective_render_background() {
 async fn a_headless_session_saves_only_in_the_agent_folder() {
     let dir = folder("folders");
     save_agent_settings(&dir, json!({"whenAppClosed": "headless"}));
-    let m = live(&dir, || true);
+    let m = live(&dir, |_| true);
     let r = m.agent_folders().await.unwrap();
     let v: Value = serde_json::from_str(&r.content[0].as_text().unwrap().text).unwrap();
     let agents = agent_folder(&dir);

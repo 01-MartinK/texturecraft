@@ -1,4 +1,4 @@
-use super::*;
+use super::{MaterialPriority, Vec2};
 
 pub(in super::super) struct WarmDemand<'a> {
     pub(in super::super) priority: &'a MaterialPriority,

@@ -1,4 +1,4 @@
-use super::*;
+use super::{BTreeMap, BrushTiles, Channel, CommitSource, MaskGray, PaintTarget, PreparedPaint, Staging};
 
 pub struct PreparePaint {
     pub(super) reader: crate::brush_device::AlphaReader,

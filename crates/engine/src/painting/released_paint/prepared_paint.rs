@@ -1,4 +1,4 @@
-use super::*;
+use super::{BrushTiles, Staging, TileImage};
 
 pub struct PreparedPaint {
     pub(super) id: u64,

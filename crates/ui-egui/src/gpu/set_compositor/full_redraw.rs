@@ -1,4 +1,4 @@
-use super::*;
+use super::{Arc, CompositeProgram, LayerId};
 
 pub(super) struct FullRedraw {
     pub(super) selection: Option<LayerId>,

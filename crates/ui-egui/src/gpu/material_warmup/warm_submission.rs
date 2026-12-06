@@ -1,4 +1,4 @@
-use super::*;
+use super::{Arc, AtomicBool, AtomicU8, CompositeProgram, MaterialCacheJob, MaterialCacheState, Ordering, QUEUED, SUBMITTED, wgpu};
 
 pub(in super::super) struct WarmSubmission {
     pub(in super::super) ts: usize,

@@ -1,9 +1,9 @@
 struct PageParams {
-    // Packing uses batch dimensions and page geometry
-    // Restoration uses the cached page extent and header offset
+    // Classification and packing use batch extent, columns and page side
+    // Restore uses the cached page extent and header word
     page: vec4<u32>,
-    // Packing uses the plane masks and payload offset
-    // Restoration uses the page-local origin and extent
+    // Classification layout uses the two 8-bit plane masks and a word offset to the payload
+    // Restore uses this for the page-local copy origin and extent
     rect: vec4<u32>,
     // Destination word offset, row pitch, and words per plane in compositor scratch
     scratch: vec4<u32>,
@@ -35,7 +35,8 @@ fn raw_value(texel: u32, plane: u32, rect: vec4<u32>) -> u32 {
     return textureLoad(raw_page, vec2<i32>(pixel), i32(plane), 0).x;
 }
 
-// Sorting preserves signed zeroes and non-finite bits so equal extrema identify exact constants
+// The unsigned sort order preserves distinct signed zeros and non-finite bit patterns
+// Equal extrema identify a bit-exact constant
 fn sort_key(bits: u32) -> u32 {
     return select(bits ^ 0x80000000u, ~bits, (bits & 0x80000000u) != 0u);
 }
@@ -79,7 +80,7 @@ fn classify_page(
     }
 }
 
-// Assign encoded ranges after reduction so extrema and offsets stay on the GPU
+// Assign formats and offsets on the GPU after classification and before packing
 @compute @workgroup_size(64)
 fn layout_pages(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
     let rows = (params.page.y + params.page.w - 1u) / params.page.w;
@@ -126,14 +127,17 @@ fn encode_bfloat(bits: u32) -> u32 {
         // Keep NaNs, including ones whose payload does not reach the upper 16 bits
         return upper | 0x40u;
     }
+
     if magnitude == 0x7f800000u {
         return upper;
     }
+
     let rounded = (bits + 0x7fffu + (upper & 1u)) >> 16u;
     if (rounded & 0x7fffu) == 0x7f80u {
         // Rounding values just below the f32 limit should keep them finite
         return (rounded & 0x8000u) | 0x7f7fu;
     }
+
     return rounded;
 }
 

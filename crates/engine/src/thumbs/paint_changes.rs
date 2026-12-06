@@ -1,4 +1,4 @@
-use super::*;
+use super::{BTreeSet, LayerId};
 
 #[derive(Default)]
 pub(super) struct PaintChanges {

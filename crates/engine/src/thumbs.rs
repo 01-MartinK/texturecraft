@@ -61,6 +61,14 @@ pub struct ThumbSnapshot {
 mod paint_changes;
 use paint_changes::PaintChanges;
 
+fn changed_image_keys<'a, K: Eq + std::hash::Hash>(
+    previous: &'a HashMap<K, texturecraft_texel::TileImage>,
+    current: &'a HashMap<K, texturecraft_texel::TileImage>,
+) -> impl Iterator<Item = &'a K> {
+    let modified = previous.iter().filter_map(|(key, image)| (current.get(key).is_none_or(|other| image.table_id() != other.table_id())).then_some(key));
+    modified.chain(current.keys().filter(|key| !previous.contains_key(key)))
+}
+
 impl ThumbSnapshot {
     /// Snapshot texture set `ts` of `s`, with the G-buffer from `gbufs` (built on a miss),
     /// rendering on `device` when given.
@@ -90,18 +98,16 @@ impl ThumbSnapshot {
         }
 
         let current = &session.doc.pixels;
-        let mut changed = PaintChanges::default();
         let owner = |id| self.project.effect(id).map_or(id, |(layer, _)| layer);
-        for key in self.pixels.layers.keys().chain(current.layers.keys()) {
-            if self.pixels.layers.get(key).map(|p| p.table_id()) != current.layers.get(key).map(|p| p.table_id()) {
-                changed.content.insert(owner(key.0));
-            }
+        let mut changed = PaintChanges::default();
+        for &(layer, _) in changed_image_keys(&self.pixels.layers, &current.layers) {
+            changed.content.insert(owner(layer));
         }
-        for key in self.pixels.masks.keys().chain(current.masks.keys()) {
-            if self.pixels.masks.get(key).map(|p| p.table_id()) != current.masks.get(key).map(|p| p.table_id()) {
-                changed.masks.insert(owner(*key));
-            }
+
+        for &mask in changed_image_keys(&self.pixels.masks, &current.masks) {
+            changed.masks.insert(owner(mask));
         }
+
         Some(changed)
     }
 
@@ -402,10 +408,8 @@ impl ThumbService {
         self.polled = false;
         let texture_set = session.ts();
 
-        // Panel previews use committed pixels and wait for consecutive strokes to finish
-        if (session.stroke_active() || self.user_active)
-            && self.snapshot.as_ref().is_some_and(|snapshot| snapshot.ts == texture_set && snapshot.mesh_id == session.mesh_id)
-        {
+        // Keep showing committed thumbnails until consecutive dabs and strokes finish
+        if session.stroke_active() && self.snapshot.as_ref().is_some_and(|snapshot| snapshot.ts == texture_set && snapshot.mesh_id == session.mesh_id) {
             self.last_check = now;
             return;
         }
@@ -670,6 +674,7 @@ mod tests {
 
         let map = session.doc.baked.get_mut(&0).unwrap().maps.get_mut(&texturecraft_core::BakedMap::Height).unwrap();
         Arc::make_mut(map)[0] = 0.5;
+
         assert!(!snapshot.paint_changes(&session, 0).is_some_and(|changes| changes.is_empty()), "a copy-on-write edit must invalidate the snapshot");
     }
 
@@ -732,6 +737,7 @@ mod tests {
         service.begin_frame(&session, 3.0);
         service.get(&session, target);
         service.poll(&session);
+
         assert!(jobs.try_recv().is_ok(), "refresh once the final stroke is committed");
     }
 
@@ -751,17 +757,20 @@ mod tests {
             results.send(Done { generation: job.generation, target: job.target, image: job.snapshot.render(job.target) }).unwrap();
         }
         service.poll(&session);
+
         assert!(service.is_fresh(lower) && service.is_fresh(upper));
 
         session.begin_stroke_uv([0.5, 0.5].into(), 1.0).unwrap();
         session.end_stroke().unwrap();
         service.begin_frame(&session, 1.0);
+
         assert!(service.is_fresh(lower));
         assert!(!service.is_fresh(upper));
         for target in [lower, upper] {
             service.get(&session, target);
         }
         service.poll(&session);
+
         assert_eq!(jobs.try_iter().map(|job| job.target).collect::<Vec<_>>(), [upper]);
     }
 
@@ -779,6 +788,7 @@ mod tests {
         session.end_stroke().unwrap();
         let changes = snapshot.paint_changes(&session, 0).unwrap();
         let reads = |target: ThumbTarget| target.reads_paint(&session.doc.project, &changes.content, &changes.masks);
+
         assert!(reads(ThumbTarget::Mask { layer }));
         assert!(!reads(ThumbTarget::Content { layer, channel: Channel::BaseColor }));
     }

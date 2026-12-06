@@ -46,9 +46,9 @@ fn serve_ends_quietly_and_mcp_reports_it_when_stdin_is_closed() {
     assert!(String::from_utf8_lossy(&output.stderr).starts_with("error: MCP start: "), "{}", String::from_utf8_lossy(&output.stderr));
 }
 
-/// With the suite's AI-MCP flag plain `mcp` needs no roots: the open window's agent folders stand in
-/// for them (the session starts, and ends at once here, stdin being closed). Without the flag the
-/// roots are still required.
+/// With the suite's AI-MCP flag, or without it once TextureCraft's own consent is saved (and Allow
+/// Agent Control is on), plain `mcp` needs no roots: the open window's agent folders stand in for them (the session starts, and ends
+/// at once here, stdin being closed). Otherwise the roots are still required.
 #[test]
 fn plain_mcp_with_the_flag_needs_no_roots() {
     let dir = std::env::temp_dir().join(format!("tc-mcp-live-{}", std::process::id()));
@@ -69,6 +69,20 @@ fn plain_mcp_with_the_flag_needs_no_roots() {
     let headless = plain("-AI-MCP");
     assert_eq!(headless.status.code(), Some(2), "{}", String::from_utf8_lossy(&headless.stderr));
     assert!(String::from_utf8_lossy(&headless.stderr).contains("--read-root"));
+    // Without the flag, a saved Control Port is no consent, and Allow Agent Control off keeps the
+    // roots required even with the consent on.
+    for refused in [r#"{"controlPort": 7878}"#, r#"{"connectAgents": true, "allowAgentControl": false}"#] {
+        std::fs::write(dir.join("agents.json"), refused).unwrap();
+        let out = plain("-AI-MCP");
+        assert_eq!(out.status.code(), Some(2), "{refused}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--read-root"), "{refused}");
+    }
+    // TextureCraft's own consent saved in its agent settings lets plain `mcp` look for the open
+    // window too.
+    std::fs::write(dir.join("agents.json"), r#"{"connectAgents": true}"#).unwrap();
+    let own = plain("-AI-MCP");
+    assert_eq!(own.status.code(), live.status.code(), "{}", String::from_utf8_lossy(&own.stderr));
+    assert!(!String::from_utf8_lossy(&own.stderr).contains("--read-root"), "{}", String::from_utf8_lossy(&own.stderr));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

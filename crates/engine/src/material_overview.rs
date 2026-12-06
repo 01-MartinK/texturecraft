@@ -38,7 +38,8 @@ impl Session {
     fn overview_snapshot_with_project(&self, ts: usize, max_edge: u32, project: Project) -> Option<OverviewSnapshot> {
         let set = project.texture_sets.get(ts)?;
         let (w, h) = set.size();
-        let limit = max_edge.clamp(TILE, 256);
+        const MAX_OVERVIEW_EDGE: u32 = 256;
+        let limit = max_edge.clamp(TILE, MAX_OVERVIEW_EDGE);
         let mut shift = 0;
         while w.max(h) >> shift > limit {
             shift += 1;

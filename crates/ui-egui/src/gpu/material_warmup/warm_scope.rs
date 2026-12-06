@@ -1,4 +1,4 @@
-use super::*;
+use super::{Arc, WarmSelection, Weak};
 
 pub(super) struct WarmScope {
     pub(super) identity: Weak<()>,

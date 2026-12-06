@@ -117,10 +117,10 @@ impl CompositeProgram {
 
         self.retry_identity.take();
 
-        // Upper effects can still read lower anchors and the live stack during preparation
+        // Upper effects that read anchors or the live stack still need their preparation passes
         let skip_fields = self.filters.anchor_slots.is_empty() && !self.filters.stages.iter().any(|stage| stage.layer >= cut && stage.anchor.is_some());
 
-        // A lower filter needs its halo on a miss even when the upper draws are pointwise
+        // Lower filters need a halo on cache misses but cannot expand pointwise edits
         if skip_fields && self.filters.stages.iter().all(|stage| stage.layer < cut) {
             self.region = dirty.or(self.region);
         }
@@ -136,7 +136,8 @@ impl CompositeProgram {
             .map(|channel| channel.components() as u32)
             .sum();
         if words > 0 {
-            // Division and normalization near zero require full-precision inputs after blend edits
+            // Division and normalization near zero amplify page quantization errors
+            // Keep full precision even when a blend edit first introduces these operations
             let sensitive = [
                 BlendMode::Divide,
                 BlendMode::InverseDivide,
@@ -462,7 +463,7 @@ impl CompositeProgram {
         self.id_bake = baked.filter(|_| self.operations.iter().any(|op| op.ids[1] == COLOR_SELECTION_OPCODE && op.procedural[2] != 0)).and_then(IdBake::new);
 
         // A thumbnail writes only its own output (a pickup source selects the Normal map itself)
-        if !self.mask_preview && !self.is_thumbnail() && !self.micro.is_capture() && self.baked.as_ref().is_some_and(|baked| baked.maps[1].is_some()) {
+        if !self.mask_preview && !self.is_thumbnail() && self.baked.as_ref().is_some_and(|baked| baked.maps[1].is_some()) {
             self.display_outputs |= display_bit(DisplayKind::Normal);
         }
         Ok(())

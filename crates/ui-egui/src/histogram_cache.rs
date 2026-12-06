@@ -11,38 +11,31 @@ pub(crate) const HISTOGRAM_BUCKETS: usize = 64;
 
 use crate::levels_display::LevelsDisplay;
 
+mod histogram_job;
+use histogram_job::HistogramJob;
+
 mod histogram_stamp;
 use histogram_stamp::HistogramStamp;
-
-mod job;
-use job::Job;
 
 mod histograms;
 pub(crate) use histograms::Histograms;
 
+#[cfg(target_arch = "wasm32")]
+mod histogram_schedule;
+#[cfg(target_arch = "wasm32")]
+use histogram_schedule::HistogramSchedule;
+
 #[cfg(not(target_arch = "wasm32"))]
-fn schedule_count(count: impl FnOnce() + Send + 'static) -> Result<(), String> {
+type HistogramSchedule = ();
+
+#[cfg(not(target_arch = "wasm32"))]
+fn schedule_count(count: impl FnOnce() + Send + 'static) -> Result<HistogramSchedule, String> {
     std::thread::Builder::new().name("texturecraft-histogram".into()).spawn(count).map(|_| ()).map_err(|error| error.to_string())
 }
 
 #[cfg(target_arch = "wasm32")]
-fn schedule_count(count: impl FnOnce() + 'static) -> Result<(), String> {
-    use wasm_bindgen::{JsCast, closure::Closure};
-
-    // Single-threaded browsers sample the reduced overview between UI updates
-    let window = web_sys::window().ok_or("Histogram scheduling requires a browser window")?;
-    let callback = Closure::once_into_js(count);
-    let callback = callback.unchecked_ref();
-
-    // A busy tab still needs to finish a requested Auto adjustment
-    const MAX_IDLE_DELAY_MS: u32 = 250;
-    let options = web_sys::IdleRequestOptions::new();
-    options.set_timeout(MAX_IDLE_DELAY_MS);
-    window
-        .request_idle_callback_with_options(callback, &options)
-        .or_else(|_| window.set_timeout_with_callback_and_timeout_and_arguments_0(callback, 0).map(|_| 0))
-        .map(|_| ())
-        .map_err(|_| "Could not schedule the effect histogram".into())
+fn schedule_count(count: impl FnOnce() + 'static) -> Result<HistogramSchedule, String> {
+    HistogramSchedule::start(count)
 }
 
 #[cfg(test)]
@@ -73,6 +66,7 @@ mod tests {
             output.textures_delta.clear();
             ready
         };
+
         assert!(!clipped_frame(&mut histograms, &session));
         assert!(histograms.job.is_none());
 
@@ -80,7 +74,11 @@ mod tests {
         histograms.checked = Some(HistogramStamp::new(&session, request));
         histograms.input = request.snapshot(&session).map(|(input, _)| input);
         let (send, result) = mpsc::channel();
-        histograms.job = Some(Job { result, cancel: Arc::new(AtomicBool::new(false)) });
+        #[cfg(not(target_arch = "wasm32"))]
+        let schedule = ();
+        #[cfg(target_arch = "wasm32")]
+        let schedule = schedule_count(|| {}).unwrap();
+        histograms.job = Some(HistogramJob::new(Arc::new(AtomicBool::new(false)), result, schedule));
         send.send(Err("transient histogram error".into())).unwrap();
         histograms.collect();
         histograms.request_auto(&session, request, LevelsDisplay::Luminance);
@@ -94,10 +92,12 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "a clipped chart never supplied the requested Auto counts");
             std::thread::yield_now();
         }
+
         assert!(histograms.take_auto(LevelsDisplay::Luminance));
         assert!(clipped_frame(&mut histograms, &session));
         assert!(!histograms.take_auto(LevelsDisplay::Luminance));
         execute(&mut session, "effect.set", &json!({"effect":levels,"visible":false})).unwrap();
+
         assert!(!clipped_frame(&mut histograms, &session));
     }
 }

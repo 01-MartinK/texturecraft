@@ -103,17 +103,21 @@ mod tests {
         let mut first = upload(64);
         wait(&first);
         let resident = slot.bytes();
+
         assert!(resident > 0 && !slot.busy());
         let mut over_budget = upload(2 * resident - 1);
         wait(&over_budget);
+
         assert!(matches!(over_budget.poll(), Err(reason) if reason.contains("budget")));
 
         let mut second = upload(2 * resident);
         wait(&second);
+
         assert_eq!(slot.bytes(), 2 * resident);
         assert!(matches!(second.poll(), Ok(Some(_))));
         assert_eq!(slot.bytes(), resident, "only the first result is still awaiting publication");
         first.cancel();
+
         assert_eq!(slot.bytes(), 0, "discarding the unclaimed texture releases its charge");
     }
 
@@ -132,14 +136,17 @@ mod tests {
         })
         .unwrap();
         started.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+
         assert_eq!(slot.bytes(), 32);
 
         upload.cancel();
+
         assert!(matches!(upload.poll(), Err(error) if error == GPU_PIPELINES_PENDING));
         assert_eq!(slot.bytes(), 32);
         drop(upload);
         drop(slot);
         let replacement = WarmSlot::for_device(&gpu.device);
+
         assert!(replacement.busy());
         assert_eq!(replacement.bytes(), 32);
         assert!(matches!(replacement.reserve(64, 64), Err(error) if error == GPU_PIPELINES_PENDING));

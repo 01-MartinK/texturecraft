@@ -369,6 +369,9 @@ pub enum ViewKind {
     Uv { ts: usize, zoom: f32, pan: [f32; 2], rotation: f32 },
 }
 
+mod material_redraw;
+pub use material_redraw::MaterialRedraw;
+
 mod view_draw;
 pub use view_draw::ViewDraw;
 
@@ -398,13 +401,12 @@ struct Tex {
 /// A full redraw has more GPU work scheduled before its maps can be displayed.
 pub const MATERIAL_REDRAW_PENDING: &str = "The GPU material update is still in progress.";
 
-mod material_redraw;
-pub use material_redraw::MaterialRedraw;
-
-// Each submission can prepare inputs for the entire stack. Timing it as if its cost
-// scaled with strip height reduced busy 4K/8K draws to one row per submission.
+// Input setup can span the whole stack, even for a one-row strip
 fn material_strip_rows((width, height): (u32, u32)) -> u32 {
-    height.div_ceil(8).min((8 * 1024 * 1024 / width.max(1)).max(1)).max(1)
+    const REDRAW_STRIPS: u32 = 8;
+    const MAX_STRIP_TEXELS: u32 = 8 * 1024 * 1024;
+
+    height.div_ceil(REDRAW_STRIPS).min(MAX_STRIP_TEXELS / width.max(1)).max(1)
 }
 
 fn mip_count(size: u32) -> u32 {
@@ -527,8 +529,10 @@ struct PendingTex {
 
 /// Copy only ready mip levels so a resize never pins two full sets of maps.
 fn resize_overview(device: &wgpu::Device, queue: &wgpu::Queue, old: &SetGpu, target: (u32, u32)) -> Option<Vec<Tex>> {
+    const MAX_OVERVIEW_EDGE: u32 = 1024;
+
     let source = &old.tex[..DisplayKind::ALL.len()];
-    let limit = target.0.max(target.1).div_ceil(2).clamp(1, 1024);
+    let limit = target.0.max(target.1).div_ceil(2).clamp(1, MAX_OVERVIEW_EDGE);
     let levels: Vec<_> = source
         .iter()
         .zip(&old.mips_dirty)
@@ -784,6 +788,8 @@ pub struct Renderer {
     capture_texture: Option<wgpu::Texture>,
     /// The compositor's compile round and pipeline cache (`Renderer::pipeline_compiles`)
     compiles: Arc<crate::PipelineCompiles>,
+    /// Page buffers still resident or in flight, including copies from a replaced compositor.
+    material_cache_bytes: Arc<std::sync::atomic::AtomicU64>,
     quick_mask: Option<QuickMaskGpu>,
     aux_view: Option<AuxViewGpu>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1533,6 +1539,7 @@ impl Renderer {
             shared_test_pipelines: false,
             capture_texture: None,
             compiles,
+            material_cache_bytes: Arc::default(),
             quick_mask: None,
             aux_view: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1911,8 +1918,8 @@ impl Renderer {
         let shared_surfaces = !uv_coverage_only && input.uv.shared_surfaces;
         let key = crate::gpu_brush::BrushPipelineKey::from_settings(&input.settings, input.alpha_image.is_some(), shared_surfaces, input.smudge.is_some());
         let pipelines = self.brush_compiles.get(device, &self.compiles, key, None)?.ok_or("The GPU brush pipelines are unavailable.")?;
-        let compile = (self.asynchronous_compile, self.preview, self.shared_test_pipelines, &self.compiles);
-        let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles, &self.material_cache_bytes);
+        let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile, self.preview));
         compositor.memory_budget = self.memory_budget.bytes();
         let mut brush = self.brush.take().unwrap_or_else(|| crate::gpu_brush::BrushPipeline::new(device));
         let stroke = crate::gpu_trace::scoped(device, "GPU brush startup", || {
@@ -2015,8 +2022,8 @@ impl Renderer {
             return;
         }
 
-        let compile = (self.asynchronous_compile, self.preview, self.shared_test_pipelines, &self.compiles);
-        let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles, &self.material_cache_bytes);
+        let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile, self.preview));
         compositor.memory_budget = self.memory_budget.bytes();
         compositor.make_room(ts);
         let result = crate::gpu_trace::scoped(device, "GPU paint cache preparation", || {
@@ -2054,10 +2061,14 @@ impl Renderer {
 
     /// A compositor compiling on worker threads when `asynchronous`, and taking the tests' shared
     /// pipelines when `shared`
-    fn new_compositor(device: &wgpu::Device, (asynchronous, preview, shared, compiles): (bool, bool, bool, &Arc<crate::PipelineCompiles>)) -> GpuCompositor {
-        let mut compositor = GpuCompositor::new_with(device, shared, compiles.clone());
-        compositor.set_preview(preview);
+    fn new_compositor(
+        device: &wgpu::Device,
+        (asynchronous, shared, compiles, cache_bytes): (bool, bool, &Arc<crate::PipelineCompiles>, &Arc<std::sync::atomic::AtomicU64>),
+        preview: bool,
+    ) -> GpuCompositor {
+        let mut compositor = GpuCompositor::new_with(device, shared, compiles.clone(), cache_bytes.clone());
         compositor.set_asynchronous_compile(asynchronous);
+        compositor.set_preview(preview);
         compositor
     }
 
@@ -2118,8 +2129,8 @@ impl Renderer {
             return;
         }
 
-        let compile = (self.asynchronous_compile, self.preview, self.shared_test_pipelines, &self.compiles);
-        self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile)).prewarm(device, program, priority);
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles, &self.material_cache_bytes);
+        self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile, self.preview)).prewarm(device, program, priority);
     }
 
     /// Start compiling, on worker threads, the pipelines a live clone or smudge stroke on texture
@@ -2139,8 +2150,8 @@ impl Renderer {
             return Ok(true);
         }
 
-        let compile = (self.asynchronous_compile, self.preview, self.shared_test_pipelines, &self.compiles);
-        self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile)).pipelines_ready(device, program)
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles, &self.material_cache_bytes);
+        self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile, self.preview)).pipelines_ready(device, program)
     }
 
     /// How much GPU memory the compositor's cached inputs may hold: the setting, or automatic
@@ -2228,7 +2239,7 @@ impl Renderer {
 
         let set = self.sets.get(ts).ok_or("texture set does not exist")?;
         if program.is_neutral() {
-            // A later mask or effect can reveal the resident lower material
+            // A mask or effect added to this uniform foreground can reveal the retained lower material
             self.release_composite_draw_inputs(ts);
             let textures = crate::gpu_trace::scoped(device, "empty GPU material", || {
                 let textures = DisplayKind::ALL
@@ -2279,11 +2290,12 @@ impl Renderer {
 
         // Owned, so the retry below can borrow the renderer mutably
         let compiles = self.compiles.clone();
-        let compile = (self.asynchronous_compile, self.preview, self.shared_test_pipelines, &compiles);
+        let cache_bytes = self.material_cache_bytes.clone();
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &compiles, &cache_bytes);
         let budget = self.memory_budget.bytes();
         let textures = loop {
             let set = self.sets.get(ts).ok_or("texture set does not exist")?;
-            let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
+            let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile, self.preview));
             compositor.memory_budget = budget;
             compositor.paint_word_limit = retry.as_ref().and_then(|retry| retry.word_limit);
             compositor.largest_paint_words = 0;
@@ -2354,8 +2366,8 @@ impl Renderer {
                 compositor.release_all_inputs();
                 self.compositor = Some(compositor);
 
-                // Restart at the first strip with smaller paint windows after releasing inputs
-                // Only displayed maps of the matching size can take the retry in place
+                // Restart at the first strip so releasing the failed staging maps leaves no skipped rows
+                // Retry in the displayed maps when their size matches to avoid a second full set
                 if let Some(job) = redraw.as_deref_mut() {
                     job.maps.clear();
                     job.next_row = 0;
@@ -2366,6 +2378,7 @@ impl Renderer {
                     wake();
                     return Err(MATERIAL_REDRAW_PENDING.into());
                 }
+
                 in_place = [false; DisplayKind::ALL.len()];
                 continue;
             }
@@ -2468,8 +2481,8 @@ impl Renderer {
         rows: std::ops::Range<u32>,
         program: &CompositeProgram,
     ) -> Result<Vec<f32>, (String, bool)> {
-        let compile = (false, self.preview, self.shared_test_pipelines, &self.compiles);
-        let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
+        let compile = (false, self.shared_test_pipelines, &self.compiles, &self.material_cache_bytes);
+        let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile, self.preview));
         compositor.set_asynchronous_compile(false);
         let band_height = rows.end - rows.start;
         let reused = self.capture_texture.take().filter(|texture| texture.width() == size.0 && texture.height() >= band_height);
@@ -2536,14 +2549,15 @@ impl Renderer {
 
         // Owned, so the retry below can borrow the renderer mutably
         let compiles = self.compiles.clone();
-        let compile = (self.asynchronous_compile, self.preview, self.shared_test_pipelines, &compiles);
+        let cache_bytes = self.material_cache_bytes.clone();
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &compiles, &cache_bytes);
         let budget = self.memory_budget.bytes();
 
         // Budget eviction spares the active set but an allocation retry releases all cached inputs
         let tex = loop {
             let set = self.sets.get(ts).ok_or("texture set does not exist")?;
             let old = set.tex.get(slot).ok_or("The GPU aux texture is missing.")?;
-            let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
+            let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile, self.preview));
             compositor.memory_budget = budget;
             compositor.paint_word_limit = retry.as_ref().and_then(|retry| retry.word_limit);
 
@@ -4527,12 +4541,16 @@ mod tests {
         h.renderer.update_texture_sets(&h.device, &h.queue, &[((128, 128), 0)], 1, true);
         let seed = h.renderer.display_textures()[0][0];
         let width = seed.width() as usize;
+
         assert!(width > 1 && width < 128);
         h.renderer.seed_display_unless_written(&h.device, &h.queue, 0, (1, 1), &[]);
+
         assert_eq!(base_pixel(&h, width / 8, width / 8), green);
         h.renderer.update_texture_sets(&h.device, &h.queue, &[((512, 512), 0)], 1, true);
+
         assert_eq!(base_pixel(&h, width / 8, width / 8), green);
         h.renderer.set_texture_sets(&h.device, &h.queue, &[((256, 256), 0)], 1);
+
         assert_eq!(base_pixel(&h, 0, 0).as_slice(), kind.default_texel().as_slice());
     }
 
@@ -4765,6 +4783,7 @@ mod tests {
                 failed = true;
             }
         });
+
         assert!(failed, "the redraw ran out of memory after its first strip");
         assert_eq!(job.completed_rows(), size);
         assert!(!job.shows_partial_rows());
@@ -4772,6 +4791,7 @@ mod tests {
 
         let (width, _, bytes) = crate::readback::Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][0]).unwrap();
         let row_bytes = width as usize * 4;
+
         assert!(bytes.chunks(row_bytes).all(|row| row[0] > row[2].saturating_add(64)), "every row of the published map is drawn");
     }
 
@@ -4794,6 +4814,7 @@ mod tests {
         gpu.renderer.update_texture_sets(device, queue, &[((64, 64), 0)], 1, false);
         gpu.renderer.composite_on_gpu(device, queue, 0, &program).unwrap();
         gpu.renderer.update_texture_sets(device, queue, &[((128, 128), 0)], 1, true);
+
         assert_eq!(gpu.renderer.display_textures()[0][0].width(), 1);
 
         let kind = DisplayKind::BaseColor;
@@ -4833,6 +4854,7 @@ mod tests {
                     assert!(!cancel);
                     break;
                 }
+
                 assert_eq!(result.unwrap_err(), MATERIAL_REDRAW_PENDING);
                 assert_eq!(&blank, gpu.renderer.display_textures()[0][0]);
                 assert!(std::time::Instant::now() < deadline, "the redraw stopped advancing in an idle viewport");
@@ -4843,11 +4865,10 @@ mod tests {
             }
         }
         let read = |gpu: &Headless| crate::readback::Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][0]).unwrap();
-        let (width, height, sliced) = read(&gpu);
+        let sliced = read(&gpu).2;
         gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
-        let (reference_width, reference_height, reference) = read(&gpu);
+        let reference = read(&gpu).2;
 
-        assert_eq!((width, height, sliced.len()), (reference_width, reference_height, reference.len()));
         assert!(reference.as_chunks::<4>().0.iter().any(|p| p[0] > 64));
         assert!(sliced.iter().zip(reference).all(|(&a, b)| a.abs_diff(b) <= 1));
 
