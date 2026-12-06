@@ -13,17 +13,29 @@ mod native {
 
     type Work = Box<dyn FnOnce() + Send>;
 
-    #[derive(Default)]
     struct Pending {
         interactive: VecDeque<(u64, Work)>,
         background: VecDeque<(u64, Work)>,
         next_id: u64,
-        running: bool,
+        /// The interactive lane's worker is running
+        interactive_worker: bool,
+        /// Background workers running, at most `background_workers`
+        background_running: usize,
+        background_workers: usize,
     }
 
-    /// One compiler per device; driver work and disk I/O run outside the queue lock.
-    #[derive(Default)]
+    /// One interactive lane per device for the viewport and the brush, and a pool for background
+    /// and preview compiles. A running background job never holds up interactive work. Driver work
+    /// and disk I/O run outside the queue lock.
     pub(crate) struct CompileQueue(Mutex<Pending>);
+
+    impl Default for CompileQueue {
+        /// Background compiles may use half the cores, leaving the rest to the UI and the painting work
+        fn default() -> Self {
+            let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+            Self::with_background_workers((cores / 2).max(1))
+        }
+    }
 
     /// Handle to an existing request. The worker and an immediate caller may each claim it only once.
     #[derive(Default)]
@@ -41,15 +53,21 @@ mod native {
             self.interactive = true;
             let Some(queue) = self.queue.upgrade() else { return };
             let mut pending = queue.0.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(position) = pending.background.iter().position(|(key, _)| *key == self.id)
-                && let Some(job) = pending.background.remove(position)
-            {
-                pending.interactive.push_back(job);
+            if let Some(position) = pending.background.iter().position(|(key, _)| *key == self.id) {
+                // Without an interactive worker the job keeps its place in the background pool
+                if queue.start_worker(&mut pending, Priority::Interactive).is_err() {
+                    self.interactive = false;
+                    return;
+                }
+                if let Some(job) = pending.background.remove(position) {
+                    pending.interactive.push_back(job);
+                }
             }
         }
 
-        /// An immediate brush action may perform its own cold compile, as it would without warmup.
-        /// If the worker already started this job, the caller can receive its result normally.
+        /// Run the job here if no worker has started it yet: an immediate brush action or a
+        /// synchronous compile does its own cold compile, as it would without warmup. If a worker
+        /// already started this job, the caller receives its result normally.
         pub(crate) fn run_now(&mut self) {
             let Some(queue) = self.queue.upgrade() else { return };
             let job = {
@@ -65,13 +83,20 @@ mod native {
     }
 
     impl CompileQueue {
+        pub(crate) fn with_background_workers(workers: usize) -> Self {
+            Self(Mutex::new(Pending {
+                interactive: VecDeque::new(),
+                background: VecDeque::new(),
+                next_id: 0,
+                interactive_worker: false,
+                background_running: 0,
+                background_workers: workers.max(1),
+            }))
+        }
+
         pub(crate) fn submit(self: &Arc<Self>, priority: Priority, job: impl FnOnce() + Send + 'static) -> std::io::Result<Ticket> {
             let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            if !pending.running {
-                let queue = self.clone();
-                std::thread::Builder::new().name("gpu-pipeline-compiler".into()).spawn(move || queue.run())?;
-                pending.running = true;
-            }
+            self.start_worker(&mut pending, priority)?;
             let id = pending.next_id;
             pending.next_id = id.wrapping_add(1);
             let jobs = match priority {
@@ -82,12 +107,42 @@ mod native {
             Ok(Ticket { queue: Arc::downgrade(self), id, interactive: priority == Priority::Interactive })
         }
 
-        fn run(&self) {
+        /// Make sure a worker will take the next job of `lane`
+        fn start_worker(self: &Arc<Self>, pending: &mut Pending, lane: Priority) -> std::io::Result<()> {
+            let needed = match lane {
+                Priority::Interactive => !pending.interactive_worker,
+                Priority::Background => pending.background_running < pending.background_workers,
+            };
+            if !needed {
+                return Ok(());
+            }
+
+            let name = match lane {
+                Priority::Interactive => "gpu-pipeline-compiler",
+                Priority::Background => "gpu-pipeline-background",
+            };
+            let queue = self.clone();
+            std::thread::Builder::new().name(name.into()).spawn(move || queue.run(lane))?;
+            match lane {
+                Priority::Interactive => pending.interactive_worker = true,
+                Priority::Background => pending.background_running += 1,
+            }
+            Ok(())
+        }
+
+        fn run(&self, lane: Priority) {
             loop {
                 let job = {
                     let mut pending = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-                    let Some((_, job)) = pending.interactive.pop_front().or_else(|| pending.background.pop_front()) else {
-                        pending.running = false;
+                    let next = match lane {
+                        Priority::Interactive => pending.interactive.pop_front(),
+                        Priority::Background => pending.background.pop_front(),
+                    };
+                    let Some((_, job)) = next else {
+                        match lane {
+                            Priority::Interactive => pending.interactive_worker = false,
+                            Priority::Background => pending.background_running -= 1,
+                        }
                         return;
                     };
                     job
@@ -105,17 +160,22 @@ mod native {
         use std::sync::mpsc;
 
         #[test]
-        fn a_requested_pipeline_overtakes_project_warmup_and_compiles_only_once() {
-            let queue = Arc::new(CompileQueue::default());
-            let (unblock, blocked) = mpsc::channel();
-            let (started, running) = mpsc::channel();
-            queue
-                .submit(Priority::Background, move || {
-                    started.send(()).unwrap();
-                    blocked.recv().unwrap();
-                })
-                .unwrap();
-            running.recv().unwrap();
+        fn interactive_work_runs_beside_a_busy_background_pool_and_compiles_only_once() {
+            let queue = Arc::new(CompileQueue::with_background_workers(1));
+            let block = |priority| {
+                let (unblock, blocked) = mpsc::channel::<()>();
+                let (started, running) = mpsc::channel();
+                queue
+                    .submit(priority, move || {
+                        started.send(()).unwrap();
+                        let _ = blocked.recv();
+                    })
+                    .unwrap();
+                running.recv().unwrap();
+                unblock
+            };
+            let background = block(Priority::Background);
+            let interactive = block(Priority::Interactive);
 
             let (send, results) = mpsc::channel();
             let enqueue = |priority, name| {
@@ -131,9 +191,13 @@ mod native {
             brush.promote();
             brush.run_now();
             assert_eq!(results.try_recv().unwrap(), "brush");
+
+            // The background pool stays busy while the interactive lane finishes its work
+            drop(interactive);
+            assert_eq!([results.recv().unwrap(), results.recv().unwrap()], ["viewport", "selected set"]);
             drop(send);
-            unblock.send(()).unwrap();
-            assert_eq!(results.into_iter().collect::<Vec<_>>(), ["viewport", "selected set", "other set"]);
+            drop(background);
+            assert_eq!(results.into_iter().collect::<Vec<_>>(), ["other set"]);
         }
     }
 }

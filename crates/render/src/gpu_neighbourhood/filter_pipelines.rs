@@ -58,7 +58,13 @@ impl FilterPipelines {
                 if priority == Priority::Interactive {
                     ticket.promote();
                 }
-                let result = if asynchronous { worker.try_recv() } else { worker.recv().map_err(|_| mpsc::TryRecvError::Disconnected) };
+                let result = if asynchronous {
+                    worker.try_recv()
+                } else {
+                    // Compile a still-queued job here and wait only for one a worker started
+                    ticket.run_now();
+                    worker.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
+                };
                 match result {
                     Ok(result) => result,
                     Err(mpsc::TryRecvError::Empty) => return Ok(None),
