@@ -178,20 +178,23 @@ pub(crate) fn compile_error(label: &str, error: String) -> String {
     if crate::gpu_memory::is_out_of_memory(&error) { error } else { format!("GPU pipeline {label} failed to compile: {error}") }
 }
 
-/// Run `f` with validation and out-of-memory errors turned into an `Err` instead of wgpu's
-/// default handler (which panics).
+/// Run `f` with validation, internal and out-of-memory errors turned into an `Err` instead of
+/// wgpu's default handler (which panics). A driver that fails to compile a pipeline reports an
+/// internal error, so an invalid pipeline never comes back as `Ok`.
 pub(crate) fn scoped<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> T) -> Result<T, String> {
     let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let out = f();
-    let (invalid, oom) = (caught(invalid.pop()), caught(oom.pop()));
+    // Scopes pop in reverse push order
+    let (internal, invalid, oom) = (caught(internal.pop()), caught(invalid.pop()), caught(oom.pop()));
 
     // Callers free their caches and try again on a lack of memory (`gpu_memory::is_out_of_memory`)
     if let Some(e) = oom {
         return Err(crate::gpu_memory::out_of_memory_error(what, &e.to_string()));
     }
 
-    match invalid {
+    match invalid.or(internal) {
         Some(e) => Err(crate::gpu_memory::device_error(what, &e.to_string())),
         None => Ok(out),
     }
@@ -332,20 +335,25 @@ impl GpuTracer {
         let trace_source = format!("const SET_ENTRIES: u32 = {set_capacity}u;\n{}\n{}", include_str!("shaders/rays.wgsl"), include_str!("shaders/trace.wgsl"));
         let trace_module = module("tc_trace", &trace_source);
         let post_module = module("tc_trace_post", include_str!("shaders/trace_post.wgsl"));
-        let pipe = |bgl: &wgpu::BindGroupLayout, m: &wgpu::ShaderModule, entry_point: &str| {
+        // `set_entries`: the set capacity a generated shader embeds, so each capacity has its own cache entry
+        let pipe = |bgl: &wgpu::BindGroupLayout, m: &wgpu::ShaderModule, entry_point: &str, set_entries: Option<u32>| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(entry_point),
                 bind_group_layouts: &[Some(bgl)],
                 immediate_size: 0,
             });
-            device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
+            let desc = wgpu::ComputePipelineDescriptor {
                 label: Some(entry_point),
                 layout: Some(&layout),
                 module: m,
                 entry_point: Some(entry_point),
                 compilation_options: Default::default(),
                 cache: None,
-            })
+            };
+            match set_entries {
+                Some(capacity) => device.cached_compute_variant(desc, capacity),
+                None => device.cached_compute_pipeline(desc),
+            }
         };
         let post_stride = (size_of::<PostRaw>() as u32).next_multiple_of(device.limits().min_uniform_buffer_offset_alignment.max(1));
         let uniform_buffer = |label, size| {
@@ -357,10 +365,10 @@ impl GpuTracer {
             })
         };
         GpuTracer {
-            trace_pipe: pipe(&trace_bgl, &trace_module, "trace_main"),
-            init_pipe: pipe(&post_bgl, &post_module, "denoise_init"),
-            step_pipe: pipe(&post_bgl, &post_module, "denoise_step"),
-            resolve_pipe: pipe(&post_bgl, &post_module, "resolve"),
+            trace_pipe: pipe(&trace_bgl, &trace_module, "trace_main", Some(set_capacity)),
+            init_pipe: pipe(&post_bgl, &post_module, "denoise_init", None),
+            step_pipe: pipe(&post_bgl, &post_module, "denoise_step", None),
+            resolve_pipe: pipe(&post_bgl, &post_module, "resolve", None),
             trace_bgl,
             post_bgl,
             params: uniform_buffer("tc_trace_params", size_of::<Head>() as u64 + u64::from(set_capacity) * SET_BYTES),
