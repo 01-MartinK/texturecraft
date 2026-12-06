@@ -2193,7 +2193,7 @@ impl Renderer {
             let end = (job.next_row + rows).min(size.1);
             (CompositeRegion::from_pixels([0, job.next_row << set.shift], [set.size.0, end << set.shift]), end)
         });
-        let mut region = strip.map(|(region, _)| region).or(region);
+        let region = strip.map(|(region, _)| region).or(region);
 
         let mut submitted = MipsDirty::Clean;
         let mut in_place = [false; DisplayKind::ALL.len()];
@@ -2261,17 +2261,20 @@ impl Renderer {
             if retry.is_none()
                 && let Some(next) = PaintRetry::after_oom(&result, program, compositor.largest_paint_words)
             {
-                // A second set of display maps may exceed VRAM. Release it and use
-                // the existing display in place for the ordinary full-draw retry.
-                if let Some(job) = redraw.take() {
-                    job.maps.clear();
-                    region = None;
-                }
                 *retry = Some(next);
                 let slots = in_place.into_iter().enumerate().filter_map(|(slot, reused)| reused.then_some(slot));
                 self.invalidate_gpu_writes(ts, std::mem::take(&mut submitted), slots);
                 compositor.release_all_inputs();
                 self.compositor = Some(compositor);
+
+                // A staged redraw starts again from its first strip on the next frame, with the
+                // retry's smaller paint windows, so the released inputs never leave rows undrawn
+                if let Some(job) = redraw.as_deref_mut() {
+                    job.maps.clear();
+                    job.next_row = 0;
+                    job.submission = None;
+                    return Err(MATERIAL_REDRAW_PENDING.into());
+                }
                 in_place = [false; DisplayKind::ALL.len()];
                 continue;
             }
@@ -4582,6 +4585,49 @@ mod tests {
             let (_, _, bytes) = crate::readback::Readback::blocking(&gpu.device, &gpu.queue, &texture.texture).unwrap();
             assert!(bytes.chunks_exact(pixel.len()).all(|value| value == pixel), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn a_staged_redraw_out_of_memory_restarts_and_draws_every_row() {
+        use texturecraft_core::{Channel, Layer, LayerKind, Project, TextureSet};
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+
+        // The released UV surface uploads over several viewport frames before the retry can draw
+        let size = 2048;
+        let mut project = Project::new("Redraw retry", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, size));
+        let id = project.alloc_id();
+        project.insert_layer(0, Layer::new(id, "Paint", LayerKind::Paint, &[Channel::BaseColor]), None, false).unwrap();
+        let mut pixels = texturecraft_compose::PixelStore::default();
+        for y in 0..size {
+            pixels.layer_mut(id, Channel::BaseColor, (size, size)).set(0, y, &[60_000, 0, 0, u16::MAX]);
+        }
+        let mesh = Arc::new(texturecraft_geom::primitives::plane(1.0, 1));
+        let grid = Arc::new(texturecraft_geom::UvGBuffer::new(&mesh, 0, size, size));
+        let mut program = CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
+        program.set_surface_inputs(&mesh, &grid, None).unwrap();
+
+        gpu.renderer.set_asynchronous_compile(true);
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((size, size), 0)], 1);
+        let mut job = MaterialRedraw::default();
+        let mut failed = false;
+        for _ in 0..10_000 {
+            match gpu.renderer.composite_step(&gpu.device, &gpu.queue, 0, &program, Some(&mut job), || {}) {
+                Ok(()) => break,
+                Err(error) => assert!(matches!(error.as_str(), GPU_PIPELINES_PENDING | GPU_SURFACE_PENDING | MATERIAL_REDRAW_PENDING), "{error}"),
+            }
+            if !failed && job.completed_rows() > 0 {
+                gpu.renderer.failing_gpu_attempts = 1;
+                failed = true;
+            }
+            gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        }
+        assert!(failed, "the redraw ran out of memory after its first strip");
+        assert_eq!(job.completed_rows(), size);
+
+        let (width, _, bytes) = crate::readback::Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][0]).unwrap();
+        let row_bytes = width as usize * 4;
+        assert!(bytes.chunks(row_bytes).all(|row| row[0] > row[1].saturating_add(64)), "every row of the published map is drawn");
     }
 
     #[test]

@@ -45,6 +45,8 @@ impl UploadBudget {
 /// Submit the staged writes and retire their staging memory before starting the next window.
 pub(crate) fn drain(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String> {
     let submission = queue.submit([]);
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    crate::gpu_composite::UPLOAD_WAITS.set(crate::gpu_composite::UPLOAD_WAITS.get() + 1);
     #[cfg(not(target_arch = "wasm32"))]
     device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).map_err(|error| error.to_string())?;
     #[cfg(target_arch = "wasm32")]
@@ -52,8 +54,9 @@ pub(crate) fn drain(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), St
     Ok(())
 }
 
-// Limit live staging allocations independently of the size of the persistent texture
-const MAX_PENDING_BYTES: u64 = 64 << 20;
+/// Limit live staging allocations independently of the size of the persistent texture.
+/// Paint windows are also written in pieces of this size.
+pub(crate) const MAX_PENDING_BYTES: u64 = 32 << 20;
 
 pub(crate) fn begin_band(device: &wgpu::Device, queue: &wgpu::Queue, budget: Option<&UploadBudget>, pending: &mut u64, bytes: u64) -> Result<(), String> {
     if *pending + bytes > MAX_PENDING_BYTES {

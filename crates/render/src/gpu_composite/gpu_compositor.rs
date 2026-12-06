@@ -90,11 +90,13 @@ struct WarmWindow {
     whole_ready: bool,
     /// The first whole-set stripe still to prepare after earlier stripes stayed in the scratch
     whole_next: u32,
+    /// The work units of that stripe already done: chunk dispatches, stage filters and result copies
+    whole_unit: usize,
 }
 
 impl WarmWindow {
     fn progressed(&self) -> bool {
-        self.next > 0 || self.whole_ready || self.whole_next > 0
+        self.next > 0 || self.whole_ready || self.whole_next > 0 || self.whole_unit > 0
     }
 }
 
@@ -1629,16 +1631,21 @@ impl GpuCompositor {
         let size = working + whole_bytes;
         let retained = !program.micro.captures_anchors() && self.scratch.as_ref().is_some_and(|buffer| buffer.size() >= size && buffer.size() / 4 <= size);
         let resumed_whole = retained && warm_window.as_deref().is_some_and(|cursor| cursor.whole_ready);
-        let first_stripe = warm_window.as_deref().filter(|_| retained && !resumed_whole).map_or(0, |cursor| cursor.whole_next);
+        let resumed = warm_window.as_deref().filter(|_| retained && !resumed_whole);
+        let (first_stripe, first_unit) = resumed.map_or((0, 0), |cursor| (cursor.whole_next, cursor.whole_unit));
         if let Some(cursor) = &mut warm_window {
             cursor.whole_ready = resumed_whole;
             cursor.whole_next = first_stripe;
+            cursor.whole_unit = first_unit;
         }
         let scratch = match &self.scratch {
             Some(buffer) if buffer.size() >= size && buffer.size() / 4 <= size => {
                 let mut clear = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_composite_clear") });
-                // The dedicated warm scratch retains the whole-set results beyond the bands' working space.
-                clear.clear_buffer(buffer, 0, Some(if resumed_whole || first_stripe > 0 { working } else { size }));
+                // The dedicated warm scratch retains the whole-set results beyond the bands' working space,
+                // and the fields of a stripe that stopped part-way
+                if first_unit == 0 {
+                    clear.clear_buffer(buffer, 0, Some(if resumed_whole || first_stripe > 0 { working } else { size }));
+                }
                 queue.submit([clear.finish()]);
                 buffer.clone()
             }
@@ -1726,6 +1733,10 @@ impl GpuCompositor {
         // The memory retry's halved window; a texel whose paint it cannot hold takes what the device binds
         let device_words = max_paint_words(&limits);
         let mut max_words = device_words.min(self.paint_word_limit.unwrap_or(usize::MAX));
+        // A background window stages as one piece, so the preparation yields instead of draining
+        if warm_window.is_some() {
+            max_words = max_words.min((crate::gpu_memory::upload_budget::MAX_PENDING_BYTES / 4) as usize);
+        }
 
         // Without padding or filter stages, base_content reads only the display texels
         let sampled = (shift, shift > 0 && halo == 0 && !filtered);
@@ -1875,10 +1886,11 @@ impl GpuCompositor {
             let paint_limit = (max_words * 4) as u64;
 
             // Pack and upload a paint window, after submitting what reads the previous one
-            let mut upload = |window: &CompositePaintWindow,
-                              words: usize,
-                              encoder: &mut wgpu::CommandEncoder,
-                              (buffer, packed): (&mut Option<wgpu::Buffer>, &mut Vec<u32>)| {
+            let upload = |window: &CompositePaintWindow,
+                          words: usize,
+                          encoder: &mut wgpu::CommandEncoder,
+                          (buffer, packed): (&mut Option<wgpu::Buffer>, &mut Vec<u32>),
+                          staged: &mut u64| {
                 queue.submit([std::mem::replace(encoder, make_encoder()).finish()]);
                 window.pack(&program.paint, words, packed);
                 let bytes = (words * 4) as u64;
@@ -1891,28 +1903,36 @@ impl GpuCompositor {
                         mapped_at_creation: false,
                     })),
                 };
-                crate::gpu_memory::upload_budget::write_words(device, queue, None, &mut staged, paint, packed)
+                crate::gpu_memory::upload_budget::write_words(device, queue, None, staged, paint, packed)
             };
 
             // Bound the uploads still in flight by the windows' limit, as the windows below do. Background
-            // preparation yields once a stripe is done; the first stripe of each step and an ordinary draw wait.
-            let bound = |pending: &mut u64, bytes: u64, encoder: &mut wgpu::CommandEncoder, may_yield: bool| -> Result<bool, String> {
+            // preparation yields and later continues at the same work unit; an ordinary draw waits.
+            let warm = warm_window.is_some();
+            let bound = |pending: &mut u64, staged: &mut u64, bytes: u64, encoder: &mut wgpu::CommandEncoder| -> Result<bool, String> {
                 if *pending > 0 && *pending + bytes > paint_limit {
-                    if may_yield {
+                    if warm {
                         return Ok(true);
                     }
                     let submission = queue.submit([std::mem::replace(encoder, make_encoder()).finish()]);
+                    #[cfg(all(test, not(target_arch = "wasm32")))]
+                    super::UPLOAD_WAITS.set(super::UPLOAD_WAITS.get() + 1);
                     device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).map_err(|e| e.to_string())?;
                     *pending = 0;
+                    *staged = 0;
                 }
                 *pending += bytes;
                 Ok(false)
             };
             let mut pre_pass_bytes = 0;
-            let mut stripes_done = 0;
-            for top in (first_stripe.max(y0)..y1).step_by(whole.stripe_rows as usize) {
+            let start = first_stripe.max(y0);
+            for top in (start..y1).step_by(whole.stripe_rows as usize) {
                 let rows = whole.stripe_rows.min(y1 - top);
                 let mut encoder = make_encoder();
+
+                // The units an earlier background step already ran in this stripe
+                let skip = if top == start { first_unit } else { 0 };
+                let mut unit = 0;
 
                 // Split the stripe by source chunk only when a shared paint window exceeds the budget
                 let (low, high) = whole.paint_window(source_size, top, rows);
@@ -1920,15 +1940,16 @@ impl GpuCompositor {
                 let paint_words = pre_pass_paint_words(max_words);
                 let stripe_words = stripe_window.words(&program.paint, paint_words);
                 if let Some(words) = stripe_words {
-                    if bound(&mut pre_pass_bytes, (words * 4) as u64, &mut encoder, stripes_done > 0 && warm_window.is_some())? {
+                    if bound(&mut pre_pass_bytes, &mut staged, (words * 4) as u64, &mut encoder)? {
                         if let Some(cursor) = warm_window.as_deref_mut() {
                             cursor.whole_next = top;
+                            cursor.whole_unit = unit;
                         }
-                        self.warm_fence = Some(queue.submit([]));
+                        self.warm_fence = Some(queue.submit([std::mem::replace(&mut encoder, make_encoder()).finish()]));
                         return Err(GPU_PIPELINES_PENDING.into());
                     }
                     self.largest_paint_words = self.largest_paint_words.max(words);
-                    upload(&stripe_window, words, &mut encoder, (&mut self.paint_upload, &mut packed))?;
+                    upload(&stripe_window, words, &mut encoder, (&mut self.paint_upload, &mut packed), &mut staged)?;
                 }
                 for pass in &whole.stages.passes {
                     let field_rect = whole.field_rect(pass, top, rows);
@@ -1977,6 +1998,10 @@ impl GpuCompositor {
                             .collect();
                         while let Some(chunk @ [x, y, columns, chunk_rows]) = chunks.pop() {
                             let paint_params = if stripe_words.is_some() {
+                                if unit < skip {
+                                    unit += 1;
+                                    continue;
+                                }
                                 stripe_window.params()
                             } else {
                                 // The chunk's own paint, split in two while it does not fit
@@ -1992,15 +2017,20 @@ impl GpuCompositor {
                                     continue;
                                 };
 
-                                if bound(&mut pre_pass_bytes, (words * 4) as u64, &mut encoder, stripes_done > 0 && warm_window.is_some())? {
+                                if unit < skip {
+                                    unit += 1;
+                                    continue;
+                                }
+                                if bound(&mut pre_pass_bytes, &mut staged, (words * 4) as u64, &mut encoder)? {
                                     if let Some(cursor) = warm_window.as_deref_mut() {
                                         cursor.whole_next = top;
+                                        cursor.whole_unit = unit;
                                     }
-                                    self.warm_fence = Some(queue.submit([]));
+                                    self.warm_fence = Some(queue.submit([std::mem::replace(&mut encoder, make_encoder()).finish()]));
                                     return Err(GPU_PIPELINES_PENDING.into());
                                 }
                                 self.largest_paint_words = self.largest_paint_words.max(words);
-                                upload(&window, words, &mut encoder, (&mut self.paint_upload, &mut packed))?;
+                                upload(&window, words, &mut encoder, (&mut self.paint_upload, &mut packed), &mut staged)?;
                                 #[cfg(all(test, not(target_arch = "wasm32")))]
                                 PRE_PASS_CHUNK_WINDOWS.set(PRE_PASS_CHUNK_WINDOWS.get() + 1);
                                 work = 0;
@@ -2022,6 +2052,14 @@ impl GpuCompositor {
                             compute.dispatch_workgroups(columns.div_ceil(WORKGROUP), chunk_rows.div_ceil(WORKGROUP), 1);
                             drop(compute);
                             work = work.saturating_add(work_here);
+                            unit += 1;
+                        }
+
+                        // The stage's filters ran in the earlier step when its unit is done
+                        let done = unit < skip;
+                        unit += 1;
+                        if done {
+                            continue;
                         }
                         let region = NeighbourhoodRegion {
                             rect: field_rect,
@@ -2060,6 +2098,11 @@ impl GpuCompositor {
                     }
 
                     // The stripe's rows of the pass's outputs, from their fields into the results
+                    let done = unit < skip;
+                    unit += 1;
+                    if done {
+                        continue;
+                    }
                     let from = [(x0 as i32 - field_rect[0] as i32) as u32, (top as i32 - field_rect[1] as i32) as u32];
                     for &output in &pass.outputs {
                         let index = whole.stages.outputs.iter().position(|&own| own == output).ok_or("A whole-set output has no result.")?;
@@ -2076,12 +2119,12 @@ impl GpuCompositor {
                     }
                     queue.submit([std::mem::replace(&mut encoder, make_encoder()).finish()]);
                 }
-                stripes_done += 1;
             }
         }
         if let Some(cursor) = &mut warm_window {
             cursor.whole_ready = whole.is_some();
             cursor.whole_next = 0;
+            cursor.whole_unit = 0;
         }
         let start_window = warm_window.as_deref().filter(|cursor| cursor.paint_words == max_words).map_or(0, |cursor| cursor.next);
         for (index, (chunk, window, words)) in windows.into_iter().enumerate().skip(start_window) {
@@ -2103,6 +2146,17 @@ impl GpuCompositor {
 
                 // The wait also retired the staged paint
                 staged = 0;
+            }
+
+            // A background window would drain the staged paint first: continue on a later frame instead
+            if staged > 0
+                && staged + paint_bytes > crate::gpu_memory::upload_budget::MAX_PENDING_BYTES
+                && let Some(cursor) = &mut warm_window
+            {
+                cursor.paint_words = max_words;
+                cursor.next = index;
+                self.warm_fence = Some(queue.submit([]));
+                return Err(GPU_PIPELINES_PENDING.into());
             }
 
             window.pack(&program.paint, words, &mut packed);
@@ -2610,13 +2664,22 @@ mod tests {
         let job = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [size.0, size.1]));
         // One horizontal pair of 64-pixel paint tiles fits in an upload.
         compositor.paint_word_limit = Some(2 * 64 * 64 * 2 + 32);
+
+        // The chunk windows one uninterrupted pre-pass uploads for the same windows
+        let mut reference = GpuCompositor::new(device);
+        reference.paint_word_limit = compositor.paint_word_limit;
+        PRE_PASS_CHUNK_WINDOWS.set(0);
+        reference.compose((device, queue), &program, (0, size, 0, None), &[output], &mut MipsDirty::Clean).unwrap();
+        let whole_chunks = PRE_PASS_CHUNK_WINDOWS.get();
+        assert!(whole_chunks > 1);
+
         PRE_PASS_CHUNK_WINDOWS.set(0);
         UPLOAD_WAITS.set(0);
         assert_eq!(compositor.prepare_material_below((device, queue), &program, (0, size, 0), &job).unwrap_err(), GPU_PIPELINES_PENDING);
         assert!(PRE_PASS_CHUNK_WINDOWS.get() > 0);
         assert_eq!(job.state(), MaterialCacheState::Pending);
         let capture = compositor.warm_capture.as_ref().unwrap();
-        assert!(capture.window.next > 0 && capture.window.whole_ready);
+        assert!(capture.window.progressed());
         assert!(compositor.below_cache.get([0, 0]).is_none());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         // An upper edit can keep the lower identity while changing the layout of the whole-set fields.
@@ -2632,13 +2695,19 @@ mod tests {
         let changed = Arc::new(changed);
         assert_eq!(compositor.prepare_material_below((device, queue), &changed, (0, size, 0), &job).unwrap_err(), GPU_PIPELINES_PENDING);
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        assert_eq!(compositor.prepare_material_below((device, queue), &program, (0, size, 0), &job).unwrap_err(), GPU_PIPELINES_PENDING);
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let chunks = PRE_PASS_CHUNK_WINDOWS.get();
-        compositor.prepare_material_below((device, queue), &program, (0, size, 0), &job).unwrap();
+
+        // A fresh preparation of the original program continues where each step stopped
+        PRE_PASS_CHUNK_WINDOWS.set(0);
+        for _ in 0..64 {
+            match compositor.prepare_material_below((device, queue), &program, (0, size, 0), &job) {
+                Ok(()) => break,
+                Err(error) => assert_eq!(error, GPU_PIPELINES_PENDING),
+            }
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        }
         assert_eq!(job.state(), MaterialCacheState::Ready);
-        assert_eq!(PRE_PASS_CHUNK_WINDOWS.get(), chunks);
-        assert_eq!(UPLOAD_WAITS.get(), 0);
+        assert_eq!(PRE_PASS_CHUNK_WINDOWS.get(), whole_chunks, "each chunk window is uploaded once");
+        assert_eq!(UPLOAD_WAITS.get(), 0, "the background preparation never waits for the GPU");
 
         compositor.paint_word_limit = None;
         compositor.compose((device, queue), &program, (0, size, 0, None), &[output], &mut MipsDirty::Clean).unwrap();
@@ -2692,7 +2761,7 @@ mod tests {
         let first = compositor.prepare_material_below((device, queue), &program, (0, size, 0), &job);
         assert_eq!(first.unwrap_err(), GPU_PIPELINES_PENDING);
         let window = &compositor.warm_capture.as_ref().expect("the started stripes are retained").window;
-        assert!(!window.whole_ready && window.whole_next > 0, "the pre-pass continues at a later stripe instead of uploading past the limit");
+        assert!(!window.whole_ready && window.progressed(), "the pre-pass continues later instead of uploading past the limit");
         assert!(compositor.warm_fence.is_some());
         for _ in 0..64 {
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();

@@ -18,12 +18,4 @@ impl StagingBudget {
         self.staged += bytes;
         Ok(())
     }
-
-    pub(crate) fn write_words(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer, words: &[u32]) -> Result<(), String> {
-        for (i, chunk) in bytemuck::cast_slice::<u32, u8>(words).chunks(Self::BYTES).enumerate() {
-            self.before(device, queue, chunk.len())?;
-            queue.write_buffer(buffer, (i * Self::BYTES) as u64, chunk);
-        }
-        Ok(())
-    }
 }
