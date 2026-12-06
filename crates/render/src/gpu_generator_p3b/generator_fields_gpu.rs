@@ -127,6 +127,17 @@ impl GeneratorFieldsGpu {
         self.built.retain(|&(ts, _), _| ts < count);
     }
 
+    /// The material and mask arrays retained for one texture set or capture.
+    pub(crate) fn cached_bytes(&self, ts: usize) -> u64 {
+        self.built
+            .range((ts, false)..=(ts, true))
+            .map(|(_, built)| {
+                let array = built.6.texture();
+                array.format().theoretical_memory_footprint(array.size())
+            })
+            .sum()
+    }
+
     /// Drop the fields of texture set `ts`
     pub(crate) fn release(&mut self, ts: usize) {
         self.built.retain(|&(built, _), _| built != ts);

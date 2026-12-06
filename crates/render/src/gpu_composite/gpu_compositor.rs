@@ -452,8 +452,10 @@ impl GpuCompositor {
             let id_bake = self.id_bakes.get(&key).map_or(0, |cache| cache.bytes);
             let atlas = self.tile_images.get(&key).map_or(0, |atlas| atlas.bytes);
             let micro = self.micro.as_ref().map_or(0, |micro| micro.cached_bytes(key));
+            let curvature = self.curvature.as_ref().and_then(|gpu| gpu.cache.get(&key)).map_or(0, |cache| cache.levels.bytes());
+            let fields = self.generator_fields.as_ref().map_or(0, |fields| fields.cached_bytes(key));
             let underlay = self.underlays.get(&key).map_or(0, |(_, buffer)| buffer.size());
-            baked + id_bake + atlas + micro + underlay + self.below_cache.bytes(key)
+            baked + id_bake + atlas + micro + curvature + fields + underlay + self.below_cache.bytes(key)
         };
         let below = if self.below_cache.owned_by(ts) {
             lower_input_keys().map(key_bytes).sum::<u64>()
@@ -2511,6 +2513,49 @@ mod tests {
         let compositor = two_cached_sets(&gpu, 256, crate::gpu_memory::GpuMemoryBudget::from_megabytes(1));
         assert!(!compositor.baked.contains_key(&0), "the older set's inputs are evicted");
         assert!(compositor.baked.contains_key(&1), "the set just composited keeps its inputs");
+    }
+
+    #[test]
+    fn lowering_the_budget_evicts_curvature_and_generator_arrays_of_nested_captures() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let mut compositor = GpuCompositor::new(device);
+        if compositor.curvature.is_none() || compositor.generator_fields.is_none() {
+            return;
+        }
+
+        let mut project = Project::new("Nested cache budget", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, 64));
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let grid = Arc::new(UvGBuffer::new(&mesh, 0, 64, 64));
+        let baked = BakedMaps { resolution: 64, maps: BTreeMap::from([(BakedMap::Curvature, Arc::new(vec![0.5; 64 * 64]))]) };
+        let mut program = CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
+        program.needs_surface = true;
+        program.curvature_sizes[0] = true;
+        program
+            .p3b_fields
+            .requests
+            .push(p3b::field_request::FieldRequest { controls: texturecraft_core::KindControls::UvChecker(Default::default()), seed: 0 });
+        program.set_surface_inputs(&mesh, &grid, Some(&baked)).unwrap();
+        let (surface, _) = compositor.uv_surface(device, queue, &mesh, &grid).unwrap();
+        let identity = Arc::new(());
+        compositor.make_room(0);
+        compositor.below_cache.select(0, &identity, super::CacheLayout { extent: (64, 64), shift: 0, padding: 0, channels: 1 });
+        for slot in [0, generator_p2::MAX_CAPTURE_PROGRAMS - 1] {
+            let key = super::micro_input_key(super::WARM_SET, slot);
+            let bake = compositor.baked_input(device, queue, key, program.baked.as_ref()).unwrap();
+            let before = compositor.held_bytes();
+            compositor.curvature_inputs(device, queue, key, &program, &bake).unwrap();
+            let with_curvature = compositor.held_bytes();
+            assert!(with_curvature > before);
+            let fields = compositor.generator_fields.as_mut().unwrap();
+            fields.fields((device, queue), (key, false), &program.p3b_fields, None, &surface).unwrap();
+            assert!(compositor.held_bytes() > with_curvature);
+        }
+
+        compositor.update_memory_budget(compositor.held_bytes() - 1);
+        assert!(!compositor.below_cache.has_owner());
+        assert_eq!(compositor.held_bytes(), 0, "dropping the lower cache releases every capture's fields");
     }
 
     /// A megabyte setting counts the UV surfaces a set's composites read: an older set's surface
