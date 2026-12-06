@@ -1,29 +1,86 @@
-/// Keep successive large uploads inside the host-visible staging heap.
-#[derive(Default)]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Memory reserved for a background texture and cancellation shared with its owner.
 pub(crate) struct UploadBudget {
-    staged: usize,
+    limit: u64,
+    bytes: AtomicU64,
+    cancelled: AtomicBool,
 }
 
 impl UploadBudget {
-    pub(crate) const BYTES: usize = 8 << 20;
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn new(limit: u64) -> Self {
+        Self { limit, bytes: 0.into(), cancelled: false.into() }
+    }
 
-    /// Flush outstanding writes before staging another band. The receiving GPU buffer
-    /// or texture may be much larger than one transfer.
-    pub(crate) fn before(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: usize) -> Result<(), String> {
-        if self.staged > 0 && self.staged.saturating_add(bytes) > Self::BYTES {
-            let submission = queue.submit([]);
-            device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).map_err(|error| error.to_string())?;
-            self.staged = 0;
+    pub(crate) fn reserve(&self, bytes: u64) -> Result<(), String> {
+        self.check()?;
+        if bytes > self.limit {
+            return Err("The GPU cache budget has no room for this material input.".into());
         }
-        self.staged += bytes;
+
+        self.bytes.store(bytes, Ordering::Relaxed);
         Ok(())
     }
 
-    pub(crate) fn write_words(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer, words: &[u32]) -> Result<(), String> {
-        for (i, chunk) in bytemuck::cast_slice::<u32, u8>(words).chunks(Self::BYTES).enumerate() {
-            self.before(device, queue, chunk.len())?;
-            queue.write_buffer(buffer, (i * Self::BYTES) as u64, chunk);
-        }
-        Ok(())
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.is_cancelled() { Err("The background material upload was cancelled.".into()) } else { Ok(()) }
     }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
+}
+
+/// Submit the staged writes and retire their staging memory before starting the next window.
+pub(crate) fn drain(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String> {
+    let submission = queue.submit([]);
+    #[cfg(not(target_arch = "wasm32"))]
+    device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).map_err(|error| error.to_string())?;
+    #[cfg(target_arch = "wasm32")]
+    let _ = (device, submission);
+    Ok(())
+}
+
+// Limit live staging allocations independently of the size of the persistent texture
+const MAX_PENDING_BYTES: u64 = 64 << 20;
+
+pub(crate) fn begin_band(device: &wgpu::Device, queue: &wgpu::Queue, budget: Option<&UploadBudget>, pending: &mut u64, bytes: u64) -> Result<(), String> {
+    if *pending + bytes > MAX_PENDING_BYTES {
+        drain(device, queue)?;
+        *pending = 0;
+    }
+    if let Some(budget) = budget {
+        budget.check()?;
+    }
+    *pending += bytes;
+    Ok(())
+}
+
+/// Write `words` to `buffer` in pieces of at most the pending limit, each counted against it,
+/// so a window larger than the limit never goes through staging at once.
+pub(crate) fn write_words(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    budget: Option<&UploadBudget>,
+    pending: &mut u64,
+    buffer: &wgpu::Buffer,
+    words: &[u32],
+) -> Result<(), String> {
+    let piece = MAX_PENDING_BYTES as usize;
+    for (i, bytes) in bytemuck::cast_slice::<u32, u8>(words).chunks(piece).enumerate() {
+        begin_band(device, queue, budget, pending, bytes.len() as u64)?;
+        queue.write_buffer(buffer, (i * piece) as u64, bytes);
+    }
+    Ok(())
 }

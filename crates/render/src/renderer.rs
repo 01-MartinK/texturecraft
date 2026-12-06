@@ -885,9 +885,48 @@ pub(crate) fn display_format(k: DisplayKind) -> wgpu::TextureFormat {
 /// Texel of the aux texture before a mesh map or mask is shown.
 const AUX_NEUTRAL: [u8; 4] = [128, 128, 128, 255];
 
+/// Render-pass clears take linear values, whereas the stored texel is already encoded.
+fn neutral_clear_color(format: wgpu::TextureFormat, texel: &[u8]) -> Option<wgpu::Color> {
+    let [r, g, b, a] = match format {
+        wgpu::TextureFormat::Rgba16Float => {
+            let bytes: &[u8; 8] = texel.try_into().ok()?;
+            std::array::from_fn(|i| half::f16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]).to_f64())
+        }
+        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => {
+            let bytes: &[u8; 4] = texel.try_into().ok()?;
+            std::array::from_fn(|i| {
+                let v = f32::from(bytes[i]) / 255.0;
+                f64::from(if format.is_srgb() && i < 3 { texturecraft_texel::srgb_to_linear(v) } else { v })
+            })
+        }
+        _ => return None,
+    };
+    Some(wgpu::Color { r, g, b, a })
+}
+
 /// A `w × h` texture filled with `texel`.
 fn neutral_tex(device: &wgpu::Device, queue: &wgpu::Queue, (w, h): (u32, u32), format: wgpu::TextureFormat, mips: u32, texel: &[u8]) -> Tex {
     let t = Tex::new(device, "tc_set", w, h, format, mips);
+    if (w, h) != (1, 1)
+        && let Some(color) = neutral_clear_color(format, texel)
+    {
+        let view = t.texture.create_view(&wgpu::TextureViewDescriptor { mip_level_count: Some(1), ..Default::default() });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("tc_clear_uniform_display"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(color), store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        queue.submit([encoder.finish()]);
+        return t;
+    }
+
+    // Other formats: one write for a small map, otherwise one aligned band copied on the device
     let row_bytes = w * texel.len() as u32;
     let extent = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
     if u64::from(row_bytes) * u64::from(h) <= u64::from(NEUTRAL_BAND_BYTES) {
@@ -4091,9 +4130,12 @@ mod tests {
     #[test]
     fn neutral_texture_repeats_exact_texels_through_the_final_partial_band() {
         let Some(h) = Headless::for_required_tests() else { return };
-        for (format, pixel) in
-            [(wgpu::TextureFormat::Rgba8UnormSrgb, &[5, 106, 179, 255][..]), (wgpu::TextureFormat::Rgba16Float, &[0, 56, 0, 56, 0, 60, 0, 60])]
-        {
+        for (format, pixel) in [
+            (wgpu::TextureFormat::Rgba8UnormSrgb, &[5, 106, 179, 255][..]),
+            (wgpu::TextureFormat::Rgba16Float, &[0, 56, 0, 56, 0, 60, 0, 60]),
+            // No clear colour: the band copy, with a partial final band
+            (wgpu::TextureFormat::Rgba32Float, &[0, 0, 128, 62, 0, 0, 0, 63, 0, 0, 64, 63, 0, 0, 128, 63]),
+        ] {
             let texture = neutral_tex(&h.device, &h.queue, (1027, 131), format, 1, pixel);
             let (_, _, bytes) = crate::readback::Readback::blocking(&h.device, &h.queue, &texture.texture).unwrap();
             assert!(bytes.chunks(pixel.len()).all(|rgba| rgba == pixel));

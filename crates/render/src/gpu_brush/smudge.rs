@@ -128,7 +128,7 @@ fn alpha_index(scalars: u32, color: bool, layer: u32) -> u32 {
 fn upload_coverage(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    uploads: &mut crate::gpu_memory::UploadBudget,
+    uploads: &mut crate::gpu_memory::StagingBudget,
     maps: &SourceMaps,
     layout: &[(Channel, bool, u32)],
     coverage: &[TileImage],
@@ -175,7 +175,7 @@ fn upload_source_with(
     layout: &[(Channel, bool, u32)],
     coverage: Option<&[TileImage]>,
 ) -> Result<SourceMaps, String> {
-    let mut uploads = crate::gpu_memory::UploadBudget::default();
+    let mut uploads = crate::gpu_memory::StagingBudget::default();
     let maps = source_maps_with(device, size, layout, coverage.is_some());
     if let Some(coverage) = coverage {
         upload_coverage(device, queue, &mut uploads, &maps, layout, coverage)?;
