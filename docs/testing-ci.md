@@ -71,11 +71,52 @@ Check the actual platform and entry point behind each claim. Review changed
 code against the repository style guide. In the PR, identify the workload,
 path exercised, observed result and remaining gaps.
 
+### Optimization targets
+
+A project-wide refactor starts with a retrospective audit of the existing
+workspace, including crates, apps, shaders, public commands, portability
+paths, tests and build tooling outside the current diff. Record what was
+investigated and give each subsystem a disposition. Use the portable playbook
+for the pass and the TextureCraft baseline workloads for concrete replays.
+Use the PR #1000 reports as the model for the outputs. Include a coverage
+inventory, a review guide, replay instructions and raw results or a recipe
+to reproduce them, paired measurements and output checks, and verification by
+revision and environment. Identify earlier-revision results, checks that
+did not exercise the expected path, and hardware that remains unmeasured.
+Give the calculation for headline results so a reviewer can reproduce them
+from the per-run observations, including which runs formed each pair.
+[Project-wide playbook](optimization-playbook/README.md) · [Evidence expectations](optimization-playbook/evidence-package.md#deliverables) · [TextureCraft baseline workloads](optimization-refactor/optimization-verification.md#baseline-workloads) · [PR #1000 reports](optimization-refactor/README.md)
+
+| Target | Evidence to collect where the path applies |
+| --- | --- |
+| CPU, algorithms and scaling | Profile engine operations in release. Count work for the same edit as unrelated layers, sets or geometry grow. Compare small and large bake, brush or composite workloads. [CPU and GPU checks](#cpu-and-gpu-performance) |
+| GPU and execution routing | Compare CPU, GPU and hybrid paths through completed output, including preparation, compilation, uploads, synchronization and readback. Confirm the active backend and fallback. [Routing measurements](optimization-refactor/performance-routing.md) |
+| Caching and incremental work | Record cold, warm, partially warm, invalidated, pressured and restarted states where supported. Verify actual reuse, output parity, fallbacks, and live and retained bytes. [Cache checks](#cache-effectiveness-and-startup) |
+| Deep memory and ownership | Measure allocations, peak live and process memory, device allocations where available, and the post-drain floor. Exercise large open, resize, replacement, retry and cleanup. [Memory checks](#memory-optimization-and-leak-detection) |
+| I/O, formats and data movement | Time open, import, save and export through a usable or committed result. Count bytes read or written and verify reopened metadata and payloads. [I/O checks](#io-and-interactive-completion) |
+| Shared dependencies | Use local profiles and inspection to identify worthwhile craft-libs or other upstream recommendations. [Shared dependency boundaries](#shared-dependency-boundaries) |
+| Responsiveness and concurrency | Measure input-to-visible, worst stalls and full completion during browser opening, edits and competing background work. Verify ordering, progress and recovery. [Completion checks](#io-and-interactive-completion) |
+| Startup, build and distribution | Time launch and first real use separately, with cold and restored shader state. For web or package changes record relevant release size and startup on affected backends. For tooling work compare clean, incremental and test builds. [Web packaging](../packaging/web/README.md) |
+
+Use workload-specific budgets. The 4K filtered-mask replay measured CPU
+slices against a 30 ms budget, and the web packager defaults to a 24 MiB
+Wasm limit. The headless performance harness has separate stage budgets.
+Report the exact workload, backend and measurement boundary for each target.
+[4K CPU replay](optimization-refactor/optimization-performance-targets.md#cpu-filter-slices) · [Web size gate](../packaging/web/package.sh) · [Headless stage budgets](../crates/automation/tests/perf.rs)
+
 ### CPU and GPU performance
 
 For a hot-path change, compare base and branch in `--release` on the same
 workload and hardware. Match the cache state (cold or warm) and confirm
-the outputs agree.
+the outputs agree. Alternate runs and report sample counts and spread.
+Measure crossover points under workloads and residency states the caller
+can identify before choosing a route. Replay a sequence near a crossover
+and include the transfers incurred if the route switches between updates.
+
+When adding a GPU operation during a refactor, capture the original CPU
+output first. Compare the refactored CPU route with that baseline, measure
+CPU and verified GPU execution on the same candidate, then replay normal
+routing through the affected caller. [Combined GPU and refactor checks](optimization-playbook/gpu-and-accelerators.md#attribute-the-combined-result)
 
 When a feature would force an accelerated operation back to the CPU, or
 profiling shows a CPU bottleneck with work that can run in parallel,
@@ -118,6 +159,67 @@ cargo test -p texturecraft-render --release --lib bench_gather_filters -- --igno
 
 The [headless benchmarks](../crates/automation/tests/perf.rs) cover bake and
 composite stages used by the CLI and MCP.
+
+### Cache effectiveness and startup
+
+During discovery, inventory reuse in the engine, compositor, previews,
+renderer and headless or browser paths. Check repeated work through a
+public entry point. For a layer or tile result, replay the first draw,
+a warm edit, an unrelated edit and a relevant mutation. Revisit a region
+after eviction when a budget applies. Compare the visible and committed
+output to fresh computation, including precision-sensitive operations,
+undo or redo, and transitions to a replacement document. Record the actual
+hits, recomputed tiles or pipeline creations, uploads and retained bytes.
+[Cache playbook](optimization-playbook/caching.md) · [8K layer-cache investigation](https://github.com/storytold/texturecraft/pull/1002)
+
+Match readiness for a warm comparison and measure the cost of warming
+separately. Replay the first edit while preparation is still in progress.
+For a cache hit, check that the caller also avoids redundant uploads,
+readback or repeated filter work. Trace all affected pipeline creation
+sites, including those called before the viewport is usable and by shelf
+previews, baking or headless rendering. Recheck any new factories on the
+integrated revision for coverage and intended bypasses.
+
+For a persisted shader cache, compare separate processes with an isolated
+empty cache and with a compatible snapshot from a completed run. Hold the
+driver cache state fixed and show that the measured process accepted and
+reused the snapshot. Record any rejected snapshot or fallback, the adapter,
+driver and backend, and the pipeline preparation time separately from
+first useful output. Cover unsupported persistence where it affects the
+route or claim. [Pipeline-cache investigation](https://github.com/storytold/texturecraft/pull/1004)
+
+### I/O and interactive completion
+
+Use the same inputs, storage and cache conditions to compare open, import,
+save or export paths. Isolate outputs per trial. Time a native save through
+its promised write, sync and replacement and validate the new file in a
+fresh session after success. Compare parsed project metadata, supported
+migrations and binary payloads. Record peak memory and bytes read or
+written alongside latency. [Project I/O workloads](optimization-refactor/optimization-verification.md#baseline-workloads)
+
+During a large open, repaint or filter change, replay the same input with
+background work idle and busy. Record the longest stall and time to first
+visible feedback. For browser frame budgets, check on the target backend
+that the clock advances during a long rebuild and work yields across frames.
+In a mixed 8K and 4K project, verify when both sets reach their full dimensions
+and intended output. If a save follows a stroke while detail is loading,
+time it separately and verify that the reopened file contains the stroke.
+For thumbnails or histograms, count
+requests when the panel or item is hidden. Exercise a direct command that
+needs the data while it is hidden, then show the panel and check its result.
+[Browser replay](optimization-refactor/optimization-performance-targets.md#browser-project-opening) · [8K preview and paint replay](https://github.com/storytold/texturecraft/pull/1002)
+
+### Shared dependency boundaries
+
+Use evidence from representative open, import, save and export replays to
+spot opportunities in pinned craft-libs codecs, archives, or mesh and scene
+readers. Include other shared libraries when the project audit points to
+them. Check for an existing bounded reader, row decoder or streaming writer
+that may already address the cost. Summarize each upstream recommendation
+with the dependency, affected workload, available evidence, anticipated
+benefit and any relevant format, error or resource constraints. Mark
+unmeasured opportunities as hypotheses.
+[Upstream recommendations](optimization-playbook/dependencies-and-upstream.md) · [TextureCraft craft-libs candidates](optimization-refactor/craft-libs-optimization.md)
 
 ### Memory optimization and leak detection
 
