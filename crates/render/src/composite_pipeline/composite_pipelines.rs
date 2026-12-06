@@ -28,6 +28,9 @@ pub(in crate::gpu_composite) struct CompositePipelines {
     pickup_out_of_memory: BTreeSet<(PipelineFeatures, bool)>,
     /// Viewport variants retrying a compile after releasing inputs
     viewport_oom_retries: BTreeSet<(PipelineFeatures, bool)>,
+    /// This compositor's ready compose and prepare pipelines, so a frame never waits for the shared
+    /// table while another compositor or a worker holds it
+    ready: BTreeMap<(PipelineFeatures, bool), (wgpu::ComputePipeline, Option<wgpu::ComputePipeline>)>,
 }
 
 /// The pipelines a compositor uses: its own, or when `shared` (a compositor on the device tests
@@ -67,6 +70,7 @@ impl CompositePipelines {
             composited: BTreeMap::new(),
             pickup_out_of_memory: BTreeSet::new(),
             viewport_oom_retries: BTreeSet::new(),
+            ready: BTreeMap::new(),
         }
     }
 
@@ -171,6 +175,7 @@ impl CompositePipelines {
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(in crate::gpu_composite) fn simulate_viewport_compile_oom(&mut self, program: &CompositeProgram) -> Option<()> {
+        self.ready.remove(&(PipelineFeatures::of(program), program.groups.depth != 0));
         let mut table = self.variants.lock();
         let variants = table.get_mut(&PipelineFeatures::of(program))?;
         let (sender, compiled) = mpsc::sync_channel(1);
@@ -189,6 +194,10 @@ impl CompositePipelines {
         queue_priority: Option<Priority>,
         compiles: &Arc<PipelineCompiles>,
     ) -> Result<Option<(wgpu::ComputePipeline, Option<wgpu::ComputePipeline>)>, String> {
+        if let Some(ready) = self.ready.get(&(features, grouped)) {
+            return Ok(Some(ready.clone()));
+        }
+
         let supports_curvature = self.supports_curvature;
         let supports_id = self.supports_id;
         let supports_fields = self.supports_fields;
@@ -295,7 +304,11 @@ impl CompositePipelines {
             },
             false => None,
         };
-        Ok(render.map(|render| (render, prepare)))
+        let ready = render.map(|render| (render, prepare));
+        if let Some(ready) = &ready {
+            self.ready.insert((features, grouped), ready.clone());
+        }
+        Ok(ready)
     }
 }
 
