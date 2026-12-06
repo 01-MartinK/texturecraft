@@ -727,6 +727,10 @@ impl GpuCompositor {
     pub(crate) fn update_memory_budget(&mut self, budget: u64) {
         let lowered = budget < self.memory_budget;
         self.memory_budget = budget;
+        #[cfg(not(target_arch = "wasm32"))]
+        if lowered && let Some(upload) = &mut self.warm_upload {
+            upload.cancel();
+        }
         let expired = self.below_cache.release_if(|_| false);
         if lowered && self.below_cache.has_owner() && self.held_bytes() > budget {
             self.below_cache = BelowCache::default();

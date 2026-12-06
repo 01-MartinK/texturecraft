@@ -93,12 +93,15 @@ impl TileImageAtlas {
         let color_parts: Vec<Vec<ColorPart>> = color
             .iter()
             .map(|&(image, mips)| {
+                if let Some(budget) = budget {
+                    budget.check()?;
+                }
                 std::iter::once((image.rgba.as_slice(), size(image)))
-                    .chain(levels_of(image, mips))
-                    .map(|(texels, size)| (texels, size, RgbaEncoding::for_texels(texels)))
-                    .collect()
+                    .chain(std::iter::once_with(|| levels_of(image, mips)).flatten())
+                    .map(|(texels, size)| Ok((texels, size, RgbaEncoding::for_texels(texels, budget)?)))
+                    .collect::<Result<_, String>>()
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         let sizes: Vec<_> = gray
             .iter()
             .map(|image| size(image))
@@ -164,9 +167,14 @@ impl TileImageAtlas {
                         budget.check()?;
                     }
                     let depth = depth.ok_or("The GPU projector depth passes are missing.")?;
-                    depth.raster_into((device, queue), &grid.pack()?, &texture, region.origin)?;
-                    if budget.is_some() {
+                    let job = grid.pack()?;
+                    if let Some(budget) = budget {
+                        budget.reserve(bytes.saturating_add(job.gpu_bytes()))?;
+                    }
+                    depth.raster_into((device, queue), &job, &texture, region.origin)?;
+                    if let Some(budget) = budget {
                         crate::gpu_memory::upload_budget::drain(device, queue)?;
+                        budget.reserve(bytes)?;
                     }
                 }
                 None => upload(region, &|index| plane.texels.get(index).copied().unwrap_or_default().to_bits())?,

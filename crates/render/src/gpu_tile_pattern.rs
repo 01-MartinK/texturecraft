@@ -1,7 +1,6 @@
 //! Settings and authored images for the GPU Tile Generator. Placement and random draws
 //! are constant per cell. The shader evaluates shapes and blends at each material texel.
 
-use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use texturecraft_compose::{ImageRes, ImageStore, TileLayout, prepare_tile_layout};
