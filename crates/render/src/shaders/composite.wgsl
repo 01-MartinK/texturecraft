@@ -107,7 +107,10 @@ struct Surface {
     tangent: vec4<f32>,
 }
 
-const NO_SURFACE = Surface(vec3(0.0), vec3(0.0, 1.0, 0.0), false, vec4(1.0, 0.0, 0.0, 1.0));
+// Keep the normal's packed_float3 conversion out of Metal's global initializers
+fn no_surface() -> Surface {
+    return Surface(vec3(0.0), vec3(0.0, 1.0, 0.0), false, vec4(1.0, 0.0, 0.0, 1.0));
+}
 
 // The tangent of vertex `vertex` from the block after the vertices
 fn surface_tangent(vertex: u32) -> vec4<f32> {
@@ -132,12 +135,12 @@ fn edge(a: vec2<f32>, b: vec2<f32>, p: vec2<f32>) -> f32 {
 
 fn surface_at(pixel: vec2<u32>) -> Surface {
     if (params.coverage.w & 1u) == 0u || any(pixel >= params.source.xy) {
-        return NO_SURFACE;
+        return no_surface();
     }
 
     let hit = textureLoad(surface_uv, surface_texel(pixel), 0).xy;
     if hit.x == 0xffffffffu {
-        return NO_SURFACE;
+        return no_surface();
     }
 
     let a = surface_vertices[hit.x * 3u];

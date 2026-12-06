@@ -1469,6 +1469,7 @@ fn path_hit(app: &TextureCraftApp, ui: &Ui, (rect, uv): (Rect, bool), at: Pos2, 
         if let Some(i) = path.points.iter().position(|p| show(app, *p).is_some_and(|s| s.distance(at) < HANDLE_GRAB)) {
             return PathHit::Point(i);
         }
+
         if let Some((i, on)) = segment_near(&curve_on_screen(app, ui, (rect, uv, false), path, path.editing, show), at) {
             return PathHit::Curve(i, on);
         }
@@ -2656,6 +2657,7 @@ fn bake_paint_input(app: &mut TextureCraftApp, ui: &Ui, resp: &egui::Response, t
     if !(started || resp.dragged_by(PointerButton::Primary)) {
         return;
     }
+
     let Some(p) = resp.interact_pointer_pos() else { return };
     let uv = to_uv(p);
     let previous: Option<[f32; 2]> = if started { None } else { ui.data(|d| d.get_temp(last)) };

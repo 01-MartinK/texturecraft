@@ -25,9 +25,11 @@ pub struct Item {
 const fn it(menu: &'static str, label: &'static str, id: &'static str, shortcut: Option<&'static str>) -> Item {
     Item { menu, sub: None, label, id, shortcut }
 }
+
 const fn sub(menu: &'static str, sub: &'static str, label: &'static str, id: &'static str, shortcut: Option<&'static str>) -> Item {
     Item { menu, sub: Some(sub), label, id, shortcut }
 }
+
 const fn sep(menu: &'static str) -> Item {
     Item { menu, sub: None, label: "-", id: "", shortcut: None }
 }
@@ -417,12 +419,14 @@ pub fn forwarded_shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context, event
     if crate::keymap::capturing(ctx) || crate::updates_ui::blocks_input(app) {
         return;
     }
+
     app.bindings.sync(&app.ui.keymap, craft_keymap::egui::platform(ctx));
     for event in events {
         let event = forwarded_press(&app.bindings, event, held);
         if !matches!(event, egui::Event::Key { pressed: true, repeat: false, .. }) {
             continue;
         }
+
         let Some(id) = app.bindings.command_of(&event) else { continue };
         run_shortcut(app, ctx, &id);
     }
@@ -440,6 +444,7 @@ pub(crate) fn forwarded_press(bindings: &crate::keymap::Bindings, event: egui::E
     if let Some(key) = shift_key.filter(|_| shift_only(held) && !bindings.shift_clipboard_is_free(&event)) {
         return egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: held };
     }
+
     clipboard_key(&event, held).unwrap_or(event)
 }
 

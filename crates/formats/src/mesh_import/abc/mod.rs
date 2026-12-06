@@ -50,6 +50,7 @@ fn read_inner(bytes: &[u8]) -> Result<RawMesh> {
         if visits > lim.max_nodes || depth > lim.max_depth {
             return Err(FormatError::TooLarge("Alembic objects are nested too deeply or shared too often".into()));
         }
+
         let node = scene.nodes.get(id).ok_or_else(|| malformed(KIND, "node index out of range"))?;
         let world = parent * to_mat(node.transform);
 

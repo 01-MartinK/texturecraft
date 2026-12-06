@@ -55,6 +55,42 @@ fn streamed_maps_are_the_pixels_of_one_bake() {
 }
 
 #[test]
+fn a_streamed_bake_can_only_replace_maps_on_its_original_set() {
+    let mut owner = session();
+    owner.doc.project.texture_sets[0].bake.maps.select([BakedMap::Position]);
+    let output = task(&owner).run_streaming(&Progress::new(), &mut |_| {}).unwrap();
+    let revision = owner.revision;
+    let other_set = owner.doc.baked.get(&1).cloned();
+
+    assert!(owner.apply_streamed_bake(1, output).is_err());
+    assert_eq!(owner.revision, revision);
+    assert_eq!(owner.doc.baked.get(&1), other_set.as_ref());
+}
+
+#[test]
+fn an_edit_keeps_a_streamed_bake_valid_and_switching_projects_rejects_it() {
+    let mut owner = session();
+    owner.doc.project.texture_sets[0].bake.maps.select([BakedMap::Position]);
+    let output = task(&owner).run_streaming(&Progress::new(), &mut |_| {}).unwrap();
+    let pixels = output.maps[&BakedMap::Position].clone();
+
+    execute(&mut owner, "project.rename", &json!({ "name": "Edited during the bake" })).unwrap();
+    owner.apply_streamed_bake(0, output.clone()).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&owner.doc.baked[&0].maps[&BakedMap::Position], &pixels));
+
+    let cube = texturecraft_engine::geom::primitives::builtin("cube").unwrap();
+    let mut replacement = Session::new_project("Replacement", cube, "builtin:cube", None, 128).unwrap();
+    execute(&mut replacement, "bake.run", &json!({ "resolution": 64, "maps": ["position"], "dilation": 0 })).unwrap();
+    owner.switch_to(replacement);
+    let current = owner.doc.baked[&0].maps[&BakedMap::Position].clone();
+    assert!(current != pixels);
+    let revision = owner.revision;
+    assert!(owner.apply_streamed_bake(0, output).is_err());
+    assert!(std::sync::Arc::ptr_eq(&owner.doc.baked[&0].maps[&BakedMap::Position], &current));
+    assert_eq!(owner.revision, revision);
+}
+
+#[test]
 fn the_view_follows_each_map_and_the_previous_mode_comes_back() {
     let mut session = session();
     session.view = ViewMode::Channel(Channel::Roughness);

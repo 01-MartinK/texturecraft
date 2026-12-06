@@ -208,6 +208,7 @@ fn base_color(raw: &mut RawMesh, scene: &craft_mesh::Scene, material: &craft_mes
             raw.warnings.push(format!("the base color texture of {name} uses UV set {}; only the first is read", info.uv_set));
             return None;
         }
+
         scene.images.get(info.image).and_then(|im| im.data.clone())
     });
     if image.is_some() || factor != Vec4::ONE {

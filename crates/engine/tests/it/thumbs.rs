@@ -80,6 +80,7 @@ fn oracle(s: &Session, target: ThumbTarget) -> ThumbImage {
         let rgba = gray.iter().enumerate().flat_map(|(i, g)| [*g, *g, *g, if gbuf.covered(i) { 255 } else { 0 }]).collect();
         return ThumbImage { width: N, height: N, rgba };
     }
+
     l.mask = None;
     l.channels.insert(channel, texturecraft_engine::core::ChannelBlend::default());
     if let Some(e) = upto {
@@ -97,6 +98,7 @@ fn oracle(s: &Session, target: ThumbTarget) -> ThumbImage {
             if a <= 0.0 {
                 continue;
             }
+
             let v: [f32; 3] = std::array::from_fn(|k| {
                 let raw = px[k.min(comps - 1)];
                 (if channel.kind() == ChannelKind::Signed { from_u16_signed(raw) } else { from_u16(raw) }) / a
@@ -125,6 +127,7 @@ fn settle(svc: &mut ThumbService, s: &Session, targets: &[ThumbTarget], clock: &
         if targets.iter().all(|t| svc.is_fresh(*t)) {
             return;
         }
+
         assert!(t0.elapsed() < Duration::from_secs(60), "thumbnails never settled");
         std::thread::sleep(Duration::from_millis(2));
     }

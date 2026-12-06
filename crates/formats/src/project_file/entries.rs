@@ -210,6 +210,7 @@ pub(super) mod parallel {
                         state_guard.in_flight = state_guard.in_flight.saturating_add(weight);
                         break entry_index;
                     }
+
                     state_guard = wait(cv, state_guard);
                 }
             };
@@ -300,6 +301,7 @@ pub(super) mod parallel {
                             if let Some(result) = state_guard.ready.remove(&entry_index) {
                                 break result;
                             }
+
                             state_guard = wait(&cv, state_guard);
                         }
                     };

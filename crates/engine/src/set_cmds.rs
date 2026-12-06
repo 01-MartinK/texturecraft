@@ -381,9 +381,11 @@ fn channel(s: &mut Session, p: &Value, add: bool) -> Result<Value> {
         if add {
             return add_channel(s, ts, c);
         }
+
         if c == Channel::BaseColor {
             return Err(bad("textureSet.channel.remove", "base color can't be removed"));
         }
+
         s.doc.project.texture_set_mut(ts)?.channels.retain(|(x, _)| *x != c);
         Ok(())
     })?;

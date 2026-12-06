@@ -74,6 +74,7 @@ fn to_craft_scene(mesh: &Mesh, name: &str, materials: Vec<craft_mesh::Material>,
         if tris.is_empty() {
             continue;
         }
+
         let corners = tris
             .iter()
             .copied()
@@ -219,6 +220,7 @@ pub fn glb_bytes(mesh: &Mesh, name: &str, textures: &[GlbTextures]) -> Result<Ve
     if mesh.positions.is_empty() || mesh.indices.len() < 3 {
         return Err(FormatError::Invalid("the mesh is empty".into()));
     }
+
     let none = GlbTextures::default();
     let mut images = Vec::new();
     let mut push_img = |png: &[u8]| {

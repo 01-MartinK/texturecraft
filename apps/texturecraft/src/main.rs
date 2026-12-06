@@ -50,6 +50,7 @@ fn version() -> String {
     if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 {
         return build_flavor::version(build_flavor::COMPILED);
     }
+
     let sha = env!("TEXTURECRAFT_BUILD_SHA");
     let short = sha.get(..7).unwrap_or(sha);
     let date = env!("TEXTURECRAFT_BUILD_DATE");
@@ -327,6 +328,7 @@ fn report_launch_profile_error(error: &str) {
             eprintln!("texturecraft: {error}");
             return;
         }
+
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let _ = rfd::MessageDialog::new()
             .set_title(os_window::name_for(LaunchIdentity::NightlyV1))
@@ -349,6 +351,7 @@ fn prepare_launch() -> Option<Vec<OsString>> {
         let _ = writeln!(std::io::stdout(), "{}", build_flavor::version(build_flavor::COMPILED));
         return None;
     }
+
     let early = launch_profile::prepare(build_flavor::COMPILED, argv).unwrap_or_else(|error| {
         report_launch_profile_error(&error.to_string());
         std::process::exit(2)
@@ -360,6 +363,7 @@ fn prepare_launch() -> Option<Vec<OsString>> {
         let _ = writeln!(std::io::stdout(), "{}", build_flavor::version(build_flavor::COMPILED));
         return None;
     }
+
     let identity = if early.profile.is_nightly() { LaunchIdentity::NightlyV1 } else { LaunchIdentity::Stable };
     if let Err(error) = initialize_nightly_process_identity().map_err(|error| error.to_string()).and_then(|()| os_window::select_identity(identity)) {
         report_launch_profile_error(&error);

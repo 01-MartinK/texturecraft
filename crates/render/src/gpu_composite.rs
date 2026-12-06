@@ -108,6 +108,7 @@ mod anchor_inputs;
 mod bake_cache;
 mod baked_inputs;
 mod banded_inputs;
+mod composite_output;
 mod composite_program;
 mod composite_region;
 mod curvature_cache;
@@ -134,6 +135,7 @@ use anchor_inputs::AnchorInputs;
 use bake_cache::BakeCache;
 use baked_inputs::BakedInputs;
 use banded_inputs::{BandInputs, BandedInputs};
+pub(crate) use composite_output::CompositeOutput;
 pub use composite_program::CompositeProgram;
 pub use composite_region::CompositeRegion;
 use curvature_cache::CurvatureCache;
@@ -1089,6 +1091,8 @@ fn write_input<T: Pod>(queue: &wgpu::Queue, texture: &wgpu::Texture, size: (u32,
 /// threads: neither a failure nor a reason for the CPU; the viewport keeps its last result and
 /// asks again.
 pub const GPU_PIPELINES_PENDING: &str = "GPU pipelines are compiling.";
+/// A bounded UV upload will continue on the next viewport update.
+pub const GPU_SURFACE_PENDING: &str = "GPU surface data is uploading.";
 
 /// The work one submission of the whole-set pre-pass's kernels may hold
 fn pre_pass_budget() -> u64 {
@@ -2986,6 +2990,7 @@ mod procedural_tests {
             }
         }
     }
+
     #[test]
     fn tile_generator_matches_cpu_with_shaped_and_authored_tiles() {
         use texturecraft_compose::{ImageRes, ImageStore, PatternContext, pattern::procedural_in};
@@ -3221,6 +3226,7 @@ mod paint_window_tests {
     /// A program of one paint image and nothing else
     fn program_of(paint: TileImage) -> CompositeProgram {
         CompositeProgram {
+            retry_identity: Default::default(),
             underlay: None,
             filters: FilterPlan::default(),
             groups: GroupPlan::default(),
@@ -3235,6 +3241,7 @@ mod paint_window_tests {
             brush_alpha: None,
             brush_stencil: None,
             brush_carried: None,
+            separate_regions: None,
             region: None,
             coverage: None,
             surface: None,

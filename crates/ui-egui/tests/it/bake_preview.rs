@@ -37,6 +37,7 @@ fn run_to_the_end(harness: &mut Harness<'static, TextureCraftApp>) -> Vec<ViewMo
         if harness.state().bake.is_none() {
             return seen;
         }
+
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
 

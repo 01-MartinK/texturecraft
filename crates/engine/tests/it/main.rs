@@ -7,6 +7,7 @@ mod bake;
 mod bake_checks;
 mod bake_log;
 mod bake_out_of_date;
+mod bake_preview;
 mod bake_resolution;
 mod bake_settings;
 mod bake_tiles;

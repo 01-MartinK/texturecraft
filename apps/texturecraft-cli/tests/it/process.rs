@@ -1,20 +1,11 @@
 //! Drives the `texturecraft-cli` binary.
 
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 
 use serde_json::Value;
 
-// Nextest 0.9.130+ remaps this variable when an archive is extracted on another
-// runner. Cargo's compile-time path still supports ordinary `cargo test`.
-fn cli_binary() -> OsString {
-    cli_binary_path(std::env::var_os("CARGO_BIN_EXE_texturecraft-cli"))
-}
-
-fn cli_binary_path(runner_path: Option<OsString>) -> OsString {
-    runner_path.unwrap_or_else(|| env!("CARGO_BIN_EXE_texturecraft-cli").into())
-}
+use super::{cli_binary, workdir};
 
 fn cli(args: &[&str]) -> Output {
     // A settings folder without saved settings keeps the machine's desktop settings out of the tests
@@ -30,13 +21,6 @@ fn ok(args: &[&str]) -> String {
 
 fn json(args: &[&str]) -> Value {
     serde_json::from_str(&ok(args)).unwrap()
-}
-
-fn tmp(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("tc-cli-{}-{name}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
 }
 
 fn p(path: &Path) -> &str {
@@ -62,7 +46,7 @@ fn version_and_usage_errors() {
 
 #[test]
 fn new_info_run_bake_export_batch() {
-    let d = tmp("flow");
+    let d = workdir("process-flow");
     let a = d.join("a.tcraft");
     ok(&["new", "builtin:cube", p(&a), "--resolution", "128"]);
     let info = json(&["info", p(&a)]);
@@ -99,7 +83,7 @@ fn new_info_run_bake_export_batch() {
 
 #[test]
 fn batch_rejects_non_string_paths() {
-    let directory = tmp("batch-paths");
+    let directory = workdir("process-batch-paths");
     let script = directory.join("script.json");
     let unexpected_project = directory.join("unexpected.tcraft");
     let invalid_open = serde_json::json!({"steps": [], "open": false, "save": p(&unexpected_project)});
@@ -131,7 +115,7 @@ fn batch_rejects_non_string_paths() {
 
 #[test]
 fn info_on_a_mesh_reports_uvs() {
-    let d = tmp("mesh");
+    let d = workdir("process-mesh");
     let obj = d.join("quad.obj");
     std::fs::write(&obj, "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\nusemtl Paint\nf 1/1 2/2 3/3 4/4\n").unwrap();
     let info = json(&["info", p(&obj)]);
@@ -145,7 +129,7 @@ fn info_on_a_mesh_reports_uvs() {
 #[test]
 fn serve_takes_the_automation_root_spelling_too() {
     use std::io::Write as _;
-    let d = tmp("automation-root");
+    let d = workdir("process-automation-root");
     let mut child = Command::new(cli_binary())
         .args(["serve", "--automation-write-root", p(&d)])
         .stdin(std::process::Stdio::piped())
@@ -172,7 +156,7 @@ fn info_on_a_builtin_mesh() {
 
 #[test]
 fn render_writes_a_png() {
-    let d = tmp("render");
+    let d = workdir("process-render");
     let out = d.join("ball.png");
     let o = cli(&["render", "builtin:material_ball", p(&out), "--size", "160x120", "--yaw", "30"]);
     if !o.status.success() {
@@ -181,6 +165,7 @@ fn render_writes_a_png() {
         eprintln!("skipping: {err}");
         return;
     }
+
     let img = image::open(&out).unwrap();
     assert_eq!((img.width(), img.height()), (160, 120));
     let _ = std::fs::remove_dir_all(&d);
@@ -191,7 +176,7 @@ fn render_writes_a_png() {
 /// `WGPU_BACKEND`.
 #[test]
 fn render_without_a_gpu_points_to_path_tracing() {
-    let d = tmp("no-gpu");
+    let d = workdir("process-no-gpu");
     let out = d.join("cube.png");
     let absent = if cfg!(target_os = "macos") { "dx12" } else { "metal" };
     let render = |extra: &[&str]| {
@@ -216,7 +201,7 @@ fn render_without_a_gpu_points_to_path_tracing() {
 
 #[test]
 fn path_traced_render_needs_no_gpu() {
-    let d = tmp("trace");
+    let d = workdir("process-trace");
     let out = d.join("ball.png");
     // On the GPU where it has compute shaders, then forced onto the CPU.
     for extra in [None, Some("--cpu")] {

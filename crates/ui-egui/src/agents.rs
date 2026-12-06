@@ -219,6 +219,7 @@ mod tests {
             if let Some(request) = on.sync(&ctx).pop() {
                 break request;
             }
+
             assert!(Instant::now() < deadline, "the request never reached the app");
             std::thread::sleep(Duration::from_millis(10));
         };

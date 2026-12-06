@@ -6035,7 +6035,7 @@ dependencies = [
 
 [[package]]
 name = "texturecraft"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "craft-control",
  "craft-host",
@@ -6063,7 +6063,7 @@ dependencies = [
 
 [[package]]
 name = "texturecraft-automation"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "cap-std",
@@ -6089,7 +6089,7 @@ dependencies = [
 
 [[package]]
 name = "texturecraft-bake"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "bytemuck",
  "rayon",
@@ -6101,7 +6101,7 @@ dependencies = [
 
 [[package]]
 name = "texturecraft-cli"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -6117,7 +6117,7 @@ dependencies = [
 
 [[package]]
 name = "texturecraft-compose"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "half",
  "rayon",
@@ -6129,7 +6129,7 @@ dependencies = [
 
 [[package]]
 name = "texturecraft-core"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6138,7 +6138,7 @@ dependencies = [
 
 [[package]]
 name = "texturecraft-engine"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "craft-usd",
@@ -6168,7 +6168,7 @@ dependencies = [
 
 [[package]]
 name = "texturecraft-formats"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "bytemuck",
@@ -6204,7 +6204,7 @@ dependencies = [
 
 [[package]]
 name = "texturecraft-geom"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "glam 0.30.10",
  "mikktspace",
@@ -6215,7 +6215,7 @@ dependencies = [
 
 [[package]]
 name = "texturecraft-paint"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "epaint_default_fonts",
  "harfrust 0.12.0",
@@ -6231,7 +6231,7 @@ dependencies = [
 
 [[package]]
 name = "texturecraft-render"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "bytemuck",
  "dirs",
@@ -6256,11 +6256,11 @@ dependencies = [
 
 [[package]]
 name = "texturecraft-texel"
-version = "0.6.1"
+version = "0.7.0"
 
 [[package]]
 name = "texturecraft-ui-egui"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -6312,7 +6312,7 @@ dependencies = [
 
 [[package]]
 name = "texturecraft-web"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "eframe",
  "js-sys",
@@ -7872,7 +7872,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "serde_json",
 ]

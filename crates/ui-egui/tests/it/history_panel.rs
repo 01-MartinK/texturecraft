@@ -405,6 +405,7 @@ fn the_keyboard_reaches_rows_scrolled_out_of_view() {
         if first_row_focused(&harness) {
             break;
         }
+
         harness.key_press_modifiers(Modifiers::SHIFT, Key::Tab);
         harness.run_steps(2);
     }

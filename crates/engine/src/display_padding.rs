@@ -157,6 +157,7 @@ impl DisplayPadding {
                 let (width, height) = self.size;
                 return PaddingMaps::from_flat(DilationMap { width, height, src: vec![texturecraft_texel::dilate::NONE; width as usize * height as usize] });
             }
+
             if let Some(gbuf) = &self.mixed {
                 return mixed_sources(gbuf, self.block, self.seam_geometry.as_deref());
             }

@@ -20,6 +20,7 @@ pub struct GpuBrushStroke {
     #[cfg(test)]
     pub(super) failing_scratch_allocations: u8,
     pub(super) projection: Option<(GpuStencil, wgpu::ComputePipeline)>,
+    pub(super) uv_coverage_only: bool,
     /// The other surfaces sharing a texel's UVs (an empty list on most meshes)
     pub(super) covers: SurfaceCovers,
     /// The alpha tiles the stroke wrote, cleared when the next stroke reuses its map
@@ -72,6 +73,10 @@ impl GpuBrushStroke {
     /// World dabs; without `use_view` they skip the camera's visibility test and backface
     /// culling, as the CPU paints a 3D path's surface samples
     pub fn append_world_with(&mut self, stamps: &[Stamp], use_view: bool) -> Result<Tiles, String> {
+        if self.uv_coverage_only {
+            return Err("World dabs require a stroke with surface geometry.".into());
+        }
+
         let mut batch = DabBatch::new(self.smudge.is_some());
         let input = &self.input;
         let size = Vec2::new(input.uv.width as f32, input.uv.height as f32);
@@ -144,6 +149,11 @@ impl GpuBrushStroke {
         batch.paint(self, true)
     }
 
+    /// The brush shader uses 0 for world dabs, 1 for UV with geometry and 2 for packed UV coverage.
+    pub(super) fn dab_mode(&self, uv: bool) -> u32 {
+        u32::from(uv) + u32::from(self.uv_coverage_only)
+    }
+
     pub(super) fn dispatch(&mut self, tiles: &TileDabs, dabs: &[Dab], uv: bool) -> Result<(), String> {
         if tiles.is_empty() || dabs.is_empty() {
             return Ok(());
@@ -168,7 +178,7 @@ impl GpuBrushStroke {
 
         let scratch = self.scratch.as_ref().ok_or("brush scratch buffer missing")?;
         let mut params = self.params;
-        params.flags[0] = u32::from(uv);
+        params.flags[0] = self.dab_mode(uv);
         self.written.extend(tiles.keys());
         let coordinates: Vec<_> = tiles.iter().collect();
         let (device, queue) = (&self.device.clone(), &self.queue.clone());
@@ -317,6 +327,7 @@ impl GpuBrushStroke {
         }
         Ok(alpha)
     }
+
     /// Read the projected linear RGB and image alpha of the touched tiles.
     /// The stroke's geometric coverage remains in the separate alpha map.
     pub fn read_projection(&self, tiles: &Tiles) -> Result<ProjectedTiles, String> {

@@ -16,11 +16,17 @@ impl DeviceStroke {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         surface: brush_device::BrushSurface,
+        uv_only: bool,
         release: Option<ReleaseInputs>,
     ) -> Result<Box<dyn brush_device::DeviceStroke>, GpuFailure> {
         let begin = |renderer: &mut Renderer, surface: brush_device::BrushSurface| {
             let brush_device::BrushSurface { mesh, bvh, uv, material, depth, settings, alpha_image, stencil, limit, clone, smudge } = surface;
-            renderer.start_gpu_brush(device, queue, BrushInput { mesh, bvh, uv, material, depth, settings, alpha_image, stencil, limit, clone, smudge })
+            renderer.start_gpu_brush_for_view(
+                device,
+                queue,
+                BrushInput { mesh, bvh, uv, material, depth, settings, alpha_image, stencil, limit, clone, smudge },
+                uv_only,
+            )
         };
 
         // One more try after freeing the compositor's cached inputs when the GPU ran out of memory

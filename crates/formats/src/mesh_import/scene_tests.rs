@@ -705,6 +705,7 @@ fn random_scene_corruptions(selected_fixture: usize) {
             if fixture != selected_fixture {
                 continue;
             }
+
             if let Err(e) = import_mesh_bytes(name, &b) {
                 assert!(!e.to_string().contains("parser failed"), "{name}: a parser panicked");
             }

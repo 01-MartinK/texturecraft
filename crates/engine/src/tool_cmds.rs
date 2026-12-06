@@ -530,6 +530,7 @@ fn clone_source(s: &mut Session, p: &Value) -> Result<Value> {
         s.tool.clone_source = None;
         return Ok(Value::Null);
     }
+
     let uv = match (pair(p, "uv"), f32p(p, "x"), f32p(p, "y")) {
         (Some(uv), _, _) => uv.map(|v| v.clamp(0.0, 1.0)),
         (None, Some(x), Some(y)) => {
@@ -537,6 +538,7 @@ fn clone_source(s: &mut Session, p: &Value) -> Result<Value> {
             if s.doc.project.texture_set(s.ts()).ok().map(|t| t.material) != Some(hit.material) {
                 return Err(bad("tool.cloneSource", "that surface belongs to another texture set"));
             }
+
             [hit.uv.x, hit.uv.y]
         }
         _ => return Err(bad("tool.cloneSource", "give `uv: [u, v]` or `x` and `y`")),

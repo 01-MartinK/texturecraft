@@ -119,12 +119,14 @@ fn encode_flat(flat: &[FlatTile], channel: Channel, w: u32, h: u32) -> ThumbImag
         if *c != channel {
             continue;
         }
+
         for (o, px) in buf.chunks_exact(comps + 1).enumerate() {
             let (x, y) = (tx * TILE + o as u32 % TILE, ty * TILE + o as u32 / TILE);
             let a = px.get(comps).map_or(0.0, |v| from_u16(*v));
             if x >= w || y >= h || a <= 0.0 {
                 continue;
             }
+
             let mut v = [0.0f32; 3];
             for (k, slot) in v.iter_mut().enumerate() {
                 let raw = px.get(k.min(comps - 1)).copied().unwrap_or(0);

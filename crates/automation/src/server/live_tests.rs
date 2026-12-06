@@ -53,6 +53,7 @@ fn agent_server(token: &'static str) -> (u16, Arc<Mutex<Vec<Value>>>) {
                             let _ = writeln!(out, "{reply}");
                             return;
                         }
+
                         reply
                     };
                     if writeln!(out, "{reply}").is_err() {

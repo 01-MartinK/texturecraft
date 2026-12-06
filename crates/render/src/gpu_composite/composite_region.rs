@@ -1,7 +1,7 @@
 use super::TILE;
 
 /// Inclusive origin and exclusive end of a material update, in document texels.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompositeRegion {
     pub(crate) min: [u32; 2],
     pub(crate) max: [u32; 2],
@@ -22,7 +22,7 @@ impl CompositeRegion {
         Some(Self { min: first.map(|tile| tile * TILE), max: last.map(|tile| (tile * TILE).saturating_add(TILE)) })
     }
 
-    pub(super) fn union(self, other: Self) -> Self {
+    pub(crate) fn union(self, other: Self) -> Self {
         Self { min: [self.min[0].min(other.min[0]), self.min[1].min(other.min[1])], max: [self.max[0].max(other.max[0]), self.max[1].max(other.max[1])] }
     }
 

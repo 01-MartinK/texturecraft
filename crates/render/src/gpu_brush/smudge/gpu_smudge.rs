@@ -1,6 +1,6 @@
 use super::{
-    COLOR_TILE_WORDS, CarriedSlot, Channel, DeviceExt, LANE_WORDS, Lane, LiveCarried, SCALAR_TILE_WORDS, SmudgePipelines, SmudgeSource, SmudgeUniform,
-    SourceMaps, StampSource, alpha_index, array_texture, buffer, check_limits, source_layout, upload_source_with,
+    COLOR_TILE_WORDS, CarriedSlot, Channel, LANE_WORDS, Lane, LiveCarried, SCALAR_TILE_WORDS, SmudgePipelines, SmudgeSource, SmudgeUniform, SourceMaps,
+    StampSource, alpha_index, array_texture, buffer, check_limits, source_layout, upload_source_with,
 };
 
 pub(in super::super) struct GpuSmudge {
@@ -60,7 +60,7 @@ impl GpuSmudge {
         let source_maps = match maps {
             Some(_) if coverage.is_some() => return Err("A composited smudge source has no per-channel coverage.".into()),
             Some(maps) => maps,
-            None => upload_source_with(device, queue, size, &source.channels, &channels, coverage),
+            None => upload_source_with(device, queue, size, &source.channels, &channels, coverage)?,
         };
         let lanes_per_tile = 1 + u32::from(source.isolated);
         let tile_words = lanes_per_tile * (SCALAR_TILE_WORDS * (1 + scalars + channel_alphas) + COLOR_TILE_WORDS * colors);
@@ -76,13 +76,11 @@ impl GpuSmudge {
             clone_offset,
             padding: [0; 3],
         };
+        let params = buffer(device, "tc_smudge", size_of::<SmudgeUniform>() as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
+        queue.write_buffer(&params, 0, bytemuck::bytes_of(&uniform));
         Ok(GpuSmudge {
             pipelines,
-            uniform: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("tc_smudge"),
-                contents: bytemuck::bytes_of(&uniform),
-                usage: wgpu::BufferUsages::UNIFORM,
-            }),
+            uniform: params,
             channels,
             channel_alphas: coverage.is_some(),
             isolated: source.isolated,

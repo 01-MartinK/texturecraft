@@ -205,6 +205,7 @@ pub use crate::block_scales::BlockScales;
 fn one() -> f32 {
     1.0
 }
+
 fn yes() -> bool {
     true
 }
@@ -322,6 +323,7 @@ impl TextureSet {
         if self.tile_resolutions.is_empty() || !self.uv_tiles.contains(&udim) {
             return 1.0;
         }
+
         (self.tile_resolution(udim) as f32 / self.block_resolution().max(1) as f32).clamp(1e-3, 1.0)
     }
 
@@ -354,6 +356,7 @@ impl TextureSet {
         if self.tile_resolutions.is_empty() {
             return grid.to_atlas(uv);
         }
+
         let (s, [c, r]) = self.tile_at(centroid);
         grid.to_atlas([c + (uv[0] - c) * s, r + (uv[1] - r) * s])
     }
@@ -364,6 +367,7 @@ impl TextureSet {
         if self.tile_resolutions.is_empty() {
             return m;
         }
+
         let (s, [c, r]) = self.tile_at(m);
         [c + (m[0] - c) / s, r + (m[1] - r) / s]
     }
@@ -676,6 +680,7 @@ impl Project {
     pub fn texture_set(&self, ts: usize) -> Result<&TextureSet> {
         self.texture_sets.get(ts).ok_or(CoreError::NoTextureSet(ts))
     }
+
     pub fn texture_set_mut(&mut self, ts: usize) -> Result<&mut TextureSet> {
         self.texture_sets.get_mut(ts).ok_or(CoreError::NoTextureSet(ts))
     }
@@ -700,6 +705,7 @@ impl Project {
     pub fn layer(&self, id: LayerId) -> Result<&Layer> {
         self.layers.get(&id).ok_or(CoreError::NoLayer(id))
     }
+
     pub fn layer_mut(&mut self, id: LayerId) -> Result<&mut Layer> {
         self.layers.get_mut(&id).ok_or(CoreError::NoLayer(id))
     }
@@ -710,6 +716,7 @@ impl Project {
             if let Some(i) = set.stack.iter().position(|x| *x == id) {
                 return Some((ts, None, i));
             }
+
             if let Some((parent, i)) = self.find_in(&set.stack, id, 0) {
                 return Some((ts, Some(parent), i));
             }
@@ -721,12 +728,14 @@ impl Project {
         if depth > MAX_DEPTH {
             return None;
         }
+
         for g in list {
             let Some(layer) = self.layers.get(g) else { continue };
             let kids = layer.children();
             if let Some(i) = kids.iter().position(|x| *x == id) {
                 return Some((*g, i));
             }
+
             if let Some(found) = self.find_in(kids, id, depth + 1) {
                 return Some(found);
             }
@@ -829,6 +838,7 @@ impl Project {
         if depth > MAX_DEPTH || out.contains(&id) {
             return;
         }
+
         out.push(id);
         if let Some(l) = self.layers.get(&id) {
             for c in l.children() {
@@ -893,6 +903,7 @@ impl Project {
         if depth > MAX_DEPTH {
             return;
         }
+
         for id in list {
             out.push((*id, depth));
             if let Some(l) = self.layers.get(id) {
@@ -994,6 +1005,7 @@ impl Project {
             if depth > 2 * MAX_DEPTH || !out.insert(id) {
                 continue;
             }
+
             if let Some(l) = self.layers.get(&id) {
                 todo.extend(l.children().iter().chain(l.instance_source().as_ref()).map(|c| (*c, depth + 1)));
             }
