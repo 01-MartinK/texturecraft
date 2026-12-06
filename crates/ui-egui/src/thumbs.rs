@@ -252,7 +252,10 @@ impl Thumbs {
             self.rendered.insert(key.clone(), if queued { WorkerPreview::Rendering } else { WorkerPreview::Failed });
         }
 
-        if filter && let Some(entry @ WorkerPreview::Failed) = self.rendered.get_mut(&key) {
+        if filter
+            && !hover
+            && let Some(entry @ WorkerPreview::Failed) = self.rendered.get_mut(&key)
+        {
             let empty = ColorImage::filled([1, 1], Color32::TRANSPARENT);
             *entry = WorkerPreview::Ready(ctx.load_texture(format!("thumb_{key}"), empty, TextureOptions::LINEAR));
         }
@@ -662,6 +665,15 @@ mod tests {
         let mut thumbs = Thumbs { worker: PreviewWorker::Stopped, ..Thumbs::default() };
         let empty = thumbs.filter(&ctx, "blur").expect("failed preview has a terminal placeholder");
         assert_eq!(thumbs.filter(&ctx, "blur").unwrap().id(), empty.id());
+
+        let preview = ShelfPreview::Filter("blur");
+        let small_key = thumbs.worker_key(&preview, SPHERE_PX);
+        let small = ctx.load_texture("valid small preview", ColorImage::filled([2, 2], Color32::WHITE), TextureOptions::LINEAR);
+        thumbs.rendered.insert(small_key, WorkerPreview::Ready(small.clone()));
+        let hover_size = 2 * SPHERE_PX;
+        assert!(thumbs.big(&ctx, preview.clone(), hover_size).is_none());
+        assert!(thumbs.rendered_big(&ctx, &preview, hover_size).is_none());
+        assert_eq!(thumbs.filter(&ctx, "blur").unwrap().id(), small.id());
     }
 
     #[test]

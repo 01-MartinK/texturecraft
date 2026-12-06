@@ -13,11 +13,15 @@ pub(super) struct PaintRelease {
     #[cfg(not(target_arch = "wasm32"))]
     job: Option<ReleaseJob>,
     input: HashMap<egui::ViewportId, VecDeque<InputFrame>>,
+    navigation: HashMap<egui::ViewportId, u8>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) replayed_shortcuts: Option<(Vec<Event>, egui::Modifiers)>,
 }
 
-struct InputFrame {
-    events: Vec<Event>,
-    files: Vec<egui::DroppedFileHandle>,
+enum InputFrame {
+    Raw(Vec<Event>, Vec<egui::DroppedFileHandle>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Shortcuts(Vec<Event>, egui::Modifiers),
 }
 
 pub(super) enum AfterPaintCommit {
@@ -67,31 +71,72 @@ impl PaintRelease {
         Some(true)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn defer_shortcuts(&mut self, events: &mut Vec<Event>, held: egui::Modifiers) -> bool {
+        let root = egui::ViewportId::ROOT;
+        if events.is_empty() || (!self.pending() && !self.input.contains_key(&root)) {
+            return false;
+        }
+
+        self.input.entry(root).or_default().push_back(InputFrame::Shortcuts(std::mem::take(events), held));
+        true
+    }
+
     pub(super) fn order_input(&mut self, raw: &mut RawInput, ctx: &Context) {
         let pending = self.pending();
         let viewport = raw.viewport_id;
-        if !self.input.contains_key(&viewport)
-            && (!pending || (raw.dropped_files.is_empty() && raw.events.iter().all(|event| navigation(event, ctx, viewport))))
-        {
+        if !self.input.contains_key(&viewport) && self.admit_input(raw, ctx, pending) {
             return;
         }
+
         let frames = self.input.entry(viewport).or_default();
         if !raw.events.is_empty() || !raw.dropped_files.is_empty() {
-            frames.push_back(InputFrame { events: std::mem::take(&mut raw.events), files: std::mem::take(&mut raw.dropped_files) });
+            frames.push_back(InputFrame::Raw(std::mem::take(&mut raw.events), std::mem::take(&mut raw.dropped_files)));
         }
         if !pending && let Some(frame) = frames.pop_front() {
-            raw.events = frame.events;
-            raw.dropped_files = frame.files;
             if frames.is_empty() {
                 self.input.remove(&viewport);
             } else {
                 ctx.request_repaint_of(viewport);
             }
+            match frame {
+                InputFrame::Raw(events, files) => {
+                    raw.events = events;
+                    raw.dropped_files = files;
+                    self.admit_input(raw, ctx, false);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                InputFrame::Shortcuts(events, held) => self.replayed_shortcuts = Some((events, held)),
+            }
         }
+    }
+
+    /// Retain the origin of gestures only for frames actually delivered to egui.
+    fn admit_input(&mut self, raw: &RawInput, ctx: &Context, pending: bool) -> bool {
+        if pending && !raw.dropped_files.is_empty() {
+            return false;
+        }
+
+        let viewport = raw.viewport_id;
+        let old = self.navigation.get(&viewport).copied().unwrap_or_default();
+        let mut owned = old;
+        for event in &raw.events {
+            if !navigation(event, ctx, viewport, &mut owned) && pending {
+                return false;
+            }
+        }
+        if owned != old {
+            if owned == 0 {
+                self.navigation.remove(&viewport);
+            } else {
+                self.navigation.insert(viewport, owned);
+            }
+        }
+        true
     }
 }
 
-fn navigation(event: &Event, ctx: &Context, viewport: egui::ViewportId) -> bool {
+fn navigation(event: &Event, ctx: &Context, viewport: egui::ViewportId, owned: &mut u8) -> bool {
     match event {
         Event::PointerMoved(_)
         | Event::MouseMoved(_)
@@ -100,20 +145,37 @@ fn navigation(event: &Event, ctx: &Context, viewport: egui::ViewportId) -> bool 
         | Event::Rotate(_)
         | Event::ModifiersChanged(_)
         | Event::MouseWheel { .. } => true,
-        Event::PointerButton { pos, button, modifiers, .. } => {
+        Event::WindowFocused(false) => {
+            *owned = 0;
+            true
+        }
+        Event::PointerButton { pos, button, pressed, modifiers } => {
+            let bit = 1u8 << (*button as u8);
+            if !pressed {
+                let active = *owned & bit != 0;
+                *owned &= !bit;
+                return active;
+            }
+
             let navigation_button = match button {
                 egui::PointerButton::Middle | egui::PointerButton::Secondary => true,
                 egui::PointerButton::Primary => modifiers.alt,
                 _ => false,
             };
-            navigation_button
+            let navigates = navigation_button
                 && viewport == ctx.viewport_id()
                 && [crate::viewport::view_3d_id(), crate::viewport::view_2d_id()].into_iter().any(|id| {
                     ctx.widget_rect_last_pass(id).is_some_and(|view| {
                         let local = ctx.layer_transform_from_global(view.layer_id).map_or(*pos, |transform| transform * *pos);
                         view.enabled && view.sense.senses_drag() && view.interact_rect.contains(local) && ctx.layer_id_at(*pos) == Some(view.layer_id)
                     })
-                })
+                });
+            if navigates {
+                *owned |= bit;
+            } else {
+                *owned &= !bit;
+            }
+            navigates
         }
         _ => false,
     }
@@ -218,17 +280,20 @@ impl TextureCraftApp {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use egui::{Modifiers, PointerButton, pos2};
 
+    /// Keep publication pending without needing a GPU device in an input-handling test.
+    pub(crate) fn held(project: u64) -> (PaintRelease, mpsc::Sender<Result<PreparedPaint, String>>) {
+        let (hold, result) = mpsc::channel();
+        let job = ReleaseJob { after_commit: AfterPaintCommit::None, result, project, stroke: 1, started: Instant::now(), tiles: 1, save: None };
+        (PaintRelease { job: Some(job), ..Default::default() }, hold)
+    }
+
     #[test]
     fn orbit_is_live_and_a_following_drag_and_shortcut_keep_frame_order() {
-        let (_hold, result) = mpsc::channel();
-        let mut release = PaintRelease {
-            job: Some(ReleaseJob { after_commit: AfterPaintCommit::None, result, project: 1, stroke: 1, started: Instant::now(), tiles: 1, save: None }),
-            ..Default::default()
-        };
+        let (mut release, _hold) = held(1);
         let ctx = Context::default();
         let canvas = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0));
         let mut output = ctx.run_ui(Default::default(), |ui| {
@@ -239,6 +304,14 @@ mod tests {
         let mut input = RawInput { events: vec![button(PointerButton::Secondary, true)], ..Default::default() };
         release.order_input(&mut input, &ctx);
         assert_eq!(input.events.len(), 1);
+        let outside_release = Event::PointerButton { pos: pos2(120.0, 30.0), button: PointerButton::Secondary, pressed: false, modifiers: Modifiers::NONE };
+        input.events = vec![outside_release.clone()];
+        release.order_input(&mut input, &ctx);
+        assert_eq!(input.events, [outside_release]);
+        input.events = vec![button(PointerButton::Secondary, true), button(PointerButton::Secondary, false)];
+        release.order_input(&mut input, &ctx);
+        assert_eq!(input.events.len(), 2);
+
         let panel_click = Event::PointerButton { pos: pos2(120.0, 30.0), button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE };
         let frames = [
             vec![panel_click],
@@ -247,16 +320,25 @@ mod tests {
             vec![button(PointerButton::Primary, false)],
             vec![Event::Copy],
         ];
-        for frame in &frames {
+        for (i, frame) in frames.iter().enumerate() {
             input.events = frame.clone();
             release.order_input(&mut input, &ctx);
             assert!(input.events.is_empty());
+            if i == 0 {
+                assert!(release.defer_shortcuts(&mut vec![Event::Cut], Modifiers::SHIFT));
+            }
         }
         release.job = None;
-        for frame in frames {
+        for (i, frame) in frames.into_iter().enumerate() {
             input.events.clear();
             release.order_input(&mut input, &ctx);
             assert_eq!(input.events, frame);
+            if i == 0 {
+                input.events.clear();
+                release.order_input(&mut input, &ctx);
+                assert!(input.events.is_empty());
+                assert_eq!(release.replayed_shortcuts.take(), Some((vec![Event::Cut], Modifiers::SHIFT)));
+            }
         }
     }
 }

@@ -372,8 +372,8 @@ impl SetCompositor {
         let device_missed = self.missed.load(Ordering::Acquire);
         let retry_redraw = had_redraw && device_missed && same_material;
         if retry_redraw && self.redraw_retry == Some(key) {
+            // The caller takes current to replay all ready CPU tiles once
             self.failed_key = Some(key);
-            self.current = None;
             self.drop_underlay();
             return Err(GPU_COMPOSITE_REFUSED);
         }
@@ -630,21 +630,34 @@ mod tests {
 
     #[test]
     fn failed_staged_redraw_retries_then_releases_the_set_to_cpu_composition() {
-        let session = Session::new_project("Redraw retry", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
-        let mut compositor = SetCompositor::default();
-        let plan = |compositor: &mut SetCompositor| compositor.plan(&session, 0, 0, CompositeAvailability::default(), None, 0);
-        let program = plan(&mut compositor).unwrap().unwrap();
+        let mut session = Session::new_project("Redraw retry", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        let mut link = crate::gpu::tests::link();
+        link.gpu_composite_enabled = true;
+        link.compositors.push(SetCompositor::default());
+        let plan = |link: &mut crate::gpu::GpuLink, session: &mut Session| {
+            let mut out = crate::gpu::SceneSync::default();
+            link.plan_gpu_composites(session, 0, false, false, &mut out, 0.0);
+            out.composites
+        };
+        let program = plan(&mut link, &mut session).remove(0).program;
+        session.caches[0].dirty.remove(&(0, 0));
+        session.caches[0].upload.clear();
         for first in [true, false] {
+            let compositor = &mut link.compositors[0];
             compositor.redraw = Some(FullRedraw { selection: session.selected_layer(), program: program.clone(), job: Arc::default() });
             compositor.missed.store(true, Ordering::Release);
-            let next = plan(&mut compositor);
+            let next = plan(&mut link, &mut session);
             if first {
-                assert!(next.unwrap().is_some(), "an unchanged frame must replace the failed redraw");
+                assert!(!next.is_empty(), "an unchanged frame must replace the failed redraw");
             } else {
-                assert!(next.is_err());
-                assert!(!compositor.uses_gpu());
+                assert!(next.is_empty());
+                assert!(!link.compositors[0].uses_gpu());
+                assert!(session.caches[0].upload.contains(&(0, 0)), "ready CPU pixels replace the missing GPU display");
             }
         }
+        session.caches[0].upload.clear();
+        assert!(plan(&mut link, &mut session).is_empty());
+        assert!(session.caches[0].upload.is_empty(), "a settled refusal replays the CPU tiles only once");
     }
 
     #[test]

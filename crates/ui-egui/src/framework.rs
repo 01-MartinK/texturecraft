@@ -230,9 +230,14 @@ mod tests {
         let layers = |h: &Harness<'_, TextureCraftApp>| h.state().session.doc.project.layers.len();
         let before = layers(&h);
 
+        let (release, hold) = crate::paint_release::tests::held(h.state().session.project_id);
+        h.state_mut().paint_release = release;
         let mut output = FrameOutput::default();
         output.fired.push(fired(EditCommands::Copy));
         h.state_mut().frame_input(&ctx, output, 1.0);
+        h.run_steps(3);
+        assert!(h.state().session.clipboard.is_none(), "floating Copy must wait for the pending paint");
+        drop(hold);
         h.run_steps(3);
         assert!(h.state().session.clipboard.is_some(), "the fired Copy copied the layer");
         assert_eq!(layers(&h), before);

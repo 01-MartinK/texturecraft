@@ -1537,6 +1537,9 @@ impl eframe::App for TextureCraftApp {
         menus::shortcuts(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if let Some((events, held)) = self.paint_release.replayed_shortcuts.take() {
+                menus::dispatch_forwarded_shortcuts(self, ctx, events, held);
+            }
             let events = std::mem::take(&mut self.fired_clipboard);
             menus::forwarded_shortcuts(self, ctx, events, egui::Modifiers::NONE);
         }
