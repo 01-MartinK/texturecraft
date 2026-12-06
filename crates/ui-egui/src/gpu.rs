@@ -3368,6 +3368,8 @@ pub(crate) mod tests {
     fn the_selected_sets_planned_composite_is_first_even_when_it_is_the_last_set() {
         let mut session = Session::new_project("priority", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
         for ts in 0..2 {
+            // Seam padding chooses CPU compositing for the base of this mesh.
+            execute(&mut session, "textureSet.settings", &json!({"ts": ts, "uvPadding": "2d"})).unwrap();
             execute(&mut session, "textureSet.select", &json!({"ts": ts})).unwrap();
             execute(&mut session, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
         }
