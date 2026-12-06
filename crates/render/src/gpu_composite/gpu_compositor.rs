@@ -2346,10 +2346,11 @@ mod tests {
         assert!(program.filters.whole_set().is_some());
 
         gpu.renderer.set_texture_sets(device, queue, &[(size, 0)], 1);
+        gpu.renderer.composite_on_gpu(device, queue, 0, &program).unwrap();
         let output = gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize];
+        assert_eq!((output.width(), output.height()), size);
         let mut compositor = GpuCompositor::new(device);
         compositor.make_room(0);
-        compositor.compose((device, queue), &program, (0, size, 0, None), &[output], &mut None).unwrap();
         let original = Readback::blocking(device, queue, output).unwrap().2;
         program.cache_material_below(upper, Arc::new(()), 0, None);
         let job = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [size.0, size.1]));
