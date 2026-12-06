@@ -149,7 +149,7 @@ cd texturecraft
 cargo run --release -p texturecraft                          # desktop app (starts with no project)
 cargo run --release -p texturecraft -- model.glb             # a new project from a mesh
 cargo run --release -p texturecraft -- --control 7878        # + JSON control channel
-cargo run --release -p texturecraft-cli -- mcp               # MCP server (stdio)
+cargo run --release -p texturecraft-cli -- mcp --headless --read-root "$PWD" --write-root "$PWD"   # MCP server (stdio)
 cargo run --release -p texturecraft-cli -- new builtin:crate crate.tcraft --sample
 cargo run --release -p texturecraft-cli -- render crate.tcraft crate.png --samples 256   # path traced
 cargo run --release -p texturecraft-cli -- export crate.tcraft textures                 # headless export
@@ -172,16 +172,28 @@ On a machine with several GPUs, `--gpu <part of the name>` or `--power-pref high
 
 ### Use it from Claude Code and other agents
 
-Turn on **ArtCraft Launcher ▸ Settings ▸ AI agents**: the launcher adds one entry to Claude
-Desktop, Claude Code, Cursor and LM Studio, and agents then work in the open TextureCraft window,
-with files in `Documents/ArtCraft/Agents/TextureCraft` (**Edit ▸ Settings ▸ AI Agents** sets other
-folders and what happens while TextureCraft is closed).
+TextureCraft's MCP server is `texturecraft-cli mcp`: you register the command, and the MCP client
+starts it and speaks MCP with it on stdin/stdout. Install the CLI from the root of a checkout with
+`cargo install --path apps/texturecraft-cli --locked`, or build it with
+`cargo build --release -p texturecraft-cli` and use `target/release/texturecraft-cli` from there.
+Register it by its absolute path.
 
-Without the launcher, register a headless MCP server with Claude Code, giving it the folders it may
-read and write:
+**Without a window** (headless): give it the folders the agent may read and write, as absolute
+paths of folders that exist. It refuses to start without both, and reaches no file outside them:
 
 ```sh
-claude mcp add texturecraft -- /path/to/texturecraft-cli mcp --headless --read-root /work/project --write-root /work/project
+claude mcp add texturecraft -- /abs/path/to/texturecraft-cli mcp --headless --read-root /work/project --write-root /work/project
+```
+
+**In the open window**: register plain `texturecraft-cli mcp` (no `--headless`, no roots). While
+agents may use TextureCraft, each tool call goes to the open window, which `mcp` finds by itself
+(no port or token to configure), with files in `Documents/ArtCraft/Agents/TextureCraft`
+(**Edit ▸ Settings ▸ AI Agents** sets other folders and what happens while TextureCraft is closed).
+Today that permission is the *AI agents* switch in the ArtCraft settings, which needs the suite's
+`AI-MCP` flag; without it, `mcp` works without a window and needs both roots, as above.
+
+```sh
+claude mcp add texturecraft -- /abs/path/to/texturecraft-cli mcp
 ```
 
 The details are in [`docs/control-protocol.md`](docs/control-protocol.md).

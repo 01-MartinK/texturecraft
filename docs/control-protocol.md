@@ -6,7 +6,7 @@ Everything TextureCraft does is an engine command with a stable id (`layer.add.f
 | Surface | Start it with | Use it for |
 |---|---|---|
 | Control channel | `texturecraft --control <port>` | Drive the running desktop app: commands, inspect, menus, screenshots |
-| MCP server | `texturecraft-cli mcp` | AI agents (Claude Code, Claude Desktop, any MCP client), in the open window through the ArtCraft Launcher's switch, or headless |
+| MCP server | `texturecraft-cli mcp` | AI agents (Claude Code, Claude Desktop, any MCP client): plain `mcp` in the open window while agents may use TextureCraft, or `--headless` with both roots ([setup](#setting-up-an-mcp-client)) |
 | JSON-lines server | `texturecraft-cli serve [--port <port>]` | Scripts that keep one headless session open |
 | CLI subcommands | `texturecraft-cli info/run/batch/bake/export/render/new` | One-shot jobs in shells and pipelines |
 
@@ -590,41 +590,50 @@ empty one; `agent_folders` names them. In the window:
   `file.close`, `project.new`, `project.sample`): it saves first, or asks the person.
 - Screenshots are downscaled to 2048 px a side, so a reply stays within the agent server's 8 MiB.
 
-The MCP client entry is the launcher's job: it adds one `ArtCraft` entry to Claude Desktop, Claude
-Code, Cursor and LM Studio for every Craft app. TextureCraft writes no client configuration.
+TextureCraft writes no MCP client configuration: register `texturecraft-cli mcp` as below. The
+ArtCraft Launcher, where it is used, adds one `ArtCraft` entry for every Craft app instead.
 
-### Claude Code
+### Setting up an MCP client
 
-Without the launcher, register a headless server with the folders it may read and write:
+An MCP client starts `texturecraft-cli mcp` itself and speaks MCP with it on stdin/stdout; you
+register the command. Install the CLI from the root of a checkout with
+`cargo install --path apps/texturecraft-cli --locked` (it lands in Cargo's `bin` folder), or build
+it with `cargo build --release -p texturecraft-cli` and use `target/release/texturecraft-cli`
+(`.exe` on Windows) from there. Register it by its absolute path, so the client finds it whatever
+folder it starts in.
+
+**Without a window** (headless): `--headless` and both roots, absolute paths of folders that exist.
+`mcp` refuses to start without both roots and reaches no file outside them.
 
 ```sh
-claude mcp add texturecraft -- texturecraft-cli mcp --headless --read-root . --write-root .
+claude mcp add texturecraft -- /abs/path/to/texturecraft-cli mcp --headless --read-root /work/project --write-root /work/project
 ```
 
-or a project `.mcp.json`:
+**In the open window**: plain `texturecraft-cli mcp`, no `--headless` and no roots. While agents
+may use TextureCraft ([Agents in the open window](#agents-in-the-open-window): today the *AI agents*
+switch in the ArtCraft settings, with the suite's `AI-MCP` flag), every tool call goes to the open
+window, found through `agent-connection.json`; the agent folders of Edit › Settings › AI Agents hold
+its files. Without that permission plain `mcp` works without a window, and then needs both roots.
 
-```json
-{
-  "mcpServers": {
-    "texturecraft": { "command": "texturecraft-cli", "args": ["mcp", "--headless", "--read-root", ".", "--write-root", "."] }
-  }
-}
+```sh
+claude mcp add texturecraft -- /abs/path/to/texturecraft-cli mcp
 ```
 
-### Claude Desktop
-
-In `claude_desktop_config.json` (Settings › Developer › Edit Config), with absolute paths:
+The same as a JSON entry (a project `.mcp.json`, or the client's own configuration file), here on
+Windows, headless:
 
 ```json
 {
   "mcpServers": {
     "texturecraft": {
-      "command": "C:\\Program Files\\TextureCraft\\texturecraft-cli.exe",
+      "command": "C:\\Users\\me\\.cargo\\bin\\texturecraft-cli.exe",
       "args": ["mcp", "--headless", "--read-root", "C:\\Users\\me\\Texturing", "--write-root", "C:\\Users\\me\\Texturing"]
     }
   }
 }
 ```
+
+For the open window, `args` is `["mcp"]`.
 
 ## Headless JSON-lines server
 
