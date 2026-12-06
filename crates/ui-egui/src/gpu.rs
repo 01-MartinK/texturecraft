@@ -24,7 +24,7 @@ use texturecraft_render::gpu_composite::{CompositeProgram, CompositeRegion, GPU_
 use texturecraft_render::{BakeVisualization, CageGeometry, Frame, Renderer, wgpu};
 #[cfg(not(target_arch = "wasm32"))]
 use texturecraft_render::{
-    gpu_brush::{BrushInput, GpuBrushStroke},
+    gpu_brush::{BrushInput, BrushPipelineKey, GpuBrushStroke},
     gpu_composite::{LiveBrush, LiveBrushTarget},
 };
 
@@ -36,9 +36,13 @@ use crate::i18n::n_;
 
 mod composite_submission;
 #[cfg(not(target_arch = "wasm32"))]
+mod shelf_pipeline_warmup;
+#[cfg(not(target_arch = "wasm32"))]
 mod underlay;
 
 use composite_submission::CompositeSubmission;
+#[cfg(not(target_arch = "wasm32"))]
+use shelf_pipeline_warmup::ShelfPipelineWarmup;
 
 /// Content shown through the aux texture.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -110,8 +114,13 @@ pub struct SceneSync {
     cleared_overviews: Vec<usize>,
     cpu_texture_sets: Vec<usize>,
     composites: Vec<CompositeSubmission>,
-    /// Programs whose pipelines the GPU starts compiling ahead (the project's sets at load)
-    prewarm: Vec<CompositeProgram>,
+    /// Index zero holds the selected viewport submission when its pipelines should be promoted.
+    #[cfg(not(target_arch = "wasm32"))]
+    prewarm_first: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    prewarm_brush: Option<BrushPipelineKey>,
+    #[cfg(not(target_arch = "wasm32"))]
+    prewarm_shelf: Option<Arc<Vec<CompositeProgram>>>,
     /// The set whose live clone or smudge pipelines the GPU starts compiling ahead (the tool is
     /// picked and the set composites on the GPU)
     prewarm_pickup: Option<usize>,
@@ -181,11 +190,16 @@ impl SceneSync {
         for &ts in &self.cpu_texture_sets {
             renderer.release_composite_inputs(ts);
         }
-        for program in &self.prewarm {
-            renderer.prewarm_composite(device, program);
-        }
-        if let Some(ts) = self.prewarm_pickup {
-            let _ = renderer.prewarm_pickup_composite(device, ts);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.prewarm_first
+                && let Some(submission) = self.composites.first()
+            {
+                renderer.prewarm_interactive_composite(device, &submission.program);
+            }
+            if let Some(brush) = self.prewarm_brush {
+                renderer.prewarm_gpu_brush(device, brush);
+            }
         }
         let mut errors = Vec::new();
         let mut waiting = false;
@@ -215,6 +229,16 @@ impl SceneSync {
                         drawn.store(true, Ordering::Release);
                     }
                 }
+            }
+        }
+        // The current frame's accepted composite supplies the live pickup variant.
+        if let Some(ts) = self.prewarm_pickup {
+            let _ = renderer.prewarm_pickup_composite(device, ts);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(programs) = &self.prewarm_shelf {
+            for program in programs.iter() {
+                renderer.prewarm_composite(device, program);
             }
         }
         if let Some((ts, overview)) = &self.overview {
@@ -352,6 +376,12 @@ pub struct GpuLink {
     /// The material overview the composite device makes on a worker thread
     #[cfg(not(target_arch = "wasm32"))]
     overview_job: Option<OverviewJob>,
+    #[cfg(not(target_arch = "wasm32"))]
+    shelf_start: Option<egui::Context>,
+    #[cfg(not(target_arch = "wasm32"))]
+    shelf_warmup: ShelfPipelineWarmup,
+    #[cfg(not(target_arch = "wasm32"))]
+    warmed_brush: Option<BrushPipelineKey>,
     gpu_composite_enabled: bool,
     /// Why the adapter never composites on the GPU (None: it may), shown as the status reason
     composite_refusal: Option<&'static str>,
@@ -497,6 +527,12 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         active_overviews: BTreeSet::new(),
         #[cfg(not(target_arch = "wasm32"))]
         overview_job: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        shelf_start: Some(ctx.clone()),
+        #[cfg(not(target_arch = "wasm32"))]
+        shelf_warmup: ShelfPipelineWarmup::default(),
+        #[cfg(not(target_arch = "wasm32"))]
+        warmed_brush: None,
         gpu_composite_enabled: !cfg!(target_arch = "wasm32")
             && composite_refusal.is_none()
             && std::env::var("TEXTURECRAFT_GPU_COMPOSITE").as_deref() != Ok("0"),
@@ -710,6 +746,35 @@ impl GpuLink {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn plan_pipeline_warmup(&mut self, session: &Session, out: &mut SceneSync) {
+        use texturecraft_engine::Tool;
+
+        // A mask view can show a different set. Its actual submission, like a solo layer's,
+        // contains the shader specialization the viewport will draw.
+        let ts = session.ts();
+        if let Some(index) = out.composites.iter().position(|submission| submission.program.is_mask_preview() || submission.ts == ts) {
+            out.composites[..=index].rotate_right(1);
+            out.prewarm_first = !out.composites[0].program.is_neutral();
+        }
+        let tool = session.tool.tool;
+        if matches!(tool, Tool::Paint | Tool::Eraser | Tool::Projection | Tool::Path | Tool::Clone | Tool::Smudge)
+            && let Some(cache) = session.caches.get(ts)
+        {
+            let brush = &session.tool.brush;
+            let image = brush.alpha_image.as_ref().is_some_and(|name| session.images.contains_key(name));
+            let key = BrushPipelineKey::from_settings(brush, image, cache.gbuf.shared_surfaces, tool == Tool::Smudge && !session.quick_mask.editing);
+            if self.warmed_brush != Some(key) && self.brush_device(session).is_some() {
+                out.prewarm_brush = Some(key);
+                self.warmed_brush = Some(key);
+            }
+        }
+        if let Some(ctx) = self.shelf_start.take() {
+            self.shelf_warmup = ShelfPipelineWarmup::start(&ctx);
+        }
+        out.prewarm_shelf = self.shelf_warmup.programs();
+    }
+
     fn plan_gpu_composites(&mut self, session: &mut Session, shift: u32, interactive: bool, gpu_quick_mask: bool, out: &mut SceneSync, started: f64) {
         let global_reason = self.gpu_composite_reason(interactive);
         let mut submitted_stroke = false;
@@ -885,6 +950,11 @@ impl GpuLink {
         };
         self.preview_memory_budget_mb.store(self.memory_budget_mb, Ordering::Relaxed);
         if self.lost.swap(false, Ordering::AcqRel) {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.shelf_warmup.reset();
+                self.warmed_brush = None;
+            }
             self.mesh_id = 0;
             self.sets.clear();
             self.env = Default::default();
@@ -940,8 +1010,6 @@ impl GpuLink {
 
             out.sets = Some((sets.clone(), session.mesh.materials.len().max(1), shift));
 
-            // Start compiling each set's pipelines now, so the first composites do not wait
-            out.prewarm = (0..sets.len()).filter_map(|ts| CompositeProgram::compile(&session.doc.project, &session.doc.pixels, ts)).collect();
             self.sets = sets;
             self.shift = shift;
         }
@@ -990,6 +1058,10 @@ impl GpuLink {
             self.plan_gpu_composites(session, shift, interactive, gpu_quick_mask, &mut out, start_ms);
             let pickup = matches!(session.tool.tool, texturecraft_engine::Tool::Clone | texturecraft_engine::Tool::Smudge);
             out.prewarm_pickup = Some(session.ts()).filter(|&ts| pickup && self.compositors.get(ts).is_some_and(SetCompositor::uses_gpu));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.prefer_gpu_layers && self.gpu_composite_enabled && self.real_gpu {
+            self.plan_pipeline_warmup(session, &mut out);
         }
         if out.composites.iter().any(|submission| !submission.program.is_neutral()) {
             self.gpu_composite_in_flight.fetch_add(1, Ordering::AcqRel);
@@ -1683,6 +1755,12 @@ pub(crate) mod tests {
             active_overviews: BTreeSet::new(),
             #[cfg(not(target_arch = "wasm32"))]
             overview_job: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            shelf_start: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            shelf_warmup: ShelfPipelineWarmup::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            warmed_brush: None,
             gpu_composite_enabled: false,
             composite_refusal: None,
             real_gpu: false,
@@ -3283,6 +3361,26 @@ pub(crate) mod tests {
         link.pending_overviews.insert(0);
         link.sync(&mut session, None, None, 0, 0.0);
         assert!(link.overview_job.is_none() && !link.pending_overviews.contains(&0), "no overview waits once the composite is accepted");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_selected_sets_planned_composite_is_first_even_when_it_is_the_last_set() {
+        let mut session = Session::new_project("priority", primitives::material_ball(), "builtin:material_ball", None, 128).unwrap();
+        for ts in 0..2 {
+            execute(&mut session, "textureSet.select", &json!({"ts": ts})).unwrap();
+            execute(&mut session, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+        }
+        let mut link = link();
+        link.gpu_composite_enabled = true;
+        link.real_gpu = true;
+        let scene = link.sync(&mut session, None, None, 0, 0.0);
+        assert!(scene.prewarm_first);
+        assert_eq!(scene.composites.iter().map(|submission| submission.ts).collect::<Vec<_>>(), [1, 0]);
+
+        link.prefer_gpu_layers = false;
+        let scene = link.sync(&mut session, None, None, 0, 0.0);
+        assert!(!scene.prewarm_first && scene.prewarm_brush.is_none() && scene.prewarm_shelf.is_none());
     }
 
     /// With the clone or smudge tool picked, the frame asks the renderer to compile the active
