@@ -121,7 +121,7 @@ pub struct SceneSync {
     keep_material_on_resize: bool,
     keep_overview: bool,
     cleared_overviews: Vec<usize>,
-    /// A stroke ended: after its last composite, the GPU keeps none of its paint tiles
+    /// No stroke is active: after this frame's composites, the GPU keeps no paint tiles
     release_paint_tiles: bool,
     cpu_texture_sets: Vec<usize>,
     composites: Vec<CompositeSubmission>,
@@ -850,6 +850,9 @@ impl GpuLink {
     }
 
     fn plan_gpu_composites(&mut self, session: &mut Session, shift: u32, interactive: bool, gpu_quick_mask: bool, out: &mut SceneSync, started: f64) {
+        // Without a stroke, no draw keeps paint tiles: the release redraw, a deferred one or a
+        // mask view's stroke frees them after its composite (nothing to free costs nothing)
+        out.release_paint_tiles = !session.stroke_active();
         let availability = CompositeAvailability {
             reason: self.gpu_composite_reason(interactive),
             temporarily_hidden: interactive && self.gpu_composite_enabled && self.prefer_gpu_layers,
@@ -862,7 +865,6 @@ impl GpuLink {
         let overview_device = false;
         for (ts, state) in self.compositors.iter_mut().enumerate() {
             let release = state.stroke.is_some() && !session.stroke_active();
-            out.release_paint_tiles |= release;
             let reason = match state.plan(session, ts, shift, availability, None, self.underlay_budget) {
                 Ok(program) => {
                     if release && texturecraft_engine::log::gpu_diagnostics_enabled() {

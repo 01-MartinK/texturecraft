@@ -80,12 +80,16 @@ pub(crate) fn settle(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), S
     }
 }
 
-/// Limit live staging allocations independently of the size of the persistent texture.
-/// Paint windows are also written in pieces of this size.
+/// Paint windows are written in pieces of this size, and a draw keeps at most this much of
+/// its paint in staging
 pub(crate) const MAX_PENDING_BYTES: u64 = 32 << 20;
 
+/// Limit live staging allocations of an input upload independently of the size of the
+/// persistent texture. A larger cold input (an atlas) uploads without a wait.
+pub(crate) const INPUT_PENDING_BYTES: u64 = 64 << 20;
+
 pub(crate) fn begin_band(device: &wgpu::Device, queue: &wgpu::Queue, budget: Option<&UploadBudget>, pending: &mut u64, bytes: u64) -> Result<(), String> {
-    if *pending + bytes > MAX_PENDING_BYTES {
+    if *pending + bytes > INPUT_PENDING_BYTES {
         // A budget marks a background upload, which never blocks the device
         if budget.is_some() {
             settle(device, queue)?
@@ -102,11 +106,13 @@ pub(crate) fn begin_band(device: &wgpu::Device, queue: &wgpu::Queue, budget: Opt
 }
 
 /// Write `words` to `buffer` at byte `offset` in pieces of at most the pending limit, each
-/// counted against it, so a window larger than the limit never goes through staging at once.
+/// counted against it. A draw waits for its earlier pieces before one would pass the limit, so
+/// its window never goes through staging at once. Background preparation never waits: it yields
+/// before a window instead, so its pieces only count.
 pub(crate) fn write_words(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
-    budget: Option<&UploadBudget>,
+    background: bool,
     pending: &mut u64,
     buffer: &wgpu::Buffer,
     offset: u64,
@@ -114,8 +120,40 @@ pub(crate) fn write_words(
 ) -> Result<(), String> {
     let piece = MAX_PENDING_BYTES as usize;
     for (i, bytes) in bytemuck::cast_slice::<u32, u8>(words).chunks(piece).enumerate() {
-        begin_band(device, queue, budget, pending, bytes.len() as u64)?;
+        if !background && *pending > 0 && *pending + bytes.len() as u64 > MAX_PENDING_BYTES {
+            drain(device, queue)?;
+            *pending = 0;
+        }
+        *pending += bytes.len() as u64;
         queue.write_buffer(buffer, offset + (i * piece) as u64, bytes);
     }
     Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::gpu_composite::UPLOAD_WAITS;
+
+    /// A foreground input under the input limit and a background paint window over the piece
+    /// limit upload without a blocking wait; only a foreground window over it waits
+    #[test]
+    fn only_a_foreground_paint_window_over_the_piece_limit_waits() {
+        let Some(gpu) = crate::gpu_composite::oracle::headless() else { return };
+        let bytes = 40 << 20;
+        let words = vec![0u32; bytes as usize / 4];
+        let buffer =
+            gpu.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes, usage: wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        UPLOAD_WAITS.set(0);
+        let mut pending = 0;
+        for _ in 0..3 {
+            begin_band(&gpu.device, &gpu.queue, None, &mut pending, 16 << 20).unwrap();
+        }
+        assert_eq!(UPLOAD_WAITS.get(), 0, "48 MiB of a foreground input");
+        write_words(&gpu.device, &gpu.queue, true, &mut 0, &buffer, 0, &words).unwrap();
+        assert_eq!(UPLOAD_WAITS.get(), 0, "a background window");
+        write_words(&gpu.device, &gpu.queue, false, &mut 0, &buffer, 0, &words).unwrap();
+        assert_eq!(UPLOAD_WAITS.get(), 1, "a foreground window");
+        settle(&gpu.device, &gpu.queue).unwrap();
+    }
 }
