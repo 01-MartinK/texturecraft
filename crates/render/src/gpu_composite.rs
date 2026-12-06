@@ -1104,7 +1104,7 @@ fn write_input<T: Pod>(queue: &wgpu::Queue, texture: &wgpu::Texture, size: (u32,
 /// asks again.
 pub const GPU_PIPELINES_PENDING: &str = "GPU pipelines are compiling.";
 
-/// The input fits beside resident inputs once outstanding reservations retire.
+/// The input fits beside resident inputs once working buffers or outstanding reservations retire.
 pub(crate) use crate::gpu_memory::upload_budget::MATERIAL_CACHE_BUDGET_BUSY;
 
 /// A bounded UV upload will continue on the next viewport update.

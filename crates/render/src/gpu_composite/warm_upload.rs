@@ -20,10 +20,10 @@ impl WarmUpload {
         slot: &Arc<WarmSlot>,
         queue: &wgpu::Queue,
         available: u64,
-        total_budget: u64,
+        resident_headroom: u64,
         upload: impl FnOnce(&wgpu::Device, &wgpu::Queue, &UploadBudget) -> Result<UploadedInput, String> + Send + 'static,
     ) -> Result<Self, String> {
-        let (control, lease) = slot.reserve(available, total_budget)?;
+        let (control, lease) = slot.reserve(available, resident_headroom)?;
         let budget = Arc::downgrade(&control);
         let (slot, queue) = (slot.clone(), queue.clone());
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -87,10 +87,10 @@ mod tests {
 
         let Some(gpu) = crate::headless::Headless::for_required_tests() else { return };
         let slot = WarmSlot::for_device(&gpu.device);
-        let (queued, worker) = slot.reserve(64, 128).unwrap();
+        let (queued, worker) = slot.reserve(64, 64).unwrap();
         queued.reserve(32).unwrap();
         drop(worker);
-        let (pending, worker) = slot.reserve(64, 128).unwrap();
+        let (pending, worker) = slot.reserve(64, 64).unwrap();
 
         assert_eq!(slot.bytes(), 32);
         assert_ne!(pending.reserve(65).unwrap_err(), MATERIAL_CACHE_BUDGET_BUSY, "foreground occupancy blocks this input");
@@ -98,7 +98,7 @@ mod tests {
         assert_eq!(slot.bytes(), 32, "refusals add no charge");
 
         drop((pending, worker, queued));
-        let (retried, worker) = slot.reserve(64, 128).unwrap();
+        let (retried, worker) = slot.reserve(64, 64).unwrap();
         retried.reserve(64).unwrap();
 
         assert_eq!(slot.bytes(), 64);

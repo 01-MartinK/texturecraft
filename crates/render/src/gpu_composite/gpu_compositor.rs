@@ -870,13 +870,15 @@ impl GpuCompositor {
         upload: impl FnOnce(&wgpu::Device, &wgpu::Queue, &crate::gpu_memory::upload_budget::UploadBudget) -> Result<UploadedInput, String> + Send + 'static,
     ) -> Result<T, String> {
         if self.warm_upload.is_none() {
-            // The slot deducts every staged upload from this headroom under its lock
-            let active = self.active_capture_bytes
+            let resident_headroom = self.memory_budget.saturating_sub(self.cached_input_bytes());
+            let working_bytes = self.active_capture_bytes
                 + self.scratch.as_ref().map_or(0, wgpu::Buffer::size)
                 + self.capture_scratch.as_ref().map_or(0, wgpu::Buffer::size)
                 + self.paint_upload.as_ref().map_or(0, wgpu::Buffer::size);
-            let available = self.memory_budget.saturating_sub(self.cached_input_bytes()).saturating_sub(active);
-            self.warm_upload = Some(WarmUpload::start(&self.warm_slot, queue, available, self.memory_budget, upload)?);
+            let available = resident_headroom.saturating_sub(working_bytes);
+
+            // The slot also deducts outstanding upload reservations under its lock
+            self.warm_upload = Some(WarmUpload::start(&self.warm_slot, queue, available, resident_headroom, upload)?);
         }
         Err(GPU_PIPELINES_PENDING.into())
     }
@@ -2917,7 +2919,9 @@ mod tests {
             std::thread::yield_now();
         };
 
-        assert!(result.unwrap_err().contains("budget"), "the resident paint tiles have already consumed the upload headroom");
+        let refusal = result.unwrap_err();
+        assert!(refusal.contains("budget"), "the resident paint tiles have already consumed the upload headroom");
+        assert_ne!(refusal, crate::gpu_memory::upload_budget::MATERIAL_CACHE_BUDGET_BUSY, "resident pressure is a fixed refusal");
 
         compositor.update_memory_budget(compositor.held_bytes() - 1);
 
@@ -2929,6 +2933,77 @@ mod tests {
         gpu.renderer.composite_on_gpu(device, queue, 0, &whole).unwrap();
 
         assert!(gpu.renderer.paint_tile_buffer().is_none(), "a whole-set draw ends the stroke's region");
+    }
+
+    #[test]
+    fn a_warm_upload_retries_after_scratch_is_released() {
+        check_warm_upload_recovery(false);
+    }
+
+    #[test]
+    fn a_warm_upload_retries_after_a_capture_is_released() {
+        check_warm_upload_recovery(true);
+    }
+
+    fn check_warm_upload_recovery(with_capture: bool) {
+        use crate::gpu_memory::upload_budget::MATERIAL_CACHE_BUDGET_BUSY;
+
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let mut compositor = GpuCompositor::new(device);
+        let material = IdBake { size: [1, 1], data: Arc::new(vec![1.0; 3]) };
+        let input_bytes = size_of::<[u32; 4]>() as u64;
+        compositor.make_room(0);
+        compositor.memory_budget = input_bytes;
+        let capture = if with_capture {
+            let texture = input_texture(device, "warm upload test capture", (2, 2), 1, wgpu::TextureFormat::R32Uint);
+            compositor.active_capture_bytes = u64::from(texture.width() * texture.height()) * size_of::<u32>() as u64;
+            Some(texture)
+        } else {
+            compositor.scratch = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("warm upload test scratch"),
+                size: input_bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }));
+            None
+        };
+
+        let upload = |compositor: &mut GpuCompositor| {
+            let material = material.clone();
+            let started = compositor.start_warm_upload::<()>(queue, move |device, queue, budget| {
+                Ok(super::UploadedInput::IdBake(0, IdBakeCache::upload(device, queue, &material, Some(budget), false)?))
+            });
+
+            assert_eq!(started.unwrap_err(), GPU_PIPELINES_PENDING);
+            assert!(compositor.warm_upload.is_some());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while compositor.warm_slot.busy() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+
+            compositor.finish_warm_upload()
+        };
+
+        let refused = upload(&mut compositor).unwrap_err();
+        let working_bytes = compositor.active_capture_bytes + compositor.scratch.as_ref().map_or(0, wgpu::Buffer::size);
+        let refused_bytes = compositor.held_bytes();
+        assert_eq!(refused_bytes, 0, "the blocked input leaves no upload charge");
+        drop((capture, compositor.scratch.take()));
+        compositor.active_capture_bytes = 0;
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+
+        upload(&mut compositor).unwrap();
+        let published_bytes = compositor.held_bytes();
+        assert_eq!(published_bytes, input_bytes, "only the uploaded input is retained");
+        compositor.release_inputs(0);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let released_bytes = compositor.held_bytes();
+        assert_eq!(released_bytes, 0, "discarding the input releases its charge");
+        eprintln!("Tracked bytes: {working_bytes} working, {refused_bytes} after refusal, {published_bytes} published, {released_bytes} after release");
+
+        assert_eq!(refused, MATERIAL_CACHE_BUDGET_BUSY, "working memory can clear before the next attempt");
     }
 
     #[test]

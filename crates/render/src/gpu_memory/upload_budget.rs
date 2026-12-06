@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-pub(crate) const MATERIAL_CACHE_BUDGET_BUSY: &str = "The GPU cache budget is in use by other material inputs.";
+pub(crate) const MATERIAL_CACHE_BUDGET_BUSY: &str = "The GPU cache budget is temporarily in use.";
 
 /// Memory reserved for a background texture and cancellation shared with its owner.
 pub(crate) struct UploadBudget {
@@ -22,7 +22,7 @@ impl UploadBudget {
             return Err("The GPU cache budget has no room for this material input.".into());
         }
 
-        // Only a reservation can retire while the resident footprint stays the same
+        // Working buffers and upload reservations can retire while cached inputs stay resident
         if bytes > self.available {
             return Err(MATERIAL_CACHE_BUDGET_BUSY.into());
         }
