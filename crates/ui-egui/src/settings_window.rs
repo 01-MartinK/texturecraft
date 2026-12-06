@@ -219,7 +219,9 @@ fn own_consent(ui: &mut Ui, draft: &mut craft_ui::patterns::preferences::Setting
     } else {
         tr("Agents can't connect now.").to_owned()
     };
-    ui.label(line);
+    // The link's state changes on its own (a busy port retried, a switch elsewhere), so it is announced.
+    let response = ui.label(line);
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_live(egui::accesskit::Live::Polite));
 }
 
 #[cfg(target_arch = "wasm32")]
