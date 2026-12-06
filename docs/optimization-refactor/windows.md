@@ -1,6 +1,6 @@
 # What still needs Windows evidence
 
-The measurements in these reports came from Linux. A reviewer can inspect the code and the reported trade-offs from any checkout. The following questions remain for a contributor who later measures the Windows application.
+The performance timings in these reports came from Linux. A contributor also checked the packaged application and selected renderer and engine behavior on a physical Mac. The following questions remain for a contributor who measures the Windows application. [Mac hardware results](optimization-results.md#macos-verification-on-apple-m5-max)
 
 | Area | Question for a Windows run |
 | --- | --- |
@@ -13,7 +13,9 @@ The repository’s DX12/FXC parity check uses the Microsoft Basic Render Driver.
 
 ## Low-memory desktop replay on DX12 and Metal
 
-The physical Windows DX12 and macOS Metal runs are open. Use the PR head being reviewed and record its commit, active backend, adapter, driver and display resolution. Enable **Low-resolution material preview**. Under **GPU memory budget**, disable **Auto** and enter **64 MB** for the cold-open and set-switch scenarios. This limits cached layer inputs. Record the actual composition route for each set, including any CPU fallback. [Settings](../../crates/ui-egui/src/settings_window.rs)
+These low-memory scenarios still need physical Windows DX12 and macOS Metal runs. On the M5 Max, five live compositor cases hit a shader compilation error at `42b4e84f` and on its base. The Mac verification notes include a focused retest for the updated shader. If compilation interrupts a low-memory replay, record the affected step and the route the application reports. [Mac compositor results](optimization-results.md#macos-verification-on-apple-m5-max)
+
+Use the PR head being reviewed and record its commit, active backend, adapter, driver and display resolution. Enable **Low-resolution material preview**. Under **GPU memory budget**, disable **Auto** and enter **64 MB** for the cold-open and set-switch scenarios. This limits cached layer inputs. Record the actual composition route for each set, including any CPU fallback. [Settings](../../crates/ui-egui/src/settings_window.rs)
 
 | Scenario | What to record |
 | --- | --- |

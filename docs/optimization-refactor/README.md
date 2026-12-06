@@ -1,6 +1,6 @@
 # Reviewing the TextureCraft optimization refactor
 
-The refactor was developed on `perf/optimization-refactor` from `40f898b2438bb3560edc77484cedc5c46c346d3f`. The first report measures changes against that commit. Later reports compare successive working-tree versions. The tables record Linux measurements and identify the hardware, workload and timing boundary. The raw runs and scratch tools live in the author’s gitignored `plans/` notebook.
+The refactor was developed on `perf/optimization-refactor` from `40f898b2438bb3560edc77484cedc5c46c346d3f`. The first report measures changes against that commit. Later reports compare successive working-tree versions. The performance tables record Linux measurements and identify the hardware, workload and timing boundary. The raw runs and scratch tools live in the author’s gitignored `plans/` notebook.
 
 ## Prompt for a reviewer
 
@@ -15,7 +15,7 @@ The refactor was developed on `perf/optimization-refactor` from `40f898b2438bb35
 | Review question | Documents |
 | --- | --- |
 | What was the intended scope, and which behavior had to survive? | [Plan](optimization-refactor.md) · [Workstreams](optimization-workstreams.md) · [Verification criteria](optimization-verification.md) |
-| What changed against the original baseline? | [Implementation, benchmark tables and regressions](optimization-results.md) |
+| What changed against the original baseline? | [Implementation, benchmark tables and regressions](optimization-results.md) · [Physical Mac verification](optimization-results.md#macos-verification-on-apple-m5-max) |
 | How did the authors account for GPU startup, scene residency and CPU fallback? | [Initial crossover measurements](routing-results.md) · [Routing method](performance-routing.md) · [Follow-through on actual interactions](optimization-followthrough.md) |
 | What did the style and test audit cover? | [Audit and remaining work](optimization-style-audit.md) · [Code style](../../CODE_STYLE.md) · [Repository test rules](../../AGENTS.md#tests) |
 | Which targets improved, and what became slower? | [Interactive results](optimization-performance-targets.md) · [WebGL opening and viewport timings](optimization-performance-targets.md#webgl-detail-uploads-in-the-split-viewport) · [Desktop checks on DX12 and Metal](windows.md#low-memory-desktop-replay-on-dx12-and-metal) |

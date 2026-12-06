@@ -337,7 +337,30 @@ The four tests singled out in the original audit each protect a distinct behavio
 | Browser release | Wasm-target Clippy passed with warnings denied. The full-assets release ZIP passed the size and archive checks. WebGPU and WebGL2 reached the canvas at both the site root and a nested path, then opened and saved the sample project on the nested path. [Browser round trip](#browser-release-size-and-startup) |
 | Benchmark artifacts | All 602 timed process rows and 60 memory rows are present. The saved CSVs reproduce the tables. All 30 changed production, manifest and packaging files in the measured checkout matched the local branch byte for byte. |
 
-The physical adapter results cover one NVIDIA architecture under Linux Vulkan. Windows DX12, macOS Metal and integrated GPUs still need their own measurements. The interactive measurements cover input processing through offscreen readback. Physical pen, compositor presentation and display scanout latency were outside the timed interval. [Measurement method](optimization-verification.md)
+The physical GPU timings in this report cover one NVIDIA architecture under Linux Vulkan. Windows DX12, macOS Metal and integrated GPUs still need paired performance measurements. The interactive measurements cover input processing through offscreen readback. Physical pen, compositor presentation and display scanout latency were outside the timed interval. [Measurement method](optimization-verification.md)
+
+### macOS verification on Apple M5 Max
+
+A contributor tested TextureCraft 0.6.1 at `42b4e84f` on an Apple M5 Max Mac Studio running macOS 27.3 (26C5047e) with Metal 4. They built the arm64 package locally in release mode with LTO disabled, verified its ad-hoc signature, and installed and launched the application. [Original hardware report](https://github.com/storytold/texturecraft/pull/1000#issuecomment-7451269346)
+
+| Check | Result on the Mac |
+| --- | --- |
+| Packaged CLI | Created and reopened a 512 px Material Ball, rendered an 800 × 600 PNG, added a fill layer, and saved to a separate archive. Reopening that archive produced a valid second PNG with a different hash. |
+| Engine mask history | All 11 tests passed, including undo and redo of the first sparse mask dab through blur with a full recomposition comparison. |
+| Packed UV brush | The word- and tile-boundary test passed with Metal selected and the GPU assertions active. |
+| Live GPU compositor | One of six tests passed. Five failed during compilation of `tc_gpu_composite` with `cannot have global constructors (llvm.global_ctors) in program_source`. The same six tests on the PR base (`a5ebd728`) gave the same counts and compiler error on the same machine and settings. |
+
+The live tests used four distinct compositor shaders. On Linux, Naga 30.0.1 translated each previous shader to Metal with a program-scope `Surface` that initialized a `packed_float3` normal from a `float3`. The updated shader constructs that same missing-surface value inside a function. Translating the same four programs to MSL 3.2 and 4.0 confirmed that the global initializer disappeared in all eight comparisons. [Surface lookup](../../crates/render/src/shaders/composite.wgsl) · [Projection neighbours](../../crates/render/src/shaders/composite_projection.wgsl)
+
+With RTX 3070 Vulkan selected, the six live cases, the packed UV brush case and the projection checks for uncovered texels and high-quality bilinear sampling passed. The adapter-independent shader suite also validated the WGSL and emitted GLES 3.1 and desktop GLSL 4.3. [Projection checks](../../crates/render/src/gpu_composite_projection.rs) · [Shader suite](../../crates/render/src/composite_pipeline/mod.rs)
+
+For the hardware retest, run the six live compositor cases on the updated PR revision on the same Mac. Record the commit, adapter, pass/fail counts, any GPU skips and the first compiler error if one remains.
+
+```sh
+WGPU_BACKEND=metal CARGO_PROFILE_RELEASE_LTO=false cargo test --release --locked -p texturecraft-render --lib '::tests::a_live_' -- --test-threads=1 --nocapture
+```
+
+Live compositor parity on this Metal configuration awaits that run. The low-memory replay still needs cold-open, mid-upload set-switch and preview-recovery results. Paired performance benchmarks and manual pen and screen-reader checks also remain open. [Desktop replay](windows.md#low-memory-desktop-replay-on-dx12-and-metal)
 
 ## Remaining optimization work
 
