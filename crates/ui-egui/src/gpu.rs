@@ -191,6 +191,7 @@ impl SceneSync {
         }
         let mut errors = Vec::new();
         let mut waiting = false;
+        renderer.retain_pending_composites(self.composites.iter().map(|job| (job.ts, &job.program)));
         for CompositeSubmission { ts, program, failed, pending, missed, underlay_drawn, written } in &self.composites {
             match renderer.composite_on_gpu(device, queue, *ts, program) {
                 // The viewport keeps its last result while pipelines compile or UV rows upload

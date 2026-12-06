@@ -35,6 +35,8 @@ pub(crate) struct GpuCompositor {
     pub(super) uniform_coverage: wgpu::Buffer,
     pub(super) coverage: Vec<(Weak<UvGBuffer>, wgpu::Buffer)>,
     pub(super) surfaces: Vec<SurfaceCache>,
+    /// Viewport composites that have staged a surface and still need to draw with it.
+    warming_surfaces: BTreeMap<(usize, super::CompositeOutput), Weak<UvGBuffer>>,
     surface_submission: Option<(wgpu::SubmissionIndex, Arc<AtomicBool>)>,
     /// The UV grids (surface and coverage) each texture set's last composite read, so the memory
     /// budget counts and evicts them with the set's other inputs
@@ -70,8 +72,8 @@ pub(crate) struct GpuCompositor {
     /// The projector depth raster's passes, compiled when a program first culls by depth
     pub(super) projector_depth: Option<crate::gpu_image_source::GpuProjectorDepth>,
     pub(super) paint_upload: Option<wgpu::Buffer>,
-    /// The memory retry's paint window: half the largest window the failed attempt uploaded
-    /// ([`Self::halve_paint_windows`]); None uses what the device binds
+    /// The memory retry's paint window is half the largest window the failed attempt uploaded.
+    /// None uses what the device binds.
     pub(crate) paint_word_limit: Option<usize>,
     /// The largest paint window (words) the last update uploaded
     pub(crate) largest_paint_words: usize,
@@ -202,6 +204,7 @@ impl GpuCompositor {
             uniform_coverage,
             coverage: Vec::new(),
             surfaces: Vec::new(),
+            warming_surfaces: BTreeMap::new(),
             surface_submission: None,
             grids: BTreeMap::new(),
             orphan_grids: Vec::new(),
@@ -269,16 +272,55 @@ impl GpuCompositor {
     /// Start a cold viewport surface before allocating its output maps. Headless jobs can finish
     /// the upload in one call. The viewport displays its old maps while the new input arrives.
     pub(crate) fn prewarm_surface(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ts: usize, program: &CompositeProgram) -> Result<(), String> {
-        let Some((_, grid)) = &program.surface else { return Ok(()) };
+        let Some((mesh, grid)) = &program.surface else { return Ok(()) };
         let bytes = grid.tri.len().saturating_mul(if program.needs_surface { 8 } else { 4 });
         if self.viewport_uploads
             && bytes > UploadBudget::BYTES
             && !BandedInputs::plan(&device.limits(), program, program.filters.whole_set().is_some())?.surface
         {
+            let key = (ts, program.output());
+            let grid_key = Arc::downgrade(grid);
+            if self.warming_surfaces.get(&key).is_some_and(|previous| !previous.ptr_eq(&grid_key)) {
+                self.warming_surfaces.remove(&key);
+            }
+
+            if self.memory_budget != u64::MAX && self.surface_index(&grid_key, program.needs_surface).is_none() {
+                // Spare admitted uploads. A lone oversized set may use the soft budget through its draw.
+                let vertices = if program.needs_surface { Self::surface_vertex_bytes(mesh) } else { 0 };
+                let incoming = (bytes as u64).saturating_add(vertices);
+                self.evict_for(ts, incoming);
+                if self.warming_surfaces.values().any(|other| !other.ptr_eq(&grid_key)) && self.held_bytes().saturating_add(incoming) > self.memory_budget {
+                    return Err(super::GPU_SURFACE_PENDING.into());
+                }
+            }
+
             self.set_grids(ts, std::iter::once(grid).chain(program.coverage.iter().map(|(grid, _)| grid)).map(Arc::downgrade));
-            self.surface_inputs(device, queue, program)?;
+            let result = self.surface_inputs(device, queue, program);
+            if matches!(&result, Err(reason) if reason == super::GPU_SURFACE_PENDING) {
+                self.warming_surfaces.insert(key, grid_key);
+            }
+            result?;
         }
         Ok(())
+    }
+
+    pub(crate) fn finish_surface(&mut self, ts: usize, output: super::CompositeOutput) {
+        self.warming_surfaces.remove(&(ts, output));
+    }
+
+    pub(crate) fn cancel_set_surfaces(&mut self, ts: usize) {
+        self.warming_surfaces.retain(|&(set, _), _| set != ts);
+    }
+
+    pub(crate) fn retain_pending_surfaces<'a>(&mut self, jobs: impl Iterator<Item = (usize, &'a CompositeProgram)> + Clone) {
+        self.warming_surfaces.retain(|&(ts, output), grid| {
+            jobs.clone()
+                .any(|(set, program)| set == ts && program.output() == output && program.surface_grid().is_some_and(|next| Arc::as_ptr(next) == grid.as_ptr()))
+        });
+    }
+
+    fn surface_index(&self, grid: &Weak<UvGBuffer>, barycentrics: bool) -> Option<usize> {
+        self.surfaces.iter().position(|cache| cache.gbuf.ptr_eq(grid) && (!barycentrics || cache.vertices.is_some()))
     }
 
     fn surface(
@@ -298,7 +340,7 @@ impl GpuCompositor {
         }
         self.release_unused_surfaces();
         let key = Arc::downgrade(grid);
-        let index = match self.surfaces.iter().position(|cache| cache.gbuf.ptr_eq(&key) && (!barycentrics || cache.vertices.is_some())) {
+        let index = match self.surface_index(&key, barycentrics) {
             Some(index) => index,
             None => {
                 self.surfaces.retain(|cache| !cache.gbuf.ptr_eq(&key));
@@ -362,16 +404,22 @@ impl GpuCompositor {
         let Some((index, grid)) = pending else { return Ok(false) };
         let result = crate::gpu_trace::scoped(device, "viewport UV surface upload", || self.upload_surface_slice(device, queue, index, &grid)).and_then(|r| r);
         if result.is_err() {
+            self.warming_surfaces.retain(|_, pending| !pending.ptr_eq(&self.surfaces[index].gbuf));
             self.surfaces.swap_remove(index);
         }
         result.map(|_| true)
     }
 
+    fn surface_vertex_bytes(mesh: &Mesh) -> u64 {
+        // Two vec4 per vertex, then the tangents two per 32-byte element (surface_tangent in WGSL).
+        let indices = mesh.indices.len() as u64;
+        (indices + indices.div_ceil(2)) * 32
+    }
+
     /// The surface vertices of `mesh` the UV surface's triangles index
     pub(super) fn surface_vertices(device: &wgpu::Device, mesh: &Mesh) -> Result<wgpu::Buffer, String> {
-        // Two vec4 per vertex, then the tangents two per 32-byte element (`surface_tangent` in WGSL)
         let limits = device.limits();
-        let vertex_bytes = (mesh.indices.len() as u64 + (mesh.indices.len() as u64).div_ceil(2)) * 32;
+        let vertex_bytes = Self::surface_vertex_bytes(mesh);
         if vertex_bytes > limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) {
             return Err("UV surface data exceeds the GPU limits".into());
         }
@@ -467,7 +515,10 @@ impl GpuCompositor {
     /// that no set reads now stays counted as an orphan until a chosen budget frees it
     pub(super) fn set_grids(&mut self, ts: usize, grids: impl IntoIterator<Item = Weak<UvGBuffer>>) {
         let mut read: Vec<Weak<UvGBuffer>> = Vec::new();
-        for grid in grids {
+
+        // Another output of the same set can still be waiting to draw with its own grid.
+        let warming = self.warming_surfaces.iter().filter(|((set, _), _)| *set == ts).map(|(_, grid)| grid.clone());
+        for grid in grids.into_iter().chain(warming) {
             if !read.iter().any(|known| known.ptr_eq(&grid)) {
                 read.push(grid);
             }
@@ -488,6 +539,7 @@ impl GpuCompositor {
         }
 
         self.surfaces.clear();
+        self.warming_surfaces.clear();
         self.coverage.clear();
         self.grids.clear();
         self.orphan_grids.clear();
@@ -496,17 +548,15 @@ impl GpuCompositor {
         self.last_use.clear();
     }
 
-    /// After running out of GPU memory: the next update uploads paint in windows of half the
-    /// largest one this update used, instead of asking for the same size again
-    pub(crate) fn halve_paint_windows(&mut self) {
-        self.paint_word_limit = (self.largest_paint_words > 1).then_some(self.largest_paint_words / 2);
-    }
-
     /// Mark texture set `ts` as just composited, then evict the inputs of the least recently
     /// composited other sets while all cached inputs exceed the memory budget
     pub(crate) fn make_room(&mut self, ts: usize) {
         self.use_count += 1;
         self.last_use.insert(ts, self.use_count);
+        self.evict_for(ts, 0);
+    }
+
+    fn evict_for(&mut self, ts: usize, incoming: u64) {
         let budget = self.memory_budget;
 
         // Auto tracks recency for a later budget change but evicts only on allocation failure
@@ -514,7 +564,8 @@ impl GpuCompositor {
             return;
         }
 
-        while self.held_bytes() > budget {
+        self.warming_surfaces.retain(|_, grid| grid.strong_count() != 0);
+        while self.held_bytes().saturating_add(incoming) > budget {
             // Grids no set reads go first
             if !self.orphan_grids.is_empty() {
                 let orphans = std::mem::take(&mut self.orphan_grids);
@@ -522,7 +573,12 @@ impl GpuCompositor {
                 continue;
             }
 
-            let oldest = self.last_use.iter().filter(|&(&set, _)| set != ts).min_by_key(|&(_, &used)| used).map(|(&set, _)| set);
+            let oldest = self
+                .last_use
+                .iter()
+                .filter(|&(&set, _)| set != ts && !self.warming_surfaces.keys().any(|&(warming, _)| warming == set))
+                .min_by_key(|&(_, &used)| used)
+                .map(|(&set, _)| set);
             let Some(oldest) = oldest else { break };
 
             self.release_inputs(oldest);
@@ -535,6 +591,7 @@ impl GpuCompositor {
 
     pub(crate) fn retain_texture_sets(&mut self, count: usize) {
         self.last_use.retain(|&ts, _| ts < count);
+        self.warming_surfaces.retain(|&(ts, _), _| ts < count);
         let removed: Vec<Weak<UvGBuffer>> = self.grids.range(count..).flat_map(|(_, grids)| grids.iter().cloned()).collect();
         self.grids.retain(|&ts, _| ts < count);
         self.orphan(removed);

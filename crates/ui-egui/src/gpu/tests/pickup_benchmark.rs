@@ -18,6 +18,10 @@ fn bench_mixed_tile_pickup() {
     assert!(matches!(tool.as_str(), "clone" | "smudge") && matches!(edge, 4096 | 8192));
     let started = Instant::now();
     let brush = Arc::new(HeadlessBrush(Mutex::new(Headless::for_tests().unwrap())));
+    if std::env::var("TC_PICKUP_ASYNC").as_deref() == Ok("1") {
+        brush.0.lock().unwrap().renderer.set_asynchronous_compile(true);
+    }
+
     let mut session = Session::new_project("Pickup bench", primitives::udim_plane(), "builtin:udim_plane", None, edge / 2).unwrap();
     execute(&mut session, "textureSet.tile.resolution", &json!({"tile":1002,"resolution":edge/4})).unwrap();
 
@@ -61,20 +65,23 @@ fn bench_mixed_tile_pickup() {
         if let Some((mesh, id)) = &scene.mesh {
             gpu.renderer.set_mesh(&gpu.device, &gpu.queue, mesh, *id);
         }
-        let (recreated, errors, _) = scene.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
+        let (recreated, errors, waiting) = scene.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
         assert!(errors.is_empty(), "{errors:?}");
         record_recreated_uploads(&mut link.recreated.lock().unwrap(), &recreated, &scene);
 
         // Complete the initial atlas and pending uploads before advancing the simulated frame
         gpu.queue.submit([]);
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        waiting
     };
-    let drain_display = |link: &mut GpuLink, session: &mut Session, phase: &str| {
+    let mut deferred_polls = 0_usize;
+    let mut drain_display = |link: &mut GpuLink, session: &mut Session, phase: &str| {
         let deadline = Instant::now() + std::time::Duration::from_secs(90);
         loop {
-            display(link, session);
+            let waiting = display(link, session);
+            deferred_polls += usize::from(waiting);
             let width = brush.0.lock().unwrap().renderer.display_textures()[0][0].width();
-            if width == expected_width && !link.display_pending(session) {
+            if !waiting && width == expected_width && !link.display_pending(session) {
                 break;
             }
 
@@ -117,7 +124,7 @@ fn bench_mixed_tile_pickup() {
             }
             session.continue_stroke_uv(point, 1.0);
         }
-        display(&mut link, &mut session);
+        drain_display(&mut link, &mut session, "drag");
         let pixels = row();
         if first.is_none() && pixels != before {
             first = Some(start.elapsed().as_secs_f64() * 1000.0);
@@ -182,7 +189,7 @@ fn bench_mixed_tile_pickup() {
     assert!(changed > 0 && first.is_some(), "{tool} must change visible texels");
     frames.sort_unstable_by(f64::total_cmp);
     println!(
-        "pickup edge={edge} diameter={diameter} tool={tool} steps={steps} display_width={expected_width} requested_gpu={gpu_route} actual_gpu={actual_gpu} gpu_at_commit={gpu_at_commit} display_gpu={display_at_commit} handoff_ms={handoff_ms:.3} through_drag_ms={through_drag_ms:.3} setup_ms={setup_ms:.3} first_ms={:.3} drag_p95_ms={:.3} commit_ms={commit_ms:.3} visible_commit_ms={visible_commit_ms:.3} tiles={} changed_row_bytes={changed} touched_texels={touched}",
+        "pickup edge={edge} diameter={diameter} tool={tool} steps={steps} display_width={expected_width} requested_gpu={gpu_route} actual_gpu={actual_gpu} gpu_at_commit={gpu_at_commit} display_gpu={display_at_commit} handoff_ms={handoff_ms:.3} through_drag_ms={through_drag_ms:.3} setup_ms={setup_ms:.3} first_ms={:.3} drag_p95_ms={:.3} commit_ms={commit_ms:.3} visible_commit_ms={visible_commit_ms:.3} tiles={} changed_row_bytes={changed} touched_texels={touched} deferred_polls={deferred_polls}",
         first.unwrap(),
         frames[(frames.len() * 95).div_ceil(100) - 1],
         image.allocated_count()

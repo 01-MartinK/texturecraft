@@ -150,6 +150,7 @@ impl PreviewCompositor {
         }
 
         let renderer = self.renderer.as_mut().ok_or_else(|| refused("the preview renderer is missing"))?;
+        renderer.retain_pending_composites(std::iter::once((prepared.ts, &prepared.program)));
 
         // The composite frees its cached inputs and retries once when the GPU runs out of memory
         match renderer.composite_on_gpu(device, queue, prepared.ts, &prepared.program) {

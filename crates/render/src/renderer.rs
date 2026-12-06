@@ -22,11 +22,15 @@
 //! mesh ([`crate::subdivide`]) moved along its normals by the height channel in the vertex shader.
 
 mod environment_filter;
+mod paint_retry;
 mod prepared_environment;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod viewport_composite_tests;
 pub use environment_filter::EnvironmentFilter;
+use paint_retry::PaintRetry;
 pub use prepared_environment::PreparedEnvironment;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -41,7 +45,7 @@ use crate::bake_visualization::BakeVisualization;
 use crate::cage_geometry::CageGeometry;
 use crate::cage_gpu::CageGpu;
 use crate::gpu_aux_view::{AuxSource, AuxViewGpu};
-use crate::gpu_composite::{CompositeProgram, CompositeRegion, GpuCompositor};
+use crate::gpu_composite::{CompositeOutput, CompositeProgram, CompositeRegion, GPU_PIPELINES_PENDING, GPU_SURFACE_PENDING, GpuCompositor};
 use crate::gpu_quick_mask::{QuickMaskAlpha, QuickMaskGpu, QuickMaskOverlay};
 use crate::gpu_trace::{Checked, checked};
 use crate::high_poly_gpu::HighPolyGpu;
@@ -698,6 +702,7 @@ pub struct Renderer {
     dof_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     compositor: Option<GpuCompositor>,
+    paint_retries: BTreeMap<(usize, CompositeOutput), PaintRetry>,
     /// How much GPU memory the compositor's cached inputs may hold (`set_memory_budget`)
     memory_budget: crate::gpu_memory::GpuMemoryBudget,
     /// Tests: this many next composite, mask preview, aux view or brush start attempts run out of GPU memory
@@ -1385,6 +1390,7 @@ impl Renderer {
             accum_pipeline,
             mip_pipelines: HashMap::new(),
             compositor: None,
+            paint_retries: BTreeMap::new(),
             memory_budget: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             failing_gpu_attempts: 0,
@@ -1476,6 +1482,7 @@ impl Renderer {
             return;
         }
 
+        self.retain_pending_composites(std::iter::empty());
         self.quick_mask = None;
 
         // Discard overviews arriving after their mesh has been replaced
@@ -1631,6 +1638,7 @@ impl Renderer {
         let mut reset = Vec::new();
         self.content_rev += 1;
         self.sets.truncate(sets.len());
+        self.paint_retries.retain(|&(ts, _), _| ts < sets.len());
 
         // New or resized sets (another project): their earlier variants are not what a stroke prewarms
         if let Some(compositor) = &mut self.compositor {
@@ -1649,6 +1657,8 @@ impl Renderer {
             if self.sets.get(i).is_some_and(|s| s.size == size && s.shift == shift && s.material == material) {
                 continue;
             }
+
+            self.cancel_pending_composites(i);
 
             // Allocate full-size textures on the first non-neutral upload
             let mut tex: Vec<Tex> =
@@ -1751,8 +1761,24 @@ impl Renderer {
 
     /// Drop the inputs a texture set no longer needs for GPU compositing.
     pub fn release_composite_inputs(&mut self, ts: usize) {
+        self.cancel_pending_composites(ts);
         if let Some(compositor) = &mut self.compositor {
             compositor.release_inputs(ts);
+        }
+    }
+
+    fn cancel_pending_composites(&mut self, ts: usize) {
+        self.paint_retries.retain(|&(set, _), _| set != ts);
+        if let Some(compositor) = &mut self.compositor {
+            compositor.cancel_set_surfaces(ts);
+        }
+    }
+
+    /// Let the cache evict abandoned uploads and discard the retries of jobs removed from the queue.
+    pub fn retain_pending_composites<'a>(&mut self, jobs: impl Iterator<Item = (usize, &'a CompositeProgram)> + Clone) {
+        self.paint_retries.retain(|&(ts, output), retry| jobs.clone().any(|(set, program)| ts == set && output == program.output() && retry.matches(program)));
+        if let Some(compositor) = &mut self.compositor {
+            compositor.retain_pending_surfaces(jobs);
         }
     }
 
@@ -1849,7 +1875,29 @@ impl Renderer {
 
     /// Composite a supported layer stack or standalone mask into the viewport's textures.
     /// Scratch holds one band. The final maps stay on the adapter for shading and mip generation.
+    /// A caller replacing queued work between frames releases it with [`Self::retain_pending_composites`].
     pub fn composite_on_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ts: usize, program: &CompositeProgram) -> Result<(), String> {
+        let output = program.output();
+        let mut retry = self.paint_retries.remove(&(ts, output)).filter(|retry| retry.matches(program));
+        let result = self.composite_with_retry(device, queue, ts, program, &mut retry);
+        if matches!(&result, Err(reason) if matches!(reason.as_str(), GPU_PIPELINES_PENDING | GPU_SURFACE_PENDING)) {
+            if let Some(retry) = retry {
+                self.paint_retries.insert((ts, output), retry);
+            }
+        } else if let Some(compositor) = &mut self.compositor {
+            compositor.finish_surface(ts, output);
+        }
+        result
+    }
+
+    fn composite_with_retry(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        ts: usize,
+        program: &CompositeProgram,
+        retry: &mut Option<PaintRetry>,
+    ) -> Result<(), String> {
         // New pipelines compile on worker threads: the set keeps its textures meanwhile
         if !program.is_neutral() && !self.composite_pipelines_ready(device, program)? {
             return Err(crate::gpu_composite::GPU_PIPELINES_PENDING.into());
@@ -1857,21 +1905,22 @@ impl Renderer {
 
         // A viewport program's variant is what a live clone or smudge stroke prewarms from
         if !program.is_neutral()
-            && !program.is_mask_preview()
-            && !program.is_thumbnail()
+            && program.output() == CompositeOutput::Material
             && let Some(compositor) = &mut self.compositor
         {
             compositor.remember_variant(ts, program);
         }
 
         // A layer thumbnail is one RGBA8 view, as the mask preview is
-        if program.is_mask_preview() || program.is_thumbnail() {
-            return self.composite_mask_preview(device, queue, ts, program);
+        if program.output() != CompositeOutput::Material {
+            return self.composite_mask_preview(device, queue, ts, program, retry);
         }
 
         let set = self.sets.get(ts).ok_or("texture set does not exist")?;
         if program.is_neutral() {
-            self.release_composite_inputs(ts);
+            if let Some(compositor) = &mut self.compositor {
+                compositor.release_inputs(ts);
+            }
             let textures = crate::gpu_trace::scoped(device, "empty GPU material", || {
                 let textures = DisplayKind::ALL
                     .iter()
@@ -1913,15 +1962,12 @@ impl Renderer {
         let compiles = self.compiles.clone();
         let compile = (self.asynchronous_compile, self.shared_test_pipelines, &compiles);
         let budget = self.memory_budget.bytes();
-        let mut retried = false;
-        let mut out_of_memory = None;
         let textures = loop {
             let set = self.sets.get(ts).ok_or("texture set does not exist")?;
             let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
             compositor.memory_budget = budget;
-            if !retried {
-                compositor.paint_word_limit = None;
-            }
+            compositor.paint_word_limit = retry.as_ref().and_then(|retry| retry.word_limit);
+            compositor.largest_paint_words = 0;
             compositor.make_room(ts);
             let result = crate::gpu_trace::scoped(device, "viewport GPU composite", || {
                 compositor.prewarm_surface(device, queue, ts, program)?;
@@ -1964,18 +2010,18 @@ impl Renderer {
                 }
                 None => result,
             };
-            let result = unsplittable_paint_is_out_of_memory(result, out_of_memory.as_ref());
-            let out_of_memory_now = matches!(&result, Err(error) | Ok(Err(error)) if crate::gpu_memory::is_out_of_memory(error));
+            compositor.paint_word_limit = None;
+            let result = unsplittable_paint_is_out_of_memory(result, retry.as_ref());
 
             // Keep compiled pipelines while retrying with half the paint window
-            if out_of_memory_now && !retried {
-                out_of_memory = first_error(&result);
+            if retry.is_none()
+                && let Some(next) = PaintRetry::after_oom(&result, program, compositor.largest_paint_words)
+            {
+                *retry = Some(next);
                 let slots = in_place.into_iter().enumerate().filter_map(|(slot, reused)| reused.then_some(slot));
                 self.invalidate_gpu_writes(ts, std::mem::take(&mut submitted), slots);
                 compositor.release_all_inputs();
-                compositor.halve_paint_windows();
                 self.compositor = Some(compositor);
-                retried = true;
                 in_place = [false; DisplayKind::ALL.len()];
                 continue;
             }
@@ -2089,7 +2135,14 @@ impl Renderer {
         Ok(bytes.as_chunks::<4>().0.iter().map(|word| f32::from_le_bytes(*word)).collect())
     }
 
-    fn composite_mask_preview(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ts: usize, program: &CompositeProgram) -> Result<(), String> {
+    fn composite_mask_preview(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        ts: usize,
+        program: &CompositeProgram,
+        retry: &mut Option<PaintRetry>,
+    ) -> Result<(), String> {
         if cfg!(target_arch = "wasm32") || !GpuCompositor::supports(device) {
             return Err("GPU mask preview is unavailable on this device".into());
         }
@@ -2105,7 +2158,7 @@ impl Renderer {
             return Err("The mask preview layout uses CPU compositing.".into());
         }
 
-        let mut reuse = (old.texture.width(), old.texture.height()) == (width, height);
+        let mut reuse = retry.is_none() && (old.texture.width(), old.texture.height()) == (width, height);
         let region = if reuse { program.region } else { None };
         let mut submitted = MipsDirty::Clean;
 
@@ -2113,8 +2166,6 @@ impl Renderer {
         let compiles = self.compiles.clone();
         let compile = (self.asynchronous_compile, self.shared_test_pipelines, &compiles);
         let budget = self.memory_budget.bytes();
-        let mut retried = false;
-        let mut out_of_memory = None;
 
         // Budget eviction spares the active set but an allocation retry releases all cached inputs
         let tex = loop {
@@ -2122,9 +2173,8 @@ impl Renderer {
             let old = set.tex.get(slot).ok_or("The GPU aux texture is missing.")?;
             let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
             compositor.memory_budget = budget;
-            if !retried {
-                compositor.paint_word_limit = None;
-            }
+            compositor.paint_word_limit = retry.as_ref().and_then(|retry| retry.word_limit);
+            compositor.largest_paint_words = 0;
             compositor.make_room(ts);
             let result = crate::gpu_trace::scoped(device, "viewport GPU mask preview", || {
                 compositor.prewarm_surface(device, queue, ts, program)?;
@@ -2145,15 +2195,15 @@ impl Renderer {
                 }
                 None => result,
             };
-            let result = unsplittable_paint_is_out_of_memory(result, out_of_memory.as_ref());
-            let out_of_memory_now = matches!(&result, Err(error) | Ok(Err(error)) if crate::gpu_memory::is_out_of_memory(error));
-            if out_of_memory_now && !retried {
-                out_of_memory = first_error(&result);
+            compositor.paint_word_limit = None;
+            let result = unsplittable_paint_is_out_of_memory(result, retry.as_ref());
+            if retry.is_none()
+                && let Some(next) = PaintRetry::after_oom(&result, program, compositor.largest_paint_words)
+            {
+                *retry = Some(next);
                 self.invalidate_gpu_writes(ts, std::mem::take(&mut submitted), reuse.then_some(slot));
                 compositor.release_all_inputs();
-                compositor.halve_paint_windows();
                 self.compositor = Some(compositor);
-                retried = true;
 
                 // The aux texture may hold a partial write: compose the whole preview into a new one
                 reuse = false;
@@ -3670,21 +3720,13 @@ fn highlight_shift(size: [u32; 2]) -> [f32; 4] {
 
 /// The memory retry's error when its halved paint window cannot split one texel's or one
 /// row's paint (a refusal would send the set to the CPU for what was a memory error)
-fn unsplittable_paint_is_out_of_memory<T>(result: Result<Result<T, String>, String>, out_of_memory: Option<&String>) -> Result<Result<T, String>, String> {
+fn unsplittable_paint_is_out_of_memory<T>(result: Result<Result<T, String>, String>, retry: Option<&PaintRetry>) -> Result<Result<T, String>, String> {
     let unsplittable =
         |error: &String| error.starts_with("Paint inputs for one GPU texel exceed") || error.starts_with("Paint inputs of the whole-set filter exceed");
-    match (result, out_of_memory) {
-        (Err(error), Some(first)) if unsplittable(&error) => Err(first.clone()),
-        (Ok(Err(error)), Some(first)) if unsplittable(&error) => Ok(Err(first.clone())),
+    match (result, retry) {
+        (Err(error), Some(retry)) if unsplittable(&error) => Err(retry.error.clone()),
+        (Ok(Err(error)), Some(retry)) if unsplittable(&error) => Ok(Err(retry.error.clone())),
         (result, _) => result,
-    }
-}
-
-/// The error of a failed attempt
-fn first_error<T>(result: &Result<Result<T, String>, String>) -> Option<String> {
-    match result {
-        Err(error) | Ok(Err(error)) => Some(error.clone()),
-        Ok(Ok(_)) => None,
     }
 }
 

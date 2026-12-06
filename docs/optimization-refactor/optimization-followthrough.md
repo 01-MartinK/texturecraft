@@ -72,6 +72,34 @@ The blur's worst slice fell 35.7%. Completion took 4.0% longer and the 30 ms bud
 
 The full-resolution CPU brush fixture exposed wgpu exhausting host-visible staging in a 4K display upload. Repeated neutral texture writes had retained every band until submission. Large textures now upload a single aligned 256 KiB band and the GPU copies it across the destination. Small placeholders still use a single write. A readback test checks sRGB bytes and half-float texels on an odd-width surface, including its final partial band. The filter benchmark independently reproduced a mapped uniform panic on the previous branch binary. Band uniforms now use an unmapped buffer under the existing allocation error scope so the compositor can perform its eviction retry. [Texture initialization](../../crates/render/src/renderer.rs) · [Compositor allocation](../../crates/render/src/gpu_composite/gpu_compositor.rs)
 
+### Competing viewport uploads and paint retries
+
+Two 4096 × 4096 triplanar fills each need a 128 MiB UV texture. With a 64 MiB input cache, the viewport stages one surface in 8 MiB slices and protects it until its set draws. An abandoned job releases its claim. A material or mask that runs out of GPU memory keeps its one retry and its smaller paint window across upload frames. A mask retry repaints the full preview into a fresh texture.
+
+| Linux Vulkan check | Before, RTX 3070 (`a87e4134`) | After, RTX 3070 | After, llvmpipe |
+| --- | --- | --- | --- |
+| Two 4K sets, update when each published its material | Neither finished in 34 updates | 16 and 31 | 16 and 31 |
+| Material, largest paint upload on the resumed attempt | 2,113 words | 913 words | 913 words |
+| Mask, largest paint upload on the resumed attempt | 2,113 words | 913 words | 913 words |
+
+The test completes the previous GPU submission between updates. Repeating the workload with two 8192 × 8192 sets and a 256 MiB cache produced complete, matching displays on updates 64 and 127 on both adapters.
+
+Paint recovery uses a 1536 × 1536 surface and injects one allocation failure after a successful draw with a 2,113-word window. The recovered material and mask match their uninterrupted GPU readbacks byte for byte. A fresh edit uses the full window again. The tests also cancel the first of two competing uploads and interleave a mask draw with a material retry. [GPU regression tests](../../crates/render/src/renderer/viewport_composite_tests.rs)
+
+Run the following command on a native GPU adapter to print the completion updates and paint-window sizes.
+
+```sh
+cargo test --release --locked -p texturecraft-render --lib viewport_composite_tests -- --test-threads=1 --nocapture
+```
+
+The clone and smudge benchmark waits for deferred GPU composites before reading the initial display, each drag sample and the committed row. In matched 4K clone runs with a 96-pixel brush, CPU, synchronous GPU and asynchronous GPU each changed 210 row bytes and touched 7,544 texels. Both GPU runs produced identical authored pixels across all 18 tiles. Compared with the CPU, 38 channel values differed by one 16-bit unit.
+
+To repeat the asynchronous case, set `TC_PICKUP_ROUTE=gpu`, `TC_PICKUP_DIAMETER=96` and `TC_PICKUP_ASYNC=1` in the shell. The output includes the actual brush route, changed row bytes and how many display polls reported deferred work. [Pickup benchmark](../../crates/ui-egui/src/gpu/tests/pickup_benchmark.rs)
+
+```sh
+cargo test --release --locked -p texturecraft-ui-egui --lib bench_mixed_tile_pickup -- --ignored --test-threads=1 --nocapture
+```
+
 ## Environment lighting
 
 Five release processes measured source conversion, diffuse coefficients, GGX filtering, upload, and a wait for GPU completion. Each process already owned a viewport device. A fresh pipeline means a new application filter object. The driver could reuse its disk shader cache. The resident case also reused the application's compute pipelines. Every requested GPU run reported that compute actually ran. Mip zero matched the CPU half-float conversion exactly. The filtered mips were compared channel by channel with an absolute-plus-relative tolerance, including a bright seam and pole. [Benchmark and pixel comparison](../../crates/render/src/renderer/environment_filter.rs)

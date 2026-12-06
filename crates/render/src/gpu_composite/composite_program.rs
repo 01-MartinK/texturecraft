@@ -70,6 +70,20 @@ pub struct CompositeProgram {
 }
 
 impl CompositeProgram {
+    pub(crate) fn output(&self) -> super::CompositeOutput {
+        if self.is_mask_preview() {
+            super::CompositeOutput::Mask
+        } else if self.is_thumbnail() {
+            super::CompositeOutput::Thumbnail
+        } else {
+            super::CompositeOutput::Material
+        }
+    }
+
+    pub(crate) fn surface_grid(&self) -> Option<&Arc<UvGBuffer>> {
+        self.surface.as_ref().map(|(_, grid)| grid)
+    }
+
     /// The part of the set the program composites; None for the whole set
     pub fn region(&self) -> Option<CompositeRegion> {
         self.region
