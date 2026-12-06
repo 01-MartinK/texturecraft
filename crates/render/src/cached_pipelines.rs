@@ -55,7 +55,10 @@ impl CachedPipelines for wgpu::Device {
             let mut key = DefaultHasher::new();
             ("compute", desc.label, desc.entry_point, source_variant).hash(&mut key);
             hash_options(&desc.compilation_options, &mut key);
-            return disk.build(self, key.finish(), |cache| self.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { cache: Some(cache), ..desc }));
+            let pipeline =
+                disk.build(self, key.finish(), |cache| self.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { cache: Some(cache), ..desc }));
+            owner.schedule_save();
+            return pipeline;
         }
 
         #[cfg(target_arch = "wasm32")]
@@ -79,7 +82,9 @@ impl CachedPipelines for wgpu::Device {
                 hash_options(&fragment.compilation_options, &mut key);
             }
 
-            return disk.build(self, key.finish(), |cache| self.create_render_pipeline(&wgpu::RenderPipelineDescriptor { cache: Some(cache), ..desc }));
+            let pipeline = disk.build(self, key.finish(), |cache| self.create_render_pipeline(&wgpu::RenderPipelineDescriptor { cache: Some(cache), ..desc }));
+            owner.schedule_save();
+            return pipeline;
         }
         self.create_render_pipeline(&desc)
     }

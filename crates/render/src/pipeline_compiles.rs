@@ -93,11 +93,12 @@ impl PipelineCompiles {
         None
     }
 
-    /// A pipeline compiled with the cache: the next save writes it
+    /// A pipeline compiled with the cache: a background save writes it soon
     pub(crate) fn compiled(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(disk) = self.device.disk.get() {
             disk.mark_changed();
+            self.device.schedule_save();
         }
     }
 }

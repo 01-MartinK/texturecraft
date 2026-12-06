@@ -23,7 +23,9 @@ pub fn set_profile(folder: std::path::PathBuf, app_version: &str) {
 pub(crate) fn for_device(device: &wgpu::Device, role: &str) -> std::sync::Arc<crate::PipelineCompiles> {
     let compiles = std::sync::Arc::new(crate::PipelineCompiles::default());
     compiles.accepts_device(device);
-    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+
+    // Tests never read or write the user's cache; the cache tests open temporary folders themselves
+    if cfg!(any(test, feature = "test-support")) || !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
         return compiles;
     }
     let location = if let Some((folder, version)) = PROFILE.get() {

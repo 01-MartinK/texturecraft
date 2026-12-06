@@ -117,6 +117,11 @@ impl DiskPipelineCache {
         self.unsaved.store(true, Ordering::Release);
     }
 
+    /// Whether this process writes the file and pipelines compiled since the last write
+    pub(crate) fn unsaved(&self) -> bool {
+        self.writer.is_some() && self.unsaved.load(Ordering::Acquire)
+    }
+
     /// Write what the driver holds now, when pipelines compiled since the last write. The file is
     /// replaced in one step (a new file renamed over it), so a reader never sees half of it.
     pub(crate) fn save(&self) -> io::Result<()> {
