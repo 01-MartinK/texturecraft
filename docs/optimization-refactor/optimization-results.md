@@ -253,6 +253,15 @@ Public main exceeded the 24 MiB Wasm gate with the pinned release fonts and all 
 
 The branch’s Wasm shrank 493,774 bytes. On a host serving every file uncompressed, the full site is 405,789 bytes larger. With every file gzipped, the difference was 248 bytes. These are artifact sizes. Transfer size on a deployed host depends on its encoding and cache headers. The generated release ZIP occupied 11,169,116 bytes, passed its integrity check and contained the original font and HDR bytes. The Wasm advertises the same eight target features as main.
 
+The font and HDR together occupy 898,503 bytes. With GNU `gzip -n -9` they total 514,480 bytes (199,568 for the font and 314,912 for the HDR). Serving just those two files uncompressed adds 384,023 bytes to a first load compared with serving their gzip copies.
+
+| First load, font and HDR response bodies combined | Previous hosting example | Updated example with the server's default gzip level |
+| --- | ---: | ---: |
+| nginx | 898,503 bytes | 547,037 bytes |
+| Apache | 898,503 bytes | 515,441 bytes |
+
+Both servers served the original bytes to clients requesting `identity`. The gzip responses decompressed to the same files, kept `Cache-Control: no-cache` and returned HTTP 304 on revalidation. [Hosting and verification](../../packaging/web/README.md#required-server-settings)
+
 A fresh Chromium-based browser reached a rendered canvas through WebGPU and forced WebGL2 on a nested URL. Each route fetched both companion assets once from the site’s own directory. On this initial build, an HDR returning HTTP 404 stopped startup and the loading region displayed the filename. The package check rejected missing and stale copies of either asset.
 
 On the review build, Chromium started with procedural studio lighting when the HDR returned HTTP 404 or arrived truncated. With the HDR missing, opening and saving Material Ball preserved all 14 binary archive entries. A missing icon font produced a startup error naming the file in the loading region. With both assets available, a reload revalidated the font and HDR and received HTTP 304 for both. [Browser hosting contract](../../packaging/web/README.md)

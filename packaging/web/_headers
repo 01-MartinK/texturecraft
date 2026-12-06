@@ -16,7 +16,9 @@
   Cache-Control: no-cache
 
 /Phosphor.ttf
+  Content-Type: font/ttf
   Cache-Control: no-cache
 
 /studio_small_09_512.hdr
+  Content-Type: image/vnd.radiance
   Cache-Control: no-cache

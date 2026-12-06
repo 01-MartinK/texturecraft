@@ -1,9 +1,12 @@
-# Apache (see HOSTING.md). Needs mod_mime; mod_deflate and mod_headers are optional.
+# Apache (see HOSTING.md). MIME types use mod_mime, compression uses mod_filter and mod_deflate,
+# and cache headers use mod_headers.
 AddType application/wasm .wasm
 AddType text/javascript .js
+AddType font/ttf .ttf
+AddType image/vnd.radiance .hdr
 
 <IfModule mod_deflate.c>
-  AddOutputFilterByType DEFLATE application/wasm text/javascript text/html
+  AddOutputFilterByType DEFLATE application/wasm text/javascript text/html font/ttf image/vnd.radiance
 </IfModule>
 
 <IfModule mod_headers.c>

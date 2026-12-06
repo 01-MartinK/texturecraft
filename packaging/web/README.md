@@ -29,12 +29,13 @@ studio lighting.
 
 ## Required server settings
 
-- **MIME type:** serve `.wasm` as `application/wasm`. Browsers refuse to stream-compile it under
-  any other type, and the app then loads slowly or not at all. Serve `.js` as `text/javascript`.
-  For nginx, check that `mime.types` has `application/wasm wasm;`.
-- **Compression:** turn on gzip or Brotli for `.wasm`, `.js` and `.html` (a wasm file typically
-  shrinks to well under half). You can also precompress (`brotli -k *.wasm`) and let the server
-  send `Content-Encoding: br`.
+- **MIME types.** Serve `.wasm` as `application/wasm` for streaming compilation, `.js` as
+  `text/javascript`, `.ttf` as `font/ttf` and the Radiance `.hdr` as `image/vnd.radiance`.
+- **Compression.** Enable gzip or Brotli for the Wasm, JavaScript, HTML, icon font and studio HDR.
+  If you precompress files, configure the server to select a representation using the request's
+  `Accept-Encoding` and send the corresponding `Content-Encoding`. Apache needs `mod_filter`
+  and `mod_deflate` for the supplied `.htaccess` compression rules. On managed hosts, verify
+  compression at the deployed URL. The `_headers` file sets MIME types and cache policy.
 - **Caching.** Serve the hashed JavaScript and Wasm files with
   `Cache-Control: public, max-age=31536000, immutable`. Serve `index.html`, `Phosphor.ttf` and
   `studio_small_09_512.hdr` with `Cache-Control: no-cache`. Browsers can reuse their cached
@@ -51,13 +52,31 @@ nginx example:
 
 ```nginx
 location /texturecraft/ {
-    types { application/wasm wasm; text/javascript js; text/html html; }
+    types {
+        application/wasm wasm;
+        text/javascript js;
+        text/html html;
+        font/ttf ttf;
+        image/vnd.radiance hdr;
+    }
     gzip on;
-    gzip_types application/wasm text/javascript text/html;
+    gzip_vary on;
+    gzip_types application/wasm text/javascript font/ttf image/vnd.radiance;
     location ~* \.(wasm|js)$ { add_header Cache-Control "public, max-age=31536000, immutable"; }
     location ~* /(index\.html|Phosphor\.ttf|studio_small_09_512\.hdr)$ { add_header Cache-Control "no-cache"; }
 }
 ```
+
+Check the two companion files with a GET request to your deployment.
+
+```sh
+for asset in Phosphor.ttf studio_small_09_512.hdr; do
+    curl -sS -D - -o /dev/null -H 'Accept-Encoding: gzip, br' "https://example.com/texturecraft/$asset"
+done
+```
+
+Both responses should be `200` with the MIME type above, `Content-Encoding: gzip` or `br`,
+and `Cache-Control: no-cache`.
 
 Local test: `python3 -m http.server 8765` inside the folder, then open http://localhost:8765/.
 
