@@ -116,6 +116,7 @@ pub struct SceneSync {
     /// The overview was composited off the UI thread: it seeds the set only while nothing
     /// newer (a composite or a tile) has reached the set's textures
     late_overview: bool,
+    keep_material_on_resize: bool,
     cleared_overviews: Vec<usize>,
     cpu_texture_sets: Vec<usize>,
     composites: Vec<CompositeSubmission>,
@@ -197,7 +198,7 @@ impl SceneSync {
         renderer.set_memory_budget(self.memory_budget);
         if let Some((sets, material_count, shift)) = &self.sets {
             renderer.set_display_shift(*shift);
-            reset = renderer.set_texture_sets(device, queue, sets, *material_count);
+            reset = renderer.update_texture_sets(device, queue, sets, *material_count, self.keep_material_on_resize);
         }
         for &ts in &self.cleared_overviews {
             renderer.seed_display(device, queue, ts, (1, 1), &[]);
@@ -217,11 +218,22 @@ impl SceneSync {
         for CompositeSubmission { ts, program, redraw, failed, pending, missed, underlay_drawn, written } in &self.composites {
             let mut job = redraw.as_ref().map(|job| job.lock().unwrap_or_else(PoisonError::into_inner));
             let wake = ctx.filter(|_| job.is_some()).cloned();
-            match renderer.composite_step(device, queue, *ts, program, job.as_deref_mut(), move || {
+            let before = job.as_ref().map(|j| j.completed_rows());
+            let composed = renderer.composite_step(device, queue, *ts, program, job.as_deref_mut(), move || {
                 if let Some(ctx) = wake {
                     ctx.request_repaint();
                 }
-            }) {
+            });
+            if layer_counts.is_some()
+                && let Some(job) = job.as_ref()
+                && (before != Some(job.completed_rows()) || composed.is_ok())
+            {
+                let rows = job.completed_rows();
+                if let Some(base) = renderer.display_textures().get(*ts).and_then(|maps| maps.first()) {
+                    eprintln!("GPU material redraw: set={ts} rows={rows} displayed={}x{} published={}", base.width(), base.height(), composed.is_ok());
+                }
+            }
+            match composed {
                 // Its pipelines still compile: the set keeps its last result, and plans again
                 Err(error) if error == GPU_PIPELINES_PENDING || error == texturecraft_render::renderer::MATERIAL_REDRAW_PENDING => {
                     pending.store(true, Ordering::Release);
@@ -1035,6 +1047,12 @@ impl GpuLink {
         let sets: Vec<SetLayout> = session.doc.project.texture_sets.iter().map(|texture_set| (texture_set.size(), texture_set.material)).collect();
         let resend = self.reset.swap(false, Ordering::AcqRel);
         if resend || sets != self.sets || shift != self.shift || out.mesh.is_some() {
+            out.keep_material_on_resize = !cfg!(target_arch = "wasm32")
+                && !resend
+                && out.mesh.is_none()
+                && self.shift == shift
+                && self.sets.len() == sets.len()
+                && self.mask_preview.is_none();
             self.compositors.resize_with(sets.len(), SetCompositor::default);
             self.pending_overviews.retain(|&ts| ts < sets.len());
             for (ts, layout) in sets.iter().enumerate() {
