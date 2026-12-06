@@ -29,7 +29,7 @@ pub(crate) fn levels_properties(app: &mut TextureCraftApp, ui: &mut Ui, layer: &
 
     let shows_colors = is_content && channel.kind() == ChannelKind::Color;
     let display_id = egui::Id::unique(("levels_display", effect_id.0));
-    let display = if shows_colors { ui.data(|data| data.get_temp(display_id)).unwrap_or_default() } else { LevelsDisplay::Luminance };
+    let mut display = if shows_colors { ui.data(|data| data.get_temp(display_id)).unwrap_or_default() } else { LevelsDisplay::Luminance };
     let tokens = Tokens::get(ui.ctx());
 
     let mut edited = *levels;
@@ -53,12 +53,13 @@ pub(crate) fn levels_properties(app: &mut TextureCraftApp, ui: &mut Ui, layer: &
             let tints = LevelsDisplay::ALL.map(LevelsDisplay::tints);
             let chosen = LevelsDisplay::ALL.iter().position(|view| *view == display).unwrap_or_default();
             if let Some(view) = sheet.wide_switch(&words, chosen, &tints).and_then(|index| LevelsDisplay::ALL.get(index).copied()) {
+                display = view;
                 sheet.ui.data_mut(|data| data.insert_temp(display_id, view));
             }
         }
 
         let auto_range = histogram.as_ref().and_then(|histogram| auto_input_range(display.auto_counts(histogram)));
-        let counts_pending = histogram.is_none() && request.is_visible(&app.session);
+        let counts_pending = histogram.is_none() && app.histograms.can_request_auto(&app.session, request);
         let apply_auto = app.histograms.take_auto(display);
         let mut clamp = levels.clamp;
         let (reset, auto, invert) = (tr("Reset"), tr("Auto"), tr("Invert"));

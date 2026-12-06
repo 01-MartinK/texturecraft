@@ -93,7 +93,8 @@ mod tests {
         project.texture_sets.push(TextureSet::new("Plane", 0, 128));
         let owner = project.alloc_id();
         let mut fill = Fill::default();
-        fill.sources.insert(Channel::BaseColor, Source::Uniform([0.24, 0.49, 0.74]));
+        let input = [2.0, 0.0, 0.24];
+        fill.sources.insert(Channel::BaseColor, Source::Uniform(input));
         let mut layer = Layer::new(owner, "Fill", LayerKind::Fill(fill), &[Channel::BaseColor]);
         layer.mask = Some(Mask::new(MaskBackground::Black));
         project.insert_layer(0, layer, None, false).unwrap();
@@ -115,10 +116,11 @@ mod tests {
             let color = matches!(output, ThumbOutput::Flat(_));
             let Some(PreviewResult::Histogram(got)) = compositor.run(&gpu.device, &gpu.queue, &prepared).unwrap() else { panic!("missing histogram") };
             if color {
-                for (i, bucket) in [15, 31, 47].into_iter().enumerate() {
-                    assert_eq!(got.components[i][bucket], covered);
+                let mut expected = EffectHistogram::new(64, true);
+                for _ in 0..covered {
+                    expected.add_color(input);
                 }
-                assert_eq!(got.luminance[28], covered);
+                assert_eq!(got, expected, "luminance is computed from the unclipped input");
             } else {
                 assert_eq!(got.all[0], covered);
             }

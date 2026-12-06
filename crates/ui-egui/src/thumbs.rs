@@ -240,17 +240,22 @@ impl Thumbs {
         true
     }
 
-    /// Request once per asset and size; return None while pending or after failure
+    /// Request once per asset and size. A failed filter shows the empty thumbnail.
     /// Hover requests take priority in the native worker
     fn worker_rendered(&mut self, ctx: &egui::Context, preview: ShelfPreview, size_px: usize, hover: bool) -> Option<TextureHandle> {
         self.receive(ctx);
 
         let key = self.worker_key(&preview, size_px);
+        let filter = matches!(preview, ShelfPreview::Filter(_));
         if !self.rendered.contains_key(&key) && self.may_request(ctx) {
             let queued = self.worker.request(ctx, PreviewRequest { key: key.clone(), preview, size_px, hover });
             self.rendered.insert(key.clone(), if queued { WorkerPreview::Rendering } else { WorkerPreview::Failed });
         }
 
+        if filter && let Some(entry @ WorkerPreview::Failed) = self.rendered.get_mut(&key) {
+            let empty = ColorImage::filled([1, 1], Color32::TRANSPARENT);
+            *entry = WorkerPreview::Ready(ctx.load_texture(format!("thumb_{key}"), empty, TextureOptions::LINEAR));
+        }
         self.ready(&key)
     }
 
@@ -648,6 +653,15 @@ mod tests {
             assert!(thumbs.filter(&ctx, "blur").is_none());
         }
         assert_eq!(jobs.try_iter().count(), 1);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn failed_filter_previews_stop_showing_as_pending() {
+        let ctx = egui::Context::default();
+        let mut thumbs = Thumbs { worker: PreviewWorker::Stopped, ..Thumbs::default() };
+        let empty = thumbs.filter(&ctx, "blur").expect("failed preview has a terminal placeholder");
+        assert_eq!(thumbs.filter(&ctx, "blur").unwrap().id(), empty.id());
     }
 
     #[test]

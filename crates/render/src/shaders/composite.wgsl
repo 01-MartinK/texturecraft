@@ -961,6 +961,13 @@ fn thumb_slot_value(values: MaterialValues, slot: u32) -> vec3<f32> {
 
 // Encode straight alpha with sRGB colors and signed zero at mid gray
 fn thumb_texel(value: vec3<f32>, alpha: f32) -> u32 {
+    if params.thumb.y == 3u {
+        // Store the four histogram bin indices before thumbnail clipping or quantization
+        let components = vec3<u32>(min(clamp(value, vec3(0.0), vec3(1.0)) * 64.0, vec3(63.0)));
+        let luminance = u32(min(clamp(dot(value, vec3(0.3, 0.59, 0.11)), 0.0, 1.0) * 64.0, 63.0));
+        // A zero alpha byte marks an uncovered sample
+        return components.x | (components.y << 8u) | (components.z << 16u) | ((luminance + 1u) << 24u);
+    }
     let a = u32(clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24u;
     if params.thumb.y == 0u {
         return (pack_srgb(value, 0.0) & 0x00ffffffu) | a;

@@ -42,6 +42,7 @@ pub(crate) struct Histograms {
     pub(crate) shown: bool,
     checked: Option<HistogramStamp>,
     auto: Option<(HistogramStamp, LevelsDisplay)>,
+    visibility: Option<(HistogramStamp, bool)>,
     input: Option<HistogramInput>,
     next: Option<OverviewSnapshot>,
     job: Option<Job>,
@@ -62,8 +63,28 @@ impl Histograms {
     }
 
     pub(crate) fn request_auto(&mut self, session: &Session, request: HistogramRequest, display: LevelsDisplay) {
+        if self.job.is_none() && self.next.is_none() && self.counts.is_none() {
+            // An explicit retry may start a fresh snapshot after a failed count or worker launch
+            self.checked = None;
+        }
         self.auto = Some((HistogramStamp::new(session, request), display));
         self.shown = true;
+    }
+
+    pub(crate) fn can_request_auto(&mut self, session: &Session, request: HistogramRequest) -> bool {
+        let stamp = HistogramStamp::new(session, request);
+        if self.checked == Some(stamp) {
+            return self.input.is_some();
+        }
+        if let Some((checked, visible)) = self.visibility
+            && checked == stamp
+        {
+            return visible;
+        }
+        // A clipped chart needs only eligibility until Auto is clicked
+        let visible = request.is_visible(session);
+        self.visibility = Some((stamp, visible));
+        visible
     }
 
     pub(crate) fn take_auto(&mut self, display: LevelsDisplay) -> bool {
@@ -197,14 +218,22 @@ mod tests {
         let context = egui::Context::default();
         let clipped_frame = |histograms: &mut Histograms, session: &Session| {
             let mut ready = false;
-            let _ = context.run_ui(Default::default(), |ui| {
+            let mut output = context.run_ui(Default::default(), |ui| {
                 ui.set_clip_rect(egui::Rect::NOTHING);
                 ready = matches!(histograms.show(session, ui, request), Some(PanelHistogram::Levels(_)));
             });
+            output.textures_delta.clear();
             ready
         };
         assert!(!clipped_frame(&mut histograms, &session));
         assert!(histograms.job.is_none());
+        // A previous attempt reached the worker, which then reported a device error
+        histograms.checked = Some(HistogramStamp::new(&session, request));
+        histograms.input = request.snapshot(&session).map(|(input, _)| input);
+        let (send, result) = mpsc::channel();
+        histograms.job = Some(Job { result, cancel: Arc::new(AtomicBool::new(false)) });
+        send.send(Err("transient histogram error".into())).unwrap();
+        histograms.collect();
         histograms.request_auto(&session, request, LevelsDisplay::Luminance);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !clipped_frame(&mut histograms, &session) {

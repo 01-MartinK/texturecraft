@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use texturecraft_compose::{EffectHistogram, StackKey, ThumbOutput, ThumbPlan, ThumbTarget};
-use texturecraft_core::{Channel, ChannelKind, CompareSource, ContentsOffset, EffectKind, LayerId, LayerKind};
+use texturecraft_core::{Channel, ChannelKind, CompareSource, ContentsOffset, EffectKind, LayerId, LayerKind, Project};
 
 use super::{CompositeDevice, CompositeJob, GpuFailure, OverviewSnapshot, Session};
 
@@ -33,11 +33,10 @@ impl HistogramRequest {
 
     /// Whether this effect can supply the visible panel or an explicit Auto action.
     pub fn is_visible(self, session: &Session) -> bool {
-        self.visible_owner(session).is_some()
+        self.visible_owner(session.solo_view().as_ref().unwrap_or(&session.doc.project)).is_some()
     }
 
-    fn visible_owner(self, session: &Session) -> Option<(LayerId, usize, bool)> {
-        let project = &session.doc.project;
+    fn visible_owner(self, project: &Project) -> Option<(LayerId, usize, bool)> {
         let (owner, effect) = project.effect(self.effect())?;
         let (ts, mut parent, _) = project.locate(owner)?;
         let layer = project.layers.get(&owner)?;
@@ -45,24 +44,20 @@ impl HistogramRequest {
         if !effect.visible || !layer.visible || mask.is_some_and(|m| !m.enabled) {
             return None;
         }
-        let mut in_solo = session.solo.is_none_or(|s| s.layer == owner);
         while let Some(id) = parent {
             if !project.layers.get(&id)?.visible {
                 return None;
             }
-            in_solo |= session.solo.is_some_and(|s| s.layer == id);
             parent = project.locate(id)?.1;
-        }
-        if !in_solo || (mask.is_some() && session.solo.is_some_and(|s| s.layer == owner && s.ignore_mask)) {
-            return None;
         }
         Some((owner, ts, mask.is_some()))
     }
 
     /// A bounded overview and the identity of its inputs, only for a visible, enabled effect.
     pub fn snapshot(self, session: &Session) -> Option<(HistogramInput, OverviewSnapshot)> {
-        let project = &session.doc.project;
-        let (owner, ts, mask) = self.visible_owner(session)?;
+        let solo = session.solo_view();
+        let project = solo.as_ref().unwrap_or(&session.doc.project);
+        let (owner, ts, mask) = self.visible_owner(project)?;
         let (_, effect) = project.effect(self.effect())?;
         let compare = match effect.kind {
             EffectKind::Compare { left, right, channel, value, .. } => {
@@ -73,11 +68,11 @@ impl HistogramRequest {
         };
         // Single-threaded web builds count between frames on the smaller overview.
         let max_edge = if cfg!(target_arch = "wasm32") { 64 } else { 128 };
-        let snap = session.overview_snapshot(ts, max_edge)?;
+        let snap = session.overview_snapshot_with_project(ts, max_edge, solo.unwrap_or_else(|| session.doc.project.clone()))?;
         let mut cut = snap.project.clone();
         let owner_layer = cut.layers.get_mut(&owner)?;
         let stages = if mask { &mut owner_layer.mask.as_mut()?.effects } else { &mut owner_layer.content_effects };
-        stages.truncate(stages.iter().position(|e| e.id == effect.id)?);
+        stages.truncate(stages.iter().position(|e| e.id == self.effect())?);
         stages.retain(|e| e.visible);
         let independent_mask = mask
             && stages.iter().all(|e| !e.kind.reads_stack() && !e.reads(None))
@@ -201,5 +196,10 @@ mod tests {
             crate::execute(&mut s, command, &json!({(param):id,(field):true})).unwrap();
             assert!(request.snapshot(&s).is_some());
         }
+        crate::execute(&mut s, "layer.visible", &json!({"layer":owner,"visible":false})).unwrap();
+        crate::execute(&mut s, "view.solo", &json!({"layer":owner})).unwrap();
+        assert!(request.snapshot(&s).is_some(), "solo shows a layer even when its eye is off");
+        crate::execute(&mut s, "view.solo", &json!({"layer":owner,"ignoreMask":true})).unwrap();
+        assert!(request.snapshot(&s).is_none(), "solo's ignored mask has no histogram");
     }
 }
