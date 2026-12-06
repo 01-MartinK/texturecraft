@@ -135,7 +135,7 @@ pub struct SceneSync {
     #[cfg(not(target_arch = "wasm32"))]
     prewarm_first: bool,
     #[cfg(not(target_arch = "wasm32"))]
-    prewarm_brush: Option<BrushPipelineKey>,
+    prewarm_brush: Vec<BrushPipelineKey>,
     #[cfg(not(target_arch = "wasm32"))]
     prewarm_shelf: Option<Arc<Vec<CompositeProgram>>>,
     /// The set whose live clone or smudge pipelines the GPU starts compiling ahead (the tool is
@@ -226,7 +226,7 @@ impl SceneSync {
             {
                 renderer.prewarm_interactive_composite(device, &submission.program);
             }
-            if let Some(brush) = self.prewarm_brush {
+            for &brush in &self.prewarm_brush {
                 renderer.prewarm_gpu_brush(device, brush);
             }
         }
@@ -453,7 +453,7 @@ pub struct GpuLink {
     #[cfg(not(target_arch = "wasm32"))]
     shelf_warmup: ShelfPipelineWarmup,
     #[cfg(not(target_arch = "wasm32"))]
-    warmed_brush: Option<BrushPipelineKey>,
+    warmed_brush: Vec<BrushPipelineKey>,
     gpu_composite_enabled: bool,
     /// Why the adapter never composites on the GPU (None: it may), shown as the status reason
     composite_refusal: Option<&'static str>,
@@ -625,7 +625,7 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         #[cfg(not(target_arch = "wasm32"))]
         shelf_warmup: ShelfPipelineWarmup::default(),
         #[cfg(not(target_arch = "wasm32"))]
-        warmed_brush: None,
+        warmed_brush: Vec::new(),
         gpu_composite_enabled: !cfg!(target_arch = "wasm32")
             && composite_refusal.is_none()
             && std::env::var("TEXTURECRAFT_GPU_COMPOSITE").as_deref() != Ok("0"),
@@ -902,10 +902,13 @@ impl GpuLink {
         {
             let brush = &session.tool.brush;
             let image = brush.alpha_image.as_ref().is_some_and(|name| session.images.contains_key(name));
-            let key = BrushPipelineKey::from_settings(brush, image, cache.gbuf.shared_surfaces, tool == Tool::Smudge && !session.quick_mask.editing);
-            if self.warmed_brush != Some(key) && self.brush_device(session).is_some() {
-                out.prewarm_brush = Some(key);
-                self.warmed_brush = Some(key);
+            let editing_mask = session.quick_mask.editing;
+            // Only a projection keeps its stencil in the 2D view, so other strokes there sample UV coverage alone
+            let uv_stencil = tool == Tool::Projection && !editing_mask;
+            let keys = BrushPipelineKey::for_views(brush, image, cache.gbuf.shared_surfaces, tool == Tool::Smudge && !editing_mask, uv_stencil);
+            if self.warmed_brush != keys && self.brush_device(session).is_some() {
+                out.prewarm_brush = keys.clone();
+                self.warmed_brush = keys;
             }
         }
         if let Some(ctx) = self.shelf_start.take() {
@@ -1119,7 +1122,7 @@ impl GpuLink {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 self.shelf_warmup.reset();
-                self.warmed_brush = None;
+                self.warmed_brush.clear();
             }
             if texturecraft_engine::log::gpu_diagnostics_enabled() {
                 session.log.performance("GPU trace viewport: resending a dropped scene update");
@@ -2067,7 +2070,7 @@ pub(crate) mod tests {
             #[cfg(not(target_arch = "wasm32"))]
             shelf_warmup: ShelfPipelineWarmup::default(),
             #[cfg(not(target_arch = "wasm32"))]
-            warmed_brush: None,
+            warmed_brush: Vec::new(),
             gpu_composite_enabled: false,
             composite_refusal: None,
             real_gpu: false,
@@ -3778,7 +3781,7 @@ pub(crate) mod tests {
 
         link.prefer_gpu_layers = false;
         let scene = link.sync(&mut session, None, None, 0, 0.0);
-        assert!(!scene.prewarm_first && scene.prewarm_brush.is_none() && scene.prewarm_shelf.is_none());
+        assert!(!scene.prewarm_first && scene.prewarm_brush.is_empty() && scene.prewarm_shelf.is_none());
     }
 
     /// With the clone or smudge tool picked, the frame asks the renderer to compile the active

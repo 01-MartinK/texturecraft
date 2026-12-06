@@ -106,8 +106,8 @@ pub(crate) struct GpuCompositor {
     pub(super) asynchronous: bool,
     /// Bound each viewport upload even when a brush compiles its pickup pipeline inline.
     viewport_uploads: bool,
-    /// Whether asynchronous compiling also spreads cold uploads over viewport frames (off for previews)
-    uploads_over_frames: bool,
+    /// Where its asynchronous compiles queue: previews and thumbnails wait behind the viewport and the brush
+    compile_priority: crate::compile_queue::Priority,
     pub(super) bindings: wgpu::BindGroupLayout,
     pub(super) pipeline_layout: wgpu::PipelineLayout,
     pub(super) filter_gpu: Option<NeighbourhoodGpu>,
@@ -292,7 +292,7 @@ impl GpuCompositor {
             shared_test_kernels: shared,
             asynchronous: false,
             viewport_uploads: false,
-            uploads_over_frames: true,
+            compile_priority: crate::compile_queue::Priority::Interactive,
             bindings,
             pipeline_layout,
             filter_gpu: None,
@@ -1346,7 +1346,7 @@ impl GpuCompositor {
             let (send, receive) = mpsc::sync_channel(1);
             let (device, owner) = (device.clone(), self.compiles.clone());
             self.compiles.start();
-            let queued = self.compiles.device_pipelines().queue.submit(crate::compile_queue::Priority::Interactive, move || {
+            let queued = self.compiles.device_pipelines().queue.submit(self.compile_priority, move || {
                 let result = crate::gpu_trace::scoped(&device, "GPU material cache pipelines", || PageCodec::new(&device));
                 if result.is_ok() {
                     owner.compiled();
@@ -1492,7 +1492,7 @@ impl GpuCompositor {
             if tile_work == 0 {
                 band_rows = height.min(256);
             }
-            if !self.filter_pipelines_ready(device, self.asynchronous, crate::compile_queue::Priority::Interactive)? {
+            if !self.filter_pipelines_ready(device, self.asynchronous, self.compile_priority)? {
                 return Err(super::GPU_PIPELINES_PENDING.into());
             }
         }
@@ -1500,8 +1500,9 @@ impl GpuCompositor {
         // every page is present, restore the lower material into one wider band
         // and evaluate the upper filter and its input halo once for the band.
         let split_pages = use_pages && !self.below_cache.covers(region);
+        let priority = self.compile_priority;
         let (pipeline, prepare) =
-            self.pipelines().get(device, &self.pipeline_layout, program, self.asynchronous, &self.compiles)?.ok_or(GPU_PIPELINES_PENDING)?;
+            self.pipelines().get(device, &self.pipeline_layout, program, self.asynchronous.then_some(priority), &self.compiles)?.ok_or(GPU_PIPELINES_PENDING)?;
         let coverage =
             if banded.coverage { self.uniform_coverage.clone() } else { self.coverage_buffer(device, program.coverage.as_ref().map(|(map, _)| map))? };
         let (surface, vertices) = match &program.surface {
@@ -2374,11 +2375,11 @@ impl GpuCompositor {
         }
 
         let poll = |compositor: &mut Self| {
-            let filters_ready =
-                program.filters.stages.is_empty() || compositor.filter_pipelines_ready(device, asynchronous, crate::compile_queue::Priority::Interactive)?;
+            let priority = compositor.compile_priority;
+            let filters_ready = program.filters.stages.is_empty() || compositor.filter_pipelines_ready(device, asynchronous, priority)?;
             compositor
                 .pipelines()
-                .get(device, &compositor.pipeline_layout, program, asynchronous, &compositor.compiles)
+                .get(device, &compositor.pipeline_layout, program, asynchronous.then_some(priority), &compositor.compiles)
                 .map(|pipelines| pipelines.is_some() && filters_ready)
         };
         let result = poll(self);
@@ -2446,13 +2447,12 @@ impl GpuCompositor {
     /// Compile new pipelines on worker threads (the app's viewport) or in place (tests, wasm).
     pub(crate) fn set_asynchronous_compile(&mut self, asynchronous: bool) {
         self.asynchronous = asynchronous && !cfg!(target_arch = "wasm32");
-        self.viewport_uploads = self.asynchronous && self.uploads_over_frames;
+        self.viewport_uploads = self.asynchronous;
     }
 
-    /// Previews compile on worker threads but keep their surface uploads out of the viewport's frame pacing.
-    pub(crate) fn set_uploads_over_frames(&mut self, uploads_over_frames: bool) {
-        self.uploads_over_frames = uploads_over_frames;
-        self.viewport_uploads = self.asynchronous && uploads_over_frames;
+    /// Queue this compositor's asynchronous compiles at `priority` (previews: background)
+    pub(crate) fn set_compile_priority(&mut self, priority: crate::compile_queue::Priority) {
+        self.compile_priority = priority;
     }
 
     pub(super) fn pipelines(&self) -> std::sync::MutexGuard<'_, CompositePipelines> {

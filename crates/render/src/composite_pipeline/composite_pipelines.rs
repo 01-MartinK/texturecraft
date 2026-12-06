@@ -140,17 +140,17 @@ impl CompositePipelines {
     }
 
     /// The program's compose and prepare pipelines; None while one still compiles (new ones
-    /// compile on worker threads when `asynchronous`: the viewport keeps its last result), an
-    /// error when a worker's compile failed.
+    /// compile on worker threads at `priority` when given: the viewport keeps its last result),
+    /// an error when a worker's compile failed.
     pub(in crate::gpu_composite) fn get(
         &mut self,
         device: &wgpu::Device,
         layout: &wgpu::PipelineLayout,
         program: &CompositeProgram,
-        asynchronous: bool,
+        priority: Option<Priority>,
         compiles: &Arc<PipelineCompiles>,
     ) -> Result<Option<(wgpu::ComputePipeline, Option<wgpu::ComputePipeline>)>, String> {
-        self.variant(device, layout, PipelineFeatures::of(program), program.groups.depth != 0, asynchronous.then_some(Priority::Interactive), compiles)
+        self.variant(device, layout, PipelineFeatures::of(program), program.groups.depth != 0, priority, compiles)
     }
 
     /// Request one retry on a compile OOM and keep that decision while the worker compiles

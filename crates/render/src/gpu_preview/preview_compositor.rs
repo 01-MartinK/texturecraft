@@ -136,7 +136,9 @@ impl PreviewCompositor {
         let setup = crate::gpu_trace::scoped(device, "preview renderer setup", || {
             let renderer = self.renderer.get_or_insert_with(|| {
                 let mut renderer = Renderer::new_with_compiles(device, queue, wgpu::TextureFormat::Rgba8Unorm, self.compiles.clone());
-                renderer.set_uploads_over_frames(false);
+                // A preview waits behind viewport and brush compiles, and paces its uploads like the
+                // viewport so a worker never holds the device in a long wait while a frame presents
+                renderer.set_background_compiles(true);
                 renderer.set_asynchronous_compile(asynchronous);
                 renderer.set_memory_budget(budget);
                 renderer
