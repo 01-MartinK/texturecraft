@@ -196,6 +196,14 @@ impl CompositeProgram {
         Ok(())
     }
 
+    /// Mask histograms discard uncovered texels. Colour histograms read linear channel values.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_histogram_output(&mut self, color: bool) {
+        if self.mask_preview || color {
+            self.thumb[2] = 3;
+        }
+    }
+
     /// Write a brush's pickup source instead of the display maps or the thumbnail: `channels`
     /// (one channel of three components, or up to four scalar channels) as the CPU stores them
     /// (16 bits, signed values around mid gray), one RGBA16 texel per texel in the Normal map's

@@ -357,6 +357,7 @@ pub struct TextureCraftApp {
     #[cfg(not(target_arch = "wasm32"))]
     link_imports: Vec<link_import::LinkImport>,
     pub thumbs: thumbs::Thumbs,
+    histograms: histogram_cache::Histograms,
     /// The Layers panel's thumbnails and folded groups.
     pub layer_panel: layer_panel::LayerPanel,
     /// The Mesh Map Bakers rows' thumbnails
@@ -560,6 +561,7 @@ impl TextureCraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             link_imports: Vec::new(),
             thumbs: thumbs::Thumbs::default(),
+            histograms: Default::default(),
             layer_panel: layer_panel::LayerPanel::default(),
             bake_map_thumbnails: bake_mode::MapThumbnails::default(),
             live_preview: bake_mode::LivePreview::default(),
@@ -1566,6 +1568,7 @@ impl eframe::App for TextureCraftApp {
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.histograms.shown = false;
         let ui_start_ms = now_ms();
 
         // Baking and rendering need a project (a saved layout may start in one of them)
@@ -1636,6 +1639,9 @@ impl eframe::App for TextureCraftApp {
         let end_ms = now_ms();
         let ui_frame_ms = (end_ms - ui_start_ms) as f32;
         self.ui_ms = if self.ui_ms == 0.0 { ui_frame_ms } else { self.ui_ms * FRAME_AVERAGE_KEEP + ui_frame_ms * (1.0 - FRAME_AVERAGE_KEEP) };
+        if !self.histograms.shown {
+            self.histograms.hide();
+        }
         self.profiler.end_frame(end_ms, ui_frame_ms);
     }
 }

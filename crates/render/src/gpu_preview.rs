@@ -19,6 +19,7 @@ use crate::gpu_composite::{CompositeProgram, GPU_PIPELINES_PENDING};
 use crate::readback::Readback;
 use crate::renderer::Renderer;
 
+mod histogram;
 mod preview_inputs;
 pub use preview_inputs::PreviewInputs;
 

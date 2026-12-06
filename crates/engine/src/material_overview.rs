@@ -17,6 +17,8 @@ pub struct MaterialOverview {
     pub maps: Vec<(DisplayKind, Vec<u8>)>,
 }
 
+mod histogram;
+pub use histogram::{HistogramInput, HistogramRequest, PanelHistogram};
 mod overview_snapshot;
 pub use overview_snapshot::OverviewSnapshot;
 

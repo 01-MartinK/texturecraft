@@ -1,14 +1,12 @@
 //! Properties of a levels effect: its caption, the channel it remaps (content), the levels editor over the histogram, the histogram's view (colour channels), then Reset, Auto, Invert and Clamp
 
-use std::sync::Arc;
-
 use egui::Ui;
 use serde_json::json;
-use texturecraft_engine::compose::EffectHistogram;
 use texturecraft_engine::core::{Channel, ChannelKind, Layer, LayerId, Levels};
+use texturecraft_engine::{HistogramRequest, PanelHistogram};
 
 use crate::TextureCraftApp;
-use crate::histogram_cache::{HISTOGRAM_BUCKETS, cached_histogram};
+
 use crate::i18n::{tr, trf};
 use crate::levels_display::LevelsDisplay;
 use crate::levels_editor::levels_editor;
@@ -28,7 +26,7 @@ pub(crate) fn levels_properties(app: &mut TextureCraftApp, ui: &mut Ui, layer: &
     let is_content = layer.content_effects.iter().any(|effect| effect.id == effect_id);
     let choices = if is_content { affects_choices(app, layer, levels) } else { Vec::new() };
     let channel = levels.affects.or(choices.iter().copied().flatten().next()).unwrap_or(Channel::BaseColor);
-    let histogram = histogram_counts(app, ui, effect_id, channel);
+
     let shows_colors = is_content && channel.kind() == ChannelKind::Color;
     let display_id = egui::Id::unique(("levels_display", effect_id.0));
     let display = if shows_colors { ui.data(|data| data.get_temp(display_id)).unwrap_or_default() } else { LevelsDisplay::Luminance };
@@ -43,6 +41,10 @@ pub(crate) fn levels_properties(app: &mut TextureCraftApp, ui: &mut Ui, layer: &
             app.run("effect.set", json!({"effect": effect_id.0, "affects": picked.id()}));
         }
 
+        let histogram = match app.histograms.show(&app.session, sheet.ui, HistogramRequest::Levels(effect_id, channel)) {
+            Some(PanelHistogram::Levels(histogram)) => Some(histogram),
+            _ => None,
+        };
         let series = histogram.as_ref().map(|histogram| display.series(histogram, &tokens)).unwrap_or_default();
         edit = sheet.embed(|ui| levels_editor(ui, effect_id, &series, &mut edited));
         if shows_colors {
@@ -98,12 +100,6 @@ fn affects_choices(app: &TextureCraftApp, layer: &Layer, levels: &Levels) -> Vec
 /// The name of what a levels remaps
 fn affects_name(affects: Option<Channel>) -> String {
     affects.map_or_else(|| tr("All channels").to_string(), |channel| tr(channel.label()).to_string())
-}
-
-/// The histograms levels effect `effect_id` remaps for `channel`
-fn histogram_counts(app: &TextureCraftApp, ui: &Ui, effect_id: LayerId, channel: Channel) -> Option<Arc<EffectHistogram>> {
-    let key = egui::Id::unique(("levels_histogram", effect_id.0, channel));
-    cached_histogram(ui, "levels_histogram_owner", key, app.session.revision, || app.session.effect_histogram(effect_id, channel, HISTOGRAM_BUCKETS))
 }
 
 /// The input range Auto picks: the first to the last bucket holding more than [`AUTO_MIN_SHARE`] of the texels

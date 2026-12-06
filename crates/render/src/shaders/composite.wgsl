@@ -1085,7 +1085,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     // FlattenCapture::band_uniform defines the capture slots, start modes and mask sentinel
     let capture = params.packages[3];
     if composite_mask_preview && !covered {
-        output[index] = 0xff000000u;
+        output[index] = select(0xff000000u, 0u, params.thumb.y == 3u);
         return;
     }
     if composite_thumb != 0u && !covered {
