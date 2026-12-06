@@ -1,11 +1,11 @@
 struct PageParams {
-    // Classification and packing use batch extent, page columns and page side. Restore uses
-    // the cached page's extent and header word.
+    // Classification and packing use batch extent, columns and page side
+    // Restore uses the cached page extent and header word
     page: vec4<u32>,
-    // Classification layout uses the two 8-bit plane masks and a word offset to the payload.
-    // Restore uses this for the page-local copy origin and extent.
+    // Classification layout uses the two 8-bit plane masks and a word offset to the payload
+    // Restore uses this for the page-local copy origin and extent
     rect: vec4<u32>,
-    // Destination word offset, row pitch, and words per plane in compositor scratch.
+    // Destination word offset, row pitch, and words per plane in compositor scratch
     scratch: vec4<u32>,
 }
 
@@ -17,7 +17,7 @@ struct PageParams {
 @group(0) @binding(5) var<storage, read_write> scratch: array<u32>;
 @group(0) @binding(6) var<storage, read_write> payload_cursor: atomic<u32>;
 
-// Each plane's two header words hold the encoding followed by a constant value or a data offset.
+// Each plane's two header words hold the encoding followed by a constant value or a data offset
 const CONSTANT: u32 = 0u;
 const UNORM8: u32 = 1u;
 const UNORM16: u32 = 2u;
@@ -35,8 +35,8 @@ fn raw_value(texel: u32, plane: u32, rect: vec4<u32>) -> u32 {
     return textureLoad(raw_page, vec2<i32>(pixel), i32(plane), 0).x;
 }
 
-// An unsigned sort key whose ordering follows the float, including distinct signed zeroes
-// and non-finite bit patterns. Equal extrema identify a bit-exact constant.
+// The unsigned sort order preserves distinct signed zeros and non-finite bit patterns
+// Equal extrema identify a bit-exact constant
 fn sort_key(bits: u32) -> u32 {
     return select(bits ^ 0x80000000u, ~bits, (bits & 0x80000000u) != 0u);
 }
@@ -80,8 +80,7 @@ fn classify_page(
     }
 }
 
-// Choose each plane's format and reserve only its encoded words. Dispatch after the range
-// reduction below, before packing, so neither the extrema nor offsets need to leave the GPU.
+// Assign formats and offsets on the GPU after classification and before packing
 @compute @workgroup_size(64)
 fn layout_pages(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {
     let rows = (params.page.y + params.page.w - 1u) / params.page.w;
@@ -125,17 +124,20 @@ fn encode_bfloat(bits: u32) -> u32 {
     let upper = bits >> 16u;
     let magnitude = bits & 0x7fffffffu;
     if magnitude > 0x7f800000u {
-        // Keep NaNs, including ones whose payload does not reach the upper 16 bits.
+        // Keep NaNs, including ones whose payload does not reach the upper 16 bits
         return upper | 0x40u;
     }
+
     if magnitude == 0x7f800000u {
         return upper;
     }
+
     let rounded = (bits + 0x7fffu + (upper & 1u)) >> 16u;
     if (rounded & 0x7fffu) == 0x7f80u {
-        // Rounding values just below the f32 limit should keep them finite.
+        // Rounding values just below the f32 limit should keep them finite
         return (rounded & 0x8000u) | 0x7f7fu;
     }
+
     return rounded;
 }
 

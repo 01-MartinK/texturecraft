@@ -655,6 +655,7 @@ mod tests {
         for _ in 0..2 {
             assert!(thumbs.filter(&ctx, "blur").is_none());
         }
+
         assert_eq!(jobs.try_iter().count(), 1);
     }
 
@@ -664,6 +665,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut thumbs = Thumbs { worker: PreviewWorker::Stopped, ..Thumbs::default() };
         let empty = thumbs.filter(&ctx, "blur").expect("failed preview has a terminal placeholder");
+
         assert_eq!(thumbs.filter(&ctx, "blur").unwrap().id(), empty.id());
 
         let preview = ShelfPreview::Filter("blur");
@@ -671,6 +673,7 @@ mod tests {
         let small = ctx.load_texture("valid small preview", ColorImage::filled([2, 2], Color32::WHITE), TextureOptions::LINEAR);
         thumbs.rendered.insert(small_key, WorkerPreview::Ready(small.clone()));
         let hover_size = 2 * SPHERE_PX;
+
         assert!(thumbs.big(&ctx, preview.clone(), hover_size).is_none());
         assert!(thumbs.rendered_big(&ctx, &preview, hover_size).is_none());
         assert_eq!(thumbs.filter(&ctx, "blur").unwrap().id(), small.id());

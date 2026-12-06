@@ -1,5 +1,6 @@
-//! Plain `texturecraft-cli mcp` with the suite's `AI-MCP` flag: tools go to the open TextureCraft
-//! window while the ArtCraft Launcher's switch lets agents use it, found through the connection file
+//! Plain `texturecraft-cli mcp`: tools go to the open TextureCraft window while agents may use it
+//! ([`agents::allowed_now`]: the ArtCraft Launcher's switch with the suite's `AI-MCP` flag, a
+//! *Let AI agents use this window* in Edit › Settings › AI Agents without it), found through the connection file
 //! the app publishes in its settings folder, and otherwise to a session without a window, as `mcp`
 //! always did (`--headless` forces that). The file is read again on every tool call, so the app may
 //! start, quit or move to another port while the MCP client stays connected; the client's
@@ -40,8 +41,9 @@ pub struct LiveConfig {
     /// Starts the app; `None` when this install can't (no app beside the CLI).
     pub launch: Option<LaunchFn>,
     pub launch_timeout: Duration,
-    /// Whether the person lets agents use the open app ([`agents::allowed_now`]); tests replace it.
-    pub allowed: fn() -> bool,
+    /// Whether the person lets agents use the open app, given the app's own consent saved in its
+    /// settings folder ([`agents::allowed_now`]); tests replace it.
+    pub allowed: fn(bool) -> bool,
     /// The default agent folder for an empty folder setting (`Documents/ArtCraft/Agents/TextureCraft`);
     /// tests replace it.
     pub default_folder: Option<PathBuf>,
@@ -96,7 +98,11 @@ pub struct Live {
 impl Live {
     pub fn new(cfg: LiveConfig) -> Self {
         let LiveConfig { prefs, config_dir, when_closed, read_root, write_root, launch, launch_timeout, allowed, default_folder } = cfg;
-        let consent = move |dir: &Path| Consent::new(allowed(), agents::read_settings(dir));
+        // The consent and the settings it is checked with come from one read of the settings file.
+        let consent = move |dir: &Path| {
+            let (settings, connect_agents) = agents::read_agents_file(dir);
+            Consent::new(allowed(connect_agents), settings)
+        };
         let connect = |w: &Window| Ok(Arc::new(BridgeClient::signed_in(w.port, w.token.clone())));
         let settings_dir = config_dir.clone();
         let headless = move |folders: &HeadlessFolders| -> Result<Arc<HeadlessRoute>, String> {

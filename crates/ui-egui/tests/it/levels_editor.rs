@@ -199,6 +199,7 @@ fn apply_auto(harness: &mut Harness<'_, TextureCraftApp>, effect: LayerId) -> Le
         if edited != before {
             return edited;
         }
+
         assert!(std::time::Instant::now() < deadline, "Auto did not apply the sampled histogram");
         std::thread::yield_now();
     }
@@ -208,9 +209,11 @@ fn apply_auto(harness: &mut Harness<'_, TextureCraftApp>, effect: LayerId) -> Le
 fn auto_fits_the_input_range_to_the_histogram() {
     let (mut harness, effect) = levels_harness("effect.add.levels", json!({"target": "mask", "gamma": 1.5}));
     let (low, high) = sampled_mask_range(&harness.state().session, effect);
+
     assert!(low > 0.0 || high < 1.0, "the clouds don't fill the whole range: {low}..{high}");
 
     let edited = apply_auto(&mut harness, effect);
+
     assert_eq!((edited.in_low, edited.in_high), (low, high));
     assert_eq!(edited.gamma, 1.5, "Auto leaves gamma");
 
@@ -466,10 +469,12 @@ fn replacing_effects_discards_the_old_histogram() {
     let added = execute(session, "effect.add.levels", &json!({"target": "mask"})).unwrap();
     let replacement = LayerId(added["effect"].as_u64().unwrap());
     let expected = sampled_mask_range(session, replacement);
+
     assert_ne!((old_range.in_low, old_range.in_high), expected, "the replacement reads a constant instead of clouds");
     harness.run_steps(1);
 
     let edited = apply_auto(&mut harness, replacement);
+
     assert_eq!((edited.in_low, edited.in_high), expected, "Auto applied the previous effect's histogram");
 }
 

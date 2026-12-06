@@ -1,6 +1,9 @@
 use super::{PreviewCompositor, PreviewFailure};
 use texturecraft_compose::EffectHistogram;
 
+// Match the counters written by preview_histogram.wgsl
+const HISTOGRAM_BINS: usize = 64;
+
 impl PreviewCompositor {
     /// Count a finished preview on the device. Only the counters cross back to the properties worker.
     pub(super) fn count_histogram(
@@ -10,8 +13,9 @@ impl PreviewCompositor {
         texture: &wgpu::Texture,
         color: bool,
     ) -> Result<EffectHistogram, PreviewFailure> {
-        let size = if color { 4 * 64 * 4 } else { 64 * 4 };
-        let (submission, staging) = crate::gpu_trace::scoped(device, "effect histogram", || {
+        let histograms = if color { 4 } else { 1 };
+        let size = (histograms * HISTOGRAM_BINS * size_of::<u32>()) as u64;
+        let staging = crate::gpu_trace::scoped(device, "effect histogram", || {
             let pipeline = self.histogram_pipeline.get_or_insert_with(|| {
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("tc_histogram"),
@@ -46,28 +50,25 @@ impl PreviewCompositor {
                 pass.dispatch_workgroups(texture.width().div_ceil(8), texture.height().div_ceil(8), 1);
             }
             encoder.copy_buffer_to_buffer(&counts, 0, &staging, 0, size);
-            (queue.submit([encoder.finish()]), staging)
+            queue.submit([encoder.finish()]);
+            staging
         })
         .map_err(PreviewFailure::Device)?;
         let slice = staging.slice(..);
         let failed = |error: String| PreviewFailure::Device(crate::gpu_memory::device_error("histogram readback", &error));
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).map_err(|e| failed(e.to_string()))?;
-        rx.recv().map_err(|e| failed(e.to_string()))?.map_err(|e| failed(e.to_string()))?;
+        crate::readback::map_read(device, &slice).map_err(failed)?;
+
         let data = slice.get_mapped_range().map_err(|e| failed(e.to_string()))?;
         let values: &[u32] = bytemuck::try_cast_slice(&data).map_err(|e| failed(e.to_string()))?;
-        let mut histogram = EffectHistogram::new(64, color);
+        let mut histogram = EffectHistogram::new(HISTOGRAM_BINS, color);
         if color {
-            for (dst, src) in histogram.components.iter_mut().zip(values.as_chunks::<64>().0.iter()) {
+            for (dst, src) in histogram.components.iter_mut().zip(values.as_chunks::<HISTOGRAM_BINS>().0.iter()) {
                 dst.copy_from_slice(src);
             }
             for (i, total) in histogram.all.iter_mut().enumerate() {
                 *total = histogram.components.iter().map(|c| c[i]).sum();
             }
-            histogram.luminance.copy_from_slice(&values[192..]);
+            histogram.luminance.copy_from_slice(&values[3 * HISTOGRAM_BINS..]);
         } else {
             histogram.all.copy_from_slice(values);
             histogram.luminance.copy_from_slice(values);
@@ -94,7 +95,8 @@ mod tests {
         let owner = project.alloc_id();
         let mut fill = Fill::default();
         let input = [2.0, 0.0, 0.24];
-        // The next display byte would cross the 9/64 bin edge.
+
+        // The next display byte would cross the 9/64 bin edge
         let scalar = 0.1405;
         let signed = scalar * 2.0 - 1.0;
         fill.sources.insert(Channel::BaseColor, Source::Uniform(input));
@@ -109,6 +111,7 @@ mod tests {
         let mut grid = UvGBuffer::new(&mesh, 0, 128, 128);
         grid.tri[..128 * 32].fill(texturecraft_geom::NO_TRI);
         let covered = (0..128).step_by(2).flat_map(|y| (0..128).step_by(2).map(move |x| y * 128 + x)).filter(|&i| grid.covered(i)).count() as u32;
+
         assert!(covered > 0 && covered < 64 * 64);
         let grid = Arc::new(grid);
         let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());

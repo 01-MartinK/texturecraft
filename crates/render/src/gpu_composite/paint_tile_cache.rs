@@ -4,6 +4,8 @@ use texturecraft_texel::{TILE_AREA, TileData, TileImage};
 
 use crate::paint_window::TileWindow;
 
+use super::paint_tile_plan::PaintTilePlan;
+
 /// Paint tiles kept on the device between the composites of a moving region, such as a stroke's.
 /// The layout is [`TileWindow::pack`]'s: an offset per image, then the image's tile table. Here
 /// the tables point at tiles that stay resident, so an overlapping window uploads only the tiles
@@ -16,24 +18,6 @@ pub(super) struct PaintTileCache {
     capacity: u64,
     next: u64,
     tiles: HashMap<usize, (TileData, u32)>,
-}
-
-/// One window's upload: its offsets and tables, and the tiles the cache does not hold yet
-pub(super) struct PaintTilePlan {
-    header: Vec<u32>,
-    fresh: Vec<u32>,
-    added: Vec<(TileData, u32)>,
-    start: u64,
-    next: u64,
-    /// The cache starts over, in a new buffer of this many words when set
-    restart: Option<Option<u64>>,
-}
-
-impl PaintTilePlan {
-    /// Bytes this window writes
-    pub(super) fn bytes(&self) -> u64 {
-        ((self.header.len() + self.fresh.len()) * 4) as u64
-    }
 }
 
 fn base_words(images: &[TileImage]) -> u64 {
@@ -56,9 +40,11 @@ impl PaintTileCache {
     /// the next window build a cache of its own size
     pub(super) fn plan(cache: Option<&Self>, images: &[TileImage], window: TileWindow, limit: u64) -> Option<PaintTilePlan> {
         let base = base_words(images);
+
         // A buffer above the current limit (a lowered budget) is not reused
         let cache = cache.filter(|cache| cache.base == base && cache.capacity <= limit);
         let tiles = || images.iter().flat_map(move |image| (0..window.size[1]).flat_map(move |y| (0..window.size[0]).map(move |x| (image, x, y))));
+
         // The words the window's tiles reach to, from `start`, besides those `known` holds
         let needed = |known: Option<&HashMap<usize, (TileData, u32)>>, start: u64| {
             let mut placed = std::collections::HashSet::new();
@@ -96,25 +82,29 @@ impl PaintTileCache {
             (plan.header.len() as u64 <= base).then_some(plan)
         };
 
-        let alone = needed(None, base);
         let Some(cache) = cache else {
+            let alone = needed(None, base);
+
             // A new cache, with room for the tiles of later overlapping windows
             if alone > limit {
                 return None;
             }
+
             let capacity = alone.saturating_mul(2).next_power_of_two().min(limit);
             let mut plan = fill(None, base)?;
             plan.restart = Some(Some(capacity));
             return Some(plan);
         };
+
         if needed(Some(&cache.tiles), cache.next) <= cache.capacity {
             return fill(Some(&cache.tiles), cache.next);
         }
 
         // Start over in the same buffer when the window alone fits it
-        if alone > cache.capacity {
+        if needed(None, base) > cache.capacity {
             return None;
         }
+
         let mut plan = fill(None, base)?;
         plan.restart = Some(None);
         Some(plan)
@@ -191,24 +181,29 @@ mod tests {
 
         assert_eq!(upload(&images, [0, 0]).1, 9);
         let (header, fresh) = upload(&images, [1, 0]);
+
         assert_eq!(fresh, 3, "the window moved by one tile column");
 
         let mut changed = images[0].clone();
         changed.tile_mut(2, 1, &[0; 4]).unwrap()[0] = 7;
+
         assert_eq!(upload(&[changed], [1, 0]).1, 1, "only the changed tile uploads again");
 
         // The tables of the first and second window share the overlapping tiles' words
         let entry = |header: &[u32], x: u32, y: u32| header[1 + (y * 3 + x) as usize];
         let (first, _) = upload(&images, [0, 0]);
+
         assert_eq!(entry(&first, 1, 0), entry(&header, 0, 0));
 
-        // A window over every tile does not fit the cache sized for 3 x 3 windows: it uploads
-        // directly instead of starting the cache over
+        // A whole image falls back to direct upload when even an empty cache is too small
         let whole = TileWindow { origin: [0, 0], size: [8, 8] };
+
         assert!(PaintTileCache::plan(cache.as_ref(), &images, whole, u64::MAX >> 32).is_none());
         assert!(PaintTileCache::plan(None, &images, whole, u64::MAX >> 32).is_some(), "without a cache it builds one of its size");
+
         // A 5 x 5 window fits the cache alone, not beside the tiles it holds: it starts over in place
         let wide = TileWindow { origin: [3, 3], size: [5, 5] };
+
         assert_eq!(PaintTileCache::plan(cache.as_ref(), &images, wide, u64::MAX >> 32).unwrap().restart, Some(None));
     }
 }

@@ -8,22 +8,11 @@ use texturecraft_render::gpu_composite::MATERIAL_CACHE_PAGE;
 
 type Pages = Arc<BTreeSet<(u32, u32)>>;
 
-#[derive(Clone, PartialEq)]
-struct CameraKey {
-    camera: OrbitCamera,
-    viewport: [u32; 2],
-    mesh: u64,
-    size: (u32, u32),
-    shift: u32,
-    material: usize,
-    visible: BTreeMap<usize, bool>,
-}
+mod camera_key;
+use camera_key::CameraKey;
 
-#[derive(Clone, Default)]
-struct CameraPriority {
-    ready: Option<(CameraKey, Pages)>,
-    running: Option<(CameraKey, Arc<OnceLock<Pages>>)>,
-}
+mod camera_priority;
+use camera_priority::CameraPriority;
 
 /// The longest side of the nearest-hit grid. This samples visibility off the UI thread;
 /// small islands can fall between rays and still enter the ordinary background queue.
@@ -56,8 +45,7 @@ pub(in crate::viewport) fn camera_tiles(ctx: &Context, session: &Session, viewpo
             return (pages.clone(), false, None);
         }
 
-        // While the model turns, the next worker takes the current view when space opens up.
-        // Results of older views never delay interaction or enqueue another old view.
+        // An available worker samples the current view without queuing old views
         let start = if state.running.is_none() {
             let result = Arc::default();
             state.running = Some((key.clone(), Arc::clone(&result)));
@@ -100,11 +88,12 @@ fn sample(key: &CameraKey, mesh: &Mesh, bvh: &Bvh) -> BTreeSet<(u32, u32)> {
             if material(hit.tri) != key.material {
                 continue;
             }
+
             if let Some(surface) = surface_at(mesh, hit.tri, hit.u, hit.v)
                 && surface.uv.cmpge(Vec2::ZERO).all()
                 && surface.uv.cmple(Vec2::ONE).all()
             {
-                // Session.mesh has already placed and scaled each UDIM inside the atlas.
+                // Session.mesh has already placed and scaled each UDIM inside the atlas
                 let texel = surface.uv * size;
                 pages.insert((page(texel.x, 0), page(texel.y, 1)));
             }
@@ -126,7 +115,7 @@ mod tests {
             positions: triangle.into_iter().chain(triangle.map(|point| point + Vec3::Z)).collect(),
             normals: vec![Vec3::Z; 6],
             tangents: vec![Vec4::X; 6],
-            // The back triangle maps to the right half of the set's atlas.
+            // The back triangle maps to the right half of the set's atlas
             uvs: vec![Vec2::new(0.5, 1.0), Vec2::ONE, Vec2::new(0.75, 0.0), Vec2::ZERO, Vec2::X, Vec2::Y],
             indices: vec![0, 1, 2, 3, 4, 5],
             submeshes: vec![
@@ -147,10 +136,12 @@ mod tests {
             material: 0,
             visible: BTreeMap::from([(0, true), (1, true)]),
         };
+
         assert!(sample(&key, &mesh, &bvh).is_empty());
 
         key.visible.insert(1, false);
         let pages = sample(&key, &mesh, &bvh);
+
         assert!(!pages.is_empty(), "hiding the front surface reveals the active material");
         assert!(pages.iter().all(|&(column, _)| column >= 2), "visible samples map into the right atlas block");
     }

@@ -420,9 +420,11 @@ pub fn forwarded_shortcuts(app: &mut TextureCraftApp, ctx: &egui::Context, mut e
     if events.is_empty() || crate::keymap::capturing(ctx) || crate::updates_ui::blocks_input(app) {
         return;
     }
+
     if app.paint_release.defer_shortcuts(&mut events, held, app.session.project_id) {
         return;
     }
+
     dispatch_forwarded_shortcuts(app, ctx, events, held);
 }
 

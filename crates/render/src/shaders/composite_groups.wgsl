@@ -50,7 +50,7 @@ fn save_group_parent(depth: u32, index: u32, mask: f32, parent: MaterialValues) 
 }
 
 fn store_material_value(state: ptr<function, MaterialValues>, slot: u32, color: vec3<f32>) {
-    // Fixed destination indices keep FXC from trying to unroll the channel loop.
+    // Fixed destination indices keep FXC from trying to unroll the channel loop
     if slot == 0u {
         (*state).base = color;
     } else if slot == 7u {

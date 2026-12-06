@@ -285,6 +285,7 @@ impl SceneSync {
                 }
             }
         }
+
         // A deferred final redraw resumes on a later frame with the tiles it uploaded
         if self.release_paint_tiles && !waiting {
             renderer.release_paint_tiles();
@@ -872,6 +873,7 @@ impl GpuLink {
                             program.as_ref().and_then(|p| p.region()).map(|r| r.bounds())
                         ));
                     }
+
                     // Ignore an overview arriving after the first accepted full composite
                     let first_composite = overview_device && program.as_ref().is_some_and(|program| !program.is_neutral());
                     if let Some(program) = program {
@@ -1161,9 +1163,8 @@ impl GpuLink {
             && !self.quick_mask_failed.load(Ordering::Acquire);
         out.release_quick_mask = !gpu_quick_mask;
         let interactive = (aux_map.is_some() && !gpu_quick_mask) || bake.is_some();
-        // Without a stroke, no draw keeps paint tiles: the first frame whose composites all
-        // completed frees them, after a material or mask view stroke's final redraw (nothing to
-        // free costs nothing)
+
+        // Release paint tiles once the material or mask view finishes its last stroke redraw
         out.release_paint_tiles = !session.stroke_active();
         let gpu_mask = self.plan_gpu_mask(session, aux_map, shift, bake.is_some(), &mut out);
         if !gpu_mask {
@@ -1788,6 +1789,7 @@ impl CallbackTrait for ViewCallback {
                 }
             }
         }
+
         // Also installs (or rejects) full-size textures WebGPU answered for since last frame
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(diagnostics) = &gpu.diagnostics {
@@ -2672,15 +2674,18 @@ pub(crate) mod tests {
 
         state.submission(0, first.clone()).defer();
         let resumed = state.plan(&session, 0, 0, CompositeAvailability::default(), None, 0).unwrap().unwrap();
+
         assert!(Arc::ptr_eq(&first, &resumed));
 
         execute(&mut session, "layer.add.fill", &json!({"color": [0.0, 0.0, 1.0]})).unwrap();
         state.submission(0, resumed).defer();
         let replacement = state.plan(&session, 0, 0, CompositeAvailability::default(), None, 0).unwrap().unwrap();
+
         assert!(!Arc::ptr_eq(&first, &replacement));
 
         let completed = Arc::downgrade(&replacement);
         drop(state.submission(0, replacement));
+
         assert!(completed.upgrade().is_none(), "the planner retained a program whose frame did not defer it");
     }
 
@@ -2710,6 +2715,7 @@ pub(crate) mod tests {
         let key = CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift: 0 };
         let mut state = SetCompositor::default();
         underlay::Underlay::material(&mut state.underlay, &session, 1, (layer, &[]), key, 1 << 20);
+
         assert!(state.underlay.is_some(), "the test needs a prepared underlay");
 
         let rejected = state.plan(&session, 1, 0, CompositeAvailability::default(), None, 1 << 20);
@@ -2766,6 +2772,7 @@ pub(crate) mod tests {
         let key = CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift: 0 };
         let mut state = SetCompositor::default();
         underlay::Underlay::material(&mut state.underlay, &session, 0, (paint, &session.doc.project.texture_sets[0].stack[..1]), key, 1 << 20);
+
         assert!(state.underlay.is_some());
 
         let planned = state.plan(&session, 0, 0, CompositeAvailability::default(), None, 1 << 20);
@@ -3415,20 +3422,24 @@ pub(crate) mod tests {
         let (_, red) = draw(&mut link, &mut session, &mut gpu);
         execute(&mut session, "layer.add.fill", &json!({"color":[0.05, 0.8, 0.25]})).unwrap();
         let (reads_below, green) = draw(&mut link, &mut session, &mut gpu);
+
         assert!(green[1] > green[0] && red[0] > red[1]);
         assert!(!reads_below, "the solid fill draws independently");
         execute(&mut session, "mask.add.white", &json!({})).unwrap();
         let (reads_below, white_mask) = draw(&mut link, &mut session, &mut gpu);
+
         assert_eq!(white_mask, green);
         assert!(!reads_below, "an untouched white mask still covers the stack");
         execute(&mut session, "tool.material", &json!({"maskValue":0.0})).unwrap();
         session.begin_stroke_uv([0.5, 0.5].into(), 1.0).unwrap();
         session.end_stroke().unwrap();
         let (reads_below, _) = draw(&mut link, &mut session, &mut gpu);
+
         assert!(reads_below, "a painted fill mask can use the lower material cache");
         execute(&mut session, "edit.undo", &json!({})).unwrap();
         execute(&mut session, "mask.invertBackground", &json!({})).unwrap();
         let (_, black_mask) = draw(&mut link, &mut session, &mut gpu);
+
         assert_eq!(black_mask, red);
     }
 
@@ -4087,6 +4098,32 @@ pub(crate) mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn a_failed_released_stroke_announces_its_error() {
+        use egui_kittest::kittest::{NodeT as _, Queryable as _};
+
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let session = Session::new_project("Readback failure", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        let mut harness =
+            egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).build_eframe(|cc| crate::TextureCraftApp::new(cc, session));
+        let app = harness.state_mut();
+        let device = Arc::new(HeadlessBrush(Mutex::new(gpu)));
+        app.session.brush_device = Some(brush_device::BrushBackend { device, surface: Arc::downgrade(&app.session.caches[0].gbuf) });
+        app.session.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
+        let _task = app.session.prepare_paint_release().unwrap();
+        let (release, worker) = crate::paint_release::tests::held(app.session.project_id, app.session.releasing_stroke().unwrap());
+        app.paint_release = release;
+
+        worker.send(Err("test readback failure".into())).unwrap();
+        harness.run_steps(2);
+
+        assert!(!harness.state().session.stroke_active());
+        let toast = harness.state().toasts.iter().find(|toast| toast.error && toast.text.contains("test readback failure")).unwrap();
+
+        assert!(harness.get_all_by_label(&toast.text).any(|node| node.accesskit_node().live() == egui::accesskit::Live::Polite));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn released_gpu_paint_survives_the_next_stroke_undo_and_save() {
         let Some(gpu) = Headless::for_required_tests() else { return };
         let mut s = Session::new_project("Released paint", primitives::plane(1.0, 1), "builtin:plane", None, 256).unwrap();
@@ -4124,13 +4161,17 @@ pub(crate) mod tests {
         let path = dir.path().join("released.tcraft");
         execute(&mut s, "file.saveCopy", &json!({"path":path})).unwrap();
         s.undo().unwrap();
+
         assert_eq!(s.doc.pixels.layer(layer, Channel::BaseColor), Some(&reference[0]));
         s.undo().unwrap();
+
         assert!(s.doc.pixels.layer(layer, Channel::BaseColor).is_none());
         s.redo().unwrap();
         s.redo().unwrap();
+
         assert_eq!(s.doc.pixels.layer(layer, Channel::BaseColor), Some(&reference[1]));
         execute(&mut s, "file.open", &json!({"path":path})).unwrap();
+
         assert_eq!(s.doc.pixels.layer(layer, Channel::BaseColor), Some(&reference[1]));
     }
 

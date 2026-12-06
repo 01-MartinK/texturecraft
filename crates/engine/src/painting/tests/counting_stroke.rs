@@ -4,6 +4,7 @@ use texturecraft_core::Channel;
 pub(super) struct CountingStroke {
     pub(super) appends: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub(super) reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) release_ink: bool,
 }
 
 impl crate::brush_device::DeviceStroke for CountingStroke {
@@ -19,6 +20,20 @@ impl crate::brush_device::DeviceStroke for CountingStroke {
 
     fn read_alpha(&self, _: &crate::brush_device::BrushTiles) -> Result<texturecraft_texel::TileImage, String> {
         Err("a pickup reads its alpha with its values".into())
+    }
+
+    fn release_reader(&self) -> Option<crate::brush_device::AlphaReader> {
+        let release_ink = self.release_ink;
+        Some(Box::new(move |tiles, copied| {
+            let mut alpha = texturecraft_texel::TileImage::new(256, 256, 1);
+            if release_ink {
+                alpha.set(1, 1, &[u16::MAX]);
+            }
+
+            let coordinates: Vec<_> = tiles.iter().copied().collect();
+            copied(&alpha, &coordinates);
+            Ok(alpha)
+        }))
     }
 
     fn read_projection(&self, _: &crate::brush_device::BrushTiles) -> Result<crate::brush_device::ProjectedTiles, String> {

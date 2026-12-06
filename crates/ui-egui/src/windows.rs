@@ -107,6 +107,7 @@ pub(crate) fn close_requested(app: &mut TextureCraftApp) -> bool {
         app.quit_after_stroke = Some(app.session.project_id);
         return true;
     }
+
     // An open stroke may contain unsaved changes
     if app.session.stroke_active()
         && let Err(error) = app.session.end_stroke()

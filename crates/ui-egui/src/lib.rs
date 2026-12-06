@@ -955,6 +955,11 @@ impl TextureCraftApp {
         }
 
         ctx.request_repaint_after(BAKE_POLL_INTERVAL);
+        if self.paint_release.pending() {
+            // Publish the released stroke before a completed bake creates its undo step
+            return;
+        }
+
         if let Some(running) = &mut job.current {
             let set_index = running.set_index;
 
@@ -1402,7 +1407,7 @@ impl TextureCraftApp {
 impl eframe::App for TextureCraftApp {
     /// A drag that holds the pointer reads the pointer's moves as moves of a pointer no screen edge stops
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
-        self.poll_paint_release();
+        self.poll_paint_release(ctx);
         self.paint_release.order_input(raw_input, ctx, self.session.project_id);
         self.before_input(ctx);
         pointer_lock::rewrite(ctx, raw_input);

@@ -37,6 +37,7 @@ mod tests {
             assert_eq!(partly_covered(&full), full.tri.contains(&NO_TRI));
             assert_eq!(partly_covered(&gaps), gaps.tri.contains(&NO_TRI));
         }
+
         assert!(partly_covered(&gaps) && !partly_covered(&full));
     }
 }

@@ -174,6 +174,7 @@ mod tests {
         let mut material = material.unwrap_or_else(|| state.as_mut().unwrap().pending.take().unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap());
         drop(state);
         let first_new_column = old_key.size.0.div_ceil(texturecraft_engine::texel::TILE);
+
         assert!(Arc::get_mut(&mut material).unwrap().record_tile((first_new_column, 0), &[], Vec::new()));
     }
 }

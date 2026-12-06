@@ -58,7 +58,7 @@ struct Params {
     // Band origins locate surface, coverage and bake rows, with zero bake rows denoting a whole bake
     inputs: vec4<u32>,
 
-    // The below-layer snapshot's scratch offset, draw cut, and whether it is warm.
+    // The below-layer snapshot's scratch offset, draw cut, and whether it is warm
     below_cache: vec4<u32>,
 }
 
@@ -973,16 +973,20 @@ fn thumb_texel(value: vec3<f32>, alpha: f32) -> u32 {
         // Store the four histogram bin indices before thumbnail clipping or quantization
         let components = vec3<u32>(min(clamp(value, vec3(0.0), vec3(1.0)) * 64.0, vec3(63.0)));
         let luminance = u32(min(clamp(dot(value, vec3(0.3, 0.59, 0.11)), 0.0, 1.0) * 64.0, 63.0));
+
         // A zero alpha byte marks an uncovered sample
         return components.x | (components.y << 8u) | (components.z << 16u) | ((luminance + 1u) << 24u);
     }
+
     if params.thumb.y == 4u || params.thumb.y == 5u {
         return histogram_scalar(select(value.x, value.x * 0.5 + 0.5, params.thumb.y == 4u));
     }
+
     let a = u32(clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24u;
     if params.thumb.y == 0u {
         return (pack_srgb(value, 0.0) & 0x00ffffffu) | a;
     }
+
     var shown = value;
     if params.thumb.y == 1u {
         shown = value * 0.5 + 0.5;
@@ -1096,6 +1100,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         output[index] = select(0xff000000u, 0u, params.thumb.y == 5u);
         return;
     }
+
     if composite_thumb != 0u && !covered {
         output[index] = 0u;
         return;
@@ -1226,10 +1231,12 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
                     output[2u * index + 1u] = 0u;
                     return;
                 }
+
                 if params.thumb.y == 5u {
                     output[index] = histogram_scalar(mask);
                     return;
                 }
+
                 output[index] = (u32(mask * 255.0 + 0.5) * 0x00010101u) | 0xff000000u;
                 return;
             }
@@ -1328,21 +1335,25 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         write_below(index, MaterialValues(base, normal, scalars, lobe_colors, lobe_values));
         return;
     }
+
     if composite_thumb == 1u {
         // Nothing drawn: transparent black, as the CPU leaves it
         output[index] = select(0u, thumb_texel(thumb_value / max(thumb_cover, 1e-6), thumb_cover), thumb_cover > 0.0);
         return;
     }
+
     if composite_thumb == 2u && params.thumb.z != 0u {
         let words = pickup_texel(MaterialValues(base, normal, scalars, lobe_colors, lobe_values));
         output[2u * index] = words.x;
         output[2u * index + 1u] = words.y;
         return;
     }
+
     if composite_thumb == 2u {
         output[index] = thumb_texel(thumb_slot_value(MaterialValues(base, normal, scalars, lobe_colors, lobe_values), params.thumb.x), 1.0);
         return;
     }
+
     if capture.x != 0u {
         if capture.y != 0u {
             write_capture(index, alone);
