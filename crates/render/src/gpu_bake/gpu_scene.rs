@@ -12,7 +12,7 @@ use texturecraft_geom::{Hit, glam::Vec3};
 /// Rays per dispatch: short dispatches keep slow GPUs clear of driver watchdogs.
 const RAYS_PER_DISPATCH: usize = 1 << 24;
 /// Reused transfer buffers stay small even when a caller submits millions of rays.
-const MAX_BATCH_ITEMS: usize = 65_536;
+pub(super) const MAX_BATCH_ITEMS: usize = 65_536;
 const NONE: u32 = u32::MAX;
 const UNIFORM: u32 = 1;
 const IGNORE_BACKFACE: u32 = 2;

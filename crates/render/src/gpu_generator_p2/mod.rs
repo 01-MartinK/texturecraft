@@ -536,7 +536,7 @@ pub(super) fn compose_captures(
         let targets: Vec<&wgpu::Texture> = textures.iter().collect();
 
         // A cache key of its own beside the set's, so the set's caches keep theirs
-        compositor.compose(gpu, &capture.program, (usize::MAX - ts, size, 0, None), &targets, &mut None)?;
+        compositor.compose(gpu, &capture.program, (usize::MAX - ts, size, 0, None), &targets, &mut crate::mips_dirty::MipsDirty::Clean)?;
         let height = textures.get(DisplayKind::Height as usize).ok_or("The micro anchor height capture is missing.")?;
         heights.push((capture.anchor, height.create_view(&Default::default())));
     }

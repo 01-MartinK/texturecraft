@@ -94,6 +94,22 @@ fn render(h: &mut Headless, frame: &Frame, name: &str) -> Img {
     Img { w, px }
 }
 
+#[test]
+fn a_resized_view_survives_a_discarded_presentation_frame() {
+    let Some((mut h, mut frame)) = setup() else { return };
+    frame.kind = ViewKind::Uv { ts: 0, zoom: 1.0, pan: [0.0; 2], rotation: 0.0 };
+    let original = h.render(&frame).unwrap();
+    frame.size = [137, 91];
+    let presentation = h.device.create_command_encoder(&Default::default());
+    h.renderer.submit_view(&h.device, &h.queue, &frame);
+    drop(presentation);
+    let displayed = h.render(&frame).unwrap();
+    assert_ne!((displayed.0, displayed.1), (original.0, original.1));
+    assert!(displayed.2.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
+    frame.view_id += 1;
+    assert_eq!(displayed, h.render(&frame).unwrap());
+}
+
 fn shaded(frame: &Frame, f: impl FnOnce(&mut Shade)) -> Frame {
     let mut out = frame.clone();
     f(&mut out.shade);

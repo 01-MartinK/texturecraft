@@ -69,16 +69,19 @@ fn bench_mixed_tile_pickup() {
         gpu.queue.submit([]);
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     };
-    let deadline = Instant::now() + std::time::Duration::from_secs(90);
-    loop {
-        display(&mut link, &mut session);
-        let width = brush.0.lock().unwrap().renderer.display_textures()[0][0].width();
-        if width == expected_width && !link.display_pending(&session) {
-            break;
-        }
+    let drain_display = |link: &mut GpuLink, session: &mut Session, phase: &str| {
+        let deadline = Instant::now() + std::time::Duration::from_secs(90);
+        loop {
+            display(link, session);
+            let width = brush.0.lock().unwrap().renderer.display_textures()[0][0].width();
+            if width == expected_width && !link.display_pending(session) {
+                break;
+            }
 
-        assert!(Instant::now() < deadline, "pickup setup at {width} pixels: {:?}", link.compositor_status());
-    }
+            assert!(Instant::now() < deadline, "pickup {phase} at {width} pixels: {:?}", link.compositor_status());
+        }
+    };
+    drain_display(&mut link, &mut session, "setup");
     session.brush_device = link.brush_device(&session);
     let offered = session.brush_device.is_some();
     let display_backend = link.compositor_status();
@@ -144,8 +147,9 @@ fn bench_mixed_tile_pickup() {
     let end = Instant::now();
     session.end_stroke().unwrap();
     let commit_ms = end.elapsed().as_secs_f64() * 1000.0;
-    display(&mut link, &mut session);
+    drain_display(&mut link, &mut session, "commit");
     let committed = row();
+    let visible_commit_ms = end.elapsed().as_secs_f64() * 1000.0;
     let image = session.doc.pixels.layer(layer, Channel::BaseColor).unwrap();
     if let Ok(path) = std::env::var("TC_PICKUP_PIXELS") {
         let mut output = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
@@ -178,7 +182,7 @@ fn bench_mixed_tile_pickup() {
     assert!(changed > 0 && first.is_some(), "{tool} must change visible texels");
     frames.sort_unstable_by(f64::total_cmp);
     println!(
-        "pickup edge={edge} diameter={diameter} tool={tool} steps={steps} display_width={expected_width} requested_gpu={gpu_route} actual_gpu={actual_gpu} gpu_at_commit={gpu_at_commit} display_gpu={display_at_commit} handoff_ms={handoff_ms:.3} through_drag_ms={through_drag_ms:.3} setup_ms={setup_ms:.3} first_ms={:.3} drag_p95_ms={:.3} commit_ms={commit_ms:.3} tiles={} changed_row_bytes={changed} touched_texels={touched}",
+        "pickup edge={edge} diameter={diameter} tool={tool} steps={steps} display_width={expected_width} requested_gpu={gpu_route} actual_gpu={actual_gpu} gpu_at_commit={gpu_at_commit} display_gpu={display_at_commit} handoff_ms={handoff_ms:.3} through_drag_ms={through_drag_ms:.3} setup_ms={setup_ms:.3} first_ms={:.3} drag_p95_ms={:.3} commit_ms={commit_ms:.3} visible_commit_ms={visible_commit_ms:.3} tiles={} changed_row_bytes={changed} touched_texels={touched}",
         first.unwrap(),
         frames[(frames.len() * 95).div_ceil(100) - 1],
         image.allocated_count()

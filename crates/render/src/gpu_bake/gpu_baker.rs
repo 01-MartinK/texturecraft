@@ -42,6 +42,7 @@ impl Tracer for GpuBaker {
 
 impl GpuBaker {
     fn upload_scene<'a>(&'a self, meshes: &[TraceMesh<'_>], cancel: Option<&'a AtomicBool>) -> Result<Box<dyn RayScene + 'a>, BakeError> {
+        let gpu = self.gpu()?;
         let (mut node_rows, mut triangle_rows) = (0usize, 0usize);
         for mesh in meshes {
             if mesh.bvh.depth().is_none_or(|depth| depth >= STACK) {
@@ -53,7 +54,6 @@ impl GpuBaker {
             triangle_rows = triangle_rows.saturating_add(triangles);
         }
 
-        let gpu = self.gpu()?;
         let largest_buffer_bytes = (node_rows.max(triangle_rows) as u64).saturating_mul(size_of::<[u32; 4]>() as u64);
         if largest_buffer_bytes > gpu.max_buffer() {
             return Err(err(format!("the meshes ({} MiB) exceed this GPU's buffer limit", largest_buffer_bytes / (1024 * 1024))));

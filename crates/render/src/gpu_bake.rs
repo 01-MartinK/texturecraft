@@ -79,7 +79,7 @@ mod tests {
     use texturecraft_geom::{Bvh, Mesh, primitives};
 
     use super::*;
-    use texturecraft_bake::tracing::{Hemisphere, RayKind, TraceMesh, Tracer};
+    use texturecraft_bake::tracing::{CpuTracer, Hemisphere, Query, RayKind, TraceMesh, Tracer};
     use texturecraft_core::AmbientOcclusionAttenuation;
 
     #[test]
@@ -136,13 +136,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn empty_hemisphere_queries_keep_the_cpu_pass_order_and_shape() {
-        let _turn = crate::headless::TestGpuTurn::take();
-        let Some(gpu) = gpu() else { return };
-        let mesh = primitives::plane(1.0, 1);
-        let bvh = Bvh::new(&mesh);
-        let meshes = [TraceMesh { mesh: &mesh, bvh: &bvh, keys: &[], backface_culling: &[] }];
+    fn hemisphere_passes() -> [Hemisphere; 2] {
         let occlusion = Hemisphere {
             kind: RayKind::Occlusion,
             rays: 1,
@@ -157,12 +151,44 @@ mod tests {
             ignore_backface: BackfaceMode::Never,
             same_key: false,
         };
-        let passes = [occlusion, Hemisphere { kind: RayKind::Thickness, ..occlusion }];
+        [occlusion, Hemisphere { kind: RayKind::Thickness, ..occlusion }]
+    }
 
-        let reference = texturecraft_bake::tracing::CpuTracer.scene(&meshes).unwrap().hemispheres(&passes, &[]).unwrap();
+    #[test]
+    fn empty_hemisphere_queries_keep_one_row_per_pass() {
+        let _turn = crate::headless::TestGpuTurn::take();
+        let Some(gpu) = gpu() else { return };
+        let mesh = primitives::plane(1.0, 1);
+        let bvh = Bvh::new(&mesh);
+        let meshes = [TraceMesh { mesh: &mesh, bvh: &bvh, keys: &[], backface_culling: &[] }];
+        let passes = hemisphere_passes();
+        let reference = CpuTracer.scene(&meshes).unwrap().hemispheres(&passes, &[]).unwrap();
         let result = gpu.scene(&meshes).unwrap().hemispheres(&passes, &[]).unwrap();
 
         assert_eq!(result.len(), passes.len());
+        assert_eq!(result, reference);
+    }
+
+    #[test]
+    fn hemisphere_passes_preserve_query_order_across_the_final_partial_batch() {
+        use texturecraft_geom::glam::Vec3;
+
+        let _turn = crate::headless::TestGpuTurn::take();
+        let Some(gpu) = gpu() else { return };
+        let mesh = primitives::plane(2.0, 1);
+        let bvh = Bvh::new(&mesh);
+        let meshes = [TraceMesh { mesh: &mesh, bvh: &bvh, keys: &[], backface_culling: &[] }];
+        let passes = hemisphere_passes();
+        let surface = Query { pos: Vec3::new(0.25, 0.25, 0.0), nrm: Vec3::Y, geo: Vec3::Y, rot: [0.0; 2], key: 0, mesh: 0 };
+        let mut queries = vec![surface; super::gpu_scene::MAX_BATCH_ITEMS];
+        queries.push(Query { nrm: -Vec3::Y, geo: -Vec3::Y, ..surface });
+
+        let reference = CpuTracer.scene(&meshes).unwrap().hemispheres(&passes, &queries).unwrap();
+        let result = gpu.scene(&meshes).unwrap().hemispheres(&passes, &queries).unwrap();
+        assert_ne!(reference[0][0], reference[1][0]);
+        for pass in &reference {
+            assert_ne!(pass.first(), pass.last());
+        }
         assert_eq!(result, reference);
     }
 

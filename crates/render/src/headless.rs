@@ -196,9 +196,7 @@ impl Headless {
 
     /// Render a frame and read it back as RGBA8 (sRGB-encoded).
     pub fn render(&mut self, frame: &crate::Frame) -> Option<(u32, u32, Vec<u8>)> {
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_headless") });
-        self.renderer.prepare(&self.device, &self.queue, &mut enc, frame);
-        self.queue.submit([enc.finish()]);
+        self.renderer.submit_view(&self.device, &self.queue, frame);
         self.renderer.read_view(&self.device, &self.queue, frame.view_id)
     }
 }

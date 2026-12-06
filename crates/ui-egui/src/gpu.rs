@@ -20,7 +20,7 @@ use texturecraft_engine::{
     paint::{Stamp, UvStamp},
     texel::TileImage,
 };
-use texturecraft_render::gpu_composite::{CompositeProgram, CompositeRegion, GPU_PIPELINES_PENDING};
+use texturecraft_render::gpu_composite::{CompositeProgram, CompositeRegion, GPU_PIPELINES_PENDING, GPU_SURFACE_PENDING};
 use texturecraft_render::{BakeVisualization, CageGeometry, Frame, Renderer, wgpu};
 #[cfg(not(target_arch = "wasm32"))]
 use texturecraft_render::{
@@ -193,8 +193,8 @@ impl SceneSync {
         let mut waiting = false;
         for CompositeSubmission { ts, program, failed, pending, missed, underlay_drawn, written } in &self.composites {
             match renderer.composite_on_gpu(device, queue, *ts, program) {
-                // Its pipelines still compile: the set keeps its last result, and plans again
-                Err(error) if error == GPU_PIPELINES_PENDING => {
+                // The viewport keeps its last result while pipelines compile or UV rows upload
+                Err(error) if matches!(error.as_str(), GPU_PIPELINES_PENDING | GPU_SURFACE_PENDING) => {
                     pending.store(true, Ordering::Release);
                     waiting = true;
                 }
@@ -1443,7 +1443,7 @@ impl CallbackTrait for ViewCallback {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         screen: &ScreenDescriptor,
-        encoder: &mut wgpu::CommandEncoder,
+        _encoder: &mut wgpu::CommandEncoder,
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
         let Some(gpu) = resources.get_mut::<GpuState>() else { return Vec::new() };
@@ -1455,11 +1455,13 @@ impl CallbackTrait for ViewCallback {
         if let Some((name, image)) = environment {
             gpu.renderer.set_environment(device, queue, &name, image.as_deref());
         }
+        let mut composite_waiting = false;
         if let Some(mut sync) = sync {
             if let Some((mesh, id)) = &sync.mesh {
                 gpu.renderer.set_mesh(device, queue, mesh, *id);
             }
             let (reset, errors, waiting) = sync.apply_display(&mut gpu.renderer, device, queue);
+            composite_waiting = waiting;
             if waiting {
                 gpu.ctx.request_repaint_after(PIPELINE_POLL);
             }
@@ -1533,8 +1535,21 @@ impl CallbackTrait for ViewCallback {
             }
         }
 
+        if !composite_waiting {
+            match gpu.renderer.advance_pending_surface(device, queue) {
+                Ok(true) => gpu.ctx.request_repaint_after(PIPELINE_POLL),
+                Ok(false) => {}
+                Err(error) => {
+                    let mut reports = gpu.reports.lock().unwrap_or_else(PoisonError::into_inner);
+                    if reports.errors.len() < MAX_GPU_ERRORS && !reports.errors.contains(&error) {
+                        reports.errors.push(error);
+                    }
+                    gpu.ctx.request_repaint();
+                }
+            }
+        }
         // Also installs (or rejects) full-size textures WebGPU answered for since last frame
-        gpu.renderer.prepare(device, queue, encoder, &self.frame);
+        gpu.renderer.submit_view(device, queue, &self.frame);
         let failed = gpu.renderer.take_memory_failures();
         if !failed.is_empty() {
             let mut reports = gpu.reports.lock().unwrap_or_else(PoisonError::into_inner);

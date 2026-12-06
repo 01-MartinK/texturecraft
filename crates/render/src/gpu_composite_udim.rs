@@ -1107,6 +1107,18 @@ mod tests {
         }
     }
 
+    fn uv_frame() -> crate::Frame {
+        crate::Frame {
+            view_id: 1,
+            size: [512; 2],
+            kind: crate::ViewKind::Uv { ts: 0, zoom: 1.0, pan: [0.0; 2], rotation: 0.0 },
+            camera: Default::default(),
+            shade: Default::default(),
+            visible: vec![true],
+            overlay: Vec::new(),
+        }
+    }
+
     #[test]
     fn distant_filtered_paint_tiles_match_a_full_recomposite() {
         let Some(mut gpu) = headless() else { return };
@@ -1131,6 +1143,13 @@ mod tests {
             gpu.renderer.display_textures()[0].iter().map(|tex| Readback::blocking_level(&gpu.device, &gpu.queue, tex, 0).unwrap().2).collect::<Vec<_>>()
         };
 
+        let frame = uv_frame();
+        let mips = |gpu: &mut Headless| {
+            gpu.renderer.submit_view(&gpu.device, &gpu.queue, &frame);
+            let tex = gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize];
+            (1..tex.mip_level_count()).map(|level| Readback::blocking_level(&gpu.device, &gpu.queue, tex, level).unwrap().2).collect::<Vec<_>>()
+        };
+
         let tiles_per_block = side / 2 / TILE;
         let last_tile = side / TILE - 1;
         for (second, second_covered) in [((last_tile, last_tile), false), ((tiles_per_block, tiles_per_block), true)] {
@@ -1145,11 +1164,16 @@ mod tests {
             }
 
             draw(&mut gpu, &original, &[]);
+            gpu.renderer.submit_view(&gpu.device, &gpu.queue, &frame);
             let before = read(&gpu);
             let regions = draw(&mut gpu, &painted, &edits).expect("distant tiles must split");
             let split = read(&gpu);
+            let split_mips = mips(&mut gpu);
             draw(&mut gpu, &painted, &[]);
             let full = read(&gpu);
+            for (regional, full) in split_mips.iter().zip(mips(&mut gpu)) {
+                assert!(regional.iter().zip(full).all(|(&a, b)| a.abs_diff(b) <= 1), "regional and full base-color mips differ");
+            }
             for (tx, ty) in edits {
                 let center = (ty * TILE + TILE / 2) * side + tx * TILE + TILE / 2;
                 let color = |display: &[Vec<u8>]| display[DisplayKind::BaseColor as usize].as_chunks::<4>().0[center as usize];
@@ -1215,6 +1239,8 @@ mod tests {
             program.set_tile_images(&images);
             program
         };
+        let frame = uv_frame();
+        gpu.renderer.set_mesh(&gpu.device, &gpu.queue, &mesh, 1);
         let mut original = compile(&pixels);
         let mut composite = Composite::new(&channels, SIDE);
         gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((SIDE, SIDE), 0)], 1);
@@ -1278,7 +1304,7 @@ mod tests {
                     for &(x, y) in &edits {
                         gpu.renderer.upload_tile(&gpu.device, &gpu.queue, 0, DisplayKind::BaseColor, x, y, &vec![0; (TILE * TILE * 4) as usize]);
                     }
-                    gpu.queue.submit([]);
+                    gpu.renderer.submit_view(&gpu.device, &gpu.queue, &frame);
                     gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
                     let start = Instant::now();
                     if route == "cpu" {
@@ -1289,12 +1315,12 @@ mod tests {
                                 gpu.renderer.upload_tile(&gpu.device, &gpu.queue, 0, kind, x, y, &bytes);
                             }
                         }
-                        gpu.queue.submit([]);
                     } else {
                         program.region = Some(joined);
                         program.separate_regions = (route == "split").then_some(separate);
                         gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
                     }
+                    gpu.renderer.submit_view(&gpu.device, &gpu.queue, &frame);
                     gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
                     let ms = start.elapsed().as_secs_f64() * 1000.0;
                     let tex = gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize];

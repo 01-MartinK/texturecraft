@@ -1,10 +1,10 @@
 # Measuring when to use the CPU or GPU
 
-Make the decision at the point where both implementations can return the same result to the caller. A bake that returns CPU pixels pays for readback. A viewport pass whose next consumer reads a GPU texture has a different cost. Record each boundary as its own workload. The local calibration measures both routes and produces a machine-readable profile. [Current measurements](optimization-performance-targets.md) · [Earlier crossover analysis](routing-results.md)
+Make the decision at the point where both implementations can return the same result to the caller. A bake that returns CPU pixels pays for readback. A viewport pass whose next consumer reads a GPU texture has a different cost. Record each boundary as its own workload. The tables below summarize measurements from one machine. The native bake probe in this checkout can reproduce individual timing pairs. [Current measurements](optimization-performance-targets.md) · [Earlier crossover analysis](routing-results.md)
 
-## Look up an existing measurement
+## Read the measured intervals
 
-On the measured RTX 3070 with eight CPU workers, resident closest-hit batches favored the CPU at 4–2,048 rays and the GPU at 4,096–65,536 rays. Preparing the scene or creating the device changes the crossover. A lookup outside a supported interval returns `measure`. Review the worker count, data ownership and device state alongside each recommendation. [Latest bake calibration](optimization-performance-targets.md#reproduction-and-verification)
+On the measured RTX 3070 with eight CPU workers, resident closest-hit batches favored the CPU at 4–2,048 rays and the GPU at 4,096–65,536 rays. Preparing the scene or creating the device changes the crossover. Measure again for sizes outside those intervals or for a different adapter, worker count or fixture. Review the worker count, data ownership and device state alongside each recommendation. [Latest bake calibration](optimization-performance-targets.md#reproduction-and-verification)
 
 On the 8K clone and smudge fixture with a 96-pixel brush and an active GPU compositor, CPU won for 13–193 inputs and GPU for 577–1,025. The 289- and 385-input samples were inconclusive. A recorded stroke has a known length. At pointer-down the live tool has no such information, so that table cannot select its initial route. [End-to-end stroke timings](optimization-performance-targets.md#where-a-longer-stroke-crosses-over)
 
@@ -18,6 +18,17 @@ The native lighting and regional repaint gates do run in the application. Lighti
 4. Sweep realistic sizes on both sides of the expected crossing. Alternate which backend goes first, vary size order and collect repeated pairs with the same CPU worker count. Check explicit CPU selection, software fallback, budgets and correctness using their normal entry points. Benchmark rejected GPU submissions as refusals. Preserve the existing fallback on rejection.
 5. Record the versioned fixture, per-pair order, measured durations and any refusal reason. The repository's native release probe accepts `FEATURE WORKLOAD STATE WORK cpu|gpu`. The last argument selects the route that runs first. It verifies hits or pixels and reports the actual worker count and tracer. [Probe source](../../crates/render/examples/route_probe/native.rs)
 
+For example, run these commands in the same shell with a fixed Rayon worker count. In PowerShell set `$env:RAYON_NUM_THREADS = "8"`. Each timing command starts a fresh process and warms the scene for its resident pair. Swap the last argument to reverse the order.
+
+```sh
+export RAYON_NUM_THREADS=8
+cargo run --release --locked -p texturecraft-render --example route_probe -- adapter
+cargo run --release --locked -p texturecraft-render --example route_probe -- bake.closest plane256-mixed-v1 resident 4096 cpu
+cargo run --release --locked -p texturecraft-render --example route_probe -- bake.closest plane256-mixed-v1 resident 4096 gpu
+```
+
+The checkout includes probes for closest-hit rays and full AO bakes. The original profile generator and lookup were local analysis tools. To reproduce an interval, collect the probe output for each size and apply the voting rule below. For another feature, first identify a harness that exercises its two output paths.
+
 The original calibration used the following fields. They allow the CPU and GPU results to be compared for the same execution state.
 
 | Profile input | Meaning |
@@ -28,9 +39,9 @@ The original calibration used the following fields. They allow the CPU and GPU r
 
 ## Interpret the bracket
 
-The supplied rule calls a size for one route when at least 80% of balanced pairs are at least 10% faster for that route. It requires at least five pairs and two adjacent tested sizes to support an interval. Each size records the two time medians, vote and refusal counts, the median paired CPU/GPU time ratio and its median absolute deviation. A ratio above one favors the GPU. The percentages are engineering decision margins.
+The calibration called a size for one route when at least 80% of balanced pairs are at least 10% faster for that route. It required at least five pairs and two adjacent tested sizes to support an interval. Each size records the two time medians, vote and refusal counts, the median paired CPU/GPU time ratio and its median absolute deviation. A ratio above one favors the GPU. The percentages are engineering decision margins.
 
-The CPU band begins at the smallest measured size. The GPU band ends at the largest comparable size before a refusal or an insufficient sample. A confident CPU win above a confident GPU win prevents publication of a single increasing crossover for the series. Such a result can motivate a more representative work unit or separate workloads. The analyzer preserves individual observations for review.
+The CPU band begins at the smallest measured size. The GPU band ends at the largest comparable size before a refusal or an insufficient sample. A confident CPU win above a confident GPU win prevents publication of a single increasing crossover for the series. Such a result can motivate a more representative work unit or separate workloads. Keep the individual observations alongside the intervals so another contributor can check the calculation.
 
 For a sequence that can reuse its device and scene, compare the measured first-job time plus `(jobs - 1) × resident job time` on **each** route. Measure the real sequence before adopting a predicted crossing. Include eviction, shader compilation, buffer growth and eventual readback if the caller incurs them. An isolated click and a sustained brush drag can make different choices.
 

@@ -1462,7 +1462,7 @@ impl Session {
     /// next call (at least one chunk runs). The UI calls this every frame so a full recomposite
     /// of a large texture set spreads over frames instead of freezing. The active texture set
     /// goes first; settling tiles (see [`SetCache::settle`]) get at most [`SETTLE_BUDGET_MS`]
-    /// of a finite budget, after the dirty ones.
+    /// of a finite budget. A finite frame reserves progress for one committed tile even under continuous editing.
     pub fn update_for(&mut self, budget_ms: f64, clock: impl Fn() -> f64) -> bool {
         self.update_for_view(budget_ms, clock, crate::TileDemand::default())
     }
@@ -1548,9 +1548,20 @@ impl Session {
         }
         let solo_view = if self.pending_tiles() > 0 { self.solo_view() } else { None };
         let order = std::iter::once(active).chain((0..self.caches.len()).filter(|ts| *ts != active));
+        // Include one committed tile in a finite frame even while new edits keep the dirty queue busy.
+        let mut settle_due = if budget_ms.is_finite() {
+            order.clone().find(|&ts| include(ts) && self.caches.get(ts).is_some_and(|cache| !cache.settle.is_empty()))
+        } else {
+            None
+        };
+        let mut out_of_time = false;
         let mut mesh_bounds = None;
         let mut changed = false;
+        let mut settle_start = None;
         for ts in order.filter(|&ts| include(ts)) {
+            if out_of_time && settle_due != Some(ts) {
+                continue;
+            }
             let Some(cache) = self.caches.get_mut(ts) else { continue };
             if ts == active
                 && budget_ms.is_finite()
@@ -1576,21 +1587,39 @@ impl Session {
             // Reuse the last affordable chunk size for heavy stacks
             let mut chunk = if budget_ms.is_finite() && cache.chunk > 0 { cache.chunk } else { initial_chunk_size };
             loop {
+                let mut reserved = None;
+                let due = settle_due == Some(ts);
+                if due {
+                    settle_due = None;
+                }
                 if cache.dirty.is_empty() {
-                    if cache.settle.is_empty() || clock() - start >= budget_ms.min(SETTLE_BUDGET_MS) {
+                    if cache.settle.is_empty() {
+                        break;
+                    }
+                    let now = clock();
+                    let frame_spent = now - start >= budget_ms;
+                    let settling_ms = now - *settle_start.get_or_insert(now);
+                    if !due && ((changed && frame_spent) || settling_ms >= SETTLE_BUDGET_MS) {
                         break;
                     }
 
-                    // Small chunks: the settle slice of the budget is short
-                    cache.dirty.extend(next_chunk(&mut cache.settle, chunk.min(initial_chunk_size)));
+                    // A costly solo view can consume the frame before the first committed tile.
+                    let count = if frame_spent { 1 } else { chunk.min(initial_chunk_size) };
+                    cache.dirty.extend(next_chunk(&mut cache.settle, count));
+                } else if due && let Some(tile) = cache.settle.pop_first() {
+                    // Keep the promised tile outside the priority queue so demand cannot displace it.
+                    cache.dirty.remove(&tile);
+                    reserved = Some(tile);
                 }
                 let chunk_started = clock();
-                let mut tiles = if ts == active && budget_ms.is_finite() { demand.take(&mut cache.dirty, chunk) } else { Vec::new() };
+                let dirty_count = if out_of_time && reserved.is_some() { 0 } else { chunk.saturating_sub(usize::from(reserved.is_some())).max(1) };
+                let mut tiles = if dirty_count > 0 && ts == active && budget_ms.is_finite() { demand.take(&mut cache.dirty, dirty_count) } else { Vec::new() };
                 if tiles.is_empty() {
-                    tiles = next_chunk(&mut cache.dirty, chunk);
-                } else if tiles.len() < chunk {
-                    tiles.extend(next_chunk(&mut cache.dirty, chunk - tiles.len()));
+                    tiles = next_chunk(&mut cache.dirty, dirty_count);
+                } else if tiles.len() < dirty_count {
+                    tiles.extend(next_chunk(&mut cache.dirty, dirty_count - tiles.len()));
                 }
+                tiles.extend(reserved);
                 for tile in &tiles {
                     cache.settle.remove(tile);
                 }
@@ -1648,13 +1677,13 @@ impl Session {
                 } else {
                     0.0
                 };
-                if remaining_ms <= reserve_ms {
-                    return changed;
-                }
-
                 let fitting_tiles = if ms_per_tile > 0.0 { (remaining_ms / ms_per_tile) as usize } else { CHUNK };
-                if fitting_tiles == 0 {
-                    return changed;
+                if out_of_time || remaining_ms <= reserve_ms || fitting_tiles == 0 {
+                    if settle_due.is_none() {
+                        return changed;
+                    }
+                    out_of_time = true;
+                    break;
                 }
 
                 // A cheap cache hit cannot predict the cost of the next filter field

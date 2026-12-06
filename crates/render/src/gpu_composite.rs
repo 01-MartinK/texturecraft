@@ -1088,6 +1088,8 @@ fn write_input<T: Pod>(queue: &wgpu::Queue, texture: &wgpu::Texture, size: (u32,
 /// threads: neither a failure nor a reason for the CPU; the viewport keeps its last result and
 /// asks again.
 pub const GPU_PIPELINES_PENDING: &str = "GPU pipelines are compiling.";
+/// A bounded UV upload will continue on the next viewport update.
+pub const GPU_SURFACE_PENDING: &str = "GPU surface data is uploading.";
 
 /// The work one submission of the whole-set pre-pass's kernels may hold
 fn pre_pass_budget() -> u64 {

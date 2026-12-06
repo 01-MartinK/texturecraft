@@ -6,6 +6,7 @@ use texturecraft_geom::{Bvh, Hit, Mesh, glam::Vec3, primitives};
 use texturecraft_render::gpu_bake::GpuBaker;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Timings = (u128, u128);
 const PLANE_SUBDIVISIONS: usize = 256;
 const TRANSFER_CHUNK_RAYS: usize = 65_536;
 
@@ -20,15 +21,14 @@ fn paired<T>(
     cpu_first: bool,
     cpu: impl FnOnce() -> std::result::Result<T, BakeError>,
     gpu: impl FnOnce() -> std::result::Result<T, BakeError>,
-) -> Result<(T, T)> {
+) -> Result<(Timings, T, T)> {
     let ((cpu_ns, reference), (gpu_ns, candidate)) = if cpu_first {
         (timed(cpu)?, timed(gpu)?)
     } else {
         let candidate = timed(gpu)?;
         (timed(cpu)?, candidate)
     };
-    println!("cpu_ns={cpu_ns}\ngpu_ns={gpu_ns}");
-    Ok((reference, candidate))
+    Ok(((cpu_ns, gpu_ns), reference, candidate))
 }
 
 fn trace_mesh<'a>(mesh: &'a Mesh, bvh: &'a Bvh) -> TraceMesh<'a> {
@@ -85,13 +85,13 @@ fn gpu_hits(scene: &mut dyn RayScene, batch: &[Ray], chunked: bool) -> std::resu
     Ok(output)
 }
 
-fn closest(baker: &GpuBaker, state: &str, count: usize, cpu_first: bool, chunked: bool) -> Result<()> {
+fn closest(baker: &GpuBaker, state: &str, count: usize, cpu_first: bool, chunked: bool) -> Result<Timings> {
     let mesh = primitives::plane(2.0, PLANE_SUBDIVISIONS);
     let bvh = Bvh::new(&mesh);
     let meshes = [trace_mesh(&mesh, &bvh)];
     let batch = rays(count);
 
-    let (reference, candidate) = match state {
+    let (timings, reference, candidate) = match state {
         "resident" => {
             let mut cpu = CpuTracer.scene(&meshes)?;
             let mut gpu = baker.scene(&meshes)?;
@@ -111,7 +111,8 @@ fn closest(baker: &GpuBaker, state: &str, count: usize, cpu_first: bool, chunked
         }
         _ => return Err("closest state must be cold, device_ready or resident".into()),
     };
-    compare_hits(&reference, &candidate)
+    compare_hits(&reference, &candidate)?;
+    Ok(timings)
 }
 
 fn ao_settings(side: u32) -> Result<BakeSettings> {
@@ -122,7 +123,7 @@ fn ao_settings(side: u32) -> Result<BakeSettings> {
     Ok(settings)
 }
 
-fn ao_bake(baker: &GpuBaker, state: &str, side: usize, cpu_first: bool) -> Result<()> {
+fn ao_bake(baker: &GpuBaker, state: &str, side: usize, cpu_first: bool) -> Result<Timings> {
     let mesh = primitives::material_ball();
     let bvh = Bvh::new(&mesh);
     let settings = ao_settings(u32::try_from(side)?)?;
@@ -150,7 +151,7 @@ fn ao_bake(baker: &GpuBaker, state: &str, side: usize, cpu_first: bool) -> Resul
         _ => return Err("a full bake builds a new scene and supports cold or device_ready".into()),
     }
 
-    let (cpu, gpu) = paired(cpu_first, || bake(&request, &Progress::new()), || bake_on(&request, &Progress::new(), baker))?;
+    let (timings, cpu, gpu) = paired(cpu_first, || bake(&request, &Progress::new()), || bake_on(&request, &Progress::new(), baker))?;
     if gpu.tracer.starts_with("CPU (") {
         return Err(BakeError::Tracer(gpu.tracer).into());
     }
@@ -186,7 +187,7 @@ fn ao_bake(baker: &GpuBaker, state: &str, side: usize, cpu_first: bool) -> Resul
         return Err(format!("AO differs from the oracle: mean {mean}, p99 {p99}, outliers {outliers}").into());
     }
 
-    Ok(())
+    Ok(timings)
 }
 
 pub(super) fn run() -> Result<()> {
@@ -226,7 +227,7 @@ pub(super) fn run() -> Result<()> {
         return Ok(());
     }
 
-    result?;
-    println!("tracer={}\nworkers={}\nstatus=verified", baker.name(), rayon::current_num_threads());
+    let (cpu_ns, gpu_ns) = result?;
+    println!("cpu_ns={cpu_ns}\ngpu_ns={gpu_ns}\ntracer={}\nworkers={}\nstatus=verified", baker.name(), rayon::current_num_threads());
     Ok(())
 }

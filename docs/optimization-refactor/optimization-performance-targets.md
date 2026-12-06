@@ -37,7 +37,7 @@ The 1K fixture paints two 64 × 64 Base Color tiles beneath blur, invert and blu
 
 The runtime compares areas after expanding both regions by the filter footprint, applying the display scale and clipping to the texture. A neighbourhood filter can split when it saves a third of the joined area and at least one display tile. A pointwise repaint keeps the half-area threshold. This gate chooses how to issue an eligible GPU repaint. The CPU/GPU profile separately records ownership and transfer costs.
 
-Each offset has 18 matched trials across three release processes and all six route orders. At a two-tile diagonal separation the prior gate joined the regions. Splitting was at least 10% faster in all 18 pairs. The new gate selected the faster median strategy at every sampled offset. The largest observed difference from CPU Base Color was one 8-bit level.
+The original base-level measurements below end when level zero of the display texture is ready. Each offset has 18 matched trials across three release processes and all six route orders. At a two-tile diagonal separation the prior gate joined the regions. Splitting was at least 10% faster in all 18 pairs. The new gate selected the faster median strategy at every sampled offset. The largest observed difference from CPU Base Color was one 8-bit level.
 
 | Diagonal offset | Joined / separate area in pixels | CPU + upload | Joined GPU | Separate GPU | Runtime |
 | ---: | ---: | ---: | ---: | ---: | --- |
@@ -49,13 +49,44 @@ Each offset has 18 matched trials across three release processes and all six rou
 | 9 tiles | 541,696 / 51,200 | 168.70 ms | 89.59 ms | 19.11 ms | Split |
 | 12 tiles | 861,184 / 51,200 | 300.73 ms | 137.81 ms | 16.49 ms | Split |
 
+### Repaint through a submitted viewport frame
+
+The review replay includes mip regeneration and a 512 × 512 UV view on every route. Each trial restores and draws the original, waits for the device, applies the edit, submits the next view and waits again. The times are medians of 18 observations per route and offset on the RTX 3070 with eight Rayon workers on Linux logical CPUs 0–7, across three optimized `verify` processes. The six route orders ran in each process. At a two-tile offset, splitting was at least 10% faster in all 18 pairs. The routing choice matched the faster GPU median at every sampled offset.
+
+| Diagonal offset (tiles) | CPU + upload + view | Joined GPU + view | Split GPU + view | Faster GPU route |
+| ---: | ---: | ---: | ---: | --- |
+| 1 | 54.89 ms | 14.31 ms | 21.39 ms | Join |
+| 2 | 66.94 ms | 30.48 ms | 21.47 ms | Split |
+| 3 | 97.77 ms | 36.83 ms | 21.82 ms | Split |
+| 4 | 113.09 ms | 44.28 ms | 22.02 ms | Split |
+| 6 | 184.13 ms | 73.05 ms | 22.58 ms | Split |
+| 9 | 322.07 ms | 95.13 ms | 22.42 ms | Split |
+| 12 | 458.58 ms | 108.21 ms | 17.86 ms | Split |
+
+The renderer tracks the rectangles actually written. Each mip level expands the filter footprint, clips to the texture and merges the rectangles where they meet. The regression compares the regional Base Color mip chain with a full redraw. Reproduce the table with three invocations of `cargo test --profile verify --locked -p texturecraft-render --lib bench_filter_region_routes -- --ignored --nocapture` and eight Rayon workers. [Benchmark and mip oracle](../../crates/render/src/gpu_composite_udim.rs)
+
+## Cold viewport UV surface upload
+
+An 8,192 × 8,192 surface uses 512 MiB for triangle IDs and packed barycentrics. The viewport submits up to 8 MiB per upload call and gives input processing a turn while the GPU completes that submission. The renderer keeps the previous display until the new surface is ready. Headless callers can complete the same transfer in one call.
+
+| RTX 3070, eight CPU workers | Calls to finish | Median longest call | Median total through final GPU fence |
+| --- | ---: | ---: | ---: |
+| Synchronous upload | 1 | 155.32 ms | 155.57 ms |
+| Viewport upload | 64 | 13.54 ms | 241.60 ms |
+
+These are three cold surfaces per route, alternating which route ran first in each pair. The longest caller stall fell 91.3%. Total upload time rose 55.3% in this run. The harness fences between calls and excludes the event-loop delay a real viewport can introduce. Run `cargo test --profile verify --locked -p texturecraft-render --lib bench_cold_surface_upload -- --ignored --nocapture` to measure both boundaries on another adapter. [Upload benchmark](../../crates/render/src/gpu_composite/gpu_compositor.rs)
+
+## Committed tiles in a solo view
+
+The CPU scheduler reserves progress for a committed tile while new edits arrive. It measures the settling allowance from the first settling work, so preparing a large solo project cannot spend it before a tile runs. In headless Chromium, the WebAssembly engine settled all 42 committed tiles of a 2,048 × 2,048 project with 514 layers in 23 updates. The replay marked a separate tile dirty on every update and used the browser clock with a 6 ms budget. The median update took 4.7 ms and the longest took 5.8 ms. This measures the engine update within the browser. The deterministic regression drives setup past the frame budget and checks the composed pixels against a full update. [Scheduler regression](../../crates/engine/tests/session.rs)
+
 ## Clone and smudge
 
 A UV dab without a projected stencil needs to know whether a texel is covered. The GPU brush now reuses the compositor's one-bit coverage map. This replaces an eight-byte triangle and barycentric record per texel for this path. On the 8,192 × 4,096 fixture, those inputs occupy 4 MiB and 256 MiB respectively. World dabs and projected stencils use the geometry path. Both ordinary painting and recorded paint replay carry the UV placement information to the device. [Brush startup](../../crates/render/src/renderer.rs) · [Coverage packing](../../crates/render/src/gpu_composite/gpu_compositor.rs) · [Brush shader](../../crates/render/src/shaders/brush.wgsl)
 
 The replay times a 13-input stroke in fresh processes after display setup. A fenced display submission and a visible row readback follow every input. Commit materializes the authored tiles. The transfer case starts on the GPU, reads back coverage, carried channels and smudge trails midway through dragging, then continues painting on the CPU while the compositor stays on the GPU. The CPU brush and CPU compositor supply the stored-pixel reference. All routes ultimately upload or render to a display texture on the same adapter. [Replay](../../crates/ui-egui/src/gpu/tests/pickup_benchmark.rs)
 
-For a 96-pixel brush on the 8K fixture, GPU first-feedback time fell from 159.82 to 107.64 ms for clone and from 178.88 to 126.45 ms for smudge. GPU dragging was fastest. Through commit, a CPU brush with a GPU compositor won these short strokes. Medians below use five fresh processes per route. The last column includes all 13 inputs and CPU-visible commit. Each drag P95 is the slowest of 12 synchronized drag inputs.
+For a 96-pixel brush on the 8K fixture, GPU first-feedback time fell from 159.82 to 107.64 ms for clone and from 178.88 to 126.45 ms for smudge. GPU dragging was fastest. Through commit, a CPU brush with a GPU compositor won these short strokes. Medians below use five fresh processes per route. The last column includes all 13 inputs and CPU-visible commit. Each drag P95 is the slowest of 12 synchronized drag inputs. These historical commit timings end when the authored tiles reach the CPU. The replay also reports `visible_commit_ms`, measured from pointer-up through the final drained display and row readback. In a separate 13-input, 96-pixel clone replay at 8K, CPU commit and visible commit took 0.80 and 9.81 ms. The GPU route took 2.80 and 3.51 ms. Both changed 211 row bytes and 7,540 authored texels. Those four timings each come from one run.
 
 | Tool | Brush / compositor | First feedback | Drag P95 | Commit | Through commit |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -94,7 +125,7 @@ With the GPU compositor already active, both tools earned a CPU-brush interval o
 | 769 | 541.1 ms | 392.3 ms | 561.2 ms | 380.0 ms |
 | 1,025 | 713.1 ms | 483.3 ms | 743.8 ms | 466.3 ms |
 
-All four columns use the GPU compositor and include the first input, each synchronized visible update and commit. Five fresh process pairs per size used the same repeated drag over the authored source. A recorded stroke can look up its known length. At pointer-down the live tool cannot know the final length, and the handoff measurements show a real cost to changing its mind. Live painting retains its eligibility and fallback policy. The lookup returns `measure` for the uncertain middle, unknown hardware or a workload outside the measured interval. [Lookup and calibration guide](performance-routing.md)
+All four columns use the GPU compositor and include the first input, each synchronized visible update and commit. Five fresh process pairs per size used the same repeated drag over the authored source. A recorded stroke can look up its known length. At pointer-down the live tool cannot know the final length, and the handoff measurements show a real cost to changing its mind. Live painting retains its eligibility and fallback policy. Measure again for the uncertain middle, unknown hardware or a workload outside the measured interval. [Calibration guide](performance-routing.md)
 
 ## Larger inputs and shared code
 

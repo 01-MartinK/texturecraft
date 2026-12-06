@@ -154,7 +154,7 @@ impl PreviewCompositor {
         // The composite frees its cached inputs and retries once when the GPU runs out of memory
         match renderer.composite_on_gpu(device, queue, prepared.ts, &prepared.program) {
             Ok(()) => Ok(Some(renderer)),
-            Err(error) if error == GPU_PIPELINES_PENDING => Ok(None),
+            Err(error) if matches!(error.as_str(), GPU_PIPELINES_PENDING | crate::gpu_composite::GPU_SURFACE_PENDING) => Ok(None),
             Err(error) if crate::gpu_memory::is_device_error(&error) => Err(PreviewFailure::Device(error)),
             Err(error) => Err(PreviewFailure::Refused(error)),
         }
