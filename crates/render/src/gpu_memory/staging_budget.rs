@@ -1,6 +1,7 @@
 /// Keep successive large uploads inside the host-visible staging heap.
 #[derive(Default)]
 pub(crate) struct StagingBudget {
+    #[cfg(not(target_arch = "wasm32"))]
     staged: usize,
 }
 
@@ -9,6 +10,7 @@ impl StagingBudget {
 
     /// Flush outstanding writes before staging another band. The receiving GPU buffer
     /// or texture may be much larger than one transfer.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn before(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, bytes: usize) -> Result<(), String> {
         if self.staged > 0 && self.staged.saturating_add(bytes) > Self::BYTES {
             let submission = queue.submit([]);

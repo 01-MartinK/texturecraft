@@ -158,6 +158,7 @@ mod tests {
         let bytes = |result| match result {
             PreviewResult::Maps((_, mut maps)) => maps.remove(0),
             PreviewResult::Thumbnail(_, _, rgba) => rgba,
+            PreviewResult::Histogram(_) => panic!("these jobs make display maps and thumbnails"),
         };
 
         for shift in [4, 5] {
