@@ -1,13 +1,13 @@
 use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 
 use super::{GPU_PIPELINES_PENDING, uploaded_input::UploadedInput};
-use crate::gpu_memory::upload_budget::{UploadBudget, drain};
+use crate::gpu_memory::upload_reservation::{UploadReservation, drain};
 
 /// A replacement compositor on the same device must wait for an old worker's final fence.
 pub(super) struct WarmSlot {
     device: wgpu::Device,
     // A worker holds its lease through the fence; a queued result holds its budget through publication
-    reservations: Mutex<Vec<(Weak<UploadBudget>, Weak<()>)>>,
+    reservations: Mutex<Vec<(Weak<UploadReservation>, Weak<()>)>>,
 }
 
 impl WarmSlot {
@@ -23,7 +23,7 @@ impl WarmSlot {
         slot
     }
 
-    fn reserve(&self, mut available: u64) -> Result<(Arc<UploadBudget>, Arc<()>), String> {
+    fn reserve(&self, mut available: u64) -> Result<(Arc<UploadReservation>, Arc<()>), String> {
         let mut reservations = self.reservations.lock().unwrap_or_else(PoisonError::into_inner);
         reservations.retain(|(budget, worker)| budget.strong_count() > 0 || worker.strong_count() > 0);
         for (budget, worker) in reservations.iter() {
@@ -35,7 +35,7 @@ impl WarmSlot {
             }
         }
 
-        let budget = Arc::new(UploadBudget::new(available));
+        let budget = Arc::new(UploadReservation::new(available));
         let worker = Arc::new(());
         reservations.push((Arc::downgrade(&budget), Arc::downgrade(&worker)));
         Ok((budget, worker))
@@ -50,11 +50,11 @@ impl WarmSlot {
     }
 }
 
-type UploadResult = Result<(UploadedInput, Arc<UploadBudget>), String>;
+type UploadResult = Result<(UploadedInput, Arc<UploadReservation>), String>;
 
 /// Only one worker owns staging memory, including while its cancelled GPU submissions retire.
 pub(super) struct WarmUpload {
-    budget: Weak<UploadBudget>,
+    budget: Weak<UploadReservation>,
     worker: std::thread::JoinHandle<()>,
     result: Mutex<Option<mpsc::Receiver<UploadResult>>>,
 }
@@ -64,7 +64,7 @@ impl WarmUpload {
         slot: &Arc<WarmSlot>,
         queue: &wgpu::Queue,
         available: u64,
-        upload: impl FnOnce(&wgpu::Device, &wgpu::Queue, &UploadBudget) -> Result<UploadedInput, String> + Send + 'static,
+        upload: impl FnOnce(&wgpu::Device, &wgpu::Queue, &UploadReservation) -> Result<UploadedInput, String> + Send + 'static,
     ) -> Result<Self, String> {
         let (control, lease) = slot.reserve(available)?;
         let budget = Arc::downgrade(&control);

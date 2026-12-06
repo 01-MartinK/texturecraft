@@ -174,6 +174,7 @@ impl Session {
                 material.name
             )));
         }
+
         if channels.is_empty() {
             let why = if warnings.is_empty() { String::new() } else { format!(" ({})", warnings.join("; ")) };
             return Err(EngineError::Other(format!("file.importMaterialX: nothing to import from {:?}{why}", material.name)));

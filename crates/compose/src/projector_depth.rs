@@ -251,6 +251,7 @@ mod tests {
         let Some(crate::fill_depth::FillDepth::Copies(maps)) = crate::fill_depth::FillDepth::build(&mesh, (view, Some((symmetry, Vec3::ZERO, 1.0)))) else {
             panic!("symmetry builds one map per copy")
         };
+
         for (built, expected) in copies.iter().zip(maps.iter()) {
             assert_eq!(built.as_ref().map(|depth| depth.front.clone()), expected.as_ref().map(|depth| depth.front.clone()));
         }

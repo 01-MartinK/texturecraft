@@ -64,6 +64,7 @@ impl BridgeClient {
             self.handshake(&mut conn).await?;
             return Ok(conn);
         }
+
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         tokio::time::timeout(Duration::from_secs(5), exchange(&mut conn, id, "auth", &json!({"token": self.token})))
             .await
@@ -96,6 +97,7 @@ impl BridgeClient {
         if challenge.get("ok") != Some(&Value::Bool(true)) {
             return Err(refused(challenge.get("error").and_then(Value::as_str).unwrap_or("no challenge")));
         }
+
         let field = |key: &str| challenge.pointer(&format!("/result/{key}")).and_then(Value::as_str).unwrap_or_default().to_string();
         let (server_nonce, server_proof) = (field("serverNonce"), field("serverProof"));
         if !proof_matches(&self.token, ProofRole::Server, &client_nonce, &server_nonce, &server_proof) {
@@ -104,11 +106,13 @@ impl BridgeClient {
                 self.port
             )));
         }
+
         let proof = handshake_proof(&self.token, ProofRole::Client, &client_nonce, &server_nonce).map_err(|e| AutomationError::Bridge(e.to_string()))?;
         let signed = self.auth_frame(conn, AUTH_METHOD, json!({"proof": proof})).await?;
         if signed.get("ok") != Some(&Value::Bool(true)) {
             return Err(refused(signed.get("error").and_then(Value::as_str).unwrap_or("authentication failed")));
         }
+
         Ok(())
     }
 
@@ -126,6 +130,7 @@ impl BridgeClient {
         if n == 0 {
             return Err(AutomationError::Bridge(format!("127.0.0.1:{} closed the connection during the sign-in", self.port)));
         }
+
         serde_json::from_slice(&buf)
             .map_err(|_| AutomationError::Bridge(format!("the program on 127.0.0.1:{} is not a TextureCraft agent connection", self.port)))
     }
@@ -180,14 +185,17 @@ async fn exchange(conn: &mut Conn, id: u64, method: &str, params: &Value) -> Res
         if n == 0 {
             return Err(AutomationError::Bridge("the app closed the connection".into()));
         }
+
         if n > MAX_BRIDGE_REPLY_BYTES {
             // Not retried: the request may have completed.
             return Ok(Err(AutomationError::Bridge(format!("reply over {MAX_BRIDGE_REPLY_BYTES} bytes; the operation may have completed"))));
         }
+
         let Ok(v) = serde_json::from_slice::<Value>(&buf) else { continue };
         if v.get("id").and_then(Value::as_u64) != Some(id) {
             continue; // a stale reply to an earlier, timed-out request
         }
+
         return Ok(if v.get("ok").and_then(Value::as_bool) == Some(true) {
             Ok(v.get("result").cloned().unwrap_or(Value::Null))
         } else {

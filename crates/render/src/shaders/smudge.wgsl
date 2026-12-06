@@ -58,7 +58,7 @@ fn center_tie(triangle: u32) -> f32 {
     let a = vertices[v];
     let b = vertices[v + 1u];
     let c = vertices[v + 2u];
-    let size = vec2<f32>(textureDimensions(uv_surface));
+    let size = vec2<f32>(params.surface_size);
     let uv_area = abs(edge(vec2(a.position.w, a.normal.w), vec2(b.position.w, b.normal.w), vec2(c.position.w, c.normal.w))) * size.x * size.y;
     if !(uv_area > 0.0) { return 0.0; }
     let world_area = length(cross(b.position.xyz - a.position.xyz, c.position.xyz - a.position.xyz)) * params.mesh.w * params.mesh.w;
@@ -71,7 +71,7 @@ fn owner_point(pixel: vec2<u32>, hit: vec2<u32>) -> vec3<f32> {
     let a = vertices[v];
     let b = vertices[v + 1u];
     let c = vertices[v + 2u];
-    let size = vec2<f32>(textureDimensions(uv_surface));
+    let size = vec2<f32>(params.surface_size);
     let uv_a = vec2(a.position.w, a.normal.w) * size;
     let uv_b = vec2(b.position.w, b.normal.w) * size;
     let uv_c = vec2(c.position.w, c.normal.w) * size;
@@ -126,7 +126,7 @@ fn texel_distance(dab: Dab, pixel: vec2<u32>, hit: vec2<u32>) -> vec2<f32> {
 
 // Measure opacity before Quick Mask and retain the adjusted distance for center selection
 fn smudge_texel(pixel: vec2<u32>, first: u32) -> vec2<f32> {
-    let hit = textureLoad(uv_surface, vec2<i32>(pixel), 0).xy;
+    let hit = brush_surface_hit(pixel);
     if hit.x == NONE { return vec2(0.0, NO_DISTANCE); }
     let dab = dabs[tiles[first]];
     var opacity = 0.0;
@@ -180,7 +180,7 @@ fn smudge_measure(@builtin(global_invocation_id) id: vec3<u32>) {
 fn smudge_center(@builtin(global_invocation_id) id: vec3<u32>) {
     let header = id.z * 6u;
     let nearest = atomicLoad(&stamp_state[STATE_DISTANCE]);
-    let width = textureDimensions(uv_surface).x;
+    let width = params.surface_size.x;
     let distances = tiles[header + 5u] + id.y * 64u + id.x * 2u;
     for (var k = 0u; k < 2u; k++) {
         let pixel = vec2(tiles[header], tiles[header + 1u]) + vec2(id.x * 2u + k, id.y);
@@ -214,7 +214,7 @@ fn smudge_resolve() {
     }
     var center = vec2(bitcast<f32>(atomicLoad(&stamp_state[STATE_UV_CENTER])), bitcast<f32>(atomicLoad(&stamp_state[STATE_UV_CENTER + 1u])));
     if params.flags.x == 0u {
-        let width = textureDimensions(uv_surface).x;
+        let width = params.surface_size.x;
         let index = atomicLoad(&stamp_state[STATE_CENTER]);
 
         // Texels but no center cannot happen (opacity needs the volume); drag nothing, keep the trail
@@ -272,8 +272,8 @@ fn deposit_at(pixel: vec2<u32>, opacity: f32, mask: u32) -> Deposit {
     let shift = vec2(bitcast<i32>(atomicLoad(&stamp_state[STATE_SHIFT])), bitcast<i32>(atomicLoad(&stamp_state[STATE_SHIFT + 1u])));
     let source = vec2<i32>(pixel) + shift;
     let a = opacity * quick_limit(pixel, mask);
-    if !(a > 0.0) || any(source < vec2(0)) || any(source >= vec2<i32>(textureDimensions(uv_surface))) { return result; }
-    if textureLoad(uv_surface, source, 0).x == NONE { return result; }
+    if !(a > 0.0) || any(source < vec2(0)) || any(source >= vec2<i32>(params.surface_size)) { return result; }
+    if brush_surface_hit(vec2<u32>(source)).x == NONE { return result; }
     let stamp = a * smudge.strength;
     if stamp <= 0.0 { return result; }
     result.deposits = true;

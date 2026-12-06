@@ -242,6 +242,44 @@ mod tests {
     }
 
     #[test]
+    fn uv_brush_keeps_holes_across_packed_word_and_tile_boundaries() {
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let (width, height) = (2 * TILE, TILE);
+        let mut grid = UvGBuffer::new(&mesh, 0, width, height);
+        for (i, triangle) in grid.tri.iter_mut().enumerate() {
+            let (x, y) = (i as u32 % width, i as u32 / width);
+            if (x + y) % 37 < 11 {
+                *triangle = texturecraft_geom::NO_TRI;
+            }
+        }
+
+        let uv = Arc::new(grid);
+        let input = BrushInput {
+            mesh: mesh.clone(),
+            bvh: Arc::new(Bvh::new(&mesh)),
+            uv: uv.clone(),
+            material: 0,
+            depth: None,
+            settings: BrushSettings::default(),
+            alpha_image: None,
+            stencil: None,
+            limit: None,
+            clone: None,
+            smudge: None,
+        };
+        let mut stroke = gpu.renderer.start_gpu_brush_for_view(&gpu.device, &gpu.queue, input, true).unwrap();
+        let dab = UvStamp { center: Vec2::splat(0.5), radius: 0.4, angle: 0.0, flow: 1.0, hardness: 1.0, seed: 0, source: None };
+        let written = stroke.append_uv(&[dab]).unwrap();
+        let actual = stroke.read_alpha(&written).unwrap();
+        let mut cpu = StrokeCanvas::new(width, height);
+        let shape = Shape::new(BrushAlpha::Round, None, None, BrushSettings::default().alpha_params);
+        rasterize_uv(&mut cpu, &uv, shape, &[dab]);
+
+        assert_coverage_matches(&cpu.alpha, &actual, "UV coverage with holes");
+    }
+
+    #[test]
     fn readback_rejects_tiles_outside_a_rectangular_brush_surface() {
         let Some(mut gpu) = Headless::for_required_tests() else { return };
         let mesh = Arc::new(primitives::plane(1.0, 1));

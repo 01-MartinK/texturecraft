@@ -1,8 +1,8 @@
 # Integration tests and CI
 
-The engine and UI integration tests share one `it` executable per crate. This
-avoids compiling and linking the same crate dependencies into a separate
-executable for every feature. Feature modules keep their own helpers and tests.
+The CLI, compositor, engine and UI group their ordinary integration tests in
+one `it` executable per crate. Each feature keeps its own helpers and tests,
+and a crate’s dependencies link once for the group.
 When adding a file under `tests/it/`, register it with `mod name;` in that
 folder's `main.rs` so Cargo runs it.
 
@@ -37,14 +37,18 @@ This profile is for local verification. Use `--release` for release validation a
 performance measurements; its compiler settings remain unchanged. The regular
 debug test profile and CI gates also remain unchanged.
 
-The standalone engine `session` target and UI `ui_snapshots` target remain
-available for the commands in `AGENTS.md`. Existing ignore attributes are
-unchanged. Tests in the shared executable can run concurrently across modules;
-keep temporary paths unique and avoid changing process-wide state.
+The opt-in route probe compares CPU and GPU paths in a release build across workload sizes and device states. The refactor reports document the measured crossovers for each adapter and CPU worker count. [Review the optimization refactor](optimization-refactor/README.md) · [Calibration method](optimization-refactor/performance-routing.md)
 
-CI continues to use the shared gate workflow and `cargo xtask ci` on Ubuntu and
-Windows: formatting, Clippy, workspace tests (including doctests), layering and
-isolated per-package WebAssembly checks. The caller disables the shared
+The engine `session`, UI `ui_snapshots` and automation `perf` targets have
+documented commands. The UI autosave, resource-limit and persistence suites
+also need their own processes because they change global paths or limits.
+Tests in the shared executable can run concurrently across modules. Give each
+test its own temporary paths and keep process-wide settings out of that group.
+
+CI uses the shared gate workflow and `cargo xtask ci` on Ubuntu and Windows
+for formatting, layering, Clippy and workspace tests including doctests.
+The Ubuntu gate also runs the isolated per-package WebAssembly checks.
+Run `cargo xtask wasm` explicitly for that coverage on Windows. The caller disables the shared
 workflow's optional tool installation because this gate uses `cargo test` and
 does not use nextest.
 
@@ -184,7 +188,7 @@ document replacement when identifiers are local to a document.
 
 For saved data, reopen distinctive content in a fresh session. Where GUI and
 automation promise the same result, compare their observable outputs.
-The [CLI integration tests](../apps/texturecraft-cli/tests/cli.rs),
+The [CLI integration tests](../apps/texturecraft-cli/tests/it/process.rs),
 [engine session tests](../crates/engine/tests/session.rs) and
 [UI integration tests](../crates/ui-egui/tests/it) exercise the normal entry
 points.

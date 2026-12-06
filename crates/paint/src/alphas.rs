@@ -275,6 +275,7 @@ impl AlphaImage {
         if !d.is_finite() {
             return 0;
         }
+
         let (mut level, mut size) = (0, BASE as f32);
         while level + 1 < self.levels.len() && size * 0.5 >= d {
             size *= 0.5;
@@ -292,6 +293,7 @@ impl AlphaImage {
         if !(fx > -1.0 && fx < nf && fy > -1.0 && fy < nf) {
             return 0.0;
         }
+
         let (x0, y0) = (fx.floor(), fy.floor());
         let (tx, ty) = (fx - x0, fy - y0);
         let (x0, y0) = (x0 as isize, y0 as isize);

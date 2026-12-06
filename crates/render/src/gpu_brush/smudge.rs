@@ -35,6 +35,8 @@ mod stamp_chunk;
 use stamp_chunk::StampChunk;
 
 fn array_texture(device: &wgpu::Device, size: [u32; 2], layers: u32, format: wgpu::TextureFormat) -> wgpu::Texture {
+    // The shader needs both bindings, even for a stroke that carries only one channel family
+    let size = if layers == 0 { [1, 1] } else { size };
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("tc_pickup_map"),
         size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: layers.max(1) },
@@ -123,7 +125,14 @@ fn alpha_index(scalars: u32, color: bool, layer: u32) -> u32 {
 
 /// Write `coverage` (one image per channel of `layout`) into the source's scalar map after its
 /// value layers, four channels per layer
-fn upload_coverage(queue: &wgpu::Queue, maps: &SourceMaps, layout: &[(Channel, bool, u32)], coverage: &[TileImage]) {
+fn upload_coverage(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    uploads: &mut crate::gpu_memory::UploadBudget,
+    maps: &SourceMaps,
+    layout: &[(Channel, bool, u32)],
+    coverage: &[TileImage],
+) -> Result<(), String> {
     let scalars = layout.iter().filter(|(_, color, _)| !*color).count() as u32;
     let mut indexed: Vec<(u32, &TileImage)> =
         layout.iter().zip(coverage).map(|((_, color, layer), image)| (alpha_index(scalars, *color, *layer), image)).collect();
@@ -139,9 +148,11 @@ fn upload_coverage(queue: &wgpu::Queue, maps: &SourceMaps, layout: &[(Channel, b
                 }
             }
             let layer = scalars.div_ceil(4) + group[0].0 / 4;
+            uploads.before(device, queue, COLOR_ROW_BYTES as usize * TILE as usize)?;
             queue.write_texture(layer_copy(&maps.0, tile, layer), bytemuck::cast_slice(&texels), row_layout(COLOR_ROW_BYTES), extent(TILE, TILE));
         }
     }
+    Ok(())
 }
 
 /// The source of a clone or smudge whose values the CPU evaluated (`source`, laid out as `layout`)
@@ -151,7 +162,7 @@ pub(super) fn upload_source(
     size: [u32; 2],
     source: &[(Channel, TileImage)],
     layout: &[(Channel, bool, u32)],
-) -> SourceMaps {
+) -> Result<SourceMaps, String> {
     upload_source_with(device, queue, size, source, layout, None)
 }
 
@@ -163,16 +174,18 @@ fn upload_source_with(
     source: &[(Channel, TileImage)],
     layout: &[(Channel, bool, u32)],
     coverage: Option<&[TileImage]>,
-) -> SourceMaps {
+) -> Result<SourceMaps, String> {
+    let mut uploads = crate::gpu_memory::UploadBudget::default();
     let maps = source_maps_with(device, size, layout, coverage.is_some());
     if let Some(coverage) = coverage {
-        upload_coverage(queue, &maps, layout, coverage);
+        upload_coverage(device, queue, &mut uploads, &maps, layout, coverage)?;
     }
     let images: Vec<(bool, u32, &TileImage)> = layout.iter().zip(source).map(|((_, color, layer), (_, image))| (*color, *layer, image)).collect();
     for &(_, layer, image) in images.iter().filter(|(color, ..)| *color) {
         for tile in image.allocated() {
             let Some(data) = image.tile(tile.0, tile.1) else { continue };
             let bytes: Vec<u8> = data.as_chunks::<3>().0.iter().flat_map(|&[red, green, blue]| [red, green, blue, 0]).flat_map(u16::to_le_bytes).collect();
+            uploads.before(device, queue, COLOR_ROW_BYTES as usize * TILE as usize)?;
             queue.write_texture(layer_copy(&maps.1, tile, layer), &bytes, row_layout(COLOR_ROW_BYTES), extent(TILE, TILE));
         }
     }
@@ -189,10 +202,11 @@ fn upload_source_with(
                     texels[texel * 4 + component] = value;
                 }
             }
+            uploads.before(device, queue, COLOR_ROW_BYTES as usize * TILE as usize)?;
             queue.write_texture(layer_copy(&maps.0, tile, group[0].0 / 4), bytemuck::cast_slice(&texels), row_layout(COLOR_ROW_BYTES), extent(TILE, TILE));
         }
     }
-    maps
+    Ok(maps)
 }
 
 fn row_layout(bytes_per_row: u32) -> wgpu::TexelCopyBufferLayout {
@@ -279,7 +293,7 @@ impl GpuBrushStroke {
         let (per_chunk, _) = self.smudge_chunking(smudge)?;
 
         let mut params = self.params;
-        params.flags[0] = u32::from(uv);
+        params.flags[0] = self.dab_mode(uv);
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_brush_parameters"),
             contents: bytemuck::bytes_of(&params),
@@ -290,10 +304,7 @@ impl GpuBrushStroke {
         let resolve_inputs = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("tc_smudge_resolve_inputs"),
             layout: &smudge.pipelines.resolve.get_bind_group_layout(0),
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.surface.0) },
-            ],
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
         });
 
         for (dab, tiles, source) in stamps {
@@ -343,6 +354,7 @@ impl GpuBrushStroke {
                         entries: &[
                             wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&self.surface.0) },
+                            wgpu::BindGroupEntry { binding: 12, resource: self.covers.entries.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&self.view) },
                             wgpu::BindGroupEntry { binding: 8, resource: cells.as_entire_binding() },
                             wgpu::BindGroupEntry { binding: 9, resource: scratch.as_entire_binding() },

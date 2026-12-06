@@ -108,7 +108,7 @@ pub struct StackKey {
     roots: Vec<LayerId>,
     /// The layers drawn, without names and other display-only fields.
     layers: Vec<Layer>,
-    pixels: Vec<(LayerId, Option<Channel>, Shared)>,
+    pixels: BTreeMap<(LayerId, Option<Channel>), Shared>,
     baked: (u32, Vec<(BakedMap, usize)>),
     images: Vec<(String, ImageIdentity)>,
     /// The viewport environment, its rotation (bits) and its image when it is an imported one, where Baked Lighting Environment lights with them
@@ -145,15 +145,34 @@ impl StackKey {
         set.bake = Default::default();
 
         let effect_ids: BTreeSet<LayerId> = render_tree.iter().filter_map(|id| project.layers.get(id)).flat_map(effect_ids).collect();
-        let pixel_handles = render_tree
-            .iter()
-            .chain(&effect_ids)
-            .flat_map(|id| {
-                let layer_channels =
-                    Channel::ALL.into_iter().filter_map(move |channel| pixels.layer(*id, channel).map(|image| (*id, Some(channel), Shared(image.clone()))));
-                layer_channels.chain(pixels.masks.get(id).map(|image| (*id, None, Shared(image.clone()))))
-            })
-            .collect();
+        let owners = render_tree.union(&effect_ids).copied();
+        let mut pixel_handles = BTreeMap::new();
+        let subtree_channels = render_tree.len().saturating_add(effect_ids.len()).saturating_mul(Channel::ALL.len());
+
+        // Walking a hash table visits empty buckets too: scan only when it is smaller than the subtree's possible channels
+        if pixels.layers.capacity() < subtree_channels {
+            for (&(id, channel), image) in &pixels.layers {
+                if render_tree.contains(&id) || effect_ids.contains(&id) {
+                    pixel_handles.insert((id, Some(channel)), Shared(image.clone()));
+                }
+            }
+        } else if !pixels.layers.is_empty() {
+            for id in owners.clone() {
+                for channel in Channel::ALL {
+                    if let Some(image) = pixels.layer(id, channel) {
+                        pixel_handles.insert((id, Some(channel)), Shared(image.clone()));
+                    }
+                }
+            }
+        }
+
+        if !pixels.masks.is_empty() {
+            for id in owners {
+                if let Some(image) = pixels.masks.get(&id) {
+                    pixel_handles.insert((id, None), Shared(image.clone()));
+                }
+            }
+        }
 
         let mut referenced_images = BTreeSet::new();
         if !images.is_empty() {
@@ -207,8 +226,7 @@ impl StackKey {
 
 impl StackKey {
     /// The tiles whose pixels differ between `self` and `other` when nothing but painted pixels
-    /// changed (same set, roots, layers, baked maps and images; the same images by id, channel
-    /// and size). None when anything else differs: the caller recomposites everything.
+    /// changed. A changed input on another grid or a different stack requires a full composite.
     pub fn changed_tiles(&self, other: &StackKey) -> Option<BTreeSet<(u32, u32)>> {
         self.changed_paint(other).map(|targets| targets.into_values().flatten().collect())
     }
@@ -225,47 +243,28 @@ impl StackKey {
             return None;
         }
 
-        if self.pixels.len() != other.pixels.len() {
-            return None;
-        }
-
         let size = self.set.size();
         let mut changed = BTreeMap::new();
-        for ((left_id, left_channel, left_image), (right_id, right_channel, right_image)) in self.pixels.iter().zip(&other.pixels) {
-            let (left_image, right_image) = (&left_image.0, &right_image.0);
-            let same_shape = left_id == right_id
-                && left_channel == right_channel
-                && left_image.width() == right_image.width()
-                && left_image.height() == right_image.height()
-                && left_image.comps() == right_image.comps();
-
-            if !same_shape {
-                return None;
-            }
-
-            if left_image.same_tiles(right_image) {
+        let previous = self.pixels.iter().map(|(key, image)| (key, image, other.pixels.get(key)));
+        let added = other.pixels.iter().filter(|(key, _)| !self.pixels.contains_key(*key)).map(|(key, image)| (key, image, None));
+        for (&(id, channel), Shared(image), other) in previous.chain(added) {
+            let other = other.map(|shared| &shared.0);
+            if other.is_some_and(|other| image.same_tiles(other)) {
                 continue;
             }
 
-            // Unchanged resampled instances do not constrain the grid of another target
-            if (left_image.width(), left_image.height()) != size {
+            // A changed resampled instance can affect tiles outside its source grid
+            if (image.width(), image.height()) != size || other.is_some_and(|other| (other.width(), other.height()) != size || image.comps() != other.comps()) {
                 return None;
             }
 
-            let target = if left_channel.is_some() { PaintTarget::Layer(*left_id) } else { PaintTarget::Mask(*left_id) };
-            for tile_y in 0..left_image.tiles_y() {
-                for tile_x in 0..left_image.tiles_x() {
-                    let equal = match (left_image.tile_handle(tile_x, tile_y), right_image.tile_handle(tile_x, tile_y)) {
-                        (None, None) => true,
-                        (Some(left_tile), Some(right_tile)) => Arc::ptr_eq(left_tile, right_tile),
-                        _ => false,
-                    };
-                    if !equal {
-                        changed.entry(target).or_insert_with(BTreeSet::new).insert((tile_x, tile_y));
-                    }
-                }
+            // Creating or removing the first stroke changes only its allocated tiles
+            let target = if channel.is_some() { PaintTarget::Layer(id) } else { PaintTarget::Mask(id) };
+            for tile in image.changed_tiles(other) {
+                changed.entry(target).or_insert_with(BTreeSet::new).insert(tile);
             }
         }
+
         Some(changed)
     }
 }
@@ -282,14 +281,7 @@ impl PartialEq for Shared {
         left_image.width() == right_image.width()
             && left_image.height() == right_image.height()
             && left_image.comps() == right_image.comps()
-            && (left_image.same_tiles(right_image)
-                || (0..left_image.tiles_y()).all(|tile_y| {
-                    (0..left_image.tiles_x()).all(|tile_x| match (left_image.tile_handle(tile_x, tile_y), right_image.tile_handle(tile_x, tile_y)) {
-                        (None, None) => true,
-                        (Some(left_tile), Some(right_tile)) => Arc::ptr_eq(left_tile, right_tile),
-                        _ => false,
-                    })
-                }))
+            && left_image.changed_tiles(Some(right_image)).next().is_none()
     }
 }
 
@@ -569,6 +561,7 @@ fn path(p: &Project, stack: &[LayerId], hot: LayerId) -> Option<Vec<Level>> {
         if at == hot || content.id == hot || !content.is_group() {
             return Some(levels);
         }
+
         list = content.children();
     }
     None
@@ -628,11 +621,31 @@ mod tests {
     #[test]
     fn changed_tiles_lists_only_rewritten_tiles() {
         let (project, mut pixels, id) = painted();
+        let unpainted = key(&project, &pixels);
         pixels.layer_mut(id, Channel::BaseColor, (128, 128)).set(70, 5, &[9, 9, 9, 9]);
         let before = key(&project, &pixels);
         pixels.layer_mut(id, Channel::BaseColor, (128, 128)).set(70, 6, &[1, 1, 1, 1]);
         let after = key(&project, &pixels);
+        assert_eq!(unpainted.changed_tiles(&after), Some(BTreeSet::from([(1, 0)])));
+        assert_eq!(after.changed_tiles(&unpainted), Some(BTreeSet::from([(1, 0)])));
         assert_eq!(before.changed_tiles(&after), Some(BTreeSet::from([(1, 0)])));
+    }
+
+    #[test]
+    fn paint_on_another_set_keeps_the_first_sets_undo_tiles_local() {
+        let (mut project, mut pixels, id) = painted();
+        pixels.layer_mut(id, Channel::BaseColor, (128, 128)).set(70, 5, &[9; 4]);
+        let first = key(&project, &pixels);
+        project.texture_sets.push(TextureSet::new("Other", 1, 128));
+        let other = project.alloc_id();
+        project.insert_layer(1, Layer::new(other, "Paint", LayerKind::Paint, &Channel::ALL), None, false).unwrap();
+        for channel in Channel::ALL {
+            pixels.layer_mut(other, channel, (128, 128)).set(4, 4, &[7; 4][..channel.components() + 1]);
+        }
+
+        assert_eq!(first, key(&project, &pixels));
+        pixels.layer_mut(id, Channel::BaseColor, (128, 128)).set(70, 5, &[3; 4]);
+        assert_eq!(first.changed_tiles(&key(&project, &pixels)), Some(BTreeSet::from([(1, 0)])));
     }
 
     #[test]

@@ -2,7 +2,8 @@ use super::{
     Arc, AtlasMips, ColorPart, IMAGE_ROWS, ImageRegion, ImageRes, RawPlane, RgbaEncoding, RgbaLevel, RgbaRegion, Weak, arrange_images, atlas_texture, levels_of,
 };
 
-use crate::gpu_memory::upload_budget::{UploadBudget, begin_band};
+use crate::gpu_memory::UploadBudget;
+use crate::gpu_memory::upload_reservation::{UploadReservation, begin_band};
 
 pub(crate) struct TileImageAtlas {
     pub(super) images: Vec<Weak<ImageRes>>,
@@ -84,7 +85,7 @@ impl TileImageAtlas {
         color: &[(&Arc<ImageRes>, AtlasMips)],
         raw: &[RawPlane],
         depth: Option<&crate::gpu_image_source::GpuProjectorDepth>,
-        budget: Option<&UploadBudget>,
+        budget: Option<&UploadReservation>,
     ) -> Result<Self, String> {
         let limits = device.limits();
         let size = |image: &Arc<ImageRes>| [image.width.max(1), image.height.max(1)];
@@ -115,14 +116,14 @@ impl TileImageAtlas {
         }
         let texture = atlas_texture(device, extent[0], extent[1], extent[2]);
         let mut pixels = Vec::new();
-        let mut pending = 0;
+        let mut staging = UploadBudget::default();
         let mut upload = |region: &ImageRegion, word: &dyn Fn(usize) -> u32| -> Result<(), String> {
             let [width, height] = region.size;
             for top in (0..height).step_by(IMAGE_ROWS) {
                 let rows = (height - top).min(IMAGE_ROWS as u32);
                 let first = top as usize * width as usize;
                 let n = rows as usize * width as usize;
-                begin_band(device, queue, budget, &mut pending, n as u64 * 4)?;
+                begin_band(device, queue, budget, &mut staging, n * 4)?;
                 pixels.clear();
                 pixels.extend((first..first + n).map(word));
                 queue.write_texture(
@@ -173,7 +174,7 @@ impl TileImageAtlas {
                     }
                     depth.raster_into((device, queue), &job, &texture, region.origin)?;
                     if let Some(budget) = budget {
-                        crate::gpu_memory::upload_budget::drain(device, queue)?;
+                        crate::gpu_memory::upload_reservation::drain(device, queue)?;
                         budget.reserve(bytes)?;
                     }
                 }

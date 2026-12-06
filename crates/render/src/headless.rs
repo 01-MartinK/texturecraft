@@ -84,7 +84,8 @@ fn device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), String
 fn device_with_limits(adapter: &wgpu::Adapter, limits: wgpu::Limits) -> Result<(wgpu::Device, wgpu::Queue), String> {
     // The pipeline cache where the adapter keeps one (Vulkan), as the desktop app asks for it
     let required_features = adapter.features() & wgpu::Features::PIPELINE_CACHE;
-    let desc = wgpu::DeviceDescriptor { label: Some("tc_headless"), required_features, required_limits: limits, ..Default::default() };
+    let mut desc = wgpu::DeviceDescriptor { label: Some("tc_headless"), required_features, required_limits: limits, ..Default::default() };
+    crate::gpu_memory::configure_device_memory(adapter, &mut desc);
     pollster::block_on(adapter.request_device(&desc)).map_err(|e| format!("no GPU device on {}: {e}", adapter.get_info().name))
 }
 
@@ -137,6 +138,7 @@ impl Headless {
                 shared_test_device: true,
             });
         }
+
         Self::from_adapter(test_adapter()?, crate::device_limits, Some(turn))
     }
 
@@ -194,9 +196,7 @@ impl Headless {
 
     /// Render a frame and read it back as RGBA8 (sRGB-encoded).
     pub fn render(&mut self, frame: &crate::Frame) -> Option<(u32, u32, Vec<u8>)> {
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_headless") });
-        self.renderer.prepare(&self.device, &self.queue, &mut enc, frame);
-        self.queue.submit([enc.finish()]);
+        self.renderer.submit_view(&self.device, &self.queue, frame);
         self.renderer.read_view(&self.device, &self.queue, frame.view_id)
     }
 }

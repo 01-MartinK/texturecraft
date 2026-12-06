@@ -538,7 +538,7 @@ pub(super) fn compose_captures(
 
         // Warm inputs can arrive on a later frame. A preceding capture must leave them intact on retry.
         let key = super::gpu_compositor::micro_input_key(ts, capture.slot);
-        compositor.compose(gpu, &capture.program, (key, size, 0, None), &targets, &mut None)?;
+        compositor.compose(gpu, &capture.program, (key, size, 0, None), &targets, &mut crate::mips_dirty::MipsDirty::Clean)?;
         let height = textures.get(DisplayKind::Height as usize).ok_or("The micro anchor height capture is missing.")?;
         heights.push((capture.anchor, height.create_view(&Default::default())));
     }

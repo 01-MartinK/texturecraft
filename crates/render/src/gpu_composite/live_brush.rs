@@ -36,20 +36,21 @@ impl LiveBrush {
             LiveBrushTarget::Layer { values, .. } => values.values().flatten().all(|v| v.is_finite()),
             LiveBrushTarget::Mask { value, .. } => value.is_finite(),
         };
-        let fits = |view: &wgpu::TextureView| (view.texture().width(), view.texture().height()) == size;
+        let fits = |view: &wgpu::TextureView, layer: u32| {
+            let texture = view.texture();
+            (texture.width(), texture.height()) == size && layer < texture.depth_or_array_layers()
+        };
 
         // The descriptor reserves 2 component bits, 12 value-layer bits and 15 scalar-alpha-layer bits
         let carried_fits = self.carried.as_ref().is_none_or(|carried| {
-            fits(&carried.scalars)
-                && fits(&carried.colors)
-                && carried.channels.iter().all(|(channel, slot)| {
-                    let values = if slot.color { &carried.colors } else { &carried.scalars };
-                    slot.color == (channel.components() == 3)
-                        && slot.component < 4
-                        && slot.layer < 1 << 12
-                        && slot.layer < values.texture().depth_or_array_layers()
-                        && slot.alpha.is_none_or(|layer| layer < 1 << 15 && layer < carried.scalars.texture().depth_or_array_layers())
-                })
+            carried.channels.iter().all(|(channel, slot)| {
+                let values = if slot.color { &carried.colors } else { &carried.scalars };
+                slot.color == (channel.components() == 3)
+                    && slot.component < 4
+                    && slot.layer < 1 << 12
+                    && fits(values, slot.layer)
+                    && slot.alpha.is_none_or(|layer| layer < 1 << 15 && fits(&carried.scalars, layer))
+            })
         });
         if !carried_fits {
             return Err("The live clone values do not match the texture set.");
@@ -89,8 +90,8 @@ mod tests {
     #[test]
     fn carried_layers_must_exist_in_their_maps() {
         let Some(gpu) = Headless::for_required_tests() else { return };
-        let texture = |layers, format| {
-            let size = wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: layers };
+        let texture = |side, layers, format| {
+            let size = wgpu::Extent3d { width: side, height: side, depth_or_array_layers: layers };
             let usage = wgpu::TextureUsages::TEXTURE_BINDING;
             gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("tc_live_brush_test"),
@@ -103,22 +104,23 @@ mod tests {
                 view_formats: &[],
             })
         };
-        let brush = |scalar_layers, layer, alpha| LiveBrush {
+        let brush = |channel: Channel, scalar_layers, layer, alpha| LiveBrush {
             target: LiveBrushTarget::Mask { effect: LayerId(1), value: 1.0, image: None },
             opacity: 1.0,
             erase: false,
-            alpha: texture(1, wgpu::TextureFormat::R16Uint).create_view(&Default::default()),
+            alpha: texture(4, 1, wgpu::TextureFormat::R16Uint).create_view(&Default::default()),
             stencil: None,
             carried: Some(LiveCarried::new(
-                &texture(scalar_layers, wgpu::TextureFormat::R16Uint),
-                &texture(1, wgpu::TextureFormat::Rgba16Uint),
+                &texture(4, scalar_layers, wgpu::TextureFormat::R16Uint),
+                &texture(1, 1, wgpu::TextureFormat::Rgba16Uint),
                 [0; 2],
-                BTreeMap::from([(Channel::Roughness, CarriedSlot { color: false, layer, component: 0, alpha })]),
+                BTreeMap::from([(channel, CarriedSlot { color: channel.components() == 3, layer, component: 0, alpha })]),
             )),
         };
 
-        assert!(brush(1, 0, Some(1)).validate((4, 4)).is_err(), "alpha layer 1 of a one-layer map");
-        assert!(brush(1, 1, None).validate((4, 4)).is_err(), "value layer 1 of a one-layer map");
-        assert!(brush(2, 1, Some(1)).validate((4, 4)).is_ok(), "layers 1 of a two-layer map");
+        assert!(brush(Channel::Roughness, 1, 0, Some(1)).validate((4, 4)).is_err(), "alpha layer 1 of a one-layer map");
+        assert!(brush(Channel::Roughness, 1, 1, None).validate((4, 4)).is_err(), "value layer 1 of a one-layer map");
+        assert!(brush(Channel::Roughness, 2, 1, Some(1)).validate((4, 4)).is_ok(), "layers 1 of a two-layer map");
+        assert!(brush(Channel::BaseColor, 1, 0, None).validate((4, 4)).is_err(), "a channel cannot sample a one-texel placeholder as a full atlas");
     }
 }

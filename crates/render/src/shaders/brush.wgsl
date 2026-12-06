@@ -8,7 +8,8 @@ struct Params {
     mesh: vec4<f32>, // center and radius of the normalized UV surface
     ortho: vec4<f32>, // orthographic ray direction and enable
     shape: vec4<f32>, // alpha extents, roundness, contrast
-    alpha_rotation: vec4<f32>, // sine and cosine of the alpha angle
+    alpha_rotation: vec2<f32>, // sine and cosine of the alpha angle
+    surface_size: vec2<u32>,
     flags: vec4<u32>, // UV mode, culling, invert brush tip, quick-mask mode
     stamp_blending: u32,
     // Scalars keep the Rust layout (a vec2 would align to 8 bytes)
@@ -282,11 +283,21 @@ fn copy_visible(dab: Dab, point: vec3<f32>, view: BrushView) -> bool {
 }
 
 // A clone contributes only on covered source texels inside the UV islands
+// UV dabs need only a coverage bit. The compositor packs 32 adjacent texels per word.
+fn brush_surface_hit(pixel: vec2<u32>) -> vec2<u32> {
+    if params.flags.x == 2u {
+        let pitch = (params.surface_size.x + 31u) / 32u;
+        let word = covers[pixel.y * pitch + pixel.x / 32u];
+        return vec2(select(NONE, 0u, (word & (1u << (pixel.x % 32u))) != 0u), 0u);
+    }
+    return textureLoad(uv_surface, vec2<i32>(pixel), 0).xy;
+}
+
 fn clone_factor(pixel: vec2<u32>, offset: u32) -> f32 {
     if params.clone_mode == 0u { return 1.0; }
     let source = vec2<i32>(pixel) + vec2(params.clone_x, params.clone_y);
-    if any(source < vec2(0)) || any(source >= vec2<i32>(textureDimensions(uv_surface))) { return 0.0; }
-    if textureLoad(uv_surface, source, 0).x == NONE { return 0.0; }
+    if any(source < vec2(0)) || any(source >= vec2<i32>(params.surface_size)) { return 0.0; }
+    if brush_surface_hit(vec2<u32>(source)).x == NONE { return 0.0; }
     if params.clone_mode != CLONE_COVERAGE { return 1.0; }
     if offset == 0u { return 0.0; }
     let local = pixel % 64u;
@@ -327,7 +338,7 @@ fn texel_surface(triangle: u32, weights: vec3<f32>) -> TexelSurface {
     let world_cross = cross(b.position.xyz - a.position.xyz, c.position.xyz - a.position.xyz);
     surface.geometric = unit(world_cross, vec3(0.0));
     if alpha_kind == LIBRARY_ALPHA_KIND {
-        let size = vec2<f32>(textureDimensions(uv_surface));
+        let size = vec2<f32>(params.surface_size);
         let uv_a = vec2(a.position.w, a.normal.w);
         let uv_b = vec2(b.position.w, b.normal.w);
         let uv_c = vec2(c.position.w, c.normal.w);
@@ -429,7 +440,7 @@ fn owner_surface(pixel: vec2<u32>, hit: vec2<u32>) -> TexelSurface {
     // Recover full barycentric weights near normal cancellation before using the dab normal
     let packed_error = 4.0 / 65535.0;
     if dot(interpolated, interpolated) <= packed_error * packed_error {
-        let size = vec2<f32>(textureDimensions(uv_surface));
+        let size = vec2<f32>(params.surface_size);
         let uv_a = vec2(a.position.w, a.normal.w) * size;
         let uv_b = vec2(b.position.w, b.normal.w) * size;
         let uv_c = vec2(c.position.w, c.normal.w) * size;
@@ -447,7 +458,7 @@ fn stroke_alpha(pixel: vec2<u32>, first: u32, count: u32, mask: u32, source: u32
     var coverage = textureLoad(alpha_in, vec2<i32>(pixel), 0).x;
     let limit = quick_limit(pixel, mask) * clone_factor(pixel, source);
     if limit == 0.0 { return coverage; }
-    let hit = textureLoad(uv_surface, vec2<i32>(pixel), 0).xy;
+    let hit = brush_surface_hit(pixel);
     if hit.x == NONE { return coverage; }
 
     let uv_mode = params.flags.x != 0u;

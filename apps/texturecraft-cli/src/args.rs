@@ -388,17 +388,21 @@ fn batch_would_replace(a: &BatchArgs) -> Result<(), UsageError> {
     let Ok(text) = std::fs::read_to_string(&a.script) else {
         return Ok(());
     };
+
     let Ok(script) = serde_json::from_str::<Value>(&text) else {
         return Ok(());
     };
+
     let field = |name: &str| script.get(name).and_then(Value::as_str);
     let Some(output) = field("save") else {
         return Ok(());
     };
+
     let input = field("open").unwrap_or("builtin:material_ball");
     if input.starts_with("builtin:") {
         return if a.in_place { Err(UsageError::InPlaceNotUsed) } else { Ok(()) };
     }
+
     let input = Path::new(input);
     let output = Path::new(output);
     match (same_project(output, input), a.in_place) {
@@ -466,6 +470,7 @@ pub(crate) fn parse(args: &[OsString], window: &dyn Fn() -> bool) -> Result<Cli,
     if token_flag_without_bridge {
         return Err(UsageError::TokenNeedsBridge.into_clap("mcp"));
     }
+
     cli.command.check(window).map_err(|(sub, e)| e.into_clap(sub))?;
     Ok(cli)
 }

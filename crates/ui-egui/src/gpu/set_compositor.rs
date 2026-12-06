@@ -42,9 +42,8 @@ pub(super) struct SetCompositor {
     /// The environment the current program lights with, when it reads it (P6's Baked Lighting
     /// Environment): a turned or changed environment compiles the program again
     pub(super) environment: Option<LitEnvironment>,
-    /// The GPU reported the program's pipelines still compiling: keep the last result (no CPU
-    /// fallback) and plan the program again
-    pub(super) pending: Arc<AtomicBool>,
+    /// The renderer needs another frame to finish this submission
+    pending: super::composite_submission::PendingComposite,
     /// The GPU reported a device error for the last composite, whose dirty tiles were already taken: the next
     /// composite redraws the whole set (no CPU fallback) so what that one missed shows with it
     pub(super) missed: Arc<AtomicBool>,
@@ -255,6 +254,12 @@ impl SetCompositor {
         mask: Option<LayerId>,
         underlay_budget: u64,
     ) -> Result<Option<Arc<CompositeProgram>>, &'static str> {
+        let submitted = self.pending.get().cloned();
+        let waited = submitted.is_some();
+        if waited {
+            self.pending = Arc::default();
+        }
+
         let cache = session.caches.get(ts).ok_or(n_("The texture set is missing."))?;
         let key = CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift };
         #[cfg(not(target_arch = "wasm32"))]
@@ -350,23 +355,25 @@ impl SetCompositor {
         };
 
         // A program lit by the environment is current only while the environment stays as it was
-        let waited = self.pending.swap(false, Ordering::AcqRel);
         let underlay_drawn = self.underlay_drawn.as_ref().is_none_or(|drawn| drawn.load(Ordering::Acquire));
 
         // If the frame was dropped before drawing, its acknowledgement has only this owner
         let dropped = self.underlay_drawn.as_ref().is_some_and(|drawn| Arc::strong_count(drawn) == 1 && !drawn.load(Ordering::Acquire));
-        let same_material = self.current == Some(key) && !dropped && same_underlay && self.environment.as_ref().is_none_or(|lit| lit.matches(session));
+        let same_inputs = self.current == Some(key) && same_underlay && self.environment.as_ref().is_none_or(|lit| lit.matches(session));
+        let same_material = same_inputs && !dropped;
         let current = same_material && !waited;
         let unchanged_stroke = self.stroke == stroke_id;
-        if same_material
-            && waited
-            && unchanged_stroke
-            && stroke.is_none()
+        let settled = unchanged_stroke && stroke.is_none_or(|(_, tiles)| tiles.is_empty());
+
+        // A staged full redraw resumes only for the selection it started with and without a stroke
+        let resumable = self.redraw.as_ref().is_none_or(|redraw| stroke.is_none() && redraw.selection == session.selected_layer());
+        if same_inputs
+            && settled
+            && resumable
             && !self.missed.load(Ordering::Acquire)
-            && let Some(redraw) = &self.redraw
-            && redraw.selection == session.selected_layer()
+            && let Some(program) = submitted
         {
-            return Ok(Some(redraw.program.clone()));
+            return Ok(Some(program));
         }
         let had_redraw = self.redraw.take().is_some();
         let device_missed = self.missed.load(Ordering::Acquire);
@@ -383,7 +390,7 @@ impl SetCompositor {
             self.redraw_retry = None;
         }
         let interrupted = had_redraw && waited;
-        if current && !retry_redraw && unchanged_stroke && stroke.is_none_or(|(_, tiles)| tiles.is_empty()) {
+        if current && !retry_redraw && settled {
             return Ok(None);
         }
 
@@ -536,6 +543,10 @@ impl SetCompositor {
                 return Err(reason);
             }
         };
+        if let Some(tiles) = changed_tiles {
+            let margin = if padding.is_some() { texturecraft_engine::session::DISPLAY_PADDING } else { 0 };
+            program.separate_dirty_tiles(tiles, key.size, shift, margin);
+        }
         if let Some(padding) = &padding {
             program.set_coverage(padding.clone(), texturecraft_engine::session::DISPLAY_PADDING);
         }
@@ -584,6 +595,7 @@ impl SetCompositor {
         }
         self.current = Some(key);
         self.stroke = stroke_id;
+        self.pending = Arc::default();
         Ok(Some(program))
     }
 }

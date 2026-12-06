@@ -18,6 +18,13 @@ fi
 
 SITE="$ROOT/dist/web"
 [[ -f "$SITE/index.html" ]] || { echo "error: $SITE/index.html missing; run without --skip-build" >&2; exit 1; }
+for asset in "$ROOT/vendor/egui-phosphor/res/Phosphor.ttf" "$ROOT/assets/hdr/studio_small_09_512.hdr"; do
+  packaged="$SITE/$(basename "$asset")"
+  if ! cmp -s "$asset" "$packaged"; then
+    echo "error: missing or stale browser asset $packaged; rebuild the site" >&2
+    exit 1
+  fi
+done
 # Paths must be relative so the site works under any prefix (public_url = "./" in Trunk.toml).
 if grep -Eq '(src|href)="/[^/]' "$SITE/index.html"; then
   echo "error: $SITE/index.html has root-absolute URLs; it would break when served from a sub-path" >&2

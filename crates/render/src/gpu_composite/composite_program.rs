@@ -1,12 +1,13 @@
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use super::INPUT_LAYER;
 use super::{MaterialUnderlay, generator_p2, generator_p3a, gpu_curvature, p3b};
+use std::sync::OnceLock;
 
 use super::{
     ANCHOR_PUBLISH_LAYER, ANCHOR_PUBLISH_MASK, Arc, BEGIN_GROUP, BTreeMap, BakedInputs, BakedMaps, BlendMode, COLOR_SELECTION_OPCODE, Channel, CompositeRegion,
     ContentsOffset, DisplayKind, END_GROUP, Effect, EffectKind, EnvironmentSh, FilterPlan, GeometryMasks, GpuStencil, GroupPlan, IdBake, ImageStore,
     LOOKUP_WORDS, LateEnvironment, LayerId, LayerKind, LiveBrush, MaterialImages, Mesh, NO_TRI, NOOP_EFFECT_OPCODE, Operation, PaintInputs, PixelStore,
-    ProceduralInputs, Project, Source, StackWork, TILE_GENERATOR_OPCODE, TileImage, TilePatterns, UvGBuffer, Zeroable, bind_generator_sources,
+    ProceduralInputs, Project, Source, StackWork, TILE, TILE_GENERATOR_OPCODE, TileImage, TilePatterns, UvGBuffer, Zeroable, bind_generator_sources,
     bind_input_sources, bind_tile_source, blend_code, blends_per_channel, channel_filter, channel_slot, compile_mask, content_depends_on_channel,
     content_deposit, content_filter, content_paint, display_bit, fill_projection, fill_source_operation, groups, needs_surface, packages, placed,
     register_decal, sparse_channel, stack, udim,
@@ -18,6 +19,8 @@ const MAX_PADDING_SEARCH_RADIUS: u32 = 15;
 
 #[derive(Debug)]
 pub struct CompositeProgram {
+    /// Allocated only after an OOM and retired when the submission's inputs or output change
+    pub(crate) retry_identity: OnceLock<Arc<()>>,
     pub(super) underlay: Option<Arc<MaterialUnderlay>>,
     pub(super) below_cache: Option<super::below_cache::BelowPlan>,
     pub(super) cached_suffix: Option<Box<Self>>,
@@ -36,6 +39,7 @@ pub struct CompositeProgram {
     /// A live clone's or smudge's carried values on the device
     pub(super) brush_carried: Option<super::LiveCarried>,
     pub(crate) region: Option<CompositeRegion>,
+    pub(super) separate_regions: Option<[CompositeRegion; 2]>,
     pub(super) coverage: Option<(Arc<UvGBuffer>, u32)>,
     pub(super) surface: Option<(Arc<Mesh>, Arc<UvGBuffer>)>,
     pub(super) needs_surface: bool,
@@ -84,6 +88,20 @@ impl CompositeProgram {
             && !self.micro.captures_anchors()
     }
 
+    pub(crate) fn output(&self) -> super::CompositeOutput {
+        if self.is_mask_preview() {
+            super::CompositeOutput::Mask
+        } else if self.is_thumbnail() {
+            super::CompositeOutput::Thumbnail
+        } else {
+            super::CompositeOutput::Material
+        }
+    }
+
+    pub(crate) fn surface_grid(&self) -> Option<&Arc<UvGBuffer>> {
+        self.surface.as_ref().map(|(_, grid)| grid)
+    }
+
     /// The part of the set the program composites; None for the whole set
     pub fn region(&self) -> Option<CompositeRegion> {
         self.region
@@ -96,6 +114,8 @@ impl CompositeProgram {
         if self.mask_preview || self.is_capture() || self.underlay.is_some() {
             return;
         }
+
+        self.retry_identity.take();
 
         // The raw material snapshot still applies when an upper effect reads a lower
         // anchor or the live stack in a prepare pass. Keep those prepare passes intact.
@@ -153,6 +173,7 @@ impl CompositeProgram {
         if suffix.filters.stages.iter().any(|stage| stage.anchor.is_some()) {
             return;
         }
+        self.retry_identity.take();
         below.skip_fields = true;
         suffix.below_cache = Some(super::below_cache::BelowPlan {
             identity: below.identity.clone(),
@@ -163,8 +184,54 @@ impl CompositeProgram {
             words: below.words,
         });
         suffix.display_outputs = self.display_outputs;
+
+        // Split regions were planned for the region this suffix replaces
+        if suffix.region != self.region {
+            self.separate_regions = None;
+        }
         self.region = suffix.region;
         self.cached_suffix = Some(Box::new(suffix));
+    }
+
+    /// Split a sparse paint update only when both expanded regions save substantial display work.
+    pub fn separate_dirty_tiles(&mut self, tiles: &std::collections::BTreeSet<(u32, u32)>, size: (u32, u32), shift: u32, padding: u32) {
+        const MIN_JOINED_TILE_AREAS: u64 = 2;
+        const FILTERED_SAVING_DIVISOR: u64 = 3;
+        const POINTWISE_SAVING_DIVISOR: u64 = 2;
+        self.retry_identity.take();
+        self.separate_regions = None;
+        let Some(whole) = self.region else { return };
+        if tiles.len() < 2 {
+            return;
+        }
+
+        let extent = crate::renderer::display_dims(size, shift);
+        let area = |region: CompositeRegion| {
+            let (min, max) = region.viewport(shift, extent).bounds();
+            u64::from(max[0].saturating_sub(min[0])) * u64::from(max[1].saturating_sub(min[1]))
+        };
+        let joined = area(whole);
+
+        let tile_area = u64::from(TILE).pow(2);
+        if joined <= MIN_JOINED_TILE_AREAS * tile_area {
+            return;
+        }
+
+        // The filtered two-tile replay amortizes a second dispatch at a smaller area saving
+        let divisor = if self.filters.reach > 0 { FILTERED_SAVING_DIVISOR } else { POINTWISE_SAVING_DIVISOR };
+        let minimum_saving = joined.div_ceil(divisor).max(tile_area);
+        let axis = usize::from(whole.max[1] - whole.min[1] > whole.max[0] - whole.min[0]);
+        let middle = whole.min[axis].midpoint(whole.max[axis]);
+        let left = |&(x, y): &(u32, u32)| [x, y][axis].saturating_mul(TILE) < middle;
+        let bounds = |part| {
+            let region = CompositeRegion::from_tiles(tiles.iter().copied().filter(|tile| left(tile) == part))?;
+            self.filters.expand(Some(region.expanded(padding)), size)
+        };
+        if let (Some(a), Some(b)) = (bounds(true), bounds(false))
+            && joined.saturating_sub(area(a).saturating_add(area(b))) >= minimum_saving
+        {
+            self.separate_regions = Some([a, b]);
+        }
     }
 
     /// Maximum size of a resident linear material underlay for this device.
@@ -182,6 +249,7 @@ impl CompositeProgram {
             return Err("The GPU layer stack reads across the CPU material boundary.");
         }
 
+        self.retry_identity.take();
         for channel in Channel::ALL.into_iter().filter(|&channel| underlay.has_channel(channel)) {
             self.display_outputs |= display_bit(DisplayKind::of_channel(channel));
         }
@@ -217,6 +285,7 @@ impl CompositeProgram {
             super::ChannelKind::Signed => 1,
             super::ChannelKind::Scalar | super::ChannelKind::NormalMap => 2,
         };
+        self.retry_identity.take();
         self.thumb = [if flat { 1 } else { 2 }, super::channel_slot(channel), encoding, 0];
         self.display_outputs = display_bit(DisplayKind::BaseColor);
         Ok(())
@@ -225,6 +294,7 @@ impl CompositeProgram {
     /// Mark the preview for direct bin encoding before any display quantization.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_histogram_output(&mut self) {
+        self.retry_identity.take();
         // 3 = linear RGB, 4 = signed scalar, 5 = unsigned scalar or mask.
         self.thumb[2] = if self.mask_preview { 5 } else { self.thumb[2] + 3 };
     }
@@ -250,6 +320,7 @@ impl CompositeProgram {
             slots |= super::channel_slot(channel) << (8 * k);
             encodings |= encoding << (2 * k);
         }
+        self.retry_identity.take();
         self.thumb[1..4].copy_from_slice(&[slots, encodings, channels.len() as u32]);
         self.display_outputs = display_bit(DisplayKind::Normal);
         Ok(())
@@ -262,6 +333,7 @@ impl CompositeProgram {
 
     /// Write `capture`'s four f32 per texel in place of the display maps (a mask preview: its mask)
     pub fn set_capture(&mut self, capture: super::FlattenCapture) {
+        self.retry_identity.take();
         self.capture = Some(capture);
         self.display_outputs = display_bit(DisplayKind::BaseColor);
     }
@@ -307,12 +379,14 @@ impl CompositeProgram {
 
     /// Let the shader sample the nearest covered UV texel for island padding.
     pub fn set_coverage(&mut self, coverage: Arc<UvGBuffer>, radius: u32) {
+        self.retry_identity.take();
         self.coverage = Some((coverage, if self.mask_preview || self.is_thumbnail() { 0 } else { radius.min(MAX_PADDING_SEARCH_RADIUS) }));
     }
 
     /// Resolve named images used by authored fills, decals and Tile Generators, and the
     /// environment's diffuse light (an imported environment is an image).
     pub fn set_tile_images(&mut self, images: &ImageStore) {
+        self.retry_identity.take();
         self.tile_patterns.set_images(images);
         self.material_images.set_images(images);
         self.micro.set_images(images);
@@ -353,12 +427,14 @@ impl CompositeProgram {
     #[cfg(test)]
     pub(super) fn set_environment(&mut self, environment: &EnvironmentSh) {
         if let Some(late) = &mut self.environment {
+            self.retry_identity.take();
             late.set(environment);
         }
     }
 
     /// Mesh-space projections and generators share the viewport's surface and bake inputs.
     pub fn set_surface_inputs(&mut self, mesh: &Arc<Mesh>, gbuf: &Arc<UvGBuffer>, baked: Option<&BakedMaps>) -> Result<(), &'static str> {
+        self.retry_identity.take();
         let bounds = mesh.bounds();
         self.material_images.set_surface(mesh, bounds);
         if self.needs_surface || !self.geometry.parts.is_empty() {
@@ -862,6 +938,7 @@ impl CompositeProgram {
         generator_p2::compile_captures(&mut procedural.micro, project, pixels, ts, remaining, brush_alpha.is_some())?;
 
         Ok(Self {
+            retry_identity: OnceLock::new(),
             underlay: None,
             below_cache: None,
             cached_suffix: None,
@@ -879,6 +956,7 @@ impl CompositeProgram {
             brush_stencil,
             brush_carried,
             region,
+            separate_regions: None,
             coverage: None,
             surface: None,
             needs_surface,
@@ -964,6 +1042,7 @@ impl CompositeProgram {
         generator_p2::compile_captures(&mut procedural.micro, project, pixels, ts, &mut remaining, brush_alpha.is_some())?;
 
         Ok(Self {
+            retry_identity: OnceLock::new(),
             underlay: None,
             below_cache: None,
             cached_suffix: None,
@@ -981,6 +1060,7 @@ impl CompositeProgram {
             brush_stencil,
             brush_carried,
             region,
+            separate_regions: None,
             coverage: None,
             surface: None,
             needs_surface,

@@ -1,5 +1,6 @@
 use super::{Arc, IdBake, ROWS, Weak, input_texture, write_input};
-use crate::gpu_memory::upload_budget::{UploadBudget, begin_band};
+use crate::gpu_memory::UploadBudget;
+use crate::gpu_memory::upload_reservation::{UploadReservation, begin_band};
 
 pub(super) struct IdBakeCache {
     pub(super) size: [u32; 2],
@@ -10,7 +11,7 @@ pub(super) struct IdBakeCache {
 }
 
 impl IdBakeCache {
-    pub(super) fn upload(device: &wgpu::Device, queue: &wgpu::Queue, id_bake: &IdBake, budget: Option<&UploadBudget>) -> Result<Self, String> {
+    pub(super) fn upload(device: &wgpu::Device, queue: &wgpu::Queue, id_bake: &IdBake, budget: Option<&UploadReservation>) -> Result<Self, String> {
         let [width, height] = id_bake.size;
 
         // Pack four RGB words per texel so complete bake rows can upload directly
@@ -29,11 +30,11 @@ impl IdBakeCache {
         let row_words = width as usize * 4;
         let word_count = width as usize * height as usize * 3;
         let mut tail_row = Vec::new();
-        let mut pending = 0;
+        let mut staging = UploadBudget::default();
         for (band, source) in id_bake.data[..word_count].chunks(row_words * ROWS as usize).enumerate() {
             let rows = source.len() / row_words;
             let bytes = source.len().div_ceil(row_words) * row_words * size_of::<f32>();
-            begin_band(device, queue, budget, &mut pending, bytes as u64)?;
+            begin_band(device, queue, budget, &mut staging, bytes)?;
             let top = band as u32 * ROWS;
             let (full, tail) = source.split_at(rows * row_words);
             if rows > 0 {
