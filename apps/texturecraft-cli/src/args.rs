@@ -71,14 +71,15 @@ pub(crate) enum Command {
     /// MCP server on stdio: the open window, or a session without one
     ///
     /// While agents may use TextureCraft (Edit › Settings › AI Agents › Let AI agents use this
-    /// window, or with the suite's AI-MCP flag ArtCraft Launcher › Settings › AI agents), each tool call goes to the open
-    /// window, found by itself: no port or token to configure.
-    /// Its files are opened and saved only in the agent folders of Edit › Settings › AI Agents
-    /// (Documents/ArtCraft/Agents/TextureCraft by default; the roots, when given, replace them).
-    /// Otherwise, and with --headless, a session without a window, with file access only below the
-    /// roots, which it then needs. While TextureCraft is closed, Edit › Settings › AI Agents › When
-    /// TextureCraft Is Closed decides (--when-closed overrides it): open it, work without a window, or
-    /// report an error. `--bridge` is deprecated.
+    /// window, or with the suite's AI-MCP flag ArtCraft Launcher › Settings › AI agents), each tool
+    /// call goes to the open window, found by itself: no port or token to configure.
+    /// Its files are opened and saved only in the agent folders (Documents/ArtCraft/Agents/TextureCraft
+    /// by default, set in Edit › Settings › AI Agents with the AI-MCP flag; the roots, when given,
+    /// replace them). Otherwise, and with --headless, a session without a window, with file access
+    /// only below the roots, which it then needs. While TextureCraft is closed, --when-closed decides
+    /// (with the AI-MCP flag, also Edit › Settings › AI Agents › When TextureCraft Is Closed): open
+    /// it, work without a window, or report an error. A session that went without a window stays so
+    /// until the MCP client restarts it. `--bridge` is deprecated.
     Mcp(McpArgs),
     /// JSON lines ({"id","method","params"}) on stdio, or on 127.0.0.1:<port> with a token
     Serve(ServeArgs),
@@ -422,7 +423,8 @@ impl McpArgs {
 
 impl Command {
     /// What clap can't check: the files a command would replace, and flags for another mode.
-    /// `window` says whether `mcp` can find the open window (the suite's AI-MCP flag and a settings folder).
+    /// `window` says whether `mcp` can find the open window (a settings folder, and the suite's AI-MCP
+    /// flag or TextureCraft's own consent).
     fn check(&self, window: &dyn Fn() -> bool) -> Result<(), (&'static str, UsageError)> {
         match self {
             Command::Run(a) => match (&a.output, a.in_place) {

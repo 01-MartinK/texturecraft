@@ -186,15 +186,21 @@ claude mcp add texturecraft -- /abs/path/to/texturecraft-cli mcp --headless --re
 ```
 
 **In the open window**: turn agents on in TextureCraft, under **Edit ▸ Settings ▸ AI Agents**: tick
-**Let AI agents use this window** (off by default; **Allow Agent Control** off still refuses
-agents, and a Control Port saved by an earlier version turns it on once). Then register plain `texturecraft-cli mcp` (no `--headless`, no roots): each tool
-call goes to the open window, which `mcp` finds by itself through the connection file the window
-publishes in its settings folder (no port or token in the client's configuration), with files in
-`Documents/ArtCraft/Agents/TextureCraft`. With the suite's `AI-MCP` flag, the *AI agents* switch in
-the ArtCraft settings decides instead, and the page also sets the folders and what happens while
-TextureCraft is closed. While agents are off, plain `mcp` works without a window and needs both
-roots, as above. (`texturecraft --control <port>` with `mcp --bridge <port>` still works for now,
-but is deprecated.)
+**Let AI agents use this window** (off by default, also when an earlier version saved a Control
+Port; **Allow Agent Control** off still refuses agents). With the suite's `AI-MCP` flag, the *AI
+agents* switch in the ArtCraft settings decides instead, and the page also sets the agent folders and
+what happens while TextureCraft is closed. Then register plain `texturecraft-cli mcp` (no
+`--headless`, no roots): tool calls go to the open window, which `mcp` finds by itself through the
+connection file the window publishes in its settings folder (no port or token in the client's
+configuration). Its files are opened and saved in the agent folders, by default
+`Documents/ArtCraft/Agents/TextureCraft` (folders saved on that page win, also after the flag is
+gone). A session that went without a window (TextureCraft closed, or agents off) stays so until
+the MCP client restarts it: restart it after opening TextureCraft or turning agents on. While agents
+are off when it starts, plain `mcp` works without a window and needs both roots, as above; with the
+`AI-MCP` flag it starts without them, and while the switch keeps agents out it then reaches files
+only below roots given to it (none without them). **Allow Agent Control** and the consent govern this agent link only: `texturecraft
+--control <port>` starts its own control server whatever they say, which `mcp --bridge <port>` can
+use (still works for now, but deprecated).
 
 ```sh
 claude mcp add texturecraft -- /abs/path/to/texturecraft-cli mcp
