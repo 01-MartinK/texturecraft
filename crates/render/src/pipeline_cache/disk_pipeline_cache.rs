@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -6,15 +7,18 @@ use std::sync::{Mutex, PoisonError};
 
 use super::{create, file_name};
 
-const SNAPSHOT_MAGIC: &[u8] = b"TCPC\x01";
+const SNAPSHOT_MAGIC: &[u8] = b"TCPC\x02";
+const UNINDEXED_SNAPSHOT_MAGIC: &[u8] = b"TCPC\x01";
 
 pub(crate) struct DiskPipelineCache {
     pub(crate) cache: wgpu::PipelineCache,
     path: PathBuf,
+    /// Pipeline keys compiled into the aggregate, loaded with the same snapshot
+    aggregate_keys: Mutex<BTreeSet<u64>>,
     /// Pipelines compiled since the file was last written
     unsaved: AtomicBool,
     save_lock: Mutex<()>,
-    /// Only the holder may replace the aggregate snapshot. Overlapping sessions use per-pass files.
+    /// Only the holder may replace the aggregate snapshot
     writer: Option<std::fs::File>,
 }
 
@@ -30,55 +34,78 @@ impl DiskPipelineCache {
         let path = folder.join(file_name(&device.adapter_info(), app_version)?);
         let writer = std::fs::create_dir_all(folder).ok().and_then(|()| Self::lock_file(&path).ok()).filter(|file| file.try_lock().is_ok());
         let file = std::fs::read(&path).ok();
-        let cache = Self::load(device, &path, file.as_deref());
-        Some(Self { cache, path, unsaved: AtomicBool::new(false), save_lock: Mutex::new(()), writer })
+        let snapshot = file.as_deref().and_then(Self::snapshot);
+        let mut aggregate_keys = BTreeSet::new();
+        let cache = snapshot
+            .and_then(|(keys, data)| {
+                let cache = Self::load(device, &path, data)?;
+                aggregate_keys.extend(keys.as_chunks::<8>().0.iter().copied().map(u64::from_le_bytes));
+                Some(cache)
+            })
+            .unwrap_or_else(|| create(device, None));
+        Some(Self { cache, path, aggregate_keys: Mutex::new(aggregate_keys), unsaved: AtomicBool::new(false), save_lock: Mutex::new(()), writer })
     }
 
     fn lock_file(path: &Path) -> io::Result<std::fs::File> {
         std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(path.with_extension("lock"))
     }
 
-    fn load(device: &wgpu::Device, path: &Path, file: Option<&[u8]>) -> wgpu::PipelineCache {
-        let snapshot = file.and_then(Self::snapshot_payload);
+    fn load(device: &wgpu::Device, path: &Path, data: &[u8]) -> Option<wgpu::PipelineCache> {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let cache = create(device, snapshot);
+        let cache = create(device, Some(data));
         match pollster::block_on(scope.pop()) {
-            None => cache,
+            None => Some(cache),
             Some(error) => {
                 log::info!("the pipeline cache {} does not fit this GPU and starts empty: {error}", path.display());
-                create(device, None)
+                None
             }
         }
     }
 
-    /// Keep a second process from overwriting pipelines learned by the first. Concurrent writers
-    /// update a separate snapshot per pass under a file lock. Later sessions consult those files too.
-    pub(crate) fn build<T>(&self, device: &wgpu::Device, pass: (&str, Option<&str>, Option<&str>), create: impl FnOnce(&wgpu::PipelineCache) -> T) -> T {
-        let parts = self.path.with_extension("parts");
-        let mut key = DefaultHasher::new();
-        std::hash::Hash::hash(&pass, &mut key);
-        let path = parts.join(format!("{:016x}.bin", key.finish()));
-        if self.writer.is_some() && !path.exists() {
-            let pipeline = create(&self.cache);
-            self.mark_changed();
+    fn part_path(&self, key: u64) -> PathBuf {
+        self.path.with_extension("parts").join(format!("{key:016x}.bin"))
+    }
+
+    fn load_part(device: &wgpu::Device, path: &Path) -> Option<wgpu::PipelineCache> {
+        let file = std::fs::read(path).ok()?;
+        let (_, data) = Self::snapshot(&file)?;
+        Self::load(device, path, data)
+    }
+
+    /// The aggregate serves known variants without filesystem access. Overlapping sessions
+    /// persist new variants independently, so each supplemental file contains one pipeline.
+    pub(crate) fn build<T>(&self, device: &wgpu::Device, key: u64, build: impl FnOnce(&wgpu::PipelineCache) -> T) -> T {
+        if self.aggregate_keys.lock().unwrap_or_else(PoisonError::into_inner).contains(&key) {
+            return build(&self.cache);
+        }
+
+        let path = self.part_path(key);
+        if let Some(cache) = Self::load_part(device, &path) {
+            return build(&cache);
+        }
+
+        if self.writer.is_some() {
+            let pipeline = build(&self.cache);
+            if self.aggregate_keys.lock().unwrap_or_else(PoisonError::into_inner).insert(key) {
+                self.mark_changed();
+            }
             return pipeline;
         }
 
-        // Only writers of this same pass serialize. Keep its file lock across load, compile and atomic publication.
-        let locked = std::fs::create_dir_all(&parts).and_then(|()| Self::lock_file(&path)).and_then(|file| {
-            file.lock()?;
-            Ok(file)
-        });
-        let Ok(_lock) = locked else { return create(&self.cache) };
-        let previous = std::fs::read(&path).ok();
-        // Seed a new pass from the aggregate so overlapping sessions can use an already warm pipeline.
-        let seed = if previous.is_none() { std::fs::read(&self.path).ok() } else { None };
-        let source = previous.as_deref().or(seed.as_deref());
-        let cache = Self::load(device, &path, source);
-        let pipeline = create(&cache);
+        // A viewport build can run on the UI thread. On contention the other session owns
+        // persistence for this exact variant, so compile locally without waiting for it.
+        let lock = path.parent().and_then(|parts| std::fs::create_dir_all(parts).ok()).and_then(|()| Self::lock_file(&path).ok());
+        let Some(_lock) = lock.filter(|file| file.try_lock().is_ok()) else { return build(&self.cache) };
+        if let Some(cache) = Self::load_part(device, &path) {
+            return build(&cache);
+        }
+
+        let cache = create(device, None);
+        let empty = cache.get_data();
+        let pipeline = build(&cache);
         if let Some(data) = cache.get_data()
-            && source.and_then(Self::snapshot_payload) != Some(&data)
-            && let Err(error) = Self::write_snapshot(&path, &data)
+            && empty.as_ref() != Some(&data)
+            && let Err(error) = Self::write_snapshot(&path, &BTreeSet::new(), &data)
         {
             log::warn!("the GPU pass cache could not be saved: {error}");
         }
@@ -99,12 +126,14 @@ impl DiskPipelineCache {
             return Ok(());
         }
 
+        // Capture the keys before the driver data so each advertised pipeline has already compiled
+        let keys = self.aggregate_keys.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let Some(data) = self.cache.get_data() else {
             self.mark_changed();
             return Ok(());
         };
 
-        let written = Self::write_snapshot(&self.path, &data);
+        let written = Self::write_snapshot(&self.path, &keys, &data);
         if written.is_err() {
             self.mark_changed();
         }
@@ -112,31 +141,46 @@ impl DiskPipelineCache {
         written
     }
 
-    fn snapshot_checksum(payload: &[u8]) -> [u8; size_of::<u64>()] {
+    fn snapshot_checksum(key_bytes_len: &[u8; 8], keys: &[u8], payload: &[u8]) -> [u8; 8] {
         let mut checksum = DefaultHasher::new();
+        checksum.write(key_bytes_len);
+        checksum.write(keys);
         checksum.write(payload);
         checksum.finish().to_le_bytes()
     }
 
-    fn snapshot_payload(file: &[u8]) -> Option<&[u8]> {
-        // Legacy files lack the integrity prefix and are rebuilt on the next compile
-        let (checksum, payload) = file.strip_prefix(SNAPSHOT_MAGIC)?.split_first_chunk::<{ size_of::<u64>() }>()?;
+    fn snapshot(file: &[u8]) -> Option<(&[u8], &[u8])> {
+        if let Some(body) = file.strip_prefix(UNINDEXED_SNAPSHOT_MAGIC) {
+            let (checksum, payload) = body.split_first_chunk::<8>()?;
+            let mut actual = DefaultHasher::new();
+            actual.write(payload);
+            return (*checksum == actual.finish().to_le_bytes()).then_some((&[], payload));
+        }
 
-        (*checksum == Self::snapshot_checksum(payload)).then_some(payload)
+        let (checksum, body) = file.strip_prefix(SNAPSHOT_MAGIC)?.split_first_chunk::<8>()?;
+        let (key_bytes_len, body) = body.split_first_chunk::<8>()?;
+        let len = usize::try_from(u64::from_le_bytes(*key_bytes_len)).ok()?;
+        let (keys, payload) = body.split_at_checked(len)?;
+
+        (len.is_multiple_of(8) && *checksum == Self::snapshot_checksum(key_bytes_len, keys, payload)).then_some((keys, payload))
     }
 
     #[cfg(test)]
     pub(crate) fn snapshot_matches(path: &Path, expected: &[u8]) -> bool {
-        std::fs::read(path).is_ok_and(|file| Self::snapshot_payload(&file) == Some(expected))
+        std::fs::read(path).is_ok_and(|file| Self::snapshot(&file).is_some_and(|(_, payload)| payload == expected))
     }
 
-    fn write_snapshot(path: &Path, snapshot: &[u8]) -> io::Result<()> {
+    fn write_snapshot(path: &Path, keys: &BTreeSet<u64>, snapshot: &[u8]) -> io::Result<()> {
         let folder = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pipeline cache path has no directory"))?;
         std::fs::create_dir_all(folder)?;
 
+        let keys: Vec<u8> = keys.iter().flat_map(|key| key.to_le_bytes()).collect();
+        let key_bytes_len = (keys.len() as u64).to_le_bytes();
         let mut temporary = tempfile::NamedTempFile::new_in(folder)?;
         temporary.write_all(SNAPSHOT_MAGIC)?;
-        temporary.write_all(&Self::snapshot_checksum(snapshot))?;
+        temporary.write_all(&Self::snapshot_checksum(&key_bytes_len, &keys, snapshot))?;
+        temporary.write_all(&key_bytes_len)?;
+        temporary.write_all(&keys)?;
         temporary.write_all(snapshot)?;
         temporary.persist(path)?;
         Ok(())
@@ -145,6 +189,8 @@ impl DiskPipelineCache {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::{DiskPipelineCache, file_name};
 
     #[test]
@@ -152,17 +198,24 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("snapshot");
         let payload = b"test header and payload";
-        DiskPipelineCache::write_snapshot(&path, payload).unwrap();
+        let keys = BTreeSet::from([11]);
+        DiskPipelineCache::write_snapshot(&path, &keys, payload).unwrap();
 
         let mut snapshot = std::fs::read(&path).unwrap();
-        assert_eq!(DiskPipelineCache::snapshot_payload(&snapshot), Some(payload.as_slice()));
+        assert_eq!(DiskPipelineCache::snapshot(&snapshot), Some((11_u64.to_le_bytes().as_slice(), payload.as_slice())));
+
+        // A damaged index cannot claim that the driver snapshot contains another variant
+        let key_start = super::SNAPSHOT_MAGIC.len() + 16;
+        snapshot[key_start] ^= 1;
+        assert_eq!(DiskPipelineCache::snapshot(&snapshot), None);
+        snapshot[key_start] ^= 1;
 
         // Change only the final payload byte so the headers and file length still match
         *snapshot.last_mut().unwrap() ^= 1;
 
-        assert_eq!(DiskPipelineCache::snapshot_payload(&snapshot), None, "damaged payload must not reach wgpu");
-        assert_eq!(DiskPipelineCache::snapshot_payload(payload), None, "legacy snapshots lack an integrity prefix");
-        assert_eq!(DiskPipelineCache::snapshot_payload(super::SNAPSHOT_MAGIC), None, "truncated integrity prefix");
+        assert_eq!(DiskPipelineCache::snapshot(&snapshot), None, "damaged payload must not reach wgpu");
+        assert_eq!(DiskPipelineCache::snapshot(payload), None, "legacy snapshots lack an integrity prefix");
+        assert_eq!(DiskPipelineCache::snapshot(super::SNAPSHOT_MAGIC), None, "truncated integrity prefix");
     }
 
     #[test]
@@ -170,11 +223,11 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("snapshot");
         let expected = b"prepare";
-        DiskPipelineCache::write_snapshot(&path, b"compose").unwrap();
+        DiskPipelineCache::write_snapshot(&path, &BTreeSet::new(), b"compose").unwrap();
 
         assert!(!DiskPipelineCache::snapshot_matches(&path, expected), "an earlier round must not satisfy the wait");
 
-        DiskPipelineCache::write_snapshot(&path, expected).unwrap();
+        DiskPipelineCache::write_snapshot(&path, &BTreeSet::new(), expected).unwrap();
 
         assert!(DiskPipelineCache::snapshot_matches(&path, expected));
     }
@@ -226,72 +279,67 @@ mod tests {
         gpu.device.features().contains(wgpu::Features::PIPELINE_CACHE).then_some(gpu)
     }
 
-    fn compile(device: &wgpu::Device, cache: &DiskPipelineCache) {
+    fn compile(device: &wgpu::Device, cache: &wgpu::PipelineCache, multiplier: f64) {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tc_test_module"),
-            source: wgpu::ShaderSource::Wgsl("@group(0) @binding(0) var<storage, read_write> v: array<u32>; @compute @workgroup_size(8) fn main(@builtin(global_invocation_id) i: vec3<u32>) { v[i.x] = v[i.x] * 3u + 1u; }".into()),
+            source: wgpu::ShaderSource::Wgsl(
+                "override multiplier: u32 = 1u;
+                 @group(0) @binding(0) var<storage, read_write> v: array<u32>;
+                 @compute @workgroup_size(8) fn main(@builtin(global_invocation_id) i: vec3<u32>) { v[i.x] = v[i.x] * multiplier + 1u; }"
+                    .into(),
+            ),
         });
         let _pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some("tc_test_pipeline"),
             layout: None,
             module: &module,
             entry_point: Some("main"),
-            compilation_options: Default::default(),
-            cache: Some(&cache.cache),
+            compilation_options: wgpu::PipelineCompilationOptions { constants: &[("multiplier", multiplier)], ..Default::default() },
+            cache: Some(cache),
         });
-        cache.mark_changed();
     }
 
-    /// What one start compiled is in the file the next start opens
+    /// Two live sessions compile different specializations before either can see the other's
+    /// snapshot. A fresh device must be able to open both as the initial cache for their variants.
     #[test]
-    fn a_saved_cache_comes_back_on_the_next_open() {
+    fn concurrent_variants_are_available_on_a_fresh_device() {
+        const PRIMARY_VARIANT: u64 = 3;
+        const PEER_VARIANT: u64 = 17;
+
         let Some(gpu) = device() else { return };
         let folder = tempfile::tempdir().unwrap();
-        let empty = DiskPipelineCache::open(&gpu.device, folder.path(), "test").unwrap();
-        let empty_data = empty.cache.get_data().unwrap();
-        compile(&gpu.device, &empty);
-        let compiled_data = empty.cache.get_data().unwrap();
-        empty.save().unwrap();
+        let primary = DiskPipelineCache::open(&gpu.device, folder.path(), "test").unwrap();
+        let peer_gpu = crate::headless::Headless::for_tests_with_limits(crate::device_limits).unwrap();
+        let peer = DiskPipelineCache::open(&peer_gpu.device, folder.path(), "test").unwrap();
+        assert!(peer.writer.is_none(), "the sessions overlap");
 
-        assert!(DiskPipelineCache::snapshot_matches(&empty.path, &compiled_data), "the cache file contains the driver snapshot");
-        // A second live client can add a pass without replacing the first client's snapshot.
-        let peer = DiskPipelineCache::open(&gpu.device, folder.path(), "test").unwrap();
-        assert!(peer.writer.is_none(), "only one client may replace the aggregate");
-        peer.build(&gpu.device, ("compute", Some("other"), Some("different")), |driver| {
-            let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: None,
-                source: wgpu::ShaderSource::Wgsl(
-                    "@group(0) @binding(0) var<storage, read_write> v: array<u32>; @compute @workgroup_size(1) fn different() { v[0] += 17u; }".into(),
-                ),
-            });
-            gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: None,
-                layout: None,
-                module: &module,
-                entry_point: Some("different"),
-                compilation_options: Default::default(),
-                cache: Some(driver),
-            })
+        primary.build(&gpu.device, PRIMARY_VARIANT, |cache| compile(&gpu.device, cache, 3.0));
+        let primary_data = primary.cache.get_data().unwrap();
+        let (empty_data, peer_data) = peer.build(&peer_gpu.device, PEER_VARIANT, |cache| {
+            let empty_data = cache.get_data().unwrap();
+            compile(&peer_gpu.device, cache, 17.0);
+            (empty_data, cache.get_data().unwrap())
         });
-        assert!(DiskPipelineCache::snapshot_matches(&peer.path, &compiled_data));
-        if compiled_data.len() > empty_data.len() {
-            assert!(
-                peer.path.with_extension("parts").read_dir().unwrap().flatten().any(|entry| entry.path().extension().is_some_and(|ext| ext == "bin")),
-                "the peer's new pass was persisted"
-            );
-        }
+        primary.save().unwrap();
+        assert!(DiskPipelineCache::snapshot_matches(&primary.path, &primary_data));
+
         drop(peer);
-        drop(empty);
-        drop(gpu);
-        let gpu = device().unwrap();
-        let reopened = DiskPipelineCache::open(&gpu.device, folder.path(), "test").unwrap();
-        assert!(reopened.writer.is_some(), "a fresh device can become the next writer");
-        let reopened_data = reopened.cache.get_data().unwrap();
-        if compiled_data.len() > empty_data.len() {
-            assert!(reopened_data.len() > empty_data.len(), "the reopened cache holds the compiled pipeline");
-        } else {
-            eprintln!("adapter did not export a pipeline payload; checked publication and cache reopening only");
-            assert_eq!(reopened_data, empty_data);
+        drop(peer_gpu);
+
+        let fresh = crate::headless::Headless::for_tests_with_limits(crate::device_limits).unwrap();
+        let reopened = DiskPipelineCache::open(&fresh.device, folder.path(), "test").unwrap();
+        assert!(reopened.writer.is_none(), "the fresh device reads the committed files while their writer is live");
+        reopened.build(&fresh.device, PRIMARY_VARIANT, |cache| {
+            assert!(std::ptr::eq(cache, &reopened.cache), "the first variant still uses the aggregate");
+            if primary_data != empty_data {
+                assert_ne!(cache.get_data().unwrap(), empty_data, "the fresh aggregate still has compiled data");
+            }
+        });
+        if peer_data != empty_data {
+            reopened.build(&fresh.device, PEER_VARIANT, |cache| {
+                assert!(!std::ptr::eq(cache, &reopened.cache), "the peer's variant uses its own snapshot");
+                assert_ne!(cache.get_data().unwrap(), empty_data, "the fresh device loaded the peer's compiled data");
+            });
         }
     }
 
@@ -306,7 +354,7 @@ mod tests {
 
         let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let cache = DiskPipelineCache::open(&gpu.device, folder.path(), "test").unwrap();
-        compile(&gpu.device, &cache);
+        cache.build(&gpu.device, 3, |driver| compile(&gpu.device, driver, 3.0));
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "{error:?}");
 
@@ -321,7 +369,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let cache = DiskPipelineCache::open(&gpu.device, folder.path(), "test").unwrap();
         std::fs::create_dir(&cache.path).unwrap();
-        compile(&gpu.device, &cache);
+        cache.build(&gpu.device, 3, |driver| compile(&gpu.device, driver, 3.0));
 
         for _ in 0..3 {
             assert!(cache.save().is_err(), "a file cannot replace the directory");

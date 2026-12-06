@@ -56,5 +56,5 @@ fn create(device: &wgpu::Device, data: Option<&[u8]>) -> wgpu::PipelineCache {
     // SAFETY: The app trusts its per-user cache directory and writes only snapshots from get_data
     // The disk reader checks snapshot integrity before passing these bytes here
     // wgpu checks adapter compatibility and the cache header before forwarding the snapshot
-    unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("tc_pipeline_cache"), data, fallback: true }) }
+    unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("tc_pipeline_cache"), data, fallback: false }) }
 }

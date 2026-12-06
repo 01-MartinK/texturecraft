@@ -4,7 +4,7 @@ use super::super::{
 };
 use crate::gpu_image_source::{DECAL_PROJECTION, IMAGE_SOURCE_OPCODE};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) struct PipelineFeatures {
     pub(super) material_underlay: bool,
     pub(super) patterns: bool,

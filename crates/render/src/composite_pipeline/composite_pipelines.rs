@@ -211,14 +211,17 @@ impl CompositePipelines {
                 move || {
                     #[cfg(not(target_arch = "wasm32"))]
                     let started = std::time::Instant::now();
-                    let pipeline = device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
-                        label: Some(label),
-                        layout: Some(&layout),
-                        module: &module,
-                        entry_point: Some(entry),
-                        compilation_options: wgpu::PipelineCompilationOptions { constants: &features.constants(grouped), ..Default::default() },
-                        cache: compiles.cache(),
-                    });
+                    let pipeline = device.cached_compute_variant(
+                        wgpu::ComputePipelineDescriptor {
+                            label: Some(label),
+                            layout: Some(&layout),
+                            module: &module,
+                            entry_point: Some(entry),
+                            compilation_options: wgpu::PipelineCompilationOptions { constants: &features.constants(grouped), ..Default::default() },
+                            cache: compiles.cache(),
+                        },
+                        (features, grouped, supports_curvature, supports_id, supports_fields),
+                    );
                     #[cfg(not(target_arch = "wasm32"))]
                     log::debug!("GPU pipeline {label} compiled in {:.1} ms ({:?})", started.elapsed().as_secs_f64() * 1000.0, device.adapter_info().backend);
                     pipeline
