@@ -296,7 +296,7 @@ mod tests {
         let advertised = adapter.limits();
         assert_eq!(advertised.max_compute_workgroups_per_dimension, 0);
 
-        let headless = Headless::from_adapter(adapter, crate::device_limits, None).unwrap();
+        let headless = Headless::from_adapter(adapter, crate::device_limits, None, None).unwrap();
         assert_eq!(headless.device.limits(), advertised);
     }
 

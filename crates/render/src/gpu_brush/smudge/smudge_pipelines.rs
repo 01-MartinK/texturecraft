@@ -1,6 +1,7 @@
+use crate::cached_pipelines::CachedPipelines as _;
+
 /// The smudge pipelines of one brush kernel (alpha kind, shared surfaces)
 #[derive(Clone)]
-use crate::cached_pipelines::CachedPipelines as _;
 pub(crate) struct SmudgePipelines {
     pub(in super::super) measure: wgpu::ComputePipeline,
     pub(in super::super) center: wgpu::ComputePipeline,

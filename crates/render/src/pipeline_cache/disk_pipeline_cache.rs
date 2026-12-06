@@ -71,10 +71,13 @@ impl DiskPipelineCache {
         });
         let Ok(_lock) = locked else { return create(&self.cache) };
         let previous = std::fs::read(&path).ok();
-        let cache = Self::load(device, &path, previous.as_deref());
+        // Seed a new pass from the aggregate so overlapping sessions can use an already warm pipeline.
+        let seed = if previous.is_none() { std::fs::read(&self.path).ok() } else { None };
+        let source = previous.as_deref().or(seed.as_deref());
+        let cache = Self::load(device, &path, source);
         let pipeline = create(&cache);
         if let Some(data) = cache.get_data()
-            && previous.as_deref().and_then(Self::snapshot_payload) != Some(&data)
+            && source.and_then(Self::snapshot_payload) != Some(&data)
             && let Err(error) = Self::write_snapshot(&path, &data)
         {
             log::warn!("the GPU pass cache could not be saved: {error}");
@@ -251,7 +254,38 @@ mod tests {
         empty.save().unwrap();
 
         assert!(DiskPipelineCache::snapshot_matches(&empty.path, &compiled_data), "the cache file contains the driver snapshot");
+        // A second live client can add a pass without replacing the first client's snapshot.
+        let peer = DiskPipelineCache::open(&gpu.device, folder.path(), "test").unwrap();
+        assert!(peer.writer.is_none(), "only one client may replace the aggregate");
+        peer.build(&gpu.device, ("compute", Some("other"), Some("different")), |driver| {
+            let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl(
+                    "@group(0) @binding(0) var<storage, read_write> v: array<u32>; @compute @workgroup_size(1) fn different() { v[0] += 17u; }".into(),
+                ),
+            });
+            gpu.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: None,
+                module: &module,
+                entry_point: Some("different"),
+                compilation_options: Default::default(),
+                cache: Some(driver),
+            })
+        });
+        assert!(DiskPipelineCache::snapshot_matches(&peer.path, &compiled_data));
+        if compiled_data.len() > empty_data.len() {
+            assert!(
+                peer.path.with_extension("parts").read_dir().unwrap().flatten().any(|entry| entry.path().extension().is_some_and(|ext| ext == "bin")),
+                "the peer's new pass was persisted"
+            );
+        }
+        drop(peer);
+        drop(empty);
+        drop(gpu);
+        let gpu = device().unwrap();
         let reopened = DiskPipelineCache::open(&gpu.device, folder.path(), "test").unwrap();
+        assert!(reopened.writer.is_some(), "a fresh device can become the next writer");
         let reopened_data = reopened.cache.get_data().unwrap();
         if compiled_data.len() > empty_data.len() {
             assert!(reopened_data.len() > empty_data.len(), "the reopened cache holds the compiled pipeline");
@@ -291,7 +325,7 @@ mod tests {
 
         for _ in 0..3 {
             assert!(cache.save().is_err(), "a file cannot replace the directory");
-            assert_eq!(folder.path().read_dir().unwrap().count(), 1, "failed saves must remove their temporary files");
+            assert_eq!(folder.path().read_dir().unwrap().count(), 2, "only the cache directory and its writer lock remain");
         }
 
         std::fs::remove_dir(&cache.path).unwrap();

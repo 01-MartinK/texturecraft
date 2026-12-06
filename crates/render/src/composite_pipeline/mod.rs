@@ -220,6 +220,11 @@ mod tests {
         let reference = crate::readback::Readback::blocking(&gpu.device, &gpu.queue, viewport).unwrap().2;
         assert!(maps[0] == reference, "sharing filter pipelines changed the preview pixels");
 
+        let plain = project(0.0);
+        let plain_inputs = crate::gpu_preview::PreviewInputs { project: &plain, ..inputs };
+        let (_, plain_maps) = previews.display_maps(&gpu.device, &gpu.queue, &plain_inputs, &[texturecraft_compose::DisplayKind::BaseColor]).unwrap();
+        assert!(maps[0] != plain_maps[0], "the spatial filter must change the checker pixels");
+
         // The same features again: ready at once
         assert_eq!(gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program(&project(16.0))), Ok(()));
     }
