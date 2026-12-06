@@ -1867,7 +1867,7 @@ impl Renderer {
     }
 
     /// Prepare a batch of committed lower material without modifying the display textures.
-    pub fn warm_material_below(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ts: usize, program: &CompositeProgram, job: &MaterialCacheJob) {
+    pub fn warm_material_below(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, ts: usize, program: &Arc<CompositeProgram>, job: &MaterialCacheJob) {
         let Some(set) = self.sets.get(ts) else {
             job.set(MaterialCacheState::Retry);
             return;

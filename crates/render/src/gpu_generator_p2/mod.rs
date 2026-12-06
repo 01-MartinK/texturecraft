@@ -431,14 +431,15 @@ pub(super) fn compile_captures(
         return Err("Live paint with micro height anchors uses CPU compositing.");
     }
 
+    let end = *remaining;
     *remaining = remaining.checked_sub(anchors.len()).ok_or("The micro height captures exceed the whole-set pass budget.")?;
 
-    for anchor in anchors {
+    for (slot, anchor) in (*remaining..end).zip(anchors) {
         let captured = capture_project(project, ts, anchor)?;
         let mut program = CompositeProgram::compile_with_capture_budget(&captured, pixels, ts, (0, None), None, None, remaining)?;
         program.micro.capture = true;
         program.display_outputs |= display_bit(DisplayKind::Height);
-        plan.captures.push(MicroCapture { anchor, program: Box::new(program) });
+        plan.captures.push(MicroCapture { anchor, slot, program: Box::new(program) });
     }
     Ok(())
 }
@@ -535,8 +536,9 @@ pub(super) fn compose_captures(
             .collect();
         let targets: Vec<&wgpu::Texture> = textures.iter().collect();
 
-        // A cache key of its own beside the set's, so the set's caches keep theirs
-        compositor.compose(gpu, &capture.program, (usize::MAX - ts, size, 0, None), &targets, &mut None)?;
+        // Warm inputs can arrive on a later frame. A preceding capture must leave them intact on retry.
+        let key = super::gpu_compositor::micro_input_key(ts, capture.slot);
+        compositor.compose(gpu, &capture.program, (key, size, 0, None), &targets, &mut None)?;
         let height = textures.get(DisplayKind::Height as usize).ok_or("The micro anchor height capture is missing.")?;
         heights.push((capture.anchor, height.create_view(&Default::default())));
     }

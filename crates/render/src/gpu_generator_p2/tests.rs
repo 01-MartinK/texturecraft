@@ -393,6 +393,51 @@ fn successive_micro_anchor_readers_limit_whole_set_captures() {
     assert_eq!(result.err(), Some("The micro height captures exceed the whole-set pass budget."));
 }
 
+#[test]
+fn warm_micro_anchor_readers_with_different_bake_inputs_finish_their_page() {
+    use crate::gpu_composite::{CompositeRegion, MaterialCacheJob, MaterialCacheState};
+    let Some(mut gpu) = headless() else { return };
+    let mut project = Project::new("Micro anchor upload", "builtin:plane");
+    project.texture_sets.push(TextureSet::new("Plane", 0, TILE));
+    for first in [true, false] {
+        let (height, anchor) = anchored_height(&mut project);
+        project.insert_layer(0, height, None, false).unwrap();
+        let mut reader = anchor_reader(&mut project, anchor);
+        if first {
+            let selection = texturecraft_core::ColorSelection::new(vec![[1.0; 3]], 0.1);
+            reader.mask.as_mut().unwrap().effects.push(Effect::new(project.alloc_id(), EffectKind::ColorSelection(selection)));
+        }
+        project.insert_layer(0, reader, None, false).unwrap();
+    }
+    let active = project.alloc_id();
+    project.insert_layer(0, Layer::new(active, "Active", LayerKind::Paint, &[Channel::BaseColor]), None, false).unwrap();
+    let mut program = super::CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
+    let mesh = Arc::new(primitives::plane(1.0, 1));
+    let gbuf = Arc::new(texturecraft_geom::UvGBuffer::new(&mesh, 0, TILE, TILE));
+    let baked = BakedMaps {
+        resolution: TILE,
+        maps: BTreeMap::from([
+            (BakedMap::Id, Arc::new(vec![1.0; (TILE * TILE * 3) as usize])),
+            (BakedMap::Curvature, Arc::new(vec![0.5; (TILE * TILE) as usize])),
+        ]),
+    };
+    program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+    program.set_tile_images(&ImageStore::from([("height".into(), noise((TILE, TILE), 3))]));
+    let captures: Vec<_> = program.micro.captures.iter().map(|capture| capture.program.id_bake.is_some()).collect();
+    assert_eq!(captures, [false, true], "only the second anchored stack includes Color Selection");
+    program.cache_material_below(active, Arc::default(), 0, None);
+    let program = Arc::new(program);
+    let job = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [TILE, TILE]));
+    gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((TILE, TILE), 0)], 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while job.state() == MaterialCacheState::Pending {
+        gpu.renderer.warm_material_below(&gpu.device, &gpu.queue, 0, &program, &job);
+        assert!(std::time::Instant::now() < deadline, "the second reader's upload never finished");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(job.state(), MaterialCacheState::Ready);
+}
+
 /// Micro height readers inside folders match the CPU (a sibling's anchor, the folder's own mask
 /// anchor), and so do readers after and between the two draws of an instanced folder's anchor; a
 /// reader inside an instanced folder, drawn twice, composes on the CPU

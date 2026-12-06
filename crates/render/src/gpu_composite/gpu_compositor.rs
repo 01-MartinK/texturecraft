@@ -22,11 +22,21 @@ const WARM_SET: usize = 1 << (usize::BITS - 2);
 const SUFFIX_SET: usize = 1 << (usize::BITS - 3);
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::{uploaded_input::UploadedInput, warm_upload::WarmUpload};
+use super::{
+    uploaded_input::UploadedInput,
+    warm_upload::{WarmSlot, WarmUpload},
+};
 
-#[cfg(not(target_arch = "wasm32"))]
 fn is_warm_set(ts: usize) -> bool {
-    ts == WARM_SET || ts == usize::MAX - WARM_SET
+    (WARM_SET..=WARM_SET + generator_p2::MAX_CAPTURE_PROGRAMS).contains(&ts)
+}
+
+pub(super) fn micro_input_key(parent: usize, slot: usize) -> usize {
+    if is_warm_set(parent) { WARM_SET + 1 + slot } else { usize::MAX - parent }
+}
+
+fn lower_input_keys() -> impl Iterator<Item = usize> {
+    (WARM_SET..=WARM_SET + generator_p2::MAX_CAPTURE_PROGRAMS).chain([SUFFIX_SET, usize::MAX - SUFFIX_SET])
 }
 
 type PendingCodec = Mutex<mpsc::Receiver<Result<PageCodec, String>>>;
@@ -64,6 +74,7 @@ pub(super) fn upload_composite_buffer(device: &wgpu::Device, label: &str, conten
 
 /// Retain the completed parts of one cache capture across frame boundaries.
 struct WarmCapture {
+    program: Weak<CompositeProgram>,
     region: CompositeRegion,
     raw: wgpu::Texture,
     bytes: u64,
@@ -144,6 +155,8 @@ pub(crate) struct GpuCompositor {
     warm_capture: Option<WarmCapture>,
     #[cfg(not(target_arch = "wasm32"))]
     warm_upload: Option<WarmUpload>,
+    #[cfg(not(target_arch = "wasm32"))]
+    warm_slot: Arc<WarmSlot>,
     warm_fence: Option<wgpu::SubmissionIndex>,
     warm_paint_upload: Option<wgpu::Buffer>,
     /// Bytes of the last update's working space and paint upload (tests report them)
@@ -305,6 +318,8 @@ impl GpuCompositor {
             warm_capture: None,
             #[cfg(not(target_arch = "wasm32"))]
             warm_upload: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            warm_slot: WarmSlot::for_device(device),
             warm_fence: None,
             warm_paint_upload: None,
             update_bytes: [0; 2],
@@ -441,10 +456,7 @@ impl GpuCompositor {
             baked + id_bake + atlas + micro + underlay + self.below_cache.bytes(key)
         };
         let below = if self.below_cache.owned_by(ts) {
-            key_bytes(WARM_SET)
-                + key_bytes(usize::MAX - WARM_SET)
-                + key_bytes(SUFFIX_SET)
-                + key_bytes(usize::MAX - SUFFIX_SET)
+            lower_input_keys().map(key_bytes).sum::<u64>()
                 + self.warm_capture.as_ref().map_or(0, |capture| capture.bytes)
                 + self.warm_scratch.as_ref().map_or(0, wgpu::Buffer::size)
                 + self.warm_paint_upload.as_ref().map_or(0, wgpu::Buffer::size)
@@ -477,7 +489,7 @@ impl GpuCompositor {
     fn held_bytes(&self) -> u64 {
         let held = self.last_use.keys().map(|&set| self.cached_bytes(set)).sum::<u64>() + self.grid_bytes();
         #[cfg(not(target_arch = "wasm32"))]
-        let held = held + self.warm_upload.as_ref().map_or(0, WarmUpload::bytes);
+        let held = held + self.warm_upload.as_ref().map_or_else(|| self.warm_slot.bytes(), WarmUpload::bytes);
         held
     }
 
@@ -674,13 +686,12 @@ impl GpuCompositor {
     #[cfg(not(target_arch = "wasm32"))]
     fn start_warm_upload<T>(
         &mut self,
-        device: &wgpu::Device,
         queue: &wgpu::Queue,
         upload: impl FnOnce(&wgpu::Device, &wgpu::Queue, &crate::gpu_memory::upload_budget::UploadBudget) -> Result<UploadedInput, String> + Send + 'static,
     ) -> Result<T, String> {
         if self.warm_upload.is_none() {
             let available = self.memory_budget.saturating_sub(self.held_bytes());
-            self.warm_upload = Some(WarmUpload::start(device, queue, available, upload)?);
+            self.warm_upload = Some(WarmUpload::start(&self.warm_slot, queue, available, upload)?);
         }
         Err(GPU_PIPELINES_PENDING.into())
     }
@@ -717,7 +728,7 @@ impl GpuCompositor {
         self.warm_capture = None;
         self.warm_scratch = None;
         self.warm_paint_upload = None;
-        for key in [WARM_SET, usize::MAX - WARM_SET, SUFFIX_SET, usize::MAX - SUFFIX_SET] {
+        for key in lower_input_keys() {
             self.release_input_key(key);
             let grids = self.grids.remove(&key).unwrap_or_default();
             self.release_unread_grids(&grids);
@@ -765,7 +776,7 @@ impl GpuCompositor {
         #[cfg(not(target_arch = "wasm32"))]
         if is_warm_set(ts) {
             let id_bake = id_bake.clone();
-            return self.start_warm_upload(device, queue, move |device, queue, budget| {
+            return self.start_warm_upload(queue, move |device, queue, budget| {
                 Ok(UploadedInput::IdBake(ts, IdBakeCache::upload(device, queue, &id_bake, Some(budget))?))
             });
         }
@@ -962,7 +973,7 @@ impl GpuCompositor {
                 let color: Vec<_> = color.into_iter().map(|(image, mips)| (Arc::clone(image), mips)).collect();
                 let raw = raw.to_vec();
                 let mut depth = self.projector_depth.clone();
-                return self.start_warm_upload(device, queue, move |device, queue, budget| {
+                return self.start_warm_upload(queue, move |device, queue, budget| {
                     budget.check()?;
                     if depth.is_none() && raw.iter().any(|plane| plane.raster.is_some()) {
                         depth = Some(crate::gpu_image_source::GpuProjectorDepth::new(device)?);
@@ -1009,7 +1020,7 @@ impl GpuCompositor {
     pub(crate) fn prepare_material_below(
         &mut self,
         gpu: (&wgpu::Device, &wgpu::Queue),
-        program: &CompositeProgram,
+        program: &Arc<CompositeProgram>,
         (ts, size, shift): (usize, (u32, u32), u32),
         job: &MaterialCacheJob,
     ) -> Result<(), String> {
@@ -1039,7 +1050,12 @@ impl GpuCompositor {
             self.release_warm_inputs();
         }
         #[cfg(not(target_arch = "wasm32"))]
-        self.finish_warm_upload()?;
+        {
+            self.finish_warm_upload()?;
+            if self.warm_slot.busy() {
+                return Err(GPU_PIPELINES_PENDING.into());
+            }
+        }
         if self.below_cache.reuse(view, job) {
             if self.below_cache.occupied.is_none() {
                 self.below_cache.occupied = job.occupied.clone();
@@ -1063,7 +1079,8 @@ impl GpuCompositor {
         if packed > scratch_limit(&device.limits()) {
             return Err("The packed material cache batch exceeds the adapter's storage buffer limit.".into());
         }
-        let previous = self.warm_capture.take().filter(|capture| capture.region.bounds() == view.bounds());
+        let owner = Arc::downgrade(program);
+        let previous = self.warm_capture.take().filter(|capture| capture.program.ptr_eq(&owner) && capture.region.bounds() == view.bounds());
         let available = self.memory_budget.saturating_sub(self.held_bytes());
         if raw_bytes + packed > available {
             self.release_warm_inputs();
@@ -1084,7 +1101,7 @@ impl GpuCompositor {
                         view_formats: &[],
                     })
                 })?;
-                WarmCapture { region: view, raw, bytes: raw_bytes, window: WarmWindow::default() }
+                WarmCapture { program: owner, region: view, raw, bytes: raw_bytes, window: WarmWindow::default() }
             }
         };
         // A wide background band and a small live dab use very different scratch sizes.
@@ -2217,6 +2234,7 @@ mod tests {
         let identity = Arc::new(());
         let mut prime = CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
         prime.cache_material_below(upper, identity.clone(), 0, None);
+        let prime = Arc::new(prime);
         assert!(prime.below_cache.as_ref().is_some_and(|plan| plan.cut == prime.layer_count), "the new paint layer is still empty");
         let page = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [128, 128]));
         let page = page.with_occupied_pages(Arc::new(BTreeSet::from([(0, 0), (1, 0)])));
@@ -2352,20 +2370,37 @@ mod tests {
         let mut compositor = GpuCompositor::new(device);
         compositor.make_room(0);
         let original = Readback::blocking(device, queue, output).unwrap().2;
-        program.cache_material_below(upper, Arc::new(()), 0, None);
+        let identity = Arc::new(());
+        program.cache_material_below(upper, identity.clone(), 0, None);
+        let program = Arc::new(program);
         let job = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [size.0, size.1]));
         // One horizontal pair of 64-pixel paint tiles fits in an upload.
         compositor.paint_word_limit = Some(2 * 64 * 64 * 2 + 32);
         PRE_PASS_CHUNK_WINDOWS.set(0);
         UPLOAD_WAITS.set(0);
         assert_eq!(compositor.prepare_material_below((device, queue), &program, (0, size, 0), &job).unwrap_err(), GPU_PIPELINES_PENDING);
-        let chunks = PRE_PASS_CHUNK_WINDOWS.get();
-        assert!(chunks > 0);
+        assert!(PRE_PASS_CHUNK_WINDOWS.get() > 0);
         assert_eq!(job.state(), MaterialCacheState::Pending);
         let capture = compositor.warm_capture.as_ref().unwrap();
         assert!(capture.window.next > 0 && capture.window.whole_ready);
         assert!(compositor.below_cache.get([0, 0]).is_none());
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        // An upper edit can keep the lower identity while changing the layout of the whole-set fields.
+        let filter = Effect::new(project.alloc_id(), EffectKind::Filter(Filter::Blur { radius: 64.0, wrap: false }));
+        let edited = project.layer_mut(upper).unwrap();
+        edited.kind = LayerKind::Fill(Default::default());
+        edited.content_effects.push(filter);
+        WHOLE_SET_TEST_REACH.set(Some(1));
+        let changed = CompositeProgram::try_compile_region(&project, &pixels, 0, None);
+        WHOLE_SET_TEST_REACH.set(None);
+        let mut changed = changed.unwrap();
+        changed.cache_material_below(upper, identity, 0, None);
+        let changed = Arc::new(changed);
+        assert_eq!(compositor.prepare_material_below((device, queue), &changed, (0, size, 0), &job).unwrap_err(), GPU_PIPELINES_PENDING);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert_eq!(compositor.prepare_material_below((device, queue), &program, (0, size, 0), &job).unwrap_err(), GPU_PIPELINES_PENDING);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let chunks = PRE_PASS_CHUNK_WINDOWS.get();
         compositor.prepare_material_below((device, queue), &program, (0, size, 0), &job).unwrap();
         assert_eq!(job.state(), MaterialCacheState::Ready);
         assert_eq!(PRE_PASS_CHUNK_WINDOWS.get(), chunks);
@@ -2401,6 +2436,7 @@ mod tests {
         let compile = || CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
         let mut cached = compile();
         cached.cache_material_below(upper, Arc::new(()), 0, None);
+        let cached = Arc::new(cached);
         let job = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [128, 128]));
         let (device, queue) = (&gpu.device, &gpu.queue);
         gpu.renderer.set_texture_sets(device, queue, &[(size, 0)], 1);
