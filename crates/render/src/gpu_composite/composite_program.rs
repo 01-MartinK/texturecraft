@@ -117,11 +117,10 @@ impl CompositeProgram {
 
         self.retry_identity.take();
 
-        // The raw material snapshot still applies when an upper effect reads a lower
-        // anchor or the live stack in a prepare pass. Keep those prepare passes intact.
+        // Upper effects can still read lower anchors and the live stack during preparation
         let skip_fields = self.filters.anchor_slots.is_empty() && !self.filters.stages.iter().any(|stage| stage.layer >= cut && stage.anchor.is_some());
-        // Effects below the edited layer still need their input halo on a cache miss, but
-        // their reach cannot expand the dirty output when all live draws are pointwise.
+
+        // A lower filter needs its halo on a miss even when the upper draws are pointwise
         if skip_fields && self.filters.stages.iter().all(|stage| stage.layer < cut) {
             self.region = dirty.or(self.region);
         }
@@ -137,9 +136,7 @@ impl CompositeProgram {
             .map(|channel| channel.components() as u32)
             .sum();
         if words > 0 {
-            // Dividing by a small value or normalizing a near-zero vector can turn a small
-            // cache quantization error into a visibly different result. Keep drawing those
-            // operations from their full-precision input, including after a blend-mode edit.
+            // Division and normalization near zero require full-precision inputs after blend edits
             let sensitive = [
                 BlendMode::Divide,
                 BlendMode::InverseDivide,
@@ -173,6 +170,7 @@ impl CompositeProgram {
         if suffix.filters.stages.iter().any(|stage| stage.anchor.is_some()) {
             return;
         }
+
         self.retry_identity.take();
         below.skip_fields = true;
         suffix.below_cache = Some(super::below_cache::BelowPlan {
@@ -295,7 +293,8 @@ impl CompositeProgram {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_histogram_output(&mut self) {
         self.retry_identity.take();
-        // 3 = linear RGB, 4 = signed scalar, 5 = unsigned scalar or mask.
+
+        // 3 = linear RGB, 4 = signed scalar, 5 = unsigned scalar or mask
         self.thumb[2] = if self.mask_preview { 5 } else { self.thumb[2] + 3 };
     }
 
@@ -463,7 +462,7 @@ impl CompositeProgram {
         self.id_bake = baked.filter(|_| self.operations.iter().any(|op| op.ids[1] == COLOR_SELECTION_OPCODE && op.procedural[2] != 0)).and_then(IdBake::new);
 
         // A thumbnail writes only its own output (a pickup source selects the Normal map itself)
-        if !self.mask_preview && !self.is_thumbnail() && self.baked.as_ref().is_some_and(|baked| baked.maps[1].is_some()) {
+        if !self.mask_preview && !self.is_thumbnail() && !self.micro.is_capture() && self.baked.as_ref().is_some_and(|baked| baked.maps[1].is_some()) {
             self.display_outputs |= display_bit(DisplayKind::Normal);
         }
         Ok(())
@@ -1066,6 +1065,7 @@ impl CompositeProgram {
             needs_surface,
             baked: None,
             id_bake: None,
+
             // Reuse the first four-byte display slot for linear grayscale
             display_outputs: display_bit(DisplayKind::BaseColor),
             glossiness: false,

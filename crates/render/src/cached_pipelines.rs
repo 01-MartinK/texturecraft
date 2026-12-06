@@ -18,6 +18,7 @@ pub(crate) fn register(owner: &Arc<DevicePipelines>, disk: crate::pipeline_cache
     if devices.iter().filter_map(Weak::upgrade).any(|entry| entry.owner.get() == owner.owner.get()) || owner.disk.set(disk).is_err() {
         return false;
     }
+
     devices.push(Arc::downgrade(owner));
     true
 }
@@ -55,8 +56,13 @@ impl CachedPipelines for wgpu::Device {
             let mut key = DefaultHasher::new();
             ("compute", desc.label, desc.entry_point, source_variant).hash(&mut key);
             hash_options(&desc.compilation_options, &mut key);
-            let pipeline =
-                disk.build(self, key.finish(), |cache| self.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { cache: Some(cache), ..desc }));
+            let key = key.finish();
+            let pipeline = disk.build(
+                self,
+                key,
+                || crate::pipeline_cache::PipelineBuildScope::record(self, &owner, key),
+                |cache| self.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { cache: Some(cache), ..desc }),
+            );
             owner.schedule_save();
             return pipeline;
         }
@@ -82,7 +88,13 @@ impl CachedPipelines for wgpu::Device {
                 hash_options(&fragment.compilation_options, &mut key);
             }
 
-            let pipeline = disk.build(self, key.finish(), |cache| self.create_render_pipeline(&wgpu::RenderPipelineDescriptor { cache: Some(cache), ..desc }));
+            let key = key.finish();
+            let pipeline = disk.build(
+                self,
+                key,
+                || crate::pipeline_cache::PipelineBuildScope::record(self, &owner, key),
+                |cache| self.create_render_pipeline(&wgpu::RenderPipelineDescriptor { cache: Some(cache), ..desc }),
+            );
             owner.schedule_save();
             return pipeline;
         }

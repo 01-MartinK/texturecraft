@@ -67,6 +67,7 @@ impl PipelineCompiles {
         if !self.accepts_device(device) {
             return false;
         }
+
         let Some(cache) = DiskPipelineCache::open(device, folder, app_version) else { return false };
         crate::cached_pipelines::register(&self.device, cache)
     }

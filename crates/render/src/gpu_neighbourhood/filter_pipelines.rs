@@ -32,32 +32,17 @@ impl FilterPipelines {
         };
         let result = match &mut *state {
             FilterCompileState::Empty if asynchronous => {
-                let (send, receive) = mpsc::sync_channel(1);
                 let (device, owner) = (device.clone(), compiles.clone());
-                compiles.start();
-                let ticket = compiles.device_pipelines().queue.submit(priority, move || {
-                    let result = compile(&device, &owner);
-                    if result.is_ok() {
-                        owner.compiled();
-                    }
-                    let last = owner.finish();
-                    let _ = send.send(result);
-                    if last {
-                        owner.schedule_save();
-                    }
-                });
-                let ticket = ticket.map_err(|error| {
-                    compiles.finish();
-                    error.to_string()
-                })?;
+                let (receive, ticket) = compiles.device_pipelines().queue.submit_pipeline(priority, compiles, move || compile(&device, &owner))?;
                 *state = FilterCompileState::Compiling(receive, ticket);
                 return Ok(None);
             }
+
             FilterCompileState::Empty => compile(device, compiles).inspect(|_| compiles.compiled()),
             FilterCompileState::Compiling(worker, ticket) => {
-                if priority == Priority::Interactive {
-                    ticket.promote();
-                }
+                ticket.observe(compiles);
+                ticket.promote_to(priority);
+
                 let result = if asynchronous {
                     worker.try_recv()
                 } else {

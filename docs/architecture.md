@@ -61,10 +61,11 @@ The desktop opens the cache before it creates the viewport renderer. The viewpor
 share compiled compositor variants and spatial filter kernels on the same device. The native baker
 and headless renderers open caches for their own devices.
 
-On native hardware, the compile queue gives the selected texture set, active brush and requested
-previews priority over speculative work. An outstanding request for the same variant can move
-ahead in the queue. The desktop also prepares the Blur shelf material and a fill using a Dirt
-generator mask. Preparing these descriptions does not render their pixels. If painting starts
+On native hardware, the compile queue gives the selected texture set and active brush priority
+over background work. An interactive request for the same variant can move that compile ahead
+in the queue. Pool workers take requested previews ahead of speculative compiles. The desktop
+also prepares the Blur shelf material and a fill using a Dirt generator mask without rendering
+their pixels. If painting starts
 before its kernel is ready, the stroke can take its queued compile or wait for that kernel.
 
 On Vulkan, TextureCraft stores driver pipeline data in the user's shader cache directory. A later

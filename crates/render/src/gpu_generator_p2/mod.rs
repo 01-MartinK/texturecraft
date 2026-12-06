@@ -438,7 +438,7 @@ pub(super) fn compile_captures(
         let captured = capture_project(project, ts, anchor)?;
         let mut program = CompositeProgram::compile_with_capture_budget(&captured, pixels, ts, (0, None), None, None, remaining)?;
         program.micro.capture = true;
-        program.display_outputs |= display_bit(DisplayKind::Height);
+        program.display_outputs = display_bit(DisplayKind::Height);
         plan.captures.push(MicroCapture { anchor, slot, program: Box::new(program) });
     }
     Ok(())
@@ -512,7 +512,7 @@ fn draw_order(project: &Project, stack: &[LayerId], depth: usize) -> Vec<LayerId
 }
 
 /// Composite each capture program of `program` over the whole `size` set before it: the anchor
-/// heights its micro details read, at f32 in the red of an Rg32Float texture
+/// heights its micro details read, in one R32Float texture per anchor
 pub(super) fn compose_captures(
     compositor: &mut GpuCompositor,
     gpu: (&wgpu::Device, &wgpu::Queue),
@@ -521,25 +521,16 @@ pub(super) fn compose_captures(
 ) -> Result<Vec<(LayerId, wgpu::TextureView)>, String> {
     let mut heights = Vec::new();
     for capture in &program.micro.captures {
-        // Each display at its own texel size; the Height's words are the f32 height and nothing
         let usage = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING;
-        let textures: Vec<wgpu::Texture> = DisplayKind::ALL
-            .iter()
-            .map(|&kind| {
-                let format = match (kind, kind.bytes_per_texel()) {
-                    (DisplayKind::Height, _) => wgpu::TextureFormat::Rg32Float,
-                    (_, 8) => wgpu::TextureFormat::Rg32Uint,
-                    _ => wgpu::TextureFormat::R32Uint,
-                };
-                texture(gpu.0, "tc_micro_capture", [size.0, size.1, 1], format, usage)
-            })
-            .collect();
-        let targets: Vec<&wgpu::Texture> = textures.iter().collect();
+        let height = texture(gpu.0, "tc_micro_capture", [size.0, size.1, 1], wgpu::TextureFormat::R32Float, usage);
 
-        // Warm inputs can arrive on a later frame. A preceding capture must leave them intact on retry.
+        // The capture program writes only the Height slot of the indexed display targets
+        let targets = [&height; DisplayKind::ALL.len()];
+        if compositor.active_capture_bytes > 0 {
+            compositor.active_capture_bytes += u64::from(height.width()) * u64::from(height.height()) * 4;
+        }
         let key = super::gpu_compositor::micro_input_key(ts, capture.slot);
         compositor.compose(gpu, &capture.program, (key, size, 0, None), &targets, &mut crate::mips_dirty::MipsDirty::Clean)?;
-        let height = textures.get(DisplayKind::Height as usize).ok_or("The micro anchor height capture is missing.")?;
         heights.push((capture.anchor, height.create_view(&Default::default())));
     }
     Ok(heights)

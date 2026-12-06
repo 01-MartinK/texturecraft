@@ -520,7 +520,13 @@ impl TextureCraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         texturecraft_engine::bake::install_gpu_tracer(Arc::new(texturecraft_render::gpu_bake::GpuBaker::new()));
         let activity = Arc::<user_activity::UserActivity>::default();
-        let gpu = cc.wgpu_render_state.as_ref().map(|render_state| gpu::init(render_state, &cc.egui_ctx, activity.clone()));
+        let (gpu, gpu_error) = match cc.wgpu_render_state.as_ref().map(|rs| gpu::init(rs, &cc.egui_ctx, activity.clone())).transpose() {
+            Ok(gpu) => (gpu, None),
+            Err(error) => {
+                session.log.error("GPU", error.clone());
+                (None, Some(error))
+            }
+        };
 
         // The first run speaks the OS (or browser) language
         let mut ui_store = ui_state_store::UiStateStore::new(ui_state_store::FILE.get().cloned());
@@ -642,6 +648,10 @@ impl TextureCraftApp {
             bindings: keymap::Bindings::default(),
             settings_bindings: keymap::Bindings::default(),
         };
+
+        if let Some(error) = gpu_error {
+            app.toast_sticky(error);
+        }
 
         // The test harness has no window: its file dialogs answer Cancelled, never on the desktop
         #[cfg(not(target_arch = "wasm32"))]
@@ -1471,12 +1481,12 @@ impl eframe::App for TextureCraftApp {
             // Flattening runs on the GPU unless the GPU is turned off or composites nothing
             self.session.flatten_device = if self.ui.prefs.gpu_compositing { self.gpu.as_ref().and_then(gpu::GpuLink::flatten_device) } else { None };
         }
-        if !self.paint_release.pending() {
+        if !self.paint_release.blocks_project_requests() {
             control::poll(self, ctx);
         }
         shelf_updates::tick(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
-        if !self.paint_release.pending() {
+        if !self.paint_release.blocks_project_requests() {
             self.run_file_dialog_answers();
         }
         web_files::poll(self);
@@ -1660,6 +1670,13 @@ impl eframe::App for TextureCraftApp {
             self.histograms.hide();
         }
         self.profiler.end_frame(end_ms, ui_frame_ms);
+
+        // Once widgets have consumed this input, a busy replay queue can yield to project requests
+        if self.paint_release.replay_has_more_input() && !ctx.will_discard() {
+            control::poll(self, &ctx);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.run_file_dialog_answers();
+        }
     }
 }
 

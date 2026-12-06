@@ -3,15 +3,8 @@ use texturecraft_render::renderer::ViewDraw;
 
 use super::material_warmup::MaterialWarmup;
 
-/// Repaint requests made by the viewport's scene synchronization.
-pub(crate) struct ViewportWake {
-    pub(crate) composite_changed: bool,
-    pub(crate) display_pending: bool,
-    pub(crate) composite_pending: bool,
-    pub(crate) bake_busy: bool,
-    pub(crate) warmup_pending: bool,
-    pub(crate) camera_pending: bool,
-}
+mod viewport_wake;
+pub(crate) use viewport_wake::ViewportWake;
 
 #[derive(Default)]
 pub(super) struct Diagnostics {
@@ -21,20 +14,8 @@ pub(super) struct Diagnostics {
     window: Sample,
 }
 
-#[derive(Default)]
-struct Sample {
-    frames: usize,
-    paint_frames: usize,
-    max_paint_gap_ms: f64,
-    max_sync_cpu_ms: f64,
-    max_apply_cpu_ms: f64,
-    max_render_cpu_ms: f64,
-    max_layer_queue_ms: f64,
-    wake: [usize; 6],
-    draws: [usize; 6],
-    layers: [usize; 5],
-    cache_bytes: u64,
-}
+mod sample;
+use sample::Sample;
 
 impl Diagnostics {
     pub(super) fn record_draw(&mut self, draw: ViewDraw, cpu_ms: f64, cache_bytes: u64) {
@@ -90,6 +71,7 @@ impl Diagnostics {
         if self.last_report_ms.is_some() && elapsed_ms < REPORT_INTERVAL_MS && !settled {
             return None;
         }
+
         self.last_report_ms = Some(now);
         let s = std::mem::take(&mut self.window);
         let [content, view, taa, unchanged, reused, unavailable] = s.draws;

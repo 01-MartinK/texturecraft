@@ -89,6 +89,7 @@ impl OverviewSnapshot {
             Some(MaterialOverview { size: (width, height), maps })
         })
     }
+
     pub(super) fn with_reduced_inputs<T>(&self, f: impl FnOnce(&Inputs, &Arc<UvGBuffer>) -> Option<T>) -> Option<T> {
         let set = self.project.texture_sets.get(self.ts)?;
         let (w, h) = set.size();

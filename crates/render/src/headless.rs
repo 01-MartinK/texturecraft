@@ -177,7 +177,9 @@ impl Headless {
         let (device, queue) = device_with_limits(&adapter, limits(&adapter))?;
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let renderer = match cache_role {
-            Some(role) => Renderer::new_with_compiles(&device, &queue, format, crate::pipeline_cache::for_device(&device, role)),
+            Some(role) => crate::gpu_trace::scoped(&device, "headless renderer setup", || {
+                Renderer::new_with_compiles(&device, &queue, format, crate::pipeline_cache::for_device(&device, role))
+            })?,
             None => Renderer::new(&device, &queue, format),
         };
         Ok(Headless {

@@ -89,7 +89,7 @@ mod tests {
     use super::*;
 
     /// A procedural fill with a blur over it, the kind of material the shelf previews show
-    fn material(size: u32) -> Project {
+    pub(super) fn material(size: u32) -> Project {
         let mut project = Project::new("preview", "");
         project.texture_sets.push(TextureSet::new("preview", 0, size));
         let mut fill = Fill::default();

@@ -107,6 +107,7 @@ impl LayerPanel {
                 *used = frame;
                 return Some(tex.id());
             }
+
             if tex.size() == size {
                 let pixels = egui::ColorImage::from_rgba_unmultiplied(size, &image.rgba);
                 tex.set_partial([0, 0], pixels, TextureOptions::LINEAR);

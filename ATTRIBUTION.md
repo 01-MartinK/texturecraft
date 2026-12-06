@@ -36,6 +36,8 @@ The crate is available under Unlicense OR MIT. [Upstream source and licences](ht
 Export filename comparison uses `icu_normalizer` and its Unicode normalization data.
 Copyright © 2020–2024 Unicode, Inc. [Unicode-3.0 license and notice](https://www.unicode.org/license.txt).
 Native export tests use `tempfile` under [MIT OR Apache-2.0](https://github.com/Stebalien/tempfile#license).
+Native shader caching uses `dirs` to locate the platform cache directory, under
+[MIT OR Apache-2.0](https://codeberg.org/dirs/dirs-rs).
 
 ## Third-party assets compiled into the binary
 

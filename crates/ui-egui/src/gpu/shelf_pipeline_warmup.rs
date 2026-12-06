@@ -26,6 +26,7 @@ impl ShelfPipelineWarmup {
         if self.delivered {
             return None;
         }
+
         let programs = self.ready.get()?.clone();
         self.delivered = true;
         Some(programs)

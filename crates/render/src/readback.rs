@@ -73,10 +73,19 @@ impl Readback {
         self.buf.slice(..).map_async(wgpu::MapMode::Read, move |r| *mapped.lock().unwrap_or_else(PoisonError::into_inner) = Some(r.is_ok()));
     }
 
+    pub(crate) fn mapping_state(&self) -> Option<bool> {
+        *self.mapped.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The tightly packed pixels once mapped: None while pending, Some(None) when it failed.
     pub fn take(&self) -> Option<Option<(u32, u32, Vec<u8>)>> {
-        let ok = (*self.mapped.lock().unwrap_or_else(PoisonError::into_inner))?;
+        let ok = self.mapping_state()?;
         Some(ok.then(|| self.pixels()).flatten())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mapping_owner(&self) -> std::sync::Weak<Mutex<Option<bool>>> {
+        Arc::downgrade(&self.mapped)
     }
 
     fn pixels(&self) -> Option<(u32, u32, Vec<u8>)> {

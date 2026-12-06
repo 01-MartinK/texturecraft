@@ -12,49 +12,43 @@ use texturecraft_engine::painting::PreparedPaint;
 pub(super) struct PaintRelease {
     #[cfg(not(target_arch = "wasm32"))]
     job: Option<ReleaseJob>,
-    /// Queued input, each frame with the project it was meant for
-    input: HashMap<egui::ViewportId, VecDeque<(u64, InputFrame)>>,
+    input_project: u64,
+    input: HashMap<egui::ViewportId, VecDeque<InputFrame>>,
     navigation: HashMap<egui::ViewportId, u8>,
     /// The last replayed click per viewport: when it happened, and when egui saw it.
     clicks: HashMap<egui::ViewportId, (f64, f64)>,
+    replayed_raw_input: bool,
     #[cfg(not(target_arch = "wasm32"))]
     replayed_shortcuts: Option<(Vec<Event>, egui::Modifiers, u64)>,
 }
 
-enum InputFrame {
-    /// Events, files, and the time of the frame that brought them. Held modifiers replay as
-    /// their `ModifiersChanged` events, in order.
-    Raw(Vec<Event>, Vec<egui::DroppedFileHandle>, Option<f64>),
-    #[cfg(not(target_arch = "wasm32"))]
-    Shortcuts(Vec<Event>, egui::Modifiers),
-}
+mod input_frame;
+use input_frame::InputFrame;
 
-pub(super) enum AfterPaintCommit {
-    None,
-    Scripted,
-    UvAnchor(UvPaintPoint),
-}
+mod after_paint_commit;
+pub(super) use after_paint_commit::AfterPaintCommit;
 
 #[cfg(not(target_arch = "wasm32"))]
-struct ReleaseJob {
-    after_commit: AfterPaintCommit,
-    project: u64,
-    stroke: u64,
-    result: mpsc::Receiver<Result<PreparedPaint, String>>,
-    started: Instant,
-    tiles: usize,
-    save: Option<DeferredSave>,
-}
+mod release_job;
+#[cfg(not(target_arch = "wasm32"))]
+use release_job::ReleaseJob;
 
 #[cfg(not(target_arch = "wasm32"))]
-struct DeferredSave {
-    path: String,
-    adopt: bool,
-    for_prompt: bool,
-    remember: bool,
-}
+mod deferred_save;
+#[cfg(not(target_arch = "wasm32"))]
+use deferred_save::DeferredSave;
 
 impl PaintRelease {
+    fn use_input_project(&mut self, project: u64) {
+        if self.input_project != project {
+            // Closed panels may never receive another frame to discard their old file handles
+            self.input.clear();
+            self.clicks.clear();
+            self.navigation.clear();
+            self.input_project = project;
+        }
+    }
+
     pub(super) fn pending(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -66,24 +60,34 @@ impl PaintRelease {
         }
     }
 
+    pub(super) fn blocks_project_requests(&self) -> bool {
+        self.pending() || self.replayed_raw_input
+    }
+
+    pub(super) fn replay_has_more_input(&self) -> bool {
+        self.replayed_raw_input && !self.pending() && self.input.contains_key(&egui::ViewportId::ROOT)
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn defer_save(&mut self, path: &str, adopt: bool, for_prompt: bool, remember: bool) -> Option<bool> {
         let job = self.job.as_mut()?;
         if job.save.is_some() {
             return Some(false);
         }
+
         job.save = Some(DeferredSave { path: path.into(), adopt, for_prompt, remember });
         Some(true)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn defer_shortcuts(&mut self, events: &mut Vec<Event>, held: egui::Modifiers, project: u64) -> bool {
+        self.use_input_project(project);
         let root = egui::ViewportId::ROOT;
         if events.is_empty() || (!self.pending() && !self.input.contains_key(&root)) {
             return false;
         }
 
-        self.input.entry(root).or_default().push_back((project, InputFrame::Shortcuts(std::mem::take(events), held)));
+        self.input.entry(root).or_default().push_back(InputFrame::Shortcuts(std::mem::take(events), held));
         true
     }
 
@@ -94,6 +98,8 @@ impl PaintRelease {
     }
 
     pub(super) fn order_input(&mut self, raw: &mut RawInput, ctx: &Context, project: u64) {
+        self.use_input_project(project);
+        self.replayed_raw_input = false;
         let pending = self.pending();
         let viewport = raw.viewport_id;
         if !self.input.contains_key(&viewport)
@@ -104,20 +110,19 @@ impl PaintRelease {
         }
 
         let frames = self.input.entry(viewport).or_default();
-        // Input meant for a project that has since been replaced never reaches the new one
-        frames.retain(|(owner, _)| *owner == project);
+
         if !raw.events.is_empty() || !raw.dropped_files.is_empty() {
-            frames.push_back((project, InputFrame::Raw(std::mem::take(&mut raw.events), std::mem::take(&mut raw.dropped_files), raw.time)));
+            frames.push_back(InputFrame::Raw(std::mem::take(&mut raw.events), std::mem::take(&mut raw.dropped_files), raw.time));
         }
         let wait = match frames.front() {
-            Some((_, InputFrame::Raw(events, _, time))) if !pending => click_wait(&mut self.clicks, viewport, *time, events, raw.time, ctx),
+            Some(InputFrame::Raw(events, _, time)) if !pending => click_wait(&mut self.clicks, viewport, *time, events, raw.time, ctx),
             _ => None,
         };
         if let Some(wait) = wait {
             ctx.request_repaint_after_for(std::time::Duration::from_secs_f64(wait), viewport);
         } else if frames.is_empty() {
             self.input.remove(&viewport);
-        } else if !pending && let Some((_, frame)) = frames.pop_front() {
+        } else if !pending && let Some(frame) = frames.pop_front() {
             if frames.is_empty() {
                 self.input.remove(&viewport);
             } else {
@@ -125,6 +130,10 @@ impl PaintRelease {
             }
             match frame {
                 InputFrame::Raw(events, files, time) => {
+                    // Let egui finish this project-bound input before a queued open can replace it
+                    self.replayed_raw_input = true;
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+
                     let click = events.iter().any(|event| matches!(event, Event::PointerButton { pressed: false, .. }));
                     if click && let (Some(time), Some(now)) = (time, raw.time) {
                         self.clicks.insert(viewport, (time, now));
@@ -181,6 +190,7 @@ fn click_wait(
         clicks.remove(&viewport);
         return None;
     }
+
     let button = events.iter().any(|event| matches!(event, Event::PointerButton { .. }));
     (button && time - last >= delay).then_some(replayed + delay - now)
 }
@@ -230,6 +240,38 @@ fn navigation(event: &Event, ctx: &Context, viewport: egui::ViewportId, owned: &
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    pub(crate) static FAIL_PAINT_WORKER_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn start_paint_worker(work: impl FnOnce() + Send + 'static) -> std::io::Result<std::thread::JoinHandle<()>> {
+    #[cfg(test)]
+    if FAIL_PAINT_WORKER_START.replace(false) {
+        return Err(std::io::Error::other("simulated thread creation failure"));
+    }
+
+    std::thread::Builder::new().name("texturecraft-paint-release".into()).spawn(work)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_readback<F: FnOnce() + Send + 'static>(readback: F) {
+    let (dispatch, pending) = mpsc::sync_channel::<F>(1);
+    if let Err(error) = start_paint_worker(move || {
+        if let Ok(readback) = pending.recv() {
+            readback();
+        }
+    }) {
+        log::warn!("recording the paint stroke on the UI thread because its worker could not start: {error}");
+    }
+
+    // A failed launch drops the receiver and returns the entire readback to this thread
+    if let Err(mpsc::SendError(readback)) = dispatch.send(readback) {
+        readback();
+    }
+}
+
 impl TextureCraftApp {
     pub(super) fn release_paint(&mut self, ctx: &Context, after_commit: AfterPaintCommit) -> texturecraft_engine::Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
@@ -237,20 +279,18 @@ impl TextureCraftApp {
             if self.paint_release.pending() {
                 return Ok(());
             }
+
             let started = Instant::now();
             if let Some(task) = self.session.prepare_paint_release()
                 && let Some(stroke) = self.session.releasing_stroke()
             {
                 let (send, result) = mpsc::channel();
                 let wake = ctx.clone();
-                let spawned = std::thread::Builder::new().name("texturecraft-paint-release".into()).spawn(move || {
+                run_readback(move || {
                     let _ = send.send(task.run());
                     wake.request_repaint();
                 });
-                if let Err(error) = spawned {
-                    self.session.cancel_stroke();
-                    return Err(texturecraft_engine::EngineError::Other(format!("Could not record the paint stroke: {error}")));
-                }
+
                 let tiles = self.session.stroke_tiles();
                 self.paint_release.job = Some(ReleaseJob { after_commit, result, project: self.session.project_id, stroke, started, tiles, save: None });
                 if texturecraft_engine::log::gpu_diagnostics_enabled() {
@@ -290,9 +330,11 @@ impl TextureCraftApp {
                 self.paint_release.input.clear();
                 return;
             }
+
             if self.session.releasing_stroke() != Some(job.stroke) {
                 return;
             }
+
             let start = Instant::now();
             let result = match answer {
                 Ok(paint) => self.session.finish_paint_release(paint),
@@ -327,6 +369,10 @@ impl TextureCraftApp {
         }
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "../tests/ui_snapshots/dropped_path.rs"]
+mod dropped_path;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod tests {
@@ -364,9 +410,12 @@ pub(crate) mod tests {
         let panel_click = Event::PointerButton { pos: pos2(120.0, 30.0), button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE };
         let frames = [
             vec![panel_click],
-            vec![button(PointerButton::Primary, true)],
+            vec![
+                Event::ModifiersChanged(Modifiers::SHIFT),
+                Event::PointerButton { pos: pos2(20.0, 30.0), button: PointerButton::Primary, pressed: true, modifiers: Modifiers::SHIFT },
+            ],
             vec![Event::PointerMoved(pos2(34.0, 45.0))],
-            vec![button(PointerButton::Primary, false)],
+            vec![button(PointerButton::Primary, false), Event::ModifiersChanged(Modifiers::NONE)],
             vec![Event::Copy],
         ];
         for (i, frame) in frames.iter().enumerate() {
@@ -392,10 +441,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn replacing_a_project_releases_dropped_files_from_inactive_viewports() {
+        let (mut release, _hold) = held(1);
+        let ctx = Context::default();
+        let mut owners = Vec::new();
+
+        for panel in ["layers", "properties"] {
+            let viewport_id = egui::ViewportId::from_hash_of(panel);
+            for _ in 0..128 {
+                let file = dropped_path::handle("paint.tcraft".into());
+                owners.push(std::sync::Arc::downgrade(&file));
+                let mut input = RawInput { viewport_id, dropped_files: vec![file], ..Default::default() };
+                release.order_input(&mut input, &ctx, 1);
+            }
+        }
+
+        assert!(owners.iter().all(|owner| owner.strong_count() == 1));
+        release.order_input(&mut RawInput::default(), &ctx, 2);
+
+        assert!(owners.iter().all(|owner| owner.strong_count() == 0));
+    }
+
+    #[test]
     fn replayed_clicks_stay_single_or_double() {
         let ctx = Context::default();
         let button = |pressed| Event::PointerButton { pos: pos2(20.0, 30.0), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-        // Two clicks one second apart, then a double-click, all queued behind the release.
+
+        // Two clicks one second apart, then a double-click, all queued behind the release
         let frames = [(0.0, true), (0.05, false), (1.0, true), (1.05, false), (2.0, true), (2.05, false), (2.15, true), (2.2, false)];
         let (mut release, _hold) = held(1);
         for (time, pressed) in frames {
@@ -440,6 +512,80 @@ pub(crate) mod tests {
         // A shortcut replayed this frame, then another project opened before its dispatch
         release.replayed_shortcuts = Some((vec![Event::Cut], Modifiers::NONE, 1));
         assert_eq!(release.take_replayed_shortcuts(2), None);
+    }
+
+    #[test]
+    fn a_root_delete_waiting_for_paint_release_cannot_delete_from_a_replacement_project() {
+        use egui_kittest::Harness;
+        use serde_json::json;
+
+        let session =
+            texturecraft_engine::Session::new_project("Original", texturecraft_engine::geom::primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        let old_project = session.project_id;
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1600.0, 960.0))
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|cc| TextureCraftApp::new(cc, session));
+        harness.state_mut().run("layer.add.paint", json!({"name": "Original paint"})).unwrap();
+        let (release, _hold) = held(old_project);
+        harness.state_mut().paint_release = release;
+        let (commands, receiver) = mpsc::channel();
+        harness.state_mut().control = Some(receiver);
+        let (replace, replaced) = crate::ControlRequest::new(
+            "command.run".into(),
+            json!({"id": "project.new", "params": {"mesh": "plane", "name": "Replacement", "resolution": 128}}),
+        );
+        let (add, added) = crate::ControlRequest::new("command.run".into(), json!({"id": "layer.add.paint", "params": {"name": "Replacement paint"}}));
+        commands.send(replace).unwrap();
+        commands.send(add).unwrap();
+        harness.input_mut().events.push(Event::Key {
+            key: egui::Key::Delete,
+            physical_key: Some(egui::Key::Delete),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+
+        harness.step();
+        assert!(harness.state().paint_release.input.contains_key(&egui::ViewportId::ROOT), "Delete is queued");
+        assert!(replaced.try_recv().is_err(), "the open request waits for publication");
+        harness.state_mut().paint_release.job = None;
+        harness.step();
+        assert_eq!(harness.state().session.project_id, old_project);
+        assert!(!harness.state().session.project().layers.values().any(|layer| layer.name == "Original paint"), "the queued Delete ran in its own project");
+        harness.step();
+
+        assert_eq!(replaced.try_recv().unwrap()["ok"], true);
+        assert_eq!(added.try_recv().unwrap()["ok"], true);
+        let project = harness.state().session.project();
+        assert_eq!(project.name, "Replacement");
+        assert!(project.layers.values().any(|layer| layer.name == "Replacement paint"), "the original project's Delete reached the replacement");
+    }
+
+    #[test]
+    fn control_requests_are_served_while_project_input_is_replaying() {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|cc| TextureCraftApp::new(cc, texturecraft_engine::Session::closed().unwrap()));
+        let (release, _hold) = held(harness.state().session.project_id);
+        harness.state_mut().paint_release = release;
+        let (requests, incoming) = mpsc::channel();
+        harness.state_mut().control = Some(incoming);
+        for _ in 0..4 {
+            harness.input_mut().events.push(Event::Copy);
+            harness.step();
+        }
+
+        let (ping, reply) = crate::ControlRequest::new("ping".into(), serde_json::Value::Null);
+        requests.send(ping).unwrap();
+        harness.state_mut().paint_release.job = None;
+        for _ in 0..2 {
+            harness.input_mut().events.push(Event::Copy);
+            harness.step();
+        }
+
+        assert!(harness.state().paint_release.input.contains_key(&egui::ViewportId::ROOT));
+        assert_eq!(reply.try_recv().expect("control stalled behind a continuously replenished input queue")["result"], "pong");
     }
 
     #[test]

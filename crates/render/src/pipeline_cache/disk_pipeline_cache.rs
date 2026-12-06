@@ -74,7 +74,7 @@ impl DiskPipelineCache {
 
     /// The aggregate serves known variants without filesystem access. Overlapping sessions
     /// persist new variants independently, so each supplemental file contains one pipeline.
-    pub(crate) fn build<T>(&self, device: &wgpu::Device, key: u64, build: impl FnOnce(&wgpu::PipelineCache) -> T) -> T {
+    pub(crate) fn build<T>(&self, device: &wgpu::Device, key: u64, record: impl FnOnce(), build: impl FnOnce(&wgpu::PipelineCache) -> T) -> T {
         if self.aggregate_keys.lock().unwrap_or_else(PoisonError::into_inner).contains(&key) {
             return build(&self.cache);
         }
@@ -86,14 +86,11 @@ impl DiskPipelineCache {
 
         if self.writer.is_some() {
             let pipeline = build(&self.cache);
-            if self.aggregate_keys.lock().unwrap_or_else(PoisonError::into_inner).insert(key) {
-                self.mark_changed();
-            }
+            record();
             return pipeline;
         }
 
-        // A viewport build can run on the UI thread. On contention the other session owns
-        // persistence for this exact variant, so compile locally without waiting for it.
+        // A peer saving this variant must never block the viewport
         let lock = path.parent().and_then(|parts| std::fs::create_dir_all(parts).ok()).and_then(|()| Self::lock_file(&path).ok());
         let Some(_lock) = lock.filter(|file| file.try_lock().is_ok()) else { return build(&self.cache) };
         if let Some(cache) = Self::load_part(device, &path) {
@@ -110,6 +107,12 @@ impl DiskPipelineCache {
             log::warn!("the GPU pass cache could not be saved: {error}");
         }
         pipeline
+    }
+
+    pub(super) fn record_key(&self, key: u64) {
+        if self.aggregate_keys.lock().unwrap_or_else(PoisonError::into_inner).insert(key) {
+            self.mark_changed();
+        }
     }
 
     /// A pipeline compiled with the cache: the next save writes the file
@@ -304,6 +307,42 @@ mod tests {
         });
     }
 
+    #[test]
+    fn a_failed_pipeline_is_indexed_only_after_a_valid_retry() {
+        use crate::cached_pipelines::CachedPipelines;
+
+        let Some(gpu) = device() else { return };
+        let folder = tempfile::tempdir().unwrap();
+        let compiles = crate::PipelineCompiles::default();
+        assert!(compiles.open_cache(&gpu.device, folder.path(), "retry"));
+        let disk = compiles.device_pipelines().disk.get().unwrap();
+        let compile = |source| {
+            crate::gpu_trace::compile_checked(&gpu.device, "retry", || {
+                let module = gpu
+                    .device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(source)) });
+
+                gpu.device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
+                    label: Some("retry"),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                })
+            })
+        };
+
+        assert!(compile("@compute @workgroup_size(1) fn missing() {}").is_err());
+        compiles.save();
+        assert!(disk.aggregate_keys.lock().unwrap().is_empty(), "a failed build advertised a cold pipeline");
+
+        compile("@compute @workgroup_size(1) fn main() {}").unwrap();
+        compiles.save();
+        let snapshot = std::fs::read(&disk.path).unwrap();
+        assert_eq!(DiskPipelineCache::snapshot(&snapshot).unwrap().0.len(), size_of::<u64>());
+    }
+
     /// Two live sessions compile different specializations before either can see the other's
     /// snapshot. A fresh device must be able to open both as the initial cache for their variants.
     #[test]
@@ -318,13 +357,18 @@ mod tests {
         let peer = DiskPipelineCache::open(&peer_gpu.device, folder.path(), "test").unwrap();
         assert!(peer.writer.is_none(), "the sessions overlap");
 
-        primary.build(&gpu.device, PRIMARY_VARIANT, |cache| compile(&gpu.device, cache, 3.0));
+        primary.build(&gpu.device, PRIMARY_VARIANT, || primary.record_key(PRIMARY_VARIANT), |cache| compile(&gpu.device, cache, 3.0));
         let primary_data = primary.cache.get_data().unwrap();
-        let (empty_data, peer_data) = peer.build(&peer_gpu.device, PEER_VARIANT, |cache| {
-            let empty_data = cache.get_data().unwrap();
-            compile(&peer_gpu.device, cache, 17.0);
-            (empty_data, cache.get_data().unwrap())
-        });
+        let (empty_data, peer_data) = peer.build(
+            &peer_gpu.device,
+            PEER_VARIANT,
+            || peer.record_key(PEER_VARIANT),
+            |cache| {
+                let empty_data = cache.get_data().unwrap();
+                compile(&peer_gpu.device, cache, 17.0);
+                (empty_data, cache.get_data().unwrap())
+            },
+        );
         primary.save().unwrap();
         assert!(DiskPipelineCache::snapshot_matches(&primary.path, &primary_data));
 
@@ -334,17 +378,27 @@ mod tests {
         let fresh = crate::headless::Headless::for_tests_with_limits(crate::device_limits).unwrap();
         let reopened = DiskPipelineCache::open(&fresh.device, folder.path(), "test").unwrap();
         assert!(reopened.writer.is_none(), "the fresh device reads the committed files while their writer is live");
-        reopened.build(&fresh.device, PRIMARY_VARIANT, |cache| {
-            assert!(std::ptr::eq(cache, &reopened.cache), "the first variant still uses the aggregate");
-            if primary_data != empty_data {
-                assert_ne!(cache.get_data().unwrap(), empty_data, "the fresh aggregate still has compiled data");
-            }
-        });
+        reopened.build(
+            &fresh.device,
+            PRIMARY_VARIANT,
+            || reopened.record_key(PRIMARY_VARIANT),
+            |cache| {
+                assert!(std::ptr::eq(cache, &reopened.cache), "the first variant still uses the aggregate");
+                if primary_data != empty_data {
+                    assert_ne!(cache.get_data().unwrap(), empty_data, "the fresh aggregate still has compiled data");
+                }
+            },
+        );
         if peer_data != empty_data {
-            reopened.build(&fresh.device, PEER_VARIANT, |cache| {
-                assert!(!std::ptr::eq(cache, &reopened.cache), "the peer's variant uses its own snapshot");
-                assert_ne!(cache.get_data().unwrap(), empty_data, "the fresh device loaded the peer's compiled data");
-            });
+            reopened.build(
+                &fresh.device,
+                PEER_VARIANT,
+                || reopened.record_key(PEER_VARIANT),
+                |cache| {
+                    assert!(!std::ptr::eq(cache, &reopened.cache), "the peer's variant uses its own snapshot");
+                    assert_ne!(cache.get_data().unwrap(), empty_data, "the fresh device loaded the peer's compiled data");
+                },
+            );
         }
     }
 
@@ -359,7 +413,7 @@ mod tests {
 
         let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let cache = DiskPipelineCache::open(&gpu.device, folder.path(), "test").unwrap();
-        cache.build(&gpu.device, 3, |driver| compile(&gpu.device, driver, 3.0));
+        cache.build(&gpu.device, 3, || cache.record_key(3), |driver| compile(&gpu.device, driver, 3.0));
         let error = pollster::block_on(scope.pop());
         assert!(error.is_none(), "{error:?}");
 
@@ -374,7 +428,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let cache = DiskPipelineCache::open(&gpu.device, folder.path(), "test").unwrap();
         std::fs::create_dir(&cache.path).unwrap();
-        cache.build(&gpu.device, 3, |driver| compile(&gpu.device, driver, 3.0));
+        cache.build(&gpu.device, 3, || cache.record_key(3), |driver| compile(&gpu.device, driver, 3.0));
 
         for _ in 0..3 {
             assert!(cache.save().is_err(), "a file cannot replace the directory");

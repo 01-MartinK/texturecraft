@@ -1,22 +1,29 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+pub(crate) const MATERIAL_CACHE_BUDGET_BUSY: &str = "The GPU cache budget is in use by other material inputs.";
+
 /// Memory reserved for a background texture and cancellation shared with its owner.
 pub(crate) struct UploadBudget {
-    limit: u64,
+    available: u64,
+    total_budget: u64,
     bytes: AtomicU64,
     cancelled: AtomicBool,
 }
 
 impl UploadBudget {
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn new(limit: u64) -> Self {
-        Self { limit, bytes: 0.into(), cancelled: false.into() }
+    pub(crate) fn new(available: u64, total_budget: u64) -> Self {
+        Self { available, total_budget, bytes: 0.into(), cancelled: false.into() }
     }
 
     pub(crate) fn reserve(&self, bytes: u64) -> Result<(), String> {
         self.check()?;
-        if bytes > self.limit {
+        if bytes > self.total_budget {
             return Err("The GPU cache budget has no room for this material input.".into());
+        }
+
+        if bytes > self.available {
+            return Err(MATERIAL_CACHE_BUDGET_BUSY.into());
         }
 
         self.bytes.store(bytes, Ordering::Relaxed);
@@ -122,8 +129,7 @@ pub(crate) fn begin_band(
     preview: bool,
 ) -> Result<(), String> {
     if *pending + bytes > INPUT_PENDING_BYTES {
-        // A budget marks a background upload, which retires its writes by polling (never a
-        // blocking device wait); otherwise a `preview` waits without holding the device
+        // Background uploads poll for completion so presentation can still use the device
         if budget.is_some() {
             settle(device, queue)?
         } else {

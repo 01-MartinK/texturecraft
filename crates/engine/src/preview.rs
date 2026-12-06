@@ -1,6 +1,6 @@
 //! Cheap shelf previews on a unit sphere: plain materials and library filters (smart ones use [`crate::orb_preview`])
 
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use rayon::prelude::*;
 use texturecraft_compose::pattern::{Coords, procedural};
@@ -113,10 +113,20 @@ fn magnified(f: Filter, k: f32) -> Filter {
 /// compositor on a plane and laid over the sphere (None for an unknown id). `device` composites
 /// on the GPU unless it refuses the material; its error is returned, not redone on the CPU.
 pub fn filter(id: &str, size: usize, device: Option<&dyn CompositeDevice>) -> Result<Option<Vec<Option<Sample>>>, String> {
+    filter_with_cancel(id, size, device, None)
+}
+
+/// Render a shelf filter while its owner still wants the result.
+pub fn filter_with_cancel(
+    id: &str,
+    size: usize,
+    device: Option<&dyn CompositeDevice>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<Vec<Option<Sample>>>, String> {
     let Ok(res) = u32::try_from(size) else { return Ok(None) };
     let res = res.max(1);
     let Some(project) = filter_project(id, res) else { return Ok(None) };
-    render_filter_preview(&project, size, res, device)
+    render_filter_preview(&project, size, res, device, cancel)
 }
 
 /// The small material used by an actual filter tile. Preparing its pipeline needs only this
@@ -158,14 +168,19 @@ fn sample_material(kind: EffectKind, res: u32, shapes: bool) -> Option<Project> 
     Some(p)
 }
 
-fn render_filter_preview(p: &Project, size: usize, res: u32, device: Option<&dyn CompositeDevice>) -> Result<Option<Vec<Option<Sample>>>, String> {
+fn render_filter_preview(
+    p: &Project,
+    size: usize,
+    res: u32,
+    device: Option<&dyn CompositeDevice>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<Vec<Option<Sample>>>, String> {
     let mesh = Arc::new(texturecraft_geom::primitives::plane(2.0, 2));
     let gbuf = Arc::new(texturecraft_geom::UvGBuffer::new(&mesh, 0, res, res));
     let (pixels, baked, images) = (Default::default(), Default::default(), Default::default());
     let side = res as usize;
     let texels = (0..side * side).map(|index| ((index % side) as u32, (index / side) as u32));
-    let job =
-        CompositeJob { project: p, ts: 0, pixels: &pixels, mesh: &mesh, gbuf: &gbuf, baked: &baked, images: &images, shift: 0, padding: None, cancel: None };
+    let job = CompositeJob { project: p, ts: 0, pixels: &pixels, mesh: &mesh, gbuf: &gbuf, baked: &baked, images: &images, shift: 0, padding: None, cancel };
     let samples = match crate::composite_device::samples(device, &job, texels)? {
         Some(samples) => samples,
         None => cpu_samples(p, &mesh, &gbuf, (&pixels, &baked, &images), res),
@@ -252,7 +267,7 @@ mod tests {
 
         // Use the same checker input with an inactive filter
         let plain = sample_material(EffectKind::Filter(Filter::InvertOff), SIDE_PX, true).unwrap();
-        let checker = render_filter_preview(&plain, size, SIDE_PX, None).unwrap().unwrap();
+        let checker = render_filter_preview(&plain, size, SIDE_PX, None, None).unwrap().unwrap();
         for id in ["bevelSmooth", "directionalDistance"] {
             let pixels = filter(id, size, None).unwrap().unwrap();
             assert!(pixels != checker, "{id}: the preview shows the unchanged checker");

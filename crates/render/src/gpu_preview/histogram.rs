@@ -3,43 +3,8 @@ use crate::cached_pipelines::CachedPipelines as _;
 use std::sync::{Arc, Mutex, PoisonError};
 use texturecraft_compose::EffectHistogram;
 
-/// A histogram's counters on their way back from the device
-pub(super) struct StagedCounts {
-    staging: wgpu::Buffer,
-    /// Set by the map callback: whether mapping worked
-    mapped: Arc<Mutex<Option<bool>>>,
-}
-
-impl StagedCounts {
-    /// The histogram once the counters are mapped: None while they are on their way
-    pub(super) fn take(&self, color: bool) -> Option<Result<EffectHistogram, PreviewFailure>> {
-        let mapped = (*self.mapped.lock().unwrap_or_else(PoisonError::into_inner))?;
-        let failed = |error: String| PreviewFailure::Device(crate::gpu_memory::device_error("histogram readback", &error));
-        if !mapped {
-            return Some(Err(failed("the map could not be read".into())));
-        }
-        Some(self.counts(color).map_err(failed))
-    }
-
-    fn counts(&self, color: bool) -> Result<EffectHistogram, String> {
-        let data = self.staging.slice(..).get_mapped_range().map_err(|e| e.to_string())?;
-        let values: &[u32] = bytemuck::try_cast_slice(&data).map_err(|e| e.to_string())?;
-        let mut histogram = EffectHistogram::new(64, color);
-        if color {
-            for (dst, src) in histogram.components.iter_mut().zip(values.as_chunks::<64>().0.iter()) {
-                dst.copy_from_slice(src);
-            }
-            for (i, total) in histogram.all.iter_mut().enumerate() {
-                *total = histogram.components.iter().map(|c| c[i]).sum();
-            }
-            histogram.luminance.copy_from_slice(&values[192..]);
-        } else {
-            histogram.all.copy_from_slice(values);
-            histogram.luminance.copy_from_slice(values);
-        }
-        Ok(histogram)
-    }
-}
+mod staged_counts;
+pub(super) use staged_counts::StagedCounts;
 
 impl PreviewCompositor {
     /// Count a finished preview on the device and start copying the counters back. Only the
@@ -116,7 +81,8 @@ mod tests {
         let owner = project.alloc_id();
         let mut fill = Fill::default();
         let input = [2.0, 0.0, 0.24];
-        // The next display byte would cross the 9/64 bin edge.
+
+        // The next display byte would cross the 9/64 bin edge
         let scalar = 0.1405;
         let signed = scalar * 2.0 - 1.0;
         fill.sources.insert(Channel::BaseColor, Source::Uniform(input));
@@ -130,7 +96,12 @@ mod tests {
         let mesh = Arc::new(primitives::plane(1.0, 1));
         let mut grid = UvGBuffer::new(&mesh, 0, 128, 128);
         grid.tri[..128 * 32].fill(texturecraft_geom::NO_TRI);
-        let covered = (0..128).step_by(2).flat_map(|y| (0..128).step_by(2).map(move |x| y * 128 + x)).filter(|&i| grid.covered(i)).count() as u32;
+
+        // Sparse strips distinguish block-centre coverage from the block's first texel
+        for y in (32..80).step_by(4) {
+            grid.tri[y * 128..(y + 1) * 128].fill(texturecraft_geom::NO_TRI);
+        }
+        let covered = (1..128).step_by(2).flat_map(|y| (1..128).step_by(2).map(move |x| y * 128 + x)).filter(|&i| grid.covered(i)).count() as u32;
         assert!(covered > 0 && covered < 64 * 64);
         let grid = Arc::new(grid);
         let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());

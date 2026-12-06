@@ -58,7 +58,7 @@ struct Params {
     // Band origins locate surface, coverage and bake rows, with zero bake rows denoting a whole bake
     inputs: vec4<u32>,
 
-    // The below-layer snapshot's scratch offset, draw cut, and whether it is warm.
+    // The below-layer snapshot's scratch offset, draw cut, and whether it is warm
     below_cache: vec4<u32>,
 }
 
@@ -1055,7 +1055,12 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     let display_pixel = vec2(id.x + params.program.w, id.y + params.band.z);
-    let sample_pixel = display_pixel * params.source.z;
+    var sample_pixel = display_pixel * params.source.z;
+    if (composite_mask_preview || composite_thumb != 0u) && params.thumb.z == 0u && params.thumb.y >= 3u {
+        // The CPU histogram reads the centre of each source block
+        sample_pixel += min(params.source.xy, vec2(params.source.z)) / 2u;
+    }
+
     var pixel = sample_pixel;
     if params.coverage.x != 0u {
         pixel = padded_source(pixel);
@@ -1373,6 +1378,12 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
 
+    if composite_capture {
+        // Micro Details reads one unquantized height per texel
+        output[index] = bitcast<u32>(scalars[5]);
+        return;
+    }
+
     output[index] = pack_srgb(base, scalars[0]);
     let ao = clamp(display_ao * f32(to_u16(scalars[1])) / 65535.0, 0.0, 1.0);
     let roughness = select(to_u16(scalars[2]) >> 8u, 255u - (to_u16(lobe_values[8]) >> 8u), params.source.w != 0u);
@@ -1395,8 +1406,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         let f0 = quantized_color(lobe_colors[1]);
         let height_index = display_index(3u, index);
 
-        // P2: a capture program keeps the Height at f32 (gpu_generator_p2's anchor heights)
-        output[height_index] = select(pack2x16float(vec2(height, f0.r)), bitcast<u32>(scalars[5]), composite_capture);
+        output[height_index] = pack2x16float(vec2(height, f0.r));
         output[height_index + 1u] = pack2x16float(f0.gb);
     }
     if writes_display(4u) {

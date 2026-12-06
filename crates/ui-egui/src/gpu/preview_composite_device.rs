@@ -101,6 +101,7 @@ pub(super) fn run_when_idle(
         if !activity.wait_until_idle(cancel) {
             return Err(PreviewFailure::Cancelled);
         }
+
         run(prepared)
     })
 }

@@ -369,16 +369,8 @@ pub enum ViewKind {
     Uv { ts: usize, zoom: f32, pan: [f32; 2], rotation: f32 },
 }
 
-/// Work encoded by a viewport preparation, for performance diagnostics.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ViewDraw {
-    ChangedContent,
-    ChangedView,
-    Accumulating,
-    Unchanged,
-    Reused,
-    Unavailable,
-}
+mod view_draw;
+pub use view_draw::ViewDraw;
 
 /// One view to render this frame.
 #[derive(Clone, Debug, PartialEq)]
@@ -406,36 +398,8 @@ struct Tex {
 /// A full redraw has more GPU work scheduled before its maps can be displayed.
 pub const MATERIAL_REDRAW_PENDING: &str = "The GPU material update is still in progress.";
 
-/// Destination maps for an interactive full redraw. The previous material remains
-/// visible until every strip of this revision is ready. Dropping the job cancels it.
-/// After running out of GPU memory, the strips draw into the displayed maps instead:
-/// dropping it then leaves older rows below the drawn ones ([`Self::shows_partial_rows`]).
-#[derive(Default)]
-pub struct MaterialRedraw {
-    maps: Vec<Tex>,
-    next_row: u32,
-    submission: Option<wgpu::SubmissionIndex>,
-    in_place: bool,
-}
-
-impl MaterialRedraw {
-    /// Rows submitted to the staged maps. The viewport switches to them on completion,
-    /// or shows each strip at once when it draws into the displayed maps.
-    pub fn completed_rows(&self) -> u32 {
-        self.next_row
-    }
-
-    /// Whether the displayed maps hold some rows of this redraw next to older ones.
-    pub fn shows_partial_rows(&self) -> bool {
-        self.in_place && self.next_row > 0
-    }
-
-    /// A redraw that has drawn its first `rows` into the displayed maps.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn drawn_in_place(rows: u32) -> Self {
-        Self { in_place: true, next_row: rows, ..Self::default() }
-    }
-}
+mod material_redraw;
+pub use material_redraw::MaterialRedraw;
 
 // Each submission can prepare inputs for the entire stack. Timing it as if its cost
 // scaled with strip height reduced busy 4K/8K draws to one row per submission.
@@ -583,6 +547,7 @@ fn resize_overview(device: &wgpu::Device, queue: &wgpu::Queue, old: &SetGpu, tar
                 if level == 0 {
                     return src.clone();
                 }
+
                 let (w, h) = display_dims((src.texture.width(), src.texture.height()), level);
                 let dst = Tex::new(device, "tc_resize_overview", w, h, src.format, 1);
                 encoder.copy_texture_to_texture(
@@ -1214,6 +1179,12 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new_for_viewport(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Renderer {
         Self::new_with_compiles(device, queue, format, crate::pipeline_cache::for_device(device, ""))
+    }
+
+    /// Create the viewport and report pipeline setup errors before registering its handles.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn try_new_for_viewport(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Result<Renderer, String> {
+        crate::gpu_trace::scoped(device, "viewport renderer setup", || Self::new_for_viewport(device, queue, format))
     }
 
     pub(crate) fn new_with_compiles(
@@ -1935,6 +1906,7 @@ impl Renderer {
         let coverage_bytes = u64::from(input.uv.width.div_ceil(32)) * u64::from(input.uv.height) * 4;
         let limits = device.limits();
         let uv_coverage_only = uv_only && input.stencil.is_none() && coverage_bytes <= limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+
         // A coverage-only stroke evaluates no other surfaces sharing its UVs, so it uses that kernel
         let shared_surfaces = !uv_coverage_only && input.uv.shared_surfaces;
         let key = crate::gpu_brush::BrushPipelineKey::from_settings(&input.settings, input.alpha_image.is_some(), shared_surfaces, input.smudge.is_some());
@@ -2033,9 +2005,11 @@ impl Renderer {
             job.set(MaterialCacheState::Retry);
             return;
         };
+
         if job.state() != MaterialCacheState::Pending {
             return;
         }
+
         if cfg!(target_arch = "wasm32") || !GpuCompositor::supports(device) {
             job.set(MaterialCacheState::Refused);
             return;
@@ -2053,7 +2027,8 @@ impl Renderer {
             Err(error) if matches!(error.as_str(), GPU_PIPELINES_PENDING | GPU_SURFACE_PENDING) => {}
             Err(error) => {
                 log::warn!("Texture set {ts}: {error}");
-                let state = if crate::gpu_memory::is_out_of_memory(&error) { MaterialCacheState::Retry } else { MaterialCacheState::Refused };
+                let retryable = error == crate::gpu_composite::MATERIAL_CACHE_BUDGET_BUSY || crate::gpu_memory::is_out_of_memory(&error);
+                let state = if retryable { MaterialCacheState::Retry } else { MaterialCacheState::Refused };
                 job.set(state);
             }
         }
@@ -2197,7 +2172,7 @@ impl Renderer {
         if let Some(job) = redraw.as_deref_mut()
             && let Some(submission) = &job.submission
         {
-            // Check this strip, even when other views or workers are using the queue.
+            // Check this strip, even when other views or workers are using the queue
             match device.poll(wgpu::PollType::Wait { submission_index: Some(submission.clone()), timeout: Some(std::time::Duration::ZERO) }) {
                 Ok(_) => job.submission = None,
                 Err(wgpu::PollError::Timeout) => return Err(MATERIAL_REDRAW_PENDING.into()),
@@ -2253,8 +2228,7 @@ impl Renderer {
 
         let set = self.sets.get(ts).ok_or("texture set does not exist")?;
         if program.is_neutral() {
-            // A uniform foreground needs no draw inputs. A mask or effect added to it
-            // can still reveal the same resident lower material on the next frame.
+            // A later mask or effect can reveal the resident lower material
             self.release_composite_draw_inputs(ts);
             let textures = crate::gpu_trace::scoped(device, "empty GPU material", || {
                 let textures = DisplayKind::ALL
@@ -2293,7 +2267,7 @@ impl Renderer {
             DisplayKind::ALL.iter().zip(&set.tex).any(|(&kind, old)| program.writes_display(kind) && (old.texture.width(), old.texture.height()) != size);
         let region = if resized && !set.neutral_material { None } else { program.region };
         let strip = redraw.as_ref().map(|job| {
-            // Bound the command encoding and queued GPU work between two UI frames.
+            // Bound the command encoding and queued GPU work between two UI frames
             let rows = material_strip_rows(size);
             let end = (job.next_row + rows).min(size.1);
             (CompositeRegion::from_pixels([0, job.next_row << set.shift], [set.size.0, end << set.shift]), end)
@@ -2360,6 +2334,13 @@ impl Renderer {
                 }
                 None => result,
             };
+            if let Some(job) = redraw.as_deref_mut()
+                && submitted != MipsDirty::Clean
+                && in_place.contains(&true)
+            {
+                job.displayed_rows_written = true;
+            }
+
             compositor.paint_word_limit = None;
             let result = unsplittable_paint_is_out_of_memory(result, retry.as_ref());
 
@@ -2373,10 +2354,8 @@ impl Renderer {
                 compositor.release_all_inputs();
                 self.compositor = Some(compositor);
 
-                // A staged redraw starts again from its first strip on the next frame, with the
-                // retry's smaller paint windows, so the released inputs never leave rows undrawn.
-                // Its strips then draw into the displayed maps: a second full set of maps is what
-                // ran out of memory. Maps of another size cannot take a strip in place.
+                // Restart at the first strip with smaller paint windows after releasing inputs
+                // Only displayed maps of the matching size can take the retry in place
                 if let Some(job) = redraw.as_deref_mut() {
                     job.maps.clear();
                     job.next_row = 0;
@@ -2417,6 +2396,7 @@ impl Renderer {
         } else if let Some(job) = redraw {
             job.next_row = size.1;
             job.in_place = false;
+            job.displayed_rows_written = false;
         }
         if let Some(set) = self.sets.get_mut(ts) {
             for ((mips, old), new) in set.mips_dirty.iter_mut().zip(&set.tex).zip(&textures).take(DisplayKind::ALL.len()) {
@@ -2441,6 +2421,7 @@ impl Renderer {
         if unfinished {
             return Err(MATERIAL_REDRAW_PENDING.into());
         }
+
         Ok(())
     }
 
@@ -2565,6 +2546,7 @@ impl Renderer {
             let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
             compositor.memory_budget = budget;
             compositor.paint_word_limit = retry.as_ref().and_then(|retry| retry.word_limit);
+
             // A retry after running out of memory keeps no paint tiles
             if retry.is_some() {
                 compositor.release_paint_tiles();
@@ -4741,6 +4723,7 @@ mod tests {
         };
 
         gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((size, size), 0)], 1);
+
         // Viewport frames until the composite finishes; `frame` runs after each pending one
         fn draw(
             gpu: &mut Headless,
@@ -4859,12 +4842,23 @@ mod tests {
                 }
             }
         }
-        let read = |gpu: &Headless| crate::readback::Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][0]).unwrap().2;
-        let sliced = read(&gpu);
+        let read = |gpu: &Headless| crate::readback::Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][0]).unwrap();
+        let (width, height, sliced) = read(&gpu);
         gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
-        let reference = read(&gpu);
+        let (reference_width, reference_height, reference) = read(&gpu);
+
+        assert_eq!((width, height, sliced.len()), (reference_width, reference_height, reference.len()));
         assert!(reference.as_chunks::<4>().0.iter().any(|p| p[0] > 64));
         assert!(sliced.iter().zip(reference).all(|(&a, b)| a.abs_diff(b) <= 1));
+
+        // The first in-place submission can fail after the GPU has written displayed texels
+        let mut job = MaterialRedraw::drawn_in_place(0);
+        gpu.renderer.failing_gpu_attempts = 1;
+        let result = gpu.renderer.composite_step(&gpu.device, &gpu.queue, 0, &program, Some(&mut job), || {});
+
+        assert!(result.is_err());
+        assert_eq!(job.completed_rows(), 0);
+        assert!(job.shows_partial_rows(), "a replacement must repair the displayed rows even before the first strip completes");
     }
 
     #[test]

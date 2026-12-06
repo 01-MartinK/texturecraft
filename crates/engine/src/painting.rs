@@ -101,6 +101,7 @@ impl Session {
                 if let Some(top) = project.layer(id)?.mask.as_ref().and_then(|mask| mask.effects.last()).filter(|e| matches!(e.kind, EffectKind::Paint)) {
                     return Ok(PaintTarget::Mask(top.id));
                 }
+
                 let eid = project.alloc_id();
                 let mask = project.layer_mut(id)?.mask.get_or_insert_with(|| Mask::new(MaskBackground::Black));
                 mask.effects.push(Effect::new(eid, EffectKind::Paint));
@@ -608,6 +609,7 @@ impl Session {
         if self.releasing_stroke().is_some() {
             return Err(EngineError::Other("The released paint stroke is still being recorded.".into()));
         }
+
         Ok(())
     }
 
@@ -819,6 +821,7 @@ impl Session {
         if self.releasing_stroke().is_some() {
             return;
         }
+
         let _ = self.take_device_stroke(preview_fallback);
     }
 

@@ -18,23 +18,8 @@ pub(super) struct PaintTileCache {
     tiles: HashMap<usize, (TileData, u32)>,
 }
 
-/// One window's upload: its offsets and tables, and the tiles the cache does not hold yet
-pub(super) struct PaintTilePlan {
-    header: Vec<u32>,
-    fresh: Vec<u32>,
-    added: Vec<(TileData, u32)>,
-    start: u64,
-    next: u64,
-    /// The cache starts over, in a new buffer of this many words when set
-    restart: Option<Option<u64>>,
-}
-
-impl PaintTilePlan {
-    /// Bytes this window writes
-    pub(super) fn bytes(&self) -> u64 {
-        ((self.header.len() + self.fresh.len()) * 4) as u64
-    }
-}
+mod paint_tile_plan;
+pub(super) use paint_tile_plan::PaintTilePlan;
 
 fn base_words(images: &[TileImage]) -> u64 {
     let images_len = images.len().max(1) as u64;
@@ -56,9 +41,11 @@ impl PaintTileCache {
     /// the next window build a cache of its own size
     pub(super) fn plan(cache: Option<&Self>, images: &[TileImage], window: TileWindow, limit: u64) -> Option<PaintTilePlan> {
         let base = base_words(images);
+
         // A buffer above the current limit (a lowered budget) is not reused
         let cache = cache.filter(|cache| cache.base == base && cache.capacity <= limit);
         let tiles = || images.iter().flat_map(move |image| (0..window.size[1]).flat_map(move |y| (0..window.size[0]).map(move |x| (image, x, y))));
+
         // The words the window's tiles reach to, from `start`, besides those `known` holds
         let needed = |known: Option<&HashMap<usize, (TileData, u32)>>, start: u64| {
             let mut placed = std::collections::HashSet::new();
@@ -96,25 +83,28 @@ impl PaintTileCache {
             (plan.header.len() as u64 <= base).then_some(plan)
         };
 
-        let alone = needed(None, base);
         let Some(cache) = cache else {
             // A new cache, with room for the tiles of later overlapping windows
+            let alone = needed(None, base);
             if alone > limit {
                 return None;
             }
+
             let capacity = alone.saturating_mul(2).next_power_of_two().min(limit);
             let mut plan = fill(None, base)?;
             plan.restart = Some(Some(capacity));
             return Some(plan);
         };
+
         if needed(Some(&cache.tiles), cache.next) <= cache.capacity {
             return fill(Some(&cache.tiles), cache.next);
         }
 
         // Start over in the same buffer when the window alone fits it
-        if alone > cache.capacity {
+        if needed(None, base) > cache.capacity {
             return None;
         }
+
         let mut plan = fill(None, base)?;
         plan.restart = Some(None);
         Some(plan)
@@ -210,11 +200,11 @@ mod tests {
         let (first, _) = upload(&images, [0, 0]);
         assert_eq!(entry(&first, 1, 0), entry(&header, 0, 0));
 
-        // A window over every tile does not fit the cache sized for 3 x 3 windows: it uploads
-        // directly instead of starting the cache over
+        // A whole-set window bypasses the smaller resident tile cache
         let whole = TileWindow { origin: [0, 0], size: [8, 8] };
         assert!(PaintTileCache::plan(cache.as_ref(), &images, whole, u64::MAX >> 32).is_none());
         assert!(PaintTileCache::plan(None, &images, whole, u64::MAX >> 32).is_some(), "without a cache it builds one of its size");
+
         // A 5 x 5 window fits the cache alone, not beside the tiles it holds: it starts over in place
         let wide = TileWindow { origin: [3, 3], size: [5, 5] };
         assert_eq!(PaintTileCache::plan(cache.as_ref(), &images, wide, u64::MAX >> 32).unwrap().restart, Some(None));

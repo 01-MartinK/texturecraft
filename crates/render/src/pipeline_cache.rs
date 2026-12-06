@@ -7,6 +7,8 @@
 //! unsafe, since the data reaches the driver.
 
 mod disk_pipeline_cache;
+mod pipeline_build_scope;
+pub(crate) use pipeline_build_scope::PipelineBuildScope;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -28,6 +30,7 @@ pub(crate) fn for_device(device: &wgpu::Device, role: &str) -> std::sync::Arc<cr
     if cfg!(any(test, feature = "test-support")) || !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
         return compiles;
     }
+
     let location = if let Some((folder, version)) = PROFILE.get() {
         Some((folder.join(role), version.as_str()))
     } else {

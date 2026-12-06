@@ -658,7 +658,8 @@ mod tests {
         let ctx = egui::Context::default();
         let (requests, jobs) = std::sync::mpsc::channel();
         let (_sender, results) = std::sync::mpsc::channel();
-        let mut thumbs = Thumbs { worker: PreviewWorker::Running { requests, pending: Default::default(), results }, ..Thumbs::default() };
+        let mut thumbs =
+            Thumbs { worker: PreviewWorker::Running { requests, pending: Default::default(), results, shutdown: Default::default() }, ..Thumbs::default() };
         for _ in 0..2 {
             assert!(thumbs.filter(&ctx, "blur").is_none());
         }
@@ -703,7 +704,8 @@ mod tests {
         let ctx = egui::Context::default();
         let (requests, _paused_worker) = mpsc::channel();
         let (_sender, results) = mpsc::channel();
-        let mut thumbs = Thumbs { worker: PreviewWorker::Running { requests, pending: Default::default(), results }, ..Thumbs::default() };
+        let mut thumbs =
+            Thumbs { worker: PreviewWorker::Running { requests, pending: Default::default(), results, shutdown: Default::default() }, ..Thumbs::default() };
         let mut images = Vec::new();
         let project = || Session::new_project("Preview", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
         thumbs.sync_project_previews(&project());

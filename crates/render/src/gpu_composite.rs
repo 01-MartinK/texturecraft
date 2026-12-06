@@ -69,15 +69,8 @@ pub(crate) use pipelines::DeviceVariants;
 
 const LOOKUP_WORDS: u32 = 4096;
 
-/// Lower-layer reuse chosen for a foreground material update.
-#[derive(Clone, Copy)]
-pub enum MaterialCacheUse {
-    Ineligible,
-    Cold,
-    Partial,
-    Covered,
-    Suffix,
-}
+mod material_cache_use;
+pub use material_cache_use::MaterialCacheUse;
 const NO_PAINT_IMAGE: u32 = u32::MAX;
 const BAKED_LIGHTING_OPCODE: u32 = 35;
 const NEIGHBOURHOOD_OPCODE: u32 = 36;
@@ -1108,6 +1101,10 @@ fn write_input<T: Pod>(queue: &wgpu::Queue, texture: &wgpu::Texture, size: (u32,
 /// threads: neither a failure nor a reason for the CPU; the viewport keeps its last result and
 /// asks again.
 pub const GPU_PIPELINES_PENDING: &str = "GPU pipelines are compiling.";
+
+/// The batch fits the configured budget once existing cached inputs release enough space.
+pub(crate) use crate::gpu_memory::upload_budget::MATERIAL_CACHE_BUDGET_BUSY;
+
 /// A bounded UV upload will continue on the next viewport update.
 pub const GPU_SURFACE_PENDING: &str = "GPU surface data is uploading.";
 

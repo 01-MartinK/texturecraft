@@ -17,9 +17,7 @@ impl PipelineSlot {
     pub(super) fn ready(&mut self, wait: bool, priority: crate::compile_queue::Priority) -> Result<Option<wgpu::ComputePipeline>, String> {
         #[cfg(not(target_arch = "wasm32"))]
         if let PipelineSlot::Compiling(compiled, ticket) = self {
-            if priority == crate::compile_queue::Priority::Interactive {
-                ticket.promote();
-            }
+            ticket.promote_to(priority);
             let result = if wait {
                 // A synchronous caller compiles a still-queued job itself and waits only for one a worker started
                 ticket.run_now();

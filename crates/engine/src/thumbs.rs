@@ -58,17 +58,8 @@ pub struct ThumbSnapshot {
     cancel: Arc<AtomicBool>,
 }
 
-#[derive(Default)]
-struct PaintChanges {
-    content: BTreeSet<LayerId>,
-    masks: BTreeSet<LayerId>,
-}
-
-impl PaintChanges {
-    fn is_empty(&self) -> bool {
-        self.content.is_empty() && self.masks.is_empty()
-    }
-}
+mod paint_changes;
+use paint_changes::PaintChanges;
 
 impl ThumbSnapshot {
     /// Snapshot texture set `ts` of `s`, with the G-buffer from `gbufs` (built on a miss),
@@ -97,6 +88,7 @@ impl ThumbSnapshot {
         if !self.same_scene(session, texture_set) {
             return None;
         }
+
         let current = &session.doc.pixels;
         let mut changed = PaintChanges::default();
         let owner = |id| self.project.effect(id).map_or(id, |(layer, _)| layer);
@@ -409,14 +401,15 @@ impl ThumbService {
         self.wanted = std::mem::take(&mut self.late);
         self.polled = false;
         let texture_set = session.ts();
-        // A live stroke changes the viewport. The panel pictures represent committed
-        // pixels, so let consecutive dabs and strokes finish before refreshing them.
+
+        // Panel previews use committed pixels and wait for consecutive strokes to finish
         if (session.stroke_active() || self.user_active)
             && self.snapshot.as_ref().is_some_and(|snapshot| snapshot.ts == texture_set && snapshot.mesh_id == session.mesh_id)
         {
             self.last_check = now;
             return;
         }
+
         if self.seen == Some(session.revision)
             && self.snapshot.as_ref().is_some_and(|snapshot| snapshot.ts == texture_set && snapshot.mesh_id == session.mesh_id)
         {
@@ -732,7 +725,8 @@ mod tests {
             service.begin_frame(&session, time + DEBOUNCE / 2.0);
             service.get(&session, target);
             service.poll(&session);
-            // A request queued before painting may now exist but must not be sent for the stale snapshot.
+
+            // A request queued before painting may now exist but must not be sent for the stale snapshot
             assert!(jobs.try_recv().is_err());
         }
         service.begin_frame(&session, 3.0);

@@ -34,11 +34,10 @@ impl<T: Clone + Send + 'static> BrushCompile<T> {
             Self::Pending(receiver, ticket) => {
                 let receiver = receiver.get_mut().unwrap_or_else(PoisonError::into_inner);
                 if queued == Some(Priority::Interactive) {
-                    ticket.promote();
+                    ticket.promote_to(Priority::Interactive);
                 }
                 let result = if foreground {
-                    // A cold stroke already compiles in place. Take its queued work, or wait
-                    // for just this variant if a worker has started it.
+                    // Claim the queued compile or wait for the worker already building this variant
                     ticket.run_now();
                     receiver.recv().map_err(|_| mpsc::TryRecvError::Disconnected)
                 } else {
@@ -69,7 +68,7 @@ impl<T: Clone + Send + 'static> BrushCompile<T> {
                     let last = owner.finish();
                     let _ = send.send(result);
                     if last {
-                        // A foreground handoff only takes the compile. Publish the disk snapshot on the worker.
+                        // A foreground handoff only takes the compile. Publish the disk snapshot on the worker
                         owner.schedule_save();
                     }
                 });

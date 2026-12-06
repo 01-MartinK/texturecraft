@@ -3,50 +3,11 @@
 use super::*;
 use texturecraft_texel::TileImage;
 
-pub struct PreparePaint {
-    reader: crate::brush_device::AlphaReader,
-    tiles: BrushTiles,
-    id: u64,
-    target: PaintTarget,
-    pixels: texturecraft_compose::PixelStore,
-    values: BTreeMap<Channel, [f32; 3]>,
-    gray: MaskGray,
-    opacity: f32,
-    erase: bool,
-}
+mod prepare_paint;
+pub use prepare_paint::PreparePaint;
 
-pub struct PreparedPaint {
-    id: u64,
-    alpha: TileImage,
-    dirty: BrushTiles,
-    staging: Staging,
-}
-
-impl PreparePaint {
-    pub fn run(self) -> std::result::Result<PreparedPaint, String> {
-        let mut staging = Staging::default();
-        let mut dirty = BrushTiles::new();
-        let alpha = (self.reader)(&self.tiles, &mut |alpha, coordinates| {
-            let tiles: BrushTiles = coordinates.iter().copied().filter(|&(x, y)| alpha.is_allocated(x, y)).collect();
-            let source = CommitSource {
-                alpha,
-                tiles: &tiles,
-                opacity: self.opacity,
-                erase: self.erase,
-                per_texel: None,
-                carried: None,
-                carried_alpha: None,
-                carried_mask: None,
-            };
-            match self.target {
-                PaintTarget::Layer(id) => staging.stage_layer(&self.pixels, id, &self.values, &source),
-                PaintTarget::Mask(id) => staging.stage_mask(&self.pixels, id, &self.gray, &source),
-            }
-            dirty.extend(tiles);
-        })?;
-        Ok(PreparedPaint { id: self.id, alpha, dirty, staging })
-    }
-}
+mod prepared_paint;
+pub use prepared_paint::PreparedPaint;
 
 impl Session {
     pub fn releasing_stroke(&self) -> Option<u64> {
@@ -58,6 +19,7 @@ impl Session {
         if stroke.releasing || stroke.stencil.is_some() || stroke.canvas.pickup.is_some() || stroke.device_error.is_some() || stroke.canvas.dirty.is_empty() {
             return None;
         }
+
         let task = PreparePaint {
             id: stroke.display_id,
             target: stroke.target?,

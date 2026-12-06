@@ -1,78 +1,31 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use super::CompositeRegion;
 
 mod page_storage;
-use page_storage::PendingPackedSize;
+mod pending_packed_size;
+
 pub(super) use page_storage::{PageCodec, RestoreRegion, StoredPage};
+use pending_packed_size::PendingPackedSize;
 
 /// The size of one cache page in viewport pixels.
 pub const MATERIAL_CACHE_PAGE: u32 = 128;
 /// Maximum width and height of a background capture in pages.
 pub const MATERIAL_CACHE_BATCH: [u32; 2] = [32, 8];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum MaterialCacheState {
-    Pending,
-    Ready,
-    Refused,
-    Retry,
-}
+mod material_cache_state;
+pub use material_cache_state::MaterialCacheState;
 
-/// A request for a rectangle of viewport pages of the committed lower material.
-#[derive(Clone, Debug)]
-pub struct MaterialCacheJob {
-    pub(crate) region: CompositeRegion,
-    state: Arc<AtomicU8>,
-    pub(super) occupied: Option<Arc<BTreeSet<(u32, u32)>>>,
-}
+mod material_cache_job;
+pub use material_cache_job::MaterialCacheJob;
 
-impl MaterialCacheJob {
-    pub fn new(region: CompositeRegion) -> Self {
-        Self { region, state: Arc::default(), occupied: None }
-    }
+mod below_plan;
+pub(super) use below_plan::BelowPlan;
 
-    /// Atlas pages the surface or its padding can sample. Empty gaps in a dirty
-    /// rectangle need no cached lower material.
-    pub fn with_occupied_pages(mut self, occupied: Arc<BTreeSet<(u32, u32)>>) -> Self {
-        self.occupied = Some(occupied);
-        self
-    }
-
-    pub fn state(&self) -> MaterialCacheState {
-        match self.state.load(Ordering::Acquire) {
-            1 => MaterialCacheState::Ready,
-            2 => MaterialCacheState::Refused,
-            3 => MaterialCacheState::Retry,
-            _ => MaterialCacheState::Pending,
-        }
-    }
-
-    pub(crate) fn set(&self, state: MaterialCacheState) {
-        self.state.store(state as u8, Ordering::Release);
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct BelowPlan {
-    pub(super) identity: Arc<()>,
-    pub(super) cut: u32,
-    pub(super) skip_fields: bool,
-    pub(super) exact_blend_input: bool,
-    pub(super) channels: u32,
-    pub(super) words: u32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct CacheLayout {
-    pub(super) extent: (u32, u32),
-    pub(super) shift: u32,
-    pub(super) padding: u32,
-    pub(super) channels: u32,
-}
+mod cache_layout;
+pub(super) use cache_layout::CacheLayout;
 
 #[derive(Default)]
 pub(super) struct BelowCache {
@@ -148,10 +101,12 @@ impl BelowCache {
     ) -> Result<bool, String> {
         let [left, top] = target.origin;
         let [width, height] = target.size;
-        // A partially resident region is split at page boundaries by the caller.
+
+        // A partially resident region is split at page boundaries by the caller
         if self.get([left / MATERIAL_CACHE_PAGE, top / MATERIAL_CACHE_PAGE]).is_none() {
             return Ok(false);
         }
+
         let mut y = top;
         while y < top + height {
             let py = y / MATERIAL_CACHE_PAGE;
@@ -188,6 +143,7 @@ impl BelowCache {
         if !self.covers(region) {
             return false;
         }
+
         self.mark_ready(job);
         true
     }
@@ -220,6 +176,7 @@ impl BelowCache {
         if page_coordinates(region).count() != pages.len() {
             return Err("The GPU material cache returned an incomplete batch.".into());
         }
+
         for (at, pixels) in page_coordinates(region).zip(pages) {
             let allocation = pixels.allocation();
             self.allocations
@@ -246,21 +203,30 @@ impl BelowCache {
     }
 
     /// Trim completed allocations on the same queue as the pack and restore passes.
-    /// While a counter is pending, the foreground may read the original allocation.
-    pub(super) fn reclaim_unused_capacity(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mut available: u64) {
+    /// The foreground can read the original allocation while the counter or budget is pending.
+    pub(super) fn reclaim_unused_capacity(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mut available: u64, retiring: &Arc<AtomicU64>) {
+        let mut copy_source_bytes = 0;
         for mut pending in std::mem::take(&mut self.reclaim) {
             if !self.allocations.contains_key(&pending.allocation) {
                 continue;
             }
-            let Some(size) = pending.take() else {
+
+            let Some(size) = pending.size_bytes() else {
                 self.reclaim.push(pending);
                 continue;
             };
+
             let Ok(size) = size else { continue };
-            let old = pending.allocation;
-            if size >= old.size() || size > available {
+            if size >= pending.allocation.size() {
                 continue;
             }
+
+            if size > available {
+                self.reclaim.push(pending);
+                continue;
+            }
+
+            let old = pending.allocation;
             let new = crate::gpu_trace::scoped(device, "compacting GPU material cache storage", || {
                 let new = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("tc_material_cache_compact_batch"),
@@ -282,8 +248,17 @@ impl BelowCache {
             }
             self.allocations.insert(new, pages);
             self.bytes -= old.size() - size;
-            // Until the copies finish both buffers still occupy memory.
+            copy_source_bytes += old.size();
             available -= size;
+        }
+
+        // Submitted copies retain their source buffers across frames and cache replacements
+        if copy_source_bytes != 0 {
+            retiring.fetch_add(copy_source_bytes, Ordering::AcqRel);
+            let retiring = retiring.clone();
+            queue.on_submitted_work_done(move || {
+                retiring.fetch_sub(copy_source_bytes, Ordering::AcqRel);
+            });
         }
     }
 }

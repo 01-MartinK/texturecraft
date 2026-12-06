@@ -184,19 +184,7 @@ mod tests {
         gpu.renderer.set_asynchronous_compile(true);
         let compiles = gpu.renderer.pipeline_compiles();
         let queue = &compiles.device_pipelines().queue;
-        let block_worker = || {
-            let (running, started) = mpsc::channel();
-            let (release, blocked) = mpsc::channel();
-            queue
-                .submit(Priority::Background, move || {
-                    running.send(()).unwrap();
-                    let _ = blocked.recv_timeout(WAIT_TIMEOUT);
-                })
-                .unwrap();
-            started.recv_timeout(WAIT_TIMEOUT).unwrap();
-            release
-        };
-        let unblock = block_worker();
+        let mut workers = queue.occupy_workers();
         let (release_speculation, queued_speculation) = mpsc::channel();
         queue
             .submit(Priority::Background, move || {
@@ -205,23 +193,28 @@ mod tests {
             .unwrap();
 
         assert!(!gpu.renderer.prewarm_gpu_brush(&gpu.device, key(BrushAlpha::Round), true));
-        unblock.send(()).unwrap();
+        workers.pop().unwrap().send(()).unwrap();
 
-        // A pool thread may run later interactive work beside the compile, so wait for the compile itself
+        // The single available lane must take the selected brush ahead of speculative work
         let waiting_since = std::time::Instant::now();
         while !gpu.renderer.prewarm_gpu_brush(&gpu.device, key(BrushAlpha::Round), true) {
             assert!(waiting_since.elapsed() < WAIT_TIMEOUT, "the worker prepared the selected brush before queued warmup");
             std::thread::sleep(POLL_INTERVAL);
         }
         release_speculation.send(()).unwrap();
+        for worker in workers {
+            worker.send(()).expect("the other compile workers stayed occupied");
+        }
         let warm = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input(BrushAlpha::Round)).unwrap();
         let round = warm.pipeline.clone();
         drop(warm);
 
-        let release = block_worker();
+        let workers = queue.occupy_workers();
         assert!(!gpu.renderer.prewarm_gpu_brush(&gpu.device, key(BrushAlpha::Square), true));
         let mut stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input(BrushAlpha::Square)).unwrap();
-        release.send(()).expect("a cold click must not wait for unrelated warmup");
+        for worker in workers {
+            worker.send(()).expect("the stroke claimed its compile before any worker gate expired");
+        }
         assert!(stroke.pipeline != round, "changing the tip selects a different kernel");
 
         let dab = UvStamp { center: Vec2::splat(0.5), radius: 0.2, angle: 0.0, flow: 0.5, hardness: 0.7, seed: 0, source: None };

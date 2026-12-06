@@ -38,6 +38,13 @@ impl PreviewCopies {
         match self {
             PreviewCopies::Histogram { counts, color } => Some(counts.take(*color)?.map(PreviewResult::Histogram)),
             PreviewCopies::Maps { size, reads } => {
+                // Wait for the whole selection before allocating or expanding earlier maps
+                for read in reads {
+                    if !read.mapping_state()? {
+                        return Some(Err(map_error()));
+                    }
+                }
+
                 let (width, height) = *size;
                 let mut maps = Vec::with_capacity(reads.len());
                 for read in reads {
@@ -87,6 +94,7 @@ impl PreviewCopies {
             if let Some(result) = self.take(prepared) {
                 return result;
             }
+
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
@@ -101,5 +109,9 @@ pub(super) fn poll(device: &wgpu::Device) -> Result<(), PreviewFailure> {
 type Pixels = (u32, u32, Vec<u8>);
 
 fn pixels(read: &Readback) -> Option<Result<Pixels, PreviewFailure>> {
-    Some(read.take()?.ok_or_else(|| PreviewFailure::Device(crate::gpu_memory::device_error("preview readback", "the map could not be read"))))
+    Some(read.take()?.ok_or_else(map_error))
+}
+
+fn map_error() -> PreviewFailure {
+    PreviewFailure::Device(crate::gpu_memory::device_error("preview readback", "the map could not be read"))
 }

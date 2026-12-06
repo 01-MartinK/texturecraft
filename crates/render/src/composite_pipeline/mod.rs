@@ -164,11 +164,33 @@ mod tests {
         let cached = gpu.renderer.open_pipeline_cache(&gpu.device, folder.path(), "test");
         let first = program(&project(8.0));
         let compiles = gpu.renderer.pipeline_compiles();
+
+        let sample = project(8.0);
+        let inputs = crate::gpu_preview::PreviewInputs {
+            project: &sample,
+            ts: 0,
+            pixels: &PixelStore::default(),
+            mesh: &mesh,
+            gbuf: &gbuf,
+            baked: &Default::default(),
+            images: &Default::default(),
+            shift: 0,
+            padding: None,
+        };
+        let prepared = crate::gpu_preview::PreparedPreview::maps(&inputs, &[texturecraft_compose::DisplayKind::BaseColor]).unwrap();
+
         // Earlier jobs own this device's compile workers until we have observed the queued work
         let unblock = compiles.device_pipelines().queue.occupy_workers();
+        let mut cold_preview = crate::gpu_preview::PreviewCompositor::for_viewport(&gpu.renderer);
+        assert!(cold_preview.run(&gpu.device, &gpu.queue, &prepared).unwrap().is_none());
+        assert!(cold_preview.compiling());
+        assert_eq!(compiles.progress(), None, "speculative preview work has no viewport notice");
+
         assert_eq!(gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &first), Err(GPU_PIPELINES_PENDING.to_string()));
-        let progress = compiles.progress().unwrap();
+        let progress = compiles.progress().expect("a viewport waiting on the preview's existing work shows its own notice");
         assert!(progress.total > progress.done, "the viewport's notice counts the queued compiles");
+        assert_eq!(gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &first), Err(GPU_PIPELINES_PENDING.to_string()));
+        assert_eq!(compiles.progress(), Some(progress), "polling again counts the same wait only once");
         drop(unblock);
 
         let started = Instant::now();
@@ -197,23 +219,12 @@ mod tests {
             }
         }
 
-        // A newly created shelf renderer uses the same device handles, including the Blur passes.
+        // A newly created shelf renderer uses the same device handles, including the Blur passes
         let mut previews = crate::gpu_preview::PreviewCompositor::for_viewport(&gpu.renderer);
-        let sample = project(8.0);
-        let inputs = crate::gpu_preview::PreviewInputs {
-            project: &sample,
-            ts: 0,
-            pixels: &PixelStore::default(),
-            mesh: &mesh,
-            gbuf: &gbuf,
-            baked: &Default::default(),
-            images: &Default::default(),
-            shift: 0,
-            padding: None,
-        };
-        let prepared = crate::gpu_preview::PreparedPreview::maps(&inputs, &[texturecraft_compose::DisplayKind::BaseColor]).unwrap();
+        let workers = compiles.device_pipelines().queue.occupy_workers();
         let first = previews.run(&gpu.device, &gpu.queue, &prepared).unwrap();
         assert!(!previews.compiling(), "warm preview queued a duplicate compile");
+        drop(workers);
 
         // The asynchronous preview may collect its copy on the next try
         let result = match first {
