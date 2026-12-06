@@ -5,10 +5,19 @@ use crate::readback::Readback;
 /// What a composited preview copies back from the device. An asynchronous compositor submits
 /// the copies and collects them on a later try, so a preview never waits on the GPU.
 pub(super) enum PreviewCopies {
-    Histogram { counts: StagedCounts, color: bool },
+    Histogram {
+        counts: StagedCounts,
+        color: bool,
+    },
     /// The display size and one copy per requested map
-    Maps { size: (u32, u32), reads: Vec<Readback> },
-    Thumbnail { extent: Option<(u32, u32)>, read: Readback },
+    Maps {
+        size: (u32, u32),
+        reads: Vec<Readback>,
+    },
+    Thumbnail {
+        extent: Option<(u32, u32)>,
+        read: Readback,
+    },
 }
 
 impl PreviewCopies {
@@ -88,6 +97,9 @@ pub(super) fn poll(device: &wgpu::Device) -> Result<(), PreviewFailure> {
     device.poll(wgpu::PollType::Poll).map(drop).map_err(|error| PreviewFailure::Device(crate::gpu_memory::device_error("preview readback", &error.to_string())))
 }
 
-fn pixels(read: &Readback) -> Option<Result<(u32, u32, Vec<u8>), PreviewFailure>> {
+/// A mapped copy's width, height and bytes
+type Pixels = (u32, u32, Vec<u8>);
+
+fn pixels(read: &Readback) -> Option<Result<Pixels, PreviewFailure>> {
     Some(read.take()?.ok_or_else(|| PreviewFailure::Device(crate::gpu_memory::device_error("preview readback", "the map could not be read"))))
 }

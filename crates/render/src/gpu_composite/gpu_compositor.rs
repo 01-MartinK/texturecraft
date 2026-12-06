@@ -1523,8 +1523,10 @@ impl GpuCompositor {
         // and evaluate the upper filter and its input halo once for the band.
         let split_pages = use_pages && !self.below_cache.covers(region);
         let priority = self.compile_priority();
-        let (pipeline, prepare) =
-            self.pipelines().get(device, &self.pipeline_layout, program, self.asynchronous.then_some(priority), &self.compiles)?.ok_or(GPU_PIPELINES_PENDING)?;
+        let (pipeline, prepare) = self
+            .pipelines()
+            .get(device, &self.pipeline_layout, program, self.asynchronous.then_some(priority), &self.compiles)?
+            .ok_or(GPU_PIPELINES_PENDING)?;
         let coverage =
             if banded.coverage { self.uniform_coverage.clone() } else { self.coverage_buffer(device, program.coverage.as_ref().map(|(map, _)| map))? };
         let (surface, vertices) = match &program.surface {

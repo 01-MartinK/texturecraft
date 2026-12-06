@@ -5,9 +5,9 @@ use bytemuck::{Pod, Zeroable};
 use texturecraft_core::Channel;
 
 use super::super::channel_slot;
-use crate::cached_pipelines::CachedPipelines as _;
 use super::super::gpu_compositor::upload_composite_buffer;
 use super::MATERIAL_CACHE_PAGE;
+use crate::cached_pipelines::CachedPipelines as _;
 
 const RANGE_GROUPS: u32 = 4;
 const WORKGROUP: u32 = 64;

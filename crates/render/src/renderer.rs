@@ -2068,10 +2068,7 @@ impl Renderer {
 
     /// A compositor compiling on worker threads when `asynchronous`, and taking the tests' shared
     /// pipelines when `shared`
-    fn new_compositor(
-        device: &wgpu::Device,
-        (asynchronous, preview, shared, compiles): (bool, bool, bool, &Arc<crate::PipelineCompiles>),
-    ) -> GpuCompositor {
+    fn new_compositor(device: &wgpu::Device, (asynchronous, preview, shared, compiles): (bool, bool, bool, &Arc<crate::PipelineCompiles>)) -> GpuCompositor {
         let mut compositor = GpuCompositor::new_with(device, shared, compiles.clone());
         compositor.set_preview(preview);
         compositor.set_asynchronous_compile(asynchronous);

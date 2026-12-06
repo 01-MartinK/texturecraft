@@ -120,12 +120,7 @@ pub(super) fn display_maps(
 }
 
 /// [`CompositeDevice::thumbnail`] on `compositor`
-pub(super) fn thumbnail(
-    target: PreviewTarget,
-    gpu: (&wgpu::Device, &wgpu::Queue),
-    job: &CompositeJob,
-    output: ThumbOutput,
-) -> Result<ThumbImage, GpuFailure> {
+pub(super) fn thumbnail(target: PreviewTarget, gpu: (&wgpu::Device, &wgpu::Queue), job: &CompositeJob, output: ThumbOutput) -> Result<ThumbImage, GpuFailure> {
     let prepared = PreparedPreview::thumbnail(&inputs(job), output).map_err(failure)?;
     match run(target, gpu, job, &prepared)? {
         PreviewResult::Thumbnail(width, height, rgba) => Ok(ThumbImage { width, height, rgba }),
