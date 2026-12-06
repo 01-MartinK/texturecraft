@@ -168,7 +168,7 @@ mod tests {
             compositor.renderer.as_mut().unwrap().release_all_composite_inputs();
 
             let mut results = [None, None];
-            let slices = (size as usize * size as usize * 8).div_ceil(crate::gpu_memory::UploadBudget::BYTES);
+            let slices = (size as usize * size as usize * 8).div_ceil(crate::gpu_memory::StagingBudget::BYTES);
             for _ in 0..jobs.len() * (slices + 1) {
                 gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
                 for (job, result) in jobs.iter().zip(&mut results) {

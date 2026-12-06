@@ -9,7 +9,7 @@ use texturecraft_geom::{UvGBuffer, primitives};
 use texturecraft_texel::TILE;
 
 use crate::gpu_composite::{CompositeProgram, GPU_SURFACE_PENDING};
-use crate::gpu_memory::{GpuMemoryBudget, UploadBudget};
+use crate::gpu_memory::{GpuMemoryBudget, StagingBudget};
 use crate::headless::Headless;
 use crate::readback::Readback;
 
@@ -62,7 +62,7 @@ fn pixels(gpu: &Headless, set: usize, program: &CompositeProgram) -> Option<Vec<
 }
 
 fn upload_slices(size: u32) -> usize {
-    let rows = UploadBudget::BYTES / (size as usize * 8);
+    let rows = StagingBudget::BYTES / (size as usize * 8);
     (size as usize).div_ceil(rows)
 }
 

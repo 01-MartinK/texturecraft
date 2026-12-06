@@ -365,11 +365,21 @@ impl SetCompositor {
         let unchanged_stroke = self.stroke == stroke_id;
         let settled = unchanged_stroke && stroke.is_none_or(|(_, tiles)| tiles.is_empty());
 
-        // A staged full redraw resumes only for the selection it started with and without a stroke
-        let resumable = self.redraw.as_ref().is_none_or(|redraw| stroke.is_none() && redraw.selection == session.selected_layer());
-        if same_inputs
+        if same_material
+            && waited
+            && unchanged_stroke
+            && stroke.is_none()
+            && !self.missed.load(Ordering::Acquire)
+            && let Some(redraw) = &self.redraw
+            && redraw.selection == session.selected_layer()
+        {
+            return Ok(Some(redraw.program.clone()));
+        }
+
+        // Another deferred submission resumes its program while the material is unchanged
+        if self.redraw.is_none()
+            && same_inputs
             && settled
-            && resumable
             && !self.missed.load(Ordering::Acquire)
             && let Some(program) = submitted
         {

@@ -1,6 +1,6 @@
 use rayon::prelude::*;
 
-use crate::gpu_memory::upload_reservation::UploadReservation;
+use crate::gpu_memory::upload_budget::UploadBudget;
 
 #[derive(Clone, Copy)]
 pub(super) enum RgbaEncoding {
@@ -10,7 +10,7 @@ pub(super) enum RgbaEncoding {
 }
 
 impl RgbaEncoding {
-    pub(super) fn for_texels(rgba: &[[f32; 4]], budget: Option<&UploadReservation>) -> Result<Self, String> {
+    pub(super) fn for_texels(rgba: &[[f32; 4]], budget: Option<&UploadBudget>) -> Result<Self, String> {
         // Check for a changed owner every 64 KiB, including inside either parallel scan
         const TEXELS_PER_CHUNK: usize = (64 << 10) / size_of::<[f32; 4]>();
         let exact = |v: f32, scale: f32| {
@@ -19,7 +19,7 @@ impl RgbaEncoding {
         };
         let fits = |scale| {
             rgba.par_chunks(TEXELS_PER_CHUNK)
-                .all(|chunk| !budget.is_some_and(UploadReservation::is_cancelled) && chunk.iter().all(|pixel| pixel.iter().all(|&v| exact(v, scale))))
+                .all(|chunk| !budget.is_some_and(UploadBudget::is_cancelled) && chunk.iter().all(|pixel| pixel.iter().all(|&v| exact(v, scale))))
         };
         let encoding = if fits(255.0) {
             Self::Bytes
