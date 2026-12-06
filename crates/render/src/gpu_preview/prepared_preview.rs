@@ -41,7 +41,7 @@ impl PreparedPreview {
 
     pub fn histogram(inputs: &PreviewInputs, output: ThumbOutput) -> Result<Self, PreviewFailure> {
         let mut prepared = Self::thumbnail(inputs, output)?;
-        let color = matches!(output, ThumbOutput::Flat(channel) if channel.kind() == texturecraft_core::ChannelKind::Color);
+        let color = matches!(output, ThumbOutput::Flat(channel) | ThumbOutput::Composite(channel) if channel.kind() == texturecraft_core::ChannelKind::Color);
         prepared.program.set_histogram_output();
         prepared.output = Output::Histogram { color };
         Ok(prepared)
