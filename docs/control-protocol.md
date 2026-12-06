@@ -6,7 +6,7 @@ Everything TextureCraft does is an engine command with a stable id (`layer.add.f
 | Surface | Start it with | Use it for |
 |---|---|---|
 | Control channel | `texturecraft --control <port>` | Drive the running desktop app: commands, inspect, menus, screenshots |
-| MCP server | `texturecraft-cli mcp` | AI agents (Claude Code, Claude Desktop, any MCP client), in the open window through the ArtCraft Launcher's switch, or headless |
+| MCP server | `texturecraft-cli mcp` | AI agents (Claude Code, Claude Desktop, any MCP client): plain `mcp` in the open window while agents may use TextureCraft, or `--headless` with both roots ([setup](#setting-up-an-mcp-client)) |
 | JSON-lines server | `texturecraft-cli serve [--port <port>]` | Scripts that keep one headless session open |
 | CLI subcommands | `texturecraft-cli info/run/batch/bake/export/render/new` | One-shot jobs in shells and pipelines |
 
@@ -486,25 +486,30 @@ A `prefs` object without `language` sets the system language (`""`), the default
 
 `texturecraft-cli mcp` speaks MCP on stdin/stdout (stdout carries only protocol messages).
 
-- **Open window** (plain `mcp` with the suite's `AI-MCP` flag): while ArtCraft Launcher ›
-  Settings › AI agents › *Let AI agents use Craft apps* names TextureCraft, each tool call goes to
-  the open window, which `mcp` finds by itself before every call: no port or token in the MCP
-  client's configuration. See [Agents in the open window](#agents-in-the-open-window). While the
-  switch doesn't let agents in, the session works without a window (headless, below). While agents
-  may use TextureCraft but it is closed, Edit › Settings › AI Agents › *When TextureCraft is closed*
-  decides (`--when-closed launch|headless|error` overrides it): open TextureCraft and wait for it,
-  work without a window in the agent folders, or answer with an error asking to open it. A session
-  that went without a window stays so until the MCP client restarts it, so the project doesn't move
-  under the agent.
-- **Headless** (`--headless`, or no `AI-MCP` flag): an in-process session that starts on the material ball (1024).
+- **Open window** (plain `mcp`): while agents may use TextureCraft (Edit › Settings › AI Agents ›
+  *Let AI agents use this window*; with the suite's `AI-MCP` flag, ArtCraft Launcher › Settings ›
+  AI agents › *Let AI agents use Craft apps* naming TextureCraft instead), each tool call goes to the
+  open window, which `mcp` finds by itself before every call: no port or token in the MCP client's
+  configuration. See [Agents in the open window](#agents-in-the-open-window). While agents are off,
+  the session works without a window (headless, below). While agents may use TextureCraft but it is
+  closed, `--when-closed launch|headless|error` decides (with the `AI-MCP` flag also Edit › Settings ›
+  AI Agents › *When TextureCraft is closed*, which `--when-closed` overrides): open TextureCraft and wait for
+  it, work without a window in the agent folders (a `--read-root` or `--write-root` given to `mcp`
+  replaces the agent folder for its direction), or answer with an error asking to open it. A
+  session that went without a window (TextureCraft closed, or agents off) stays so until the MCP
+  client restarts it, so the project doesn't move under the agent: restart the client after opening
+  TextureCraft or turning agents on.
+- **Headless** (`--headless`, or agents off): an in-process session that starts on the material ball (1024).
   Files are reachable only below the roots given at launch, as forward-slash paths relative to
   them: `--read-root <dir>` for `project_open` / `mesh_import` / `mesh_reimport` / `bake_mesh_add`,
   `--write-root <dir>` for `project_save` / `material_save` / `textures_export` / `mesh_export`
   (`--automation-read-root` / `--automation-write-root`, as in the other crafting apps, are the
-  same flags). Headless mcp refuses to start unless both roots are set; file access is only
-  below them. `..`, absolute
+  same flags). `--headless`, and plain `mcp` started while TextureCraft's own consent is off (or
+  Allow Agent Control is off) without the `AI-MCP` flag, refuse to start unless both roots are set.
+  With the flag plain `mcp` starts without them; while the launcher's switch keeps agents out it
+  then has file access only below roots given to it, none without them. `..`, absolute
   paths, drive letters, device names and symlink or junction escapes are refused.
-- **Bridge** (deprecated, goes away in the next release; it says so on stderr): `--bridge <port>`
+- **Bridge** (still works for now, but deprecated and going away in the next release; it says so on stderr): `--bridge <port>`
   forwards to a running `texturecraft --control <port>` (token from `--token`,
   `TEXTURECRAFT_CONTROL_TOKEN` or the app's token file). The path tools are unavailable there;
   `project_save` without a path invokes File › Save. It takes neither `--headless` nor
@@ -561,20 +566,28 @@ mask.add.black` → `command_run effect.add.generator {"generator": "edgeWear"}`
 
 ### Agents in the open window
 
-With the suite's `AI-MCP` flag, the ArtCraft Launcher's *Settings › AI agents* switch decides
-whether agents may use the open window; TextureCraft has no agents switch of its own. While it
-names TextureCraft, the window serves its control channel on loopback (`127.0.0.1`, Edit › Settings
+Without the suite's `AI-MCP` flag, TextureCraft's own consent decides whether agents may use the
+open window: Edit › Settings › AI Agents › *Let AI agents use this window* (`connectAgents` in the
+settings folder's `agents.json`, off by default) lets them in, and *Allow Agent Control* off refuses
+them either way. A file without `connectAgents`, also one an earlier version saved with a Control
+Port, reads as off; only a saved `true` lets agents in. The page then shows where the link
+stands. Only the person changes this: the Settings window's OK saves it, agent requests can't reach
+the settings folder's files, refuse `ui.set` of preferences and have no clicks or keys to press OK. With the flag, the ArtCraft Launcher's *Settings › AI agents*
+switch decides instead (the page then also sets the agent folders and what happens while
+TextureCraft is closed). While agents are allowed, the window serves its control channel on loopback (`127.0.0.1`, Edit › Settings
 › AI Agents › *Control Port*, 0 picks a free port) and publishes where in its settings folder
 (`agent-connection.json`, beside `ui.json`: the port, its process id and the token file
 `agent-control.token`, owner-only). Plain `texturecraft-cli mcp` reads that file before every tool call,
 checks that the process is still running, and signs in with the challenge handshake: the window
-first proves it holds the token, and the token itself never crosses the wire. When the switch turns
+first proves it holds the token, and the token itself never crosses the wire. When agents are turned
 off, the server stops and the file goes, without a restart; a file a crashed run left behind is
 removed at the next start. A Nightly profile and a run with `TEXTURECRAFT_NO_PREFS` take no agents;
-with `--control` the launch options manage the control channel for the whole run.
+with `--control` the launch options manage the control channel for the whole run. The consent and
+*Allow Agent Control* govern this agent link only: `texturecraft --control <port>` starts its own
+control server whatever they say, which the deprecated `mcp --bridge <port>` can use.
 
 Agents open and save files only in the agent folders of Edit › Settings › AI Agents (*Folder agents
-can open from*, *Folder agents can save to*), or `Documents/ArtCraft/Agents/TextureCraft` for an
+can open from*, *Folder agents can save to*, set there with the `AI-MCP` flag), or `Documents/ArtCraft/Agents/TextureCraft` for an
 empty one; `agent_folders` names them. In the window:
 
 - The path tools (`project_open`, `project_save`, `mesh_import`, `mesh_reimport`, `mesh_export`,
@@ -590,41 +603,54 @@ empty one; `agent_folders` names them. In the window:
   `file.close`, `project.new`, `project.sample`): it saves first, or asks the person.
 - Screenshots are downscaled to 2048 px a side, so a reply stays within the agent server's 8 MiB.
 
-The MCP client entry is the launcher's job: it adds one `ArtCraft` entry to Claude Desktop, Claude
-Code, Cursor and LM Studio for every Craft app. TextureCraft writes no client configuration.
+TextureCraft writes no MCP client configuration: register `texturecraft-cli mcp` as below. The
+ArtCraft Launcher, where it is used, adds one `ArtCraft` entry for every Craft app instead.
 
-### Claude Code
+### Setting up an MCP client
 
-Without the launcher, register a headless server with the folders it may read and write:
+An MCP client starts `texturecraft-cli mcp` itself and speaks MCP with it on stdin/stdout; you
+register the command. Install the CLI from the root of a checkout with
+`cargo install --path apps/texturecraft-cli --locked` (it lands in Cargo's `bin` folder), or build
+it with `cargo build --release -p texturecraft-cli` and use `target/release/texturecraft-cli`
+(`.exe` on Windows) from there. Register it by its absolute path, so the client finds it whatever
+folder it starts in.
+
+**Without a window** (headless): `--headless` and both roots, absolute paths of folders that exist.
+`mcp` refuses to start without both roots and reaches no file outside them.
 
 ```sh
-claude mcp add texturecraft -- texturecraft-cli mcp --headless --read-root . --write-root .
+claude mcp add texturecraft -- /abs/path/to/texturecraft-cli mcp --headless --read-root /work/project --write-root /work/project
 ```
 
-or a project `.mcp.json`:
+**In the open window**: turn agents on in TextureCraft (Edit › Settings › AI Agents › *Let AI
+agents use this window*; with the suite's `AI-MCP` flag the ArtCraft Launcher's switch instead, see
+[Agents in the open window](#agents-in-the-open-window)), then register plain `texturecraft-cli mcp`,
+no `--headless` and no roots. Tool calls go to the open window, found through
+`agent-connection.json`; the agent folders hold its files. A session that went without a window
+(TextureCraft closed, or agents off) stays so until the MCP client restarts it, so restart the client
+after opening TextureCraft or turning agents on. While agents are off when it starts, plain `mcp`
+works without a window and needs both roots; with the `AI-MCP` flag it starts without them (see
+[MCP server](#mcp-server)).
 
-```json
-{
-  "mcpServers": {
-    "texturecraft": { "command": "texturecraft-cli", "args": ["mcp", "--headless", "--read-root", ".", "--write-root", "."] }
-  }
-}
+```sh
+claude mcp add texturecraft -- /abs/path/to/texturecraft-cli mcp
 ```
 
-### Claude Desktop
-
-In `claude_desktop_config.json` (Settings › Developer › Edit Config), with absolute paths:
+The same as a JSON entry (a project `.mcp.json`, or the client's own configuration file), here on
+Windows, headless:
 
 ```json
 {
   "mcpServers": {
     "texturecraft": {
-      "command": "C:\\Program Files\\TextureCraft\\texturecraft-cli.exe",
+      "command": "C:\\Users\\me\\.cargo\\bin\\texturecraft-cli.exe",
       "args": ["mcp", "--headless", "--read-root", "C:\\Users\\me\\Texturing", "--write-root", "C:\\Users\\me\\Texturing"]
     }
   }
 }
 ```
+
+For the open window, `args` is `["mcp"]`.
 
 ## Headless JSON-lines server
 

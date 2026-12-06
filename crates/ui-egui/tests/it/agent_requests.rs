@@ -112,3 +112,46 @@ fn an_agent_keeps_the_project_with_unsaved_changes() {
     assert_eq!(handle_agent(app, &ctx, "project.save", &json!({"path": "kept"}), &scope)["ok"], true);
     assert_eq!(handle_agent(app, &ctx, "command.run", &json!({"id": "file.close"}), &scope)["ok"], true);
 }
+
+/// An agent can't grant or keep its own permission: the consent (`connectAgents`) and the agent
+/// settings change only through Edit › Settings' OK, a person's click. Requests over the agent link
+/// that open the Settings window or patch the UI state leave them, and the saved file, as they were.
+#[test]
+fn an_agent_cannot_turn_on_its_own_consent() {
+    use texturecraft_automation::agents::{read_connect_agents, read_settings, write_settings};
+    let (folder, settings_dir) = (TempDir::new("agent-consent-folder"), TempDir::new("agent-consent-settings"));
+    let scope = scope(&folder);
+    let mut h = harness(false);
+    let ctx = h.ctx.clone();
+    let saved = craft_control::agents::AgentSettings::default();
+    write_settings(&settings_dir, &saved, false).unwrap();
+    let save_dir = settings_dir.to_path_buf();
+    let switch = craft_control::agents::AgentSwitch::fixed(false, false);
+    let agents = texturecraft_ui_egui::agents::Agents::new(
+        Some(settings_dir.to_path_buf()),
+        "TextureCraft test".into(),
+        switch,
+        saved.clone(),
+        false,
+        Box::new(move |settings, connect| write_settings(&save_dir, settings, connect)),
+    );
+    h.state_mut().agents = Some(agents);
+
+    let attempts = [
+        ("ui.menu.invoke", json!({"id": "ui.settings"})),
+        ("ui.set", json!({"windows": {"settings": true}})),
+        ("ui.set", json!({"connectAgents": true, "agents": {"connectAgents": true, "controlPort": 7878}})),
+        ("command.run", json!({"id": "ui.settings"})),
+        ("project.save", json!({"path": format!("../{}/agents.json", settings_dir.file_name().unwrap().to_string_lossy())})),
+    ];
+    for (method, params) in attempts {
+        let app = h.state_mut();
+        let _ = handle_agent(app, &ctx, method, &params, &scope);
+        h.run_steps(2);
+    }
+    let app = h.state_mut();
+    let agents = app.agents.as_ref().unwrap();
+    assert!(!agents.connect_agents() && !agents.allowed(), "an agent request changed the consent");
+    assert!(!read_connect_agents(&settings_dir), "an agent request saved a consent");
+    assert_eq!(read_settings(&settings_dir), saved, "an agent request changed the saved agent settings");
+}
