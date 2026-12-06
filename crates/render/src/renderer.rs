@@ -21,6 +21,7 @@
 //! the refracted ray leaves the view or shows nothing. Displacement draws a dense copy of the
 //! mesh ([`crate::subdivide`]) moved along its normals by the height channel in the vertex shader.
 
+use crate::cached_pipelines::CachedPipelines as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -850,7 +851,7 @@ fn pipeline(
     let lines = color.is_some_and(|(fs, ..)| fs.starts_with("fs_wire"));
     let topology = if lines { wgpu::PrimitiveTopology::LineList } else { wgpu::PrimitiveTopology::TriangleList };
     let targets = color.map(|(_, format, blend)| [Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })]);
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    device.cached_render_pipeline(wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: Some(layout),
         vertex: wgpu::VertexState { module, entry_point: Some(vs), buffers, compilation_options: Default::default() },
@@ -1032,6 +1033,12 @@ impl Renderer {
         let compiles = Arc::new(crate::PipelineCompiles::default());
         compiles.accepts_device(device);
         Self::new_with_compiles(device, queue, target_format, compiles)
+    }
+
+    /// Open the desktop GPU cache before building even the initial viewport, shadow and post-processing pipelines.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn new_for_viewport(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Renderer {
+        Self::new_with_compiles(device, queue, format, crate::pipeline_cache::for_device(device, ""))
     }
 
     pub(crate) fn new_with_compiles(
@@ -1248,7 +1255,7 @@ impl Renderer {
         });
         let dof_pipeline = pipeline(device, "tc_dof", &effect_layout, &post_module, "vs_full", &[], hdr_target("fs_dof", None), 1, None);
         let dof_target = Some(wgpu::ColorTargetState { format: hdr_format, blend: None, write_mask: wgpu::ColorWrites::ALL });
-        let dof_gather_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let dof_gather_pipeline = device.cached_render_pipeline(wgpu::RenderPipelineDescriptor {
             label: Some("tc_dof_gather"),
             layout: Some(&effect_layout),
             vertex: wgpu::VertexState { module: &post_module, entry_point: Some("vs_full"), buffers: &[], compilation_options: Default::default() },

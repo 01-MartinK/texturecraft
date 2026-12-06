@@ -35,16 +35,9 @@ fn notice_id() -> egui::Id {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl TextureCraftApp {
-    /// Keep compiled composite pipelines in the app's Vulkan cache for this binary's version.
-    pub fn open_shader_cache(&mut self, app_version: &str) {
-        let Some(render_state) = &self.render_state else { return };
-
-        let folder = crate::shader_cache_folder();
-        if let Some(gpu) = render_state.renderer.write().callback_resources.get_mut::<crate::gpu::GpuState>()
-            && gpu.renderer.open_pipeline_cache(&render_state.device, &folder, app_version)
-        {
-            log::info!("GPU pipeline cache in {}", folder.display());
-        }
+    /// Select the desktop profile before either the viewport or a separate baking device is created.
+    pub fn configure_shader_cache(app_version: &str) {
+        texturecraft_render::pipeline_cache::set_profile(crate::shader_cache_folder(), app_version);
     }
 
     /// Write the pipelines compiled since the cache file was last written (at exit)

@@ -8,6 +8,8 @@
 //! pixel to float accumulation buffers; [`GpuTracer::resolve`] runs the à-trous denoiser and tone
 //! maps into an RGBA8 texture, so the app shows renders without reading them back.
 
+use crate::cached_pipelines::CachedPipelines as _;
+
 use std::future::Future;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -352,7 +354,7 @@ impl GpuTracer {
                 bind_group_layouts: &[Some(bgl)],
                 immediate_size: 0,
             });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                 label: Some(entry_point),
                 layout: Some(&layout),
                 module: m,

@@ -2,6 +2,7 @@ use super::{
     APPLY_WORKGROUP, BOX_PASSES, BUDGET, Budget, BudgetGuard, DeviceExt, LINE_WORKGROUP, NeighbourhoodFilter, NeighbourhoodRegion, Params, Zeroable,
     box_family, gather,
 };
+use crate::cached_pipelines::CachedPipelines as _;
 
 #[derive(Clone)]
 pub(crate) struct NeighbourhoodGpu {
@@ -43,7 +44,7 @@ impl NeighbourhoodGpu {
         let module = device
             .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tc_neighbourhood"), source: wgpu::ShaderSource::Wgsl(Self::source().into()) });
         let pipeline = |entry: &'static str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: None,
                 module: &module,

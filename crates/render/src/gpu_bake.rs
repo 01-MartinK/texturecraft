@@ -5,6 +5,7 @@
 //! so both bakes agree up to float rounding. Any GPU failure is a [`BakeError::Tracer`], after
 //! which `bake_on` bakes on the CPU.
 
+use crate::cached_pipelines::CachedPipelines as _;
 use std::sync::{Arc, OnceLock};
 
 use bytemuck::{Pod, Zeroable};
@@ -71,11 +72,13 @@ fn err(e: impl std::fmt::Display) -> BakeError {
 impl Gpu {
     fn new() -> Result<Gpu, String> {
         let (adapter, name, limits) = bake_adapter()?;
-        let desc = wgpu::DeviceDescriptor { label: Some("tc_bake"), required_limits: limits, ..Default::default() };
+        let required_features = adapter.features() & wgpu::Features::PIPELINE_CACHE;
+        let desc = wgpu::DeviceDescriptor { label: Some("tc_bake"), required_limits: limits, required_features, ..Default::default() };
         let (device, queue) = pollster::block_on(adapter.request_device(&desc)).map_err(|e| format!("no GPU device: {e}"))?;
 
         // Each GPU call has an error scope so the default handler should leave failures to those scopes
         device.on_uncaptured_error(Arc::new(|_| {}));
+        let cache = crate::pipeline_cache::for_device(&device, "bake");
         let (layout, transfer, hemisphere) = scoped(&device, "GPU baking: pipelines", || {
             let params = wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
@@ -92,7 +95,7 @@ impl Gpu {
                 immediate_size: 0,
             });
             let pipe = |entry_point: &str| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                     label: Some(entry_point),
                     layout: Some(&pipeline_layout),
                     module: &module,
@@ -104,6 +107,7 @@ impl Gpu {
             (layout, pipe("transfer_main"), pipe("hemisphere_main"))
         })?;
         let stride = size_of::<Params>().next_multiple_of(device.limits().min_uniform_buffer_offset_alignment.max(1) as usize);
+        cache.save();
         Ok(Gpu { device, queue, name, layout, transfer, hemisphere, stride })
     }
 

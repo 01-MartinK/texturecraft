@@ -107,7 +107,7 @@ impl Headless {
             return Err(format!("{} ({:?}) composites layers on the CPU", info.name, info.backend));
         }
 
-        Self::from_adapter(adapter, crate::device_limits, None)
+        Self::from_adapter(adapter, crate::device_limits, None, Some("flatten"))
     }
 
     /// [`Headless::new`] for a test: the device lives in a turn of its own, so no two tests of
@@ -137,7 +137,7 @@ impl Headless {
                 shared_test_device: true,
             });
         }
-        Self::from_adapter(test_adapter()?, crate::device_limits, Some(turn))
+        Self::from_adapter(test_adapter()?, crate::device_limits, Some(turn), None)
     }
 
     /// [`Headless::for_tests`] for an adapter-backed assertion. Set `TC_CI_LAVAPIPE` or
@@ -156,19 +156,28 @@ impl Headless {
 
     /// [`Headless::new`] with the limits `limits` picks for the adapter (a test of a smaller GPU).
     pub fn with_limits(limits: impl FnOnce(&wgpu::Adapter) -> wgpu::Limits) -> Result<Headless, String> {
-        Self::from_adapter(adapter()?, limits, None)
+        Self::from_adapter(adapter()?, limits, None, Some("headless"))
     }
 
     /// A private test device for exercising a specific limit or a cold pipeline cache.
     pub fn for_tests_with_limits(limits: impl FnOnce(&wgpu::Adapter) -> wgpu::Limits) -> Result<Headless, String> {
         let turn = TestGpuTurn::take();
-        Self::from_adapter(test_adapter()?, limits, Some(turn))
+        Self::from_adapter(test_adapter()?, limits, Some(turn), None)
     }
 
-    fn from_adapter(adapter: wgpu::Adapter, limits: impl FnOnce(&wgpu::Adapter) -> wgpu::Limits, turn: Option<TestGpuTurn>) -> Result<Headless, String> {
+    fn from_adapter(
+        adapter: wgpu::Adapter,
+        limits: impl FnOnce(&wgpu::Adapter) -> wgpu::Limits,
+        turn: Option<TestGpuTurn>,
+        cache_role: Option<&str>,
+    ) -> Result<Headless, String> {
         let adapter_name = adapter.get_info().name;
         let (device, queue) = device_with_limits(&adapter, limits(&adapter))?;
-        let renderer = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let renderer = match cache_role {
+            Some(role) => Renderer::new_with_compiles(&device, &queue, format, crate::pipeline_cache::for_device(&device, role)),
+            None => Renderer::new(&device, &queue, format),
+        };
         Ok(Headless {
             device,
             queue,

@@ -6234,6 +6234,7 @@ name = "texturecraft-render"
 version = "0.6.1"
 dependencies = [
  "bytemuck",
+ "dirs",
  "half",
  "image",
  "log",

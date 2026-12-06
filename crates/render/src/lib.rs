@@ -16,6 +16,7 @@
 
 pub mod bake_overlay;
 pub mod bake_visualization;
+mod cached_pipelines;
 pub mod cage_geometry;
 mod cage_gpu;
 pub mod displace;

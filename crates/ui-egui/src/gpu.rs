@@ -454,6 +454,9 @@ pub fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context) -> GpuLink {
         wake.request_repaint();
     }));
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut renderer = Renderer::new_for_viewport(&rs.device, &rs.queue, rs.target_format);
+    #[cfg(target_arch = "wasm32")]
     let mut renderer = Renderer::new(&rs.device, &rs.queue, rs.target_format);
     let preview_memory_budget_mb = Arc::new(AtomicU32::new(0));
 

@@ -4,6 +4,7 @@ use super::{
     Visibility, Weak, clear_tiles, extent, gpu_stencil, storage, texture,
 };
 use super::{IMAGE_ALPHA_KIND, LIBRARY_ALPHA_KIND};
+use crate::cached_pipelines::CachedPipelines as _;
 use crate::gpu_alpha::AlphaGenerator;
 use rayon::slice::ParallelSliceMut;
 use texturecraft_paint::alphas::{LibraryAlpha, LibraryAlphaParams};
@@ -112,7 +113,7 @@ impl BrushPipeline {
         self.pipelines
             .entry((alpha_kind, shared_surfaces))
             .or_insert_with(|| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                     label: Some("tc_brush"),
                     layout: Some(&self.layout),
                     module: &self.shader,

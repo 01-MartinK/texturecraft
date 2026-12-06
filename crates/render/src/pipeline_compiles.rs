@@ -2,7 +2,7 @@
 //! viewport's notice, and the app's pipeline cache on disk they read from and add to.
 
 mod device_pipelines;
-use device_pipelines::DevicePipelines;
+pub(crate) use device_pipelines::DevicePipelines;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::PipelineCompileProgress;
@@ -63,7 +63,15 @@ impl PipelineCompiles {
             return false;
         }
 
-        DiskPipelineCache::open(device, folder, app_version).is_some_and(|cache| self.device.disk.set(cache).is_ok())
+        if !self.accepts_device(device) {
+            return false;
+        }
+        let Some(cache) = DiskPipelineCache::open(device, folder, app_version) else { return false };
+        if self.device.disk.set(cache).is_err() {
+            return false;
+        }
+        crate::cached_pipelines::register(&self.device);
+        true
     }
 
     /// Write the cache file when pipelines compiled since it was last written (after a round,

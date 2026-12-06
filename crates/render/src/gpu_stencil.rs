@@ -1,5 +1,6 @@
 //! The screen-pinned image and camera shared by live painting and stroke readback.
 
+use crate::cached_pipelines::CachedPipelines as _;
 use bytemuck::{Pod, Zeroable};
 #[cfg(not(target_arch = "wasm32"))]
 use texturecraft_compose::{ImageRes, Stencil};
@@ -145,7 +146,7 @@ pub(crate) fn readback_pipeline(device: &wgpu::Device) -> wgpu::ComputePipeline 
     let source = concat!(include_str!("shaders/stencil_projection.wgsl"), "\n", include_str!("shaders/stencil_readback.wgsl"));
     let module =
         device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tc_projection_readback"), source: wgpu::ShaderSource::Wgsl(source.into()) });
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+    device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
         label: Some("tc_projection_readback"),
         layout: Some(&layout),
         module: &module,

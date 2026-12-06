@@ -1,3 +1,4 @@
+use crate::cached_pipelines::CachedPipelines as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -210,7 +211,7 @@ impl CompositePipelines {
                 move || {
                     #[cfg(not(target_arch = "wasm32"))]
                     let started = std::time::Instant::now();
-                    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    let pipeline = device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                         label: Some(label),
                         layout: Some(&layout),
                         module: &module,

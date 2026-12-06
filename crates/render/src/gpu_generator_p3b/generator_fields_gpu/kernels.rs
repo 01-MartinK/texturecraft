@@ -1,3 +1,4 @@
+use crate::cached_pipelines::CachedPipelines as _;
 use crate::gpu_trace::{entry, storage};
 
 pub(super) struct Kernels {
@@ -70,7 +71,7 @@ impl Kernels {
         let module =
             device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tc_generator_fields"), source: wgpu::ShaderSource::Wgsl(source.into()) });
         let pipeline = |name| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                 label: Some(name),
                 layout: Some(&pipeline_layout),
                 module: &module,

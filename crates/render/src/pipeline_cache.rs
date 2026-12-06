@@ -12,6 +12,33 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 pub(crate) use disk_pipeline_cache::DiskPipelineCache;
 
+/// The desktop supplies its profile before any render device or baker starts.
+static PROFILE: std::sync::OnceLock<(std::path::PathBuf, String)> = std::sync::OnceLock::new();
+
+pub fn set_profile(folder: std::path::PathBuf, app_version: &str) {
+    let _ = PROFILE.set((folder, app_version.to_owned()));
+}
+
+/// Independent devices keep their snapshots in separate directories so a bake cannot replace the viewport cache.
+pub(crate) fn for_device(device: &wgpu::Device, role: &str) -> std::sync::Arc<crate::PipelineCompiles> {
+    let compiles = std::sync::Arc::new(crate::PipelineCompiles::default());
+    compiles.accepts_device(device);
+    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        return compiles;
+    }
+    let location = if let Some((folder, version)) = PROFILE.get() {
+        Some((folder.join(role), version.as_str()))
+    } else {
+        dirs::cache_dir().map(|root| (root.join("texturecraft/shaders").join(role), env!("CARGO_PKG_VERSION")))
+    };
+    if let Some((folder, version)) = location
+        && compiles.open_cache(device, &folder, version)
+    {
+        log::info!("GPU pipeline cache in {}", folder.display());
+    }
+    compiles
+}
+
 /// The cache file's name for an adapter and app version: wgpu's key (the backend, vendor and
 /// device), the driver and its version, and the app version, so an update of either starts a new
 /// file instead of reading one that no longer fits. None where wgpu keeps no pipeline cache.
