@@ -19,18 +19,23 @@ pub(super) enum BrushCompile<T> {
 }
 
 impl<T: Clone + Send + 'static> BrushCompile<T> {
+    /// `queued`: the priority a warmup queues the compile at; None compiles in place (a stroke)
     pub(super) fn get(
         &mut self,
         device: &wgpu::Device,
         compiles: &Arc<PipelineCompiles>,
-        foreground: bool,
+        queued: Option<Priority>,
         build: impl FnOnce(&wgpu::Device) -> Result<T, String> + Send + 'static,
     ) -> Result<Option<T>, String> {
+        let foreground = queued.is_none();
         let result = match self {
             Self::Ready(pipeline) => return Ok(Some(pipeline.clone())),
             Self::Failed(error) => Err(error.clone()),
             Self::Pending(receiver, ticket) => {
                 let receiver = receiver.get_mut().unwrap_or_else(PoisonError::into_inner);
+                if queued == Some(Priority::Interactive) {
+                    ticket.promote();
+                }
                 let result = if foreground {
                     // A cold stroke already compiles in place. Take its queued work, or wait
                     // for just this variant if a worker has started it.
@@ -51,10 +56,11 @@ impl<T: Clone + Send + 'static> BrushCompile<T> {
             }
             Self::Empty if foreground => build(device).inspect(|_| compiles.compiled()),
             Self::Empty => {
+                let priority = queued.unwrap_or(Priority::Interactive);
                 let (send, receive) = mpsc::sync_channel(1);
                 let (device, owner) = (device.clone(), compiles.clone());
                 compiles.start();
-                let queued = compiles.device_pipelines().queue.submit(Priority::Interactive, move || {
+                let queued = compiles.device_pipelines().queue.submit(priority, move || {
                     let result = catch_unwind(AssertUnwindSafe(|| build(&device)))
                         .unwrap_or_else(|_| Err(crate::gpu_memory::device_error("GPU brush pipelines", "the compiler stopped unexpectedly")));
                     if result.is_ok() {
@@ -104,7 +110,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         drop(sender);
         let mut slot = BrushCompile::Pending(Mutex::new(receiver), Ticket::default());
-        assert_eq!(slot.get(&gpu.device, &compiles, true, |_| Ok(7)), Ok(Some(7)));
+        assert_eq!(slot.get(&gpu.device, &compiles, None, |_| Ok(7)), Ok(Some(7)));
 
         let error = compile_brush_pipeline::<()>(&gpu.device, "test brush pipeline", || panic!("driver panic")).unwrap_err();
         assert!(crate::gpu_memory::is_device_error(&error));
@@ -117,7 +123,7 @@ mod tests {
         let (sender, receiver) = mpsc::channel();
         sender.send(Err(crate::gpu_memory::out_of_memory_error("a test brush compile", "simulated"))).unwrap();
         let mut slot = BrushCompile::Pending(Mutex::new(receiver), Ticket::default());
-        assert!(slot.get(&gpu.device, &compiles, false, |_| Ok(7)).is_err(), "the prewarm poll sees the failure");
-        assert_eq!(slot.get(&gpu.device, &compiles, true, |_| Ok(7)), Ok(Some(7)), "the stroke compiles again");
+        assert!(slot.get(&gpu.device, &compiles, Some(Priority::Background), |_| Ok(7)).is_err(), "the prewarm poll sees the failure");
+        assert_eq!(slot.get(&gpu.device, &compiles, None, |_| Ok(7)), Ok(Some(7)), "the stroke compiles again");
     }
 }

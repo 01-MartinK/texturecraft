@@ -203,12 +203,12 @@ mod tests {
             })
             .unwrap();
 
-        assert!(!gpu.renderer.prewarm_gpu_brush(&gpu.device, key(BrushAlpha::Round)));
+        assert!(!gpu.renderer.prewarm_gpu_brush(&gpu.device, key(BrushAlpha::Round), true));
         unblock.send(()).unwrap();
 
         // A pool thread may run later interactive work beside the compile, so wait for the compile itself
         let waiting_since = std::time::Instant::now();
-        while !gpu.renderer.prewarm_gpu_brush(&gpu.device, key(BrushAlpha::Round)) {
+        while !gpu.renderer.prewarm_gpu_brush(&gpu.device, key(BrushAlpha::Round), true) {
             assert!(waiting_since.elapsed() < WAIT_TIMEOUT, "the worker prepared the selected brush before queued warmup");
             std::thread::yield_now();
         }
@@ -218,7 +218,7 @@ mod tests {
         drop(warm);
 
         let release = block_worker();
-        assert!(!gpu.renderer.prewarm_gpu_brush(&gpu.device, key(BrushAlpha::Square)));
+        assert!(!gpu.renderer.prewarm_gpu_brush(&gpu.device, key(BrushAlpha::Square), true));
         let mut stroke = gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input(BrushAlpha::Square)).unwrap();
         release.send(()).expect("a cold click must not wait for unrelated warmup");
         assert!(stroke.pipeline != round, "changing the tip selects a different kernel");

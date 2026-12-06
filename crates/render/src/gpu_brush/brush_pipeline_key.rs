@@ -30,15 +30,24 @@ impl BrushPipelineKey {
         Self { alpha_kind, shared_surfaces, smudge }
     }
 
-    /// The kernels a stroke with these settings can start in the 3D and the 2D view. On shared UVs
-    /// a 2D-view stroke without a stencil (`uv_stencil` false) samples only UV coverage, so it uses
-    /// the kernel without shared surfaces as well.
-    pub fn for_views(settings: &BrushSettings, image_available: bool, shared_surfaces: bool, smudge: bool, uv_stencil: bool) -> Vec<Self> {
-        let mut keys = vec![Self::from_settings(settings, image_available, shared_surfaces, smudge)];
-        if shared_surfaces && !uv_stencil {
-            keys.push(Self::from_settings(settings, image_available, false, smudge));
+    /// The kernels a stroke with these settings can start in the 3D and the 2D view, each with
+    /// whether a shown view uses it (`shown`: the 3D and the 2D view), so it compiles at interactive
+    /// priority while a hidden view's kernel waits behind other work. On shared UVs a 2D-view stroke
+    /// without a stencil (`uv_stencil` false) samples only UV coverage, so it uses the kernel
+    /// without shared surfaces as well.
+    pub fn for_views(
+        settings: &BrushSettings,
+        image_available: bool,
+        shared_surfaces: bool,
+        smudge: bool,
+        uv_stencil: bool,
+        (shown_3d, shown_2d): (bool, bool),
+    ) -> Vec<(Self, bool)> {
+        let full = Self::from_settings(settings, image_available, shared_surfaces, smudge);
+        if !shared_surfaces || uv_stencil {
+            return vec![(full, true)];
         }
-        keys
+        vec![(full, shown_3d), (Self::from_settings(settings, image_available, false, smudge), shown_2d)]
     }
 }
 
@@ -50,8 +59,13 @@ mod tests {
     fn shared_uvs_also_prepare_the_coverage_only_2d_kernel_unless_a_stencil_paints_there() {
         let settings = BrushSettings::default();
         let unshared = BrushPipelineKey::from_settings(&settings, false, false, false);
-        assert_eq!(BrushPipelineKey::for_views(&settings, false, true, false, false)[1..], [unshared]);
-        assert_eq!(BrushPipelineKey::for_views(&settings, false, true, false, true).len(), 1, "a projection keeps its stencil in 2D");
-        assert_eq!(BrushPipelineKey::for_views(&settings, false, false, false, false), [unshared]);
+        let shared = BrushPipelineKey::from_settings(&settings, false, true, false);
+        assert_eq!(BrushPipelineKey::for_views(&settings, false, true, false, false, (true, true)), [(shared, true), (unshared, true)]);
+        assert_eq!(BrushPipelineKey::for_views(&settings, false, true, false, true, (true, true)).len(), 1, "a projection keeps its stencil in 2D");
+        assert_eq!(BrushPipelineKey::for_views(&settings, false, false, false, false, (true, false)), [(unshared, true)], "one kernel serves both views");
+
+        // Only the shown view's kernel compiles at interactive priority
+        assert_eq!(BrushPipelineKey::for_views(&settings, false, true, false, false, (true, false)), [(shared, true), (unshared, false)]);
+        assert_eq!(BrushPipelineKey::for_views(&settings, false, true, false, false, (false, true)), [(shared, false), (unshared, true)]);
     }
 }

@@ -1891,12 +1891,16 @@ impl Renderer {
         GpuCompositor::supports(device) && device.limits().max_storage_buffers_per_shader_stage >= 7
     }
 
-    /// Prepare the selected brush kernels in the background. True when the handles are ready.
+    /// Prepare the selected brush kernels in the background, ahead of speculative work when a
+    /// shown view uses them (`shown`). True when the handles are ready.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn prewarm_gpu_brush(&mut self, device: &wgpu::Device, key: crate::gpu_brush::BrushPipelineKey) -> bool {
+    pub fn prewarm_gpu_brush(&mut self, device: &wgpu::Device, key: crate::gpu_brush::BrushPipelineKey, shown: bool) -> bool {
+        use crate::compile_queue::Priority;
+
+        let priority = if shown { Priority::Interactive } else { Priority::Background };
         self.asynchronous_compile
             && Self::supports_gpu_brush(device)
-            && self.brush_compiles.get(device, &self.compiles, key, false).is_ok_and(|ready| ready.is_some())
+            && self.brush_compiles.get(device, &self.compiles, key, Some(priority)).is_ok_and(|ready| ready.is_some())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1928,7 +1932,7 @@ impl Renderer {
         // A coverage-only stroke evaluates no other surfaces sharing its UVs, so it uses that kernel
         let shared_surfaces = !uv_coverage_only && input.uv.shared_surfaces;
         let key = crate::gpu_brush::BrushPipelineKey::from_settings(&input.settings, input.alpha_image.is_some(), shared_surfaces, input.smudge.is_some());
-        let pipelines = self.brush_compiles.get(device, &self.compiles, key, true)?.ok_or("The GPU brush pipelines are unavailable.")?;
+        let pipelines = self.brush_compiles.get(device, &self.compiles, key, None)?.ok_or("The GPU brush pipelines are unavailable.")?;
         let compile = (self.asynchronous_compile, self.preview, self.shared_test_pipelines, &self.compiles);
         let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile));
         compositor.memory_budget = self.memory_budget.bytes();

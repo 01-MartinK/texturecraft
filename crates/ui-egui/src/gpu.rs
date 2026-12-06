@@ -134,8 +134,9 @@ pub struct SceneSync {
     /// Index zero holds the selected viewport submission when its pipelines should be promoted.
     #[cfg(not(target_arch = "wasm32"))]
     prewarm_first: bool,
+    /// Brush kernels to prepare, each with whether a shown view uses it
     #[cfg(not(target_arch = "wasm32"))]
-    prewarm_brush: Vec<BrushPipelineKey>,
+    prewarm_brush: Vec<(BrushPipelineKey, bool)>,
     #[cfg(not(target_arch = "wasm32"))]
     prewarm_shelf: Option<Arc<Vec<CompositeProgram>>>,
     /// The set whose live clone or smudge pipelines the GPU starts compiling ahead (the tool is
@@ -226,8 +227,8 @@ impl SceneSync {
             {
                 renderer.prewarm_interactive_composite(device, &submission.program);
             }
-            for &brush in &self.prewarm_brush {
-                renderer.prewarm_gpu_brush(device, brush);
+            for &(brush, shown) in &self.prewarm_brush {
+                renderer.prewarm_gpu_brush(device, brush, shown);
             }
         }
         let mut errors = Vec::new();
@@ -440,6 +441,9 @@ pub struct GpuLink {
     /// Next set to serve when the last frame exhausted the shared upload budget.
     upload_cursor: Option<usize>,
     pending_overviews: BTreeSet<usize>,
+    /// The active set whose overview input put off, queued again once the user is idle unless its
+    /// composite lands or the set resets first
+    deferred_overview: Option<usize>,
     active_overviews: BTreeSet<usize>,
     #[cfg(target_arch = "wasm32")]
     webgl: bool,
@@ -454,8 +458,12 @@ pub struct GpuLink {
     activity: Arc<crate::user_activity::UserActivity>,
     #[cfg(not(target_arch = "wasm32"))]
     shelf_warmup: ShelfPipelineWarmup,
+    /// The brush kernels last prepared, each with whether a shown view uses it
     #[cfg(not(target_arch = "wasm32"))]
-    warmed_brush: Vec<BrushPipelineKey>,
+    warmed_brush: Vec<(BrushPipelineKey, bool)>,
+    /// The views shown: their brush kernels compile ahead of a hidden view's
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) view_layout: crate::state::ViewLayout,
     gpu_composite_enabled: bool,
     /// Why the adapter never composites on the GPU (None: it may), shown as the status reason
     composite_refusal: Option<&'static str>,
@@ -616,6 +624,7 @@ pub(crate) fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context, activity: A
         composite_total: 0,
         upload_cursor: None,
         pending_overviews: BTreeSet::new(),
+        deferred_overview: None,
         active_overviews: BTreeSet::new(),
         #[cfg(target_arch = "wasm32")]
         webgl: info.backend == wgpu::Backend::Gl,
@@ -630,6 +639,8 @@ pub(crate) fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context, activity: A
         shelf_warmup: ShelfPipelineWarmup::default(),
         #[cfg(not(target_arch = "wasm32"))]
         warmed_brush: Vec::new(),
+        #[cfg(not(target_arch = "wasm32"))]
+        view_layout: Default::default(),
         gpu_composite_enabled: !cfg!(target_arch = "wasm32")
             && composite_refusal.is_none()
             && std::env::var("TEXTURECRAFT_GPU_COMPOSITE").as_deref() != Ok("0"),
@@ -891,6 +902,7 @@ impl GpuLink {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn plan_pipeline_warmup(&mut self, session: &Session, out: &mut SceneSync) {
+        use crate::state::ViewLayout;
         use texturecraft_engine::Tool;
 
         // A mask view can show a different set. Its actual submission, like a solo layer's,
@@ -909,7 +921,12 @@ impl GpuLink {
             let editing_mask = session.quick_mask.editing;
             // Only a projection keeps its stencil in the 2D view, so other strokes there sample UV coverage alone
             let uv_stencil = tool == Tool::Projection && !editing_mask;
-            let keys = BrushPipelineKey::for_views(brush, image, cache.gbuf.shared_surfaces, tool == Tool::Smudge && !editing_mask, uv_stencil);
+            let shown = match self.view_layout {
+                ViewLayout::Only3D => (true, false),
+                ViewLayout::Only2D => (false, true),
+                ViewLayout::Split => (true, true),
+            };
+            let keys = BrushPipelineKey::for_views(brush, image, cache.gbuf.shared_surfaces, tool == Tool::Smudge && !editing_mask, uv_stencil, shown);
             if self.warmed_brush != keys && self.brush_device(session).is_some() {
                 out.prewarm_brush = keys.clone();
                 self.warmed_brush = keys;
@@ -956,6 +973,7 @@ impl GpuLink {
                     }
                     if !first_composite {
                         self.pending_overviews.remove(&ts);
+                        self.deferred_overview.take_if(|deferred| *deferred == ts);
                         #[cfg(not(target_arch = "wasm32"))]
                         if self.overview_job.as_ref().is_some_and(|job| job.ts == ts) {
                             self.overview_job = None;
@@ -1161,6 +1179,7 @@ impl GpuLink {
                 && self.mask_preview.is_none();
             self.compositors.resize_with(sets.len(), SetCompositor::default);
             self.pending_overviews.retain(|&ts| ts < sets.len());
+            self.deferred_overview.take_if(|deferred| *deferred >= sets.len());
             for (ts, layout) in sets.iter().enumerate() {
                 if resend || out.mesh.is_some() || self.shift != shift || self.sets.get(ts) != Some(layout) {
                     self.compositors[ts].reset_display();
@@ -1169,6 +1188,7 @@ impl GpuLink {
                     // Replaced textures can receive dirty tiles only after recomposition
                     cache.queue_ready_uploads();
                     self.pending_overviews.remove(&ts);
+                    self.deferred_overview.take_if(|deferred| *deferred == ts);
                     #[cfg(not(target_arch = "wasm32"))]
                     if self.overview_job.as_ref().is_some_and(|job| job.ts == ts) {
                         self.overview_job = None;
@@ -1215,6 +1235,7 @@ impl GpuLink {
 
         if !self.material_start_preview {
             self.pending_overviews.clear();
+            self.deferred_overview = None;
             #[cfg(not(target_arch = "wasm32"))]
             {
                 self.overview_job = None;
@@ -1286,6 +1307,13 @@ impl GpuLink {
             not_ready
         };
 
+        // Idle again, the active set's overview that input put off waits like any other
+        if !self.activity.is_active()
+            && let Some(ts) = self.deferred_overview.take()
+        {
+            self.pending_overviews.insert(ts);
+        }
+
         // At most one small full-atlas evaluation per frame, active material first
         let next_overview = if gpu_mask {
             None
@@ -1295,12 +1323,14 @@ impl GpuLink {
             self.pending_overviews.pop_first()
         };
 
-        // Overviews wait until the user is idle. The active set skips its overview and takes its
-        // regular uploads, as under a brush, so what the user works on keeps updating.
+        // Overviews wait until the user is idle. A pending overview holds back its set's regular
+        // uploads, so the active set's is put off apart and what the user works on keeps updating
         let next_overview = match next_overview {
             Some(ts) if self.activity.is_active() => {
                 if ts != active {
                     self.pending_overviews.insert(ts);
+                } else if let Some(previous) = self.deferred_overview.replace(ts).filter(|&previous| previous != ts) {
+                    self.pending_overviews.insert(previous);
                 }
                 None
             }
@@ -2078,6 +2108,7 @@ pub(crate) mod tests {
             composite_total: 0,
             upload_cursor: None,
             pending_overviews: BTreeSet::new(),
+            deferred_overview: None,
             active_overviews: BTreeSet::new(),
             #[cfg(target_arch = "wasm32")]
             webgl: false,
@@ -2092,6 +2123,8 @@ pub(crate) mod tests {
             shelf_warmup: ShelfPipelineWarmup::default(),
             #[cfg(not(target_arch = "wasm32"))]
             warmed_brush: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            view_layout: Default::default(),
             gpu_composite_enabled: false,
             composite_refusal: None,
             real_gpu: false,
@@ -3725,6 +3758,26 @@ pub(crate) mod tests {
         late.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
         let base = &gpu.renderer.display_textures()[0][DisplayKind::BaseColor as usize];
         assert_eq!((base.width(), base.height()), (size, size), "the late overview does not replace the composite");
+    }
+
+    /// While the user works, the active set's overview waits apart from the pending ones (which
+    /// hold back their set's uploads) and runs once the user is idle
+    #[test]
+    fn the_active_sets_overview_waits_for_idle_without_holding_back_its_uploads() {
+        let mut session = Session::new_project("deferred", primitives::plane(1.0, 1), "builtin:plane", None, 64).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"color": [1.0, 0.0, 0.0]})).unwrap();
+        let mut link = link();
+        link.sync(&mut session, None, None, 0, 0.0);
+
+        link.activity.set_active(true);
+        link.pending_overviews.insert(0);
+        let scene = link.sync(&mut session, None, None, 0, 0.0);
+        assert!(scene.overview.is_none() && !link.pending_overviews.contains(&0), "the overview waits apart, so the set's uploads go on");
+
+        link.activity.set_active(false);
+        session.caches[0].invalidate_all();
+        let scene = link.sync(&mut session, None, None, 0, 0.0);
+        assert!(scene.overview.is_some_and(|(ts, _)| ts == 0), "the overview runs once the user is idle");
     }
 
     /// A set the GPU composites shows its material overview from the composite device while its

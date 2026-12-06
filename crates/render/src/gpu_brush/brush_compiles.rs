@@ -8,6 +8,7 @@ use super::{
     smudge::SmudgePipelines,
 };
 use crate::PipelineCompiles;
+use crate::compile_queue::Priority;
 use crate::gpu_alpha::AlphaGenerator;
 
 pub(crate) type StrokePipelines = (wgpu::ComputePipeline, Option<SmudgePipelines>, Option<Arc<AlphaGenerator>>);
@@ -27,7 +28,7 @@ impl BrushCompiles {
         device: &wgpu::Device,
         compiles: &Arc<PipelineCompiles>,
         key: BrushPipelineKey,
-        foreground: bool,
+        queued: Option<Priority>,
     ) -> Result<Option<StrokePipelines>, String> {
         let BrushPipelineKey { alpha_kind, shared_surfaces, smudge } = key;
         let variant = (alpha_kind, shared_surfaces);
@@ -36,21 +37,21 @@ impl BrushCompiles {
             .paint
             .entry(variant)
             .or_default()
-            .get(device, compiles, foreground, move |device| BrushShader::get(&shader, device)?.paint(device, alpha_kind, shared_surfaces))?;
+            .get(device, compiles, queued, move |device| BrushShader::get(&shader, device)?.paint(device, alpha_kind, shared_surfaces))?;
 
         let smudge = if smudge {
             let shader = self.shader.clone();
             self.smudge
                 .entry(variant)
                 .or_default()
-                .get(device, compiles, foreground, move |device| BrushShader::get(&shader, device)?.smudge(device, alpha_kind, shared_surfaces))?
+                .get(device, compiles, queued, move |device| BrushShader::get(&shader, device)?.smudge(device, alpha_kind, shared_surfaces))?
                 .map(Some)
         } else {
             Some(None)
         };
         let library_tip = if alpha_kind == LIBRARY_ALPHA_KIND {
             self.library_tip
-                .get(device, compiles, foreground, |device| {
+                .get(device, compiles, queued, |device| {
                     compile_brush_pipeline(device, "GPU library brush tip pipelines", || Arc::new(AlphaGenerator::new(device)))
                 })?
                 .map(Some)
