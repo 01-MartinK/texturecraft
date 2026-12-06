@@ -56,6 +56,27 @@ fn band_axis(mut start: u32, stop: u32, step: u32, cache_pages: bool) -> impl It
     })
 }
 
+/// Wait for `submission`. A preview waits for the completion callback and polls without blocking,
+/// so it never holds the device (which presenting a frame needs) during the GPU work.
+fn wait_for_submission(device: &wgpu::Device, queue: &wgpu::Queue, submission: Option<wgpu::SubmissionIndex>, preview: bool) -> Result<(), String> {
+    if !preview {
+        return device.poll(wgpu::PollType::Wait { submission_index: submission, timeout: None }).map(drop).map_err(|e| e.to_string());
+    }
+
+    let (send, done) = mpsc::channel();
+    queue.on_submitted_work_done(move || {
+        let _ = send.send(());
+    });
+    loop {
+        device.poll(wgpu::PollType::Poll).map_err(|e| e.to_string())?;
+        match done.recv_timeout(std::time::Duration::from_millis(1)) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("The GPU stopped reporting finished work.".into()),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
 /// Keep a rejected allocation fallible so the caller can collect its GPU error scopes.
 pub(super) fn upload_composite_buffer(device: &wgpu::Device, label: &str, contents: &[u8], usage: wgpu::BufferUsages) -> Result<wgpu::Buffer, String> {
     let mapped_at_creation = !contents.is_empty();
@@ -106,8 +127,9 @@ pub(crate) struct GpuCompositor {
     pub(super) asynchronous: bool,
     /// Bound each viewport upload even when a brush compiles its pickup pipeline inline.
     viewport_uploads: bool,
-    /// Where its asynchronous compiles queue: previews and thumbnails wait behind the viewport and the brush
-    compile_priority: crate::compile_queue::Priority,
+    /// A preview or thumbnail compositor: its compiles queue behind the viewport's and the brush's,
+    /// and it never holds the device in a GPU wait (`set_preview`)
+    preview: bool,
     pub(super) bindings: wgpu::BindGroupLayout,
     pub(super) pipeline_layout: wgpu::PipelineLayout,
     pub(super) filter_gpu: Option<NeighbourhoodGpu>,
@@ -292,7 +314,7 @@ impl GpuCompositor {
             shared_test_kernels: shared,
             asynchronous: false,
             viewport_uploads: false,
-            compile_priority: crate::compile_queue::Priority::Interactive,
+            preview: false,
             bindings,
             pipeline_layout,
             filter_gpu: None,
@@ -1346,8 +1368,13 @@ impl GpuCompositor {
             let (send, receive) = mpsc::sync_channel(1);
             let (device, owner) = (device.clone(), self.compiles.clone());
             self.compiles.start();
-            let queued = self.compiles.device_pipelines().queue.submit(self.compile_priority, move || {
-                let result = crate::gpu_trace::scoped(&device, "GPU material cache pipelines", || PageCodec::new(&device));
+            // Speculative warmup: it waits behind requested work. A driver panic stays an error, so
+            // the round's start and finish stay balanced.
+            let queued = self.compiles.device_pipelines().queue.submit(crate::compile_queue::Priority::Background, move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::gpu_trace::scoped(&device, "GPU material cache pipelines", || PageCodec::new(&device))
+                }))
+                .unwrap_or_else(|_| Err(crate::gpu_memory::device_error("GPU material cache pipelines", "the compiler stopped unexpectedly")));
                 if result.is_ok() {
                     owner.compiled();
                 }
@@ -1492,7 +1519,7 @@ impl GpuCompositor {
             if tile_work == 0 {
                 band_rows = height.min(256);
             }
-            if !self.filter_pipelines_ready(device, self.asynchronous, self.compile_priority)? {
+            if !self.filter_pipelines_ready(device, self.asynchronous, self.compile_priority())? {
                 return Err(super::GPU_PIPELINES_PENDING.into());
             }
         }
@@ -1500,7 +1527,7 @@ impl GpuCompositor {
         // every page is present, restore the lower material into one wider band
         // and evaluate the upper filter and its input halo once for the band.
         let split_pages = use_pages && !self.below_cache.covers(region);
-        let priority = self.compile_priority;
+        let priority = self.compile_priority();
         let (pipeline, prepare) =
             self.pipelines().get(device, &self.pipeline_layout, program, self.asynchronous.then_some(priority), &self.compiles)?.ok_or(GPU_PIPELINES_PENDING)?;
         let coverage =
@@ -1913,6 +1940,8 @@ impl GpuCompositor {
                 crate::gpu_memory::upload_budget::write_words(device, queue, None, &mut staged, paint, packed)
             };
 
+            let preview = self.preview;
+
             // Bound the uploads still in flight by the windows' limit, as the windows below do. Background
             // preparation yields once a stripe is done; the first stripe of each step and an ordinary draw wait.
             let bound = |pending: &mut u64, bytes: u64, encoder: &mut wgpu::CommandEncoder, may_yield: bool| -> Result<bool, String> {
@@ -1921,7 +1950,7 @@ impl GpuCompositor {
                         return Ok(true);
                     }
                     let submission = queue.submit([std::mem::replace(encoder, make_encoder()).finish()]);
-                    device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).map_err(|e| e.to_string())?;
+                    wait_for_submission(device, queue, Some(submission), preview)?;
                     *pending = 0;
                 }
                 *pending += bytes;
@@ -2117,7 +2146,7 @@ impl GpuCompositor {
                 }
                 #[cfg(all(test, not(target_arch = "wasm32")))]
                 super::UPLOAD_WAITS.set(super::UPLOAD_WAITS.get() + 1);
-                device.poll(wgpu::PollType::Wait { submission_index: last_submission.take(), timeout: None }).map_err(|e| e.to_string())?;
+                wait_for_submission(device, queue, last_submission.take(), self.preview)?;
                 pending_bytes = 0;
 
                 // The wait also retired the staged paint
@@ -2375,7 +2404,7 @@ impl GpuCompositor {
         }
 
         let poll = |compositor: &mut Self| {
-            let priority = compositor.compile_priority;
+            let priority = compositor.compile_priority();
             let filters_ready = program.filters.stages.is_empty() || compositor.filter_pipelines_ready(device, asynchronous, priority)?;
             compositor
                 .pipelines()
@@ -2450,9 +2479,14 @@ impl GpuCompositor {
         self.viewport_uploads = self.asynchronous;
     }
 
-    /// Queue this compositor's asynchronous compiles at `priority` (previews: background)
-    pub(crate) fn set_compile_priority(&mut self, priority: crate::compile_queue::Priority) {
-        self.compile_priority = priority;
+    /// A preview or thumbnail compositor queues its compiles at background priority and waits for
+    /// the GPU without holding the device
+    pub(crate) fn set_preview(&mut self, preview: bool) {
+        self.preview = preview;
+    }
+
+    fn compile_priority(&self) -> crate::compile_queue::Priority {
+        if self.preview { crate::compile_queue::Priority::Background } else { crate::compile_queue::Priority::Interactive }
     }
 
     pub(super) fn pipelines(&self) -> std::sync::MutexGuard<'_, CompositePipelines> {

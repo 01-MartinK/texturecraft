@@ -16,7 +16,6 @@ use texturecraft_core::Project;
 use texturecraft_geom::{Mesh, UvGBuffer};
 
 use crate::gpu_composite::{CompositeProgram, GPU_PIPELINES_PENDING};
-use crate::readback::Readback;
 use crate::renderer::Renderer;
 
 mod histogram;
@@ -37,6 +36,9 @@ pub use preview_result::PreviewResult;
 
 mod preview_compositor;
 pub use preview_compositor::PreviewCompositor;
+
+mod preview_copies;
+use preview_copies::PreviewCopies;
 
 /// The display maps' size and each map's bytes
 pub type DisplayMaps = ((u32, u32), Vec<Vec<u8>>);
@@ -72,13 +74,6 @@ thread_local! {
     static FAIL_SETUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Read `texture` back; the staging allocation and copy run in an error scope, so a GPU that
-/// refuses them is a device error
-fn read(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Result<(u32, u32, Vec<u8>), PreviewFailure> {
-    crate::gpu_trace::scoped(device, "preview readback", || Readback::blocking(device, queue, texture))
-        .map_err(PreviewFailure::Device)?
-        .ok_or_else(|| PreviewFailure::Device(crate::gpu_memory::device_error("preview readback", "the map could not be read")))
-}
 
 #[cfg(test)]
 mod tests {

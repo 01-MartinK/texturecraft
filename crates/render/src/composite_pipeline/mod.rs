@@ -219,8 +219,15 @@ mod tests {
             padding: None,
         };
         let prepared = crate::gpu_preview::PreparedPreview::maps(&inputs, &[texturecraft_compose::DisplayKind::BaseColor]).unwrap();
-        let result = previews.run(&gpu.device, &gpu.queue, &prepared).unwrap();
-        let Some(crate::gpu_preview::PreviewResult::Maps((extent, maps))) = result else { panic!("warm preview queued a duplicate compile") };
+        let first = previews.run(&gpu.device, &gpu.queue, &prepared).unwrap();
+        assert!(!previews.compiling(), "warm preview queued a duplicate compile");
+
+        // The asynchronous preview may collect its copy on the next try
+        let result = match first {
+            Some(result) => result,
+            None => crate::gpu_preview::run_until_ready(&prepared, None, |prepared| previews.run(&gpu.device, &gpu.queue, prepared)).unwrap(),
+        };
+        let crate::gpu_preview::PreviewResult::Maps((extent, maps)) = result else { panic!("the preview is not display maps") };
         assert_eq!(extent, (64, 64));
         let viewport = gpu.renderer.display_textures()[0][texturecraft_compose::DisplayKind::BaseColor as usize];
         let reference = crate::readback::Readback::blocking(&gpu.device, &gpu.queue, viewport).unwrap().2;

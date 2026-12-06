@@ -10,6 +10,8 @@ pub struct PreparedPreview {
     pub(super) materials: usize,
     pub(super) gbuf: Arc<UvGBuffer>,
     pub(super) output: Output,
+    /// Identifies this preview's copies an asynchronous compositor collects on a later try
+    pub(super) token: Arc<()>,
 }
 
 impl PreparedPreview {
@@ -63,6 +65,7 @@ impl PreparedPreview {
             materials: inputs.project.texture_sets.iter().map(|set| set.material + 1).max().unwrap_or(1),
             gbuf: inputs.gbuf.clone(),
             output,
+            token: Arc::new(()),
         })
     }
 }
