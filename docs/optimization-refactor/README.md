@@ -1,5 +1,7 @@
 # Reviewing the TextureCraft optimization refactor
 
+For a new optimization pass here or in another repository, start with the [project-wide optimization playbook](../optimization-playbook/README.md).
+
 The refactor was developed on `perf/optimization-refactor` from `40f898b2438bb3560edc77484cedc5c46c346d3f`. The first report measures changes against that commit. Later reports compare successive working-tree versions. The performance tables record Linux measurements and identify the hardware, workload and timing boundary. The raw runs and scratch tools live in the author’s gitignored `plans/` notebook.
 
 ## Prompt for a reviewer
