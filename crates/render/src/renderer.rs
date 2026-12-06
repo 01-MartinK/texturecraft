@@ -744,6 +744,8 @@ pub struct Renderer {
     /// accumulation.
     content_rev: u64,
     defer_temporal_samples: bool,
+    /// Consecutive tile writes that can share the last draw of a stationary viewport
+    staged_tile_revisions: Option<std::ops::Range<u64>>,
     mesh: Option<MeshGpu>,
     bake_high: Option<HighPolyGpu>,
     /// Each texture set's cage, by set index
@@ -1418,6 +1420,7 @@ impl Renderer {
             sh: [[0.0; 4]; 9],
             content_rev: 0,
             defer_temporal_samples: false,
+            staged_tile_revisions: None,
             mesh: None,
             bake_high: None,
             cages: Vec::new(),
@@ -2357,6 +2360,29 @@ impl Renderer {
         self.upload_display_tile(device, queue, texture_set, kind, tile_x, tile_y, bytes, 0);
     }
 
+    /// Upload one viewport batch. Stationary views can keep their overview across partial
+    /// batches. Camera changes, focused edits and a completed material can draw immediately.
+    pub fn upload_display_tiles(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tiles: &[(usize, DisplayKind, u32, u32, Vec<u8>)],
+        shift: u32,
+        keep_overview: bool,
+    ) {
+        self.defer_temporal_samples(keep_overview);
+        let before = self.content_rev;
+        for (set, kind, x, y, bytes) in tiles {
+            self.upload_display_tile(device, queue, *set, *kind, *x, *y, bytes, shift);
+        }
+        if keep_overview {
+            // Four 1K display maps took four WebGL batches. Show intermediate detail on larger transfers
+            const MAX_STAGED_TILE_WRITES: u64 = 1024;
+            let first = self.staged_tile_revisions.as_ref().filter(|range| range.end == before).map_or(before, |range| range.start);
+            self.staged_tile_revisions = (self.content_rev - first < MAX_STAGED_TILE_WRITES).then_some(first..self.content_rev);
+        }
+    }
+
     /// Upload a tile already sampled at the UI's display shift. The adapter's dimension
     /// limit may require another reduction for this particular set.
     #[allow(clippy::too_many_arguments)]
@@ -3127,6 +3153,9 @@ impl Renderer {
     /// temporary material overview is being replaced. Accumulation resumes from its last sample.
     pub fn defer_temporal_samples(&mut self, defer: bool) {
         self.defer_temporal_samples = defer;
+        if !defer {
+            self.staged_tile_revisions = None;
+        }
     }
 
     /// Whether view `id` is still accumulating anti-aliasing samples: the shell should draw it
@@ -3156,11 +3185,18 @@ impl Renderer {
     fn prepare_frame<'a>(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame: &Frame, encoder: impl FnOnce() -> &'a mut wgpu::CommandEncoder) {
         self.resolve_pending(device, queue);
         let rev = self.content_rev;
-        let sample = match self.views.get(&frame.view_id) {
-            Some(view) if view.history.as_ref().is_some_and(|(previous, revision)| *revision == rev && previous == frame) => {
-                (!self.defer_temporal_samples && frame.shade.taa && frame.kind == ViewKind::Scene && view.samples + 1 < TAA_SAMPLES).then_some(view.samples + 1)
+        let staged = self.staged_tile_revisions.as_ref().filter(|range| range.end == rev);
+        let history = self.views.get(&frame.view_id).and_then(|view| {
+            let (previous, revision) = view.history.as_ref()?;
+            let reusable = *revision == rev || staged.is_some_and(|range| range.contains(revision));
+            (reusable && previous == frame).then_some((*revision, view.samples))
+        });
+        let sample = match history {
+            Some((revision, _)) if revision != rev => return,
+            Some((_, samples)) => {
+                (!self.defer_temporal_samples && frame.shade.taa && frame.kind == ViewKind::Scene && samples + 1 < TAA_SAMPLES).then_some(samples + 1)
             }
-            _ => Some(0),
+            None => Some(0),
         };
         if sample.is_none() && self.sets.iter().all(|set| set.mips_dirty.iter().all(|dirty| *dirty == MipsDirty::Clean)) {
             return;

@@ -956,6 +956,61 @@ fn idle_accumulation_converges_then_stops() {
     assert!(h.renderer.accumulating(1), "a change restarts accumulation");
 }
 
+fn solid_base_tiles(color: [u8; 4]) -> Vec<(usize, DisplayKind, u32, u32, Vec<u8>)> {
+    let side = texturecraft_texel::TILE;
+    let across = TEST_TEXTURE_RESOLUTION / side;
+    (0..across * across).map(|i| (0, DisplayKind::BaseColor, i % across, i / across, color.repeat((side * side) as usize))).collect()
+}
+
+#[test]
+fn partial_uploads_keep_stationary_overviews_and_update_views_that_move() {
+    let Some((mut h, frame)) = setup() else { return };
+    let scene = shaded(&frame, |s| s.view_mode = 1);
+    let uv = Frame { view_id: 2, kind: ViewKind::Uv { ts: 0, zoom: 1.0, pan: [0.0; 2], rotation: 0.0 }, ..scene.clone() };
+    let overview = render(&mut h, &scene, "overview_scene");
+    let uv_before = render(&mut h, &uv, "overview_uv");
+    let tiles = solid_base_tiles([240, 20, 10, 255]);
+
+    for band in tiles.chunks((TEST_TEXTURE_RESOLUTION / texturecraft_texel::TILE) as usize) {
+        h.renderer.upload_display_tiles(&h.device, &h.queue, band, 0, true);
+        assert_same(&render(&mut h, &scene, "staged_scene"), &overview, "partial uploads keep the stationary scene");
+    }
+    assert_same(&render(&mut h, &uv, "staged_uv"), &uv_before, "the stationary UV overview also holds");
+    let zoom = Frame { kind: ViewKind::Uv { ts: 0, zoom: 1.5, pan: [0.0; 2], rotation: 0.0 }, ..uv.clone() };
+    let zoomed = render(&mut h, &zoom, "staged_uv_zoom");
+    let fresh_zoom = Frame { view_id: 4, ..zoom };
+    assert!(zoomed.px != uv_before.px, "zooming updates the UV viewport");
+    assert_same(&zoomed, &render(&mut h, &fresh_zoom, "fresh_uv_zoom"), "the zoomed view draws the uploaded material");
+    let fresh_view = Frame { view_id: 3, ..scene.clone() };
+    let detail = render(&mut h, &fresh_view, "fresh_detail");
+    assert!(detail.px != overview.px, "the new material is visible in a fresh scene");
+
+    h.renderer.upload_display_tiles(&h.device, &h.queue, &[], 0, false);
+    assert_same(&render(&mut h, &scene, "published_detail"), &detail, "releasing the last batch publishes every band");
+
+    h.renderer.upload_display_tiles(&h.device, &h.queue, &tiles[..1], 0, true);
+    fill(&mut h, &[1], DisplayKind::BaseColor, &[10, 240, 20, 255]);
+    h.renderer.upload_display_tiles(&h.device, &h.queue, &tiles[1..2], 0, true);
+    assert!(render(&mut h, &scene, "edited_other_material").px != detail.px, "an independent edit interrupts the hold");
+}
+
+#[test]
+fn a_large_background_upload_shows_detail_before_the_last_batch() {
+    let Some((mut h, frame)) = setup() else { return };
+    let scene = Frame { size: [64, 64], ..shaded(&frame, |s| s.view_mode = 1) };
+    let overview = render(&mut h, &scene, "large_transfer_overview");
+    let tiles = solid_base_tiles([0, 110, 230, 255]);
+
+    // Model an unfinished 4K transfer using the smaller texture and present each batch as the UI does
+    let map_tiles = (4096 / texturecraft_texel::TILE).pow(2) as usize;
+    let showed_progress = (0..map_tiles / tiles.len()).any(|_| {
+        h.renderer.upload_display_tiles(&h.device, &h.queue, &tiles, 0, true);
+        render(&mut h, &scene, "large_transfer_progress").px != overview.px
+    });
+
+    assert!(showed_progress, "a large transfer exposes detail while it is still in progress");
+}
+
 // ---- Extra lobes (clear coat, sheen, anisotropy, subsurface scattering) -----------------------
 
 /// Fill a display texture of texture sets `sets` (256², see `setup`) with one texel.

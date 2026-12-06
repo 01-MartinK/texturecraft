@@ -109,8 +109,7 @@ pub struct SceneSync {
     /// The overview was composited off the UI thread: it seeds the set only while nothing
     /// newer (a composite or a tile) has reached the set's textures
     late_overview: bool,
-    #[cfg(target_arch = "wasm32")]
-    defer_overview_samples: bool,
+    keep_overview: bool,
     cleared_overviews: Vec<usize>,
     cpu_texture_sets: Vec<usize>,
     composites: Vec<CompositeSubmission>,
@@ -174,8 +173,6 @@ impl SceneSync {
     fn apply_display(&self, renderer: &mut Renderer, device: &wgpu::Device, queue: &wgpu::Queue) -> (Vec<usize>, Vec<(usize, String)>, bool) {
         let mut reset = Vec::new();
         renderer.set_memory_budget(self.memory_budget);
-        #[cfg(target_arch = "wasm32")]
-        renderer.defer_temporal_samples(self.defer_overview_samples);
         if let Some((sets, material_count, shift)) = &self.sets {
             renderer.set_display_shift(*shift);
             reset = renderer.set_texture_sets(device, queue, sets, *material_count);
@@ -231,9 +228,7 @@ impl SceneSync {
                 renderer.seed_display(device, queue, *ts, overview.size, &overview.maps);
             }
         }
-        for (texture_set, kind, tile_x, tile_y, bytes) in &self.tiles {
-            renderer.upload_display_tile(device, queue, *texture_set, *kind, *tile_x, *tile_y, bytes, self.tile_shift);
-        }
+        renderer.upload_display_tiles(device, queue, &self.tiles, self.tile_shift, self.keep_overview);
         if self.release_quick_mask {
             renderer.release_quick_mask_inputs();
         }
@@ -1182,10 +1177,14 @@ impl GpuLink {
 
         self.active_overviews.retain(|&ts| session.caches.get(ts).is_some_and(|c| !c.dirty.is_empty() || !c.upload.is_empty()));
 
-        // Redrawing an unchanged overview for anti-aliasing can cost a full frame on software WebGL
+        // Keep the overview until a set finishes, unless the user requests a focused tile or another view
         #[cfg(target_arch = "wasm32")]
         {
-            out.defer_overview_samples = self.webgl && finish_overviews && !self.active_overviews.is_empty();
+            out.keep_overview = self.webgl
+                && finish_overviews
+                && !interactive
+                && !self.active_overviews.is_empty()
+                && out.tiles.iter().all(|(ts, ..)| self.active_overviews.contains(ts));
         }
 
         if !gpu_mask

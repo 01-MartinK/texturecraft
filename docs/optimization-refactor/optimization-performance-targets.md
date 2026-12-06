@@ -49,6 +49,27 @@ The first material frame appeared at similar times on all three builds. The bloc
 
 On each adapter, a trace through final convergence contained 55 frames that drew the mesh on the reviewed build and 25 after the change. Both builds drew all 16 final samples. The settled 1280 × 663 captures matched pixel for pixel within each adapter. Each saved archive retained the layer and texture-set structure and all 14 binary entries.
 
+#### WebGL detail uploads in the split viewport
+
+The default layout draws the same material in a 3D view and a UV view. After the overview appeared, the previous build redrew both stationary views and regenerated mipmaps as each partial batch reached the GPU. The renderer now uploads the tiles on schedule and reuses each stationary view's last image until a material finishes. A camera change or UV zoom redraws that view immediately. Painting, focused tile requests and unrelated scene changes can also redraw. For a larger transfer, the renderer publishes intermediate detail on the batch that takes it to 1,024 tile writes since the last release. Four 1K display maps contain that many 64 × 64 tiles. This rule applies when the browser is using WebGL and has an overview on screen. [Viewport scheduling](../../crates/ui-egui/src/gpu.rs) · [Renderer](../../crates/render/src/renderer.rs) · [Renderer regressions](../../crates/render/tests/headless.rs)
+
+The table compares the previous PR head (`42b4e84f`) with this change in 32 fresh Linux Chromium 158 sessions on eight pinned Ryzen 9 5950X cores. Five alternating pairs per adapter measured the first frame and full detail. Three additional pairs per adapter measured the save. Times are medians from dropping the shipped Material Ball project.
+
+| WebGL adapter | First material frame | Verified Ctrl+S | Last full-detail upload | Full-detail change |
+| --- | ---: | ---: | ---: | --- |
+| SwiftShader | 1.52 → 1.55 s | 2.26 → 2.29 s | 18.13 → 16.51 s | 1.62 s sooner (8.9%), faster in 5/5 pairs |
+| RTX 3070, NVIDIA OpenGL | 0.52 → 0.53 s | 0.78 → 0.79 s | 10.21 → 10.30 s | 0.09 s longer (0.9%), faster in 3/5 pairs |
+
+SwiftShader's full-detail runs spanned 17.49–18.86 s before and 15.90–16.66 s after. The RTX ranges overlapped at 9.51–10.47 s and 9.87–10.59 s. The hardware trials establish no consistent change in load time. For context, the archived blocking replay above reached full detail in 10.58 s on SwiftShader and 7.65 s on the RTX. In that replay, processing the early save took 9.25 and 7.38 s respectively.
+
+The trace through convergence drew the mesh on 24 → 19 frames on SwiftShader and 25 → 19 frames on the RTX. All four traces included the 16 final anti-aliasing samples. The settled 1280 × 663 images matched pixel for pixel within each adapter. All 32 timed sessions retained the project structure and all 14 binary archive entries on save. Median Wasm linear memory sampled after the uploads was 168.6 → 168.7 MiB on SwiftShader and 162.5 → 162.3 MiB on RTX. The release Wasm grew by 115 bytes to 25,085,383 bytes, within the 24 MiB package limit.
+
+Separate WebGL readbacks matched all 11 mip levels of all eight display textures on each adapter. In those runs, a wheel event reached the application after the first material's tile uploads. The 3D view on SwiftShader drew the mesh 66 ms after event delivery. The UV view on RTX drew it after 38 ms. Both redraws occurred before the second material finished. The renderer regression also checks that zooming during an unfinished material shows the same detail as a fresh view.
+
+Use the three milestones above to repeat the comparison with the default split layout. Alternate the order of the two release builds and start a fresh browser for each trial. Record the first material frame and the last full-detail upload in the same run. Count each animation frame that issues a 49,152-index mesh draw once, even if both views draw. Time the early Ctrl+S in a separate run so the download does not affect the render timing.
+
+To verify image quality, let the mesh finish its 16 final samples and compare the settled screenshots on each adapter. Identify the eight 1K display textures by their 256 distinct level-zero tile positions. Attach each mip level to a WebGL framebuffer, read it with the driver's supported format and type, then compare its SHA-256 to the same texture and level on the previous build. To check interaction, send a wheel event over a viewport during a partial upload and record the tile count at the next mesh draw.
+
 ## CPU filter slices
 
 The scheduler previously sized the next batch from the last batch alone. A cheap hit on a prepared blur field could be followed by a field rebuild with little time left in the frame. Finite slices now keep an estimate of recent rebuild cost per texture set and leave headroom before starting another batch. Unbounded engine updates still run through completion. The fixed-point blur reuses row scratch within Rayon jobs, releases the first full field after transposing it and converts the final transpose directly into the output. Wrapping and the order of integer rounding are preserved. [Scheduler](../../crates/engine/src/session.rs) · [Blur implementation](../../crates/compose/src/eval.rs)
