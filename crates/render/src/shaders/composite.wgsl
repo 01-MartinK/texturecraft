@@ -1032,17 +1032,7 @@ fn read_below(index: u32, defaults: MaterialValues) -> MaterialValues {
             value.z = bitcast<f32>(output[below_word(word + 1u, index)]);
             word += 2u;
         }
-        if slot == 0u {
-            state.base = value;
-        } else if slot == 7u {
-            state.normal = value;
-        } else if slot >= 12u {
-            state.lobe_values[slot - 12u] = value.x;
-        } else if slot >= 8u {
-            state.lobe_colors[slot - 8u] = value;
-        } else {
-            state.scalars[slot - 1u] = value.x;
-        }
+        store_material_value(&state, slot, value);
     }
     return state;
 }

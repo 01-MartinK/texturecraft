@@ -1141,33 +1141,6 @@ impl GpuLink {
             let pickup = matches!(session.tool.tool, texturecraft_engine::Tool::Clone | texturecraft_engine::Tool::Smudge);
             out.prewarm_pickup = Some(session.ts()).filter(|&ts| pickup && self.compositors.get(ts).is_some_and(SetCompositor::uses_gpu));
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let ts = session.ts();
-            let paused =
-                gpu_mask || interactive || gpu_quick_mask || self.compositors.get(ts).is_some_and(|state| !state.reason.is_empty() || state.uses_underlay());
-            let selection = (self.gpu_composite_enabled && self.prefer_gpu_layers && session.solo.is_none())
-                .then(|| self.compositors.get(ts).filter(|state| paused || (state.uses_gpu() && state.reason.is_empty())).and_then(SetCompositor::gpu_below))
-                .flatten()
-                .filter(|(layer, _)| session.selected_layer() == Some(*layer))
-                .zip(session.caches.get(ts))
-                .map(|((layer, identity), cache)| WarmSelection {
-                    ts,
-                    layer,
-                    identity,
-                    shift: self.effective_material_shift(cache.size, shift),
-                    memory_budget_mb: self.memory_budget_mb,
-                });
-            let demand = WarmDemand {
-                priority: material_priority,
-                visible_uv,
-                foreground_idle: out.composites.is_empty() && !self.gpu_composite_pending(),
-                frame_has_time: time_left_ms(queued) >= MIN_SLICE_MS,
-                paused,
-            };
-            out.reclaim_warm_storage = demand.foreground_idle && !paused && !session.stroke_active();
-            out.warm_material = self.material_warmup.plan(session, selection, demand);
-        }
         if out.composites.iter().any(|submission| !submission.program.is_neutral()) {
             self.gpu_composite_in_flight.fetch_add(1, Ordering::AcqRel);
             out.composite_work = Some(CompositeWork { in_flight: self.gpu_composite_in_flight.clone(), started: out.compositor_changed.then_some(start_ms) });
@@ -1312,6 +1285,37 @@ impl GpuLink {
             }
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ts = session.ts();
+            let paused =
+                gpu_mask || interactive || gpu_quick_mask || self.compositors.get(ts).is_some_and(|state| !state.reason.is_empty() || state.uses_underlay());
+            let selection = (self.gpu_composite_enabled && self.prefer_gpu_layers && session.solo.is_none())
+                .then(|| self.compositors.get(ts).filter(|state| paused || (state.uses_gpu() && state.reason.is_empty())).and_then(SetCompositor::gpu_below))
+                .flatten()
+                .filter(|(layer, _)| session.selected_layer() == Some(*layer))
+                .zip(session.caches.get(ts))
+                .map(|((layer, identity), cache)| WarmSelection {
+                    ts,
+                    layer,
+                    identity,
+                    shift: self.effective_material_shift(cache.size, shift),
+                    memory_budget_mb: self.memory_budget_mb,
+                });
+            let demand = WarmDemand {
+                priority: material_priority,
+                visible_uv,
+                foreground_idle: out.composites.is_empty()
+                    && out.overview.is_none()
+                    && queued == 0
+                    && !self.display_pending(session)
+                    && !self.gpu_composite_pending(),
+                frame_has_time: time_left_ms(queued) >= MIN_SLICE_MS,
+                paused,
+            };
+            out.reclaim_warm_storage = demand.foreground_idle && !paused && !session.stroke_active();
+            out.warm_material = self.material_warmup.plan(session, selection, demand);
+        }
         self.active_overviews.retain(|&ts| session.caches.get(ts).is_some_and(|c| !c.dirty.is_empty() || !c.upload.is_empty()));
         if !gpu_mask
             && !self.display_pending(session)
@@ -3263,7 +3267,9 @@ pub(crate) mod tests {
         let draw = |link: &mut GpuLink, session: &mut Session, gpu: &mut Headless| {
             let scene = link.sync(session, None, None, 0, 0.0);
             let cached = scene.composites[0].program.has_material_below();
-            scene.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
+            let (_, errors, waiting) = scene.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
+            assert!(errors.is_empty(), "fill or mask draw failed: {errors:?}");
+            assert!(!waiting, "fill or mask draw is still pending");
             let rgba = Readback::blocking(&gpu.device, &gpu.queue, gpu.renderer.display_textures()[0][0]).unwrap().2;
             (cached, rgba[..4].to_vec())
         };
@@ -3955,6 +3961,8 @@ pub(crate) mod tests {
                 s.continue_stroke_uv(Vec2::new(x + 0.04, 0.5), 1.0);
                 if asynchronous {
                     let task = s.prepare_paint_release().unwrap();
+                    assert!(s.stroke_uv_points(&[Vec2::splat(0.7)]).is_err());
+                    assert!(s.stroke_points(&[s.viewport * 0.5], s.viewport).is_err());
                     assert!(s.device_stroke().is_some(), "the device preview remains drawable");
                     let result = std::thread::spawn(move || task.run()).join().unwrap().unwrap();
                     s.finish_paint_release(result).unwrap();

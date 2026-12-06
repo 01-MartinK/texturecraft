@@ -69,6 +69,7 @@ impl PageBlock {
 #[derive(Default)]
 pub(super) struct MaterialWarmup {
     preparation: Option<Preparation>,
+    worker: Weak<AtomicBool>,
     flight: Option<InFlight>,
     gpu_busy: Arc<AtomicBool>,
     paused: bool,
@@ -89,6 +90,7 @@ struct Preparation {
 }
 
 enum WarmProgram {
+    Queued,
     Building(mpsc::Receiver<Option<Prepared>>),
     Prepared(Prepared),
     Unsupported,
@@ -211,7 +213,7 @@ impl MaterialWarmup {
         let max_block_ms = std::mem::take(&mut self.max_block_ms);
         let Some(preparation) = &self.preparation else { return "cache=inactive".into() };
         let (phase, ready, queued) = match &preparation.program {
-            WarmProgram::Building(_) => ("planning", 0, 0),
+            WarmProgram::Queued | WarmProgram::Building(_) => ("planning", 0, 0),
             WarmProgram::Unsupported => ("unsupported", 0, 0),
             WarmProgram::Prepared(prepared) if prepared.evicted() => ("evicted", 0, prepared.pages.len() + prepared.completed.len()),
             WarmProgram::Prepared(prepared) => {
@@ -246,7 +248,7 @@ impl MaterialWarmup {
             && self.preparation.as_ref().is_some_and(|preparation| {
                 !preparation.refused
                     && match &preparation.program {
-                        WarmProgram::Building(_) => true,
+                        WarmProgram::Queued | WarmProgram::Building(_) => true,
                         WarmProgram::Prepared(prepared) => !prepared.pages.is_empty() || self.flight.is_some() || prepared.evicted(),
                         WarmProgram::Unsupported => false,
                     }
@@ -278,6 +280,9 @@ impl MaterialWarmup {
             flight.retire();
         }
         if self.preparation.as_ref().is_some_and(|preparation| scope.is_none_or(|scope| !preparation.scope.matches(scope))) {
+            if let Some(cancelled) = self.worker.upgrade() {
+                cancelled.store(true, Ordering::Release);
+            }
             self.preparation = None;
             self.idle_deadline = None;
         }
@@ -346,7 +351,7 @@ impl MaterialWarmup {
             self.preparation = Some(Preparation {
                 scope: WarmScope::of(selection),
                 memory_budget_mb: selection.memory_budget_mb,
-                program: prepare_on_worker(session, selection).map_or(WarmProgram::Unsupported, WarmProgram::Building),
+                program: WarmProgram::Queued,
                 refused: false,
                 retry: RetryBackoff::default(),
                 batch_limits: BACKGROUND_BATCH,
@@ -372,6 +377,14 @@ impl MaterialWarmup {
         }
         if preparation.refused || !preparation.retry.remaining(now).is_zero() {
             return None;
+        }
+        if matches!(preparation.program, WarmProgram::Queued) {
+            if self.worker.upgrade().is_some() {
+                return None;
+            }
+            let cancelled = Arc::new(AtomicBool::new(false));
+            self.worker = Arc::downgrade(&cancelled);
+            preparation.program = prepare_on_worker(session, selection, cancelled).map_or(WarmProgram::Unsupported, WarmProgram::Building);
         }
         if let WarmProgram::Building(worker) = &preparation.program {
             match worker.try_recv() {
@@ -419,7 +432,7 @@ pub(super) struct WarmDemand<'a> {
     pub(super) paused: bool,
 }
 
-fn prepare_on_worker(session: &Session, selection: WarmSelection<'_>) -> Option<mpsc::Receiver<Option<Prepared>>> {
+fn prepare_on_worker(session: &Session, selection: WarmSelection<'_>, cancelled: Arc<AtomicBool>) -> Option<mpsc::Receiver<Option<Prepared>>> {
     let WarmSelection { ts, layer, identity, shift, .. } = selection;
     let cache = session.caches.get(ts)?;
     let mut project = session.doc.project.clone();
@@ -446,9 +459,12 @@ fn prepare_on_worker(session: &Session, selection: WarmSelection<'_>) -> Option<
     let (send, receive) = mpsc::sync_channel(1);
     rayon::spawn(move || {
         let prepare = || {
+            if cancelled.load(Ordering::Acquire) {
+                return None;
+            }
             let mut program = CompositeProgram::try_compile_region(&project, &pixels, ts, None).ok()?;
             program.cache_material_below(layer, identity, shift, None);
-            if !program.has_material_below() {
+            if cancelled.load(Ordering::Acquire) || !program.has_material_below() {
                 return None;
             }
             let margin = if let Some(padding) = padding {
@@ -458,6 +474,9 @@ fn prepare_on_worker(session: &Session, selection: WarmSelection<'_>) -> Option<
                 0
             };
             program.set_surface_inputs(&mesh, &gbuf, baked.as_ref()).ok()?;
+            if cancelled.load(Ordering::Acquire) {
+                return None;
+            }
             program.set_tile_images(&images);
             let pages = occupied_pages(&covered, source, extent, shift, margin);
             Some(Prepared { program: Arc::new(program), occupied: Arc::new(pages.clone()), pages, completed: Vec::new(), watch: None, extent, shift })
@@ -689,6 +708,26 @@ mod tests {
             assert!(warmup.preparation.is_none() && warmup.flight.is_none());
             assert!(!queued.begin(), "a callback can arrive after the preparation was retired");
         }
+    }
+
+    #[test]
+    fn rapid_selection_changes_keep_only_the_latest_preparation() {
+        let session = Session::new_project("Changing selection", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        let active = Arc::new(AtomicBool::new(false));
+        let mut warmup = MaterialWarmup { worker: Arc::downgrade(&active), ..Default::default() };
+        let priority = MaterialPriority::default();
+        let selection = WarmSelection { ts: 0, layer: LayerId(0), identity: &Arc::new(()), shift: 0, memory_budget_mb: 0 };
+        let second = WarmSelection { identity: &Arc::new(()), ..selection };
+        let demand = || WarmDemand { priority: &priority, visible_uv: None, foreground_idle: true, frame_has_time: true, paused: false };
+        warmup.plan(&session, Some(selection), demand());
+        warmup.plan(&session, Some(second), demand());
+        assert!(active.load(Ordering::Acquire));
+        let current = warmup.preparation.as_ref().unwrap();
+        assert!(current.scope.matches(&WarmScope::of(second)));
+        assert!(matches!(current.program, WarmProgram::Queued));
+        drop(active);
+        warmup.plan(&session, Some(second), demand());
+        assert!(!matches!(warmup.preparation.unwrap().program, WarmProgram::Queued));
     }
 
     #[test]

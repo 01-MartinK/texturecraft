@@ -24,6 +24,7 @@ struct FullRedraw {
 #[derive(Default)]
 pub(super) struct SetCompositor {
     redraw: Option<FullRedraw>,
+    redraw_retry: Option<CompositeKey>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) underlay: Option<super::underlay::Underlay>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -367,8 +368,22 @@ impl SetCompositor {
         {
             return Ok(Some(redraw.program.clone()));
         }
-        let interrupted = self.redraw.take().is_some() && waited;
-        if current && unchanged_stroke && stroke.is_none_or(|(_, tiles)| tiles.is_empty()) {
+        let had_redraw = self.redraw.take().is_some();
+        let device_missed = self.missed.load(Ordering::Acquire);
+        let retry_redraw = had_redraw && device_missed && same_material;
+        if retry_redraw && self.redraw_retry == Some(key) {
+            self.failed_key = Some(key);
+            self.current = None;
+            self.drop_underlay();
+            return Err(GPU_COMPOSITE_REFUSED);
+        }
+        if retry_redraw {
+            self.redraw_retry = Some(key);
+        } else if !waited {
+            self.redraw_retry = None;
+        }
+        let interrupted = had_redraw && waited;
+        if current && !retry_redraw && unchanged_stroke && stroke.is_none_or(|(_, tiles)| tiles.is_empty()) {
             return Ok(None);
         }
 
@@ -611,6 +626,25 @@ mod tests {
         execute(&mut session, "mask.add.black", &json!({"layer":folder.0})).unwrap();
         let cut = LowerBoundary::for_layer(&session.doc.project, 0, upper).unwrap();
         assert_eq!(cut.layer, folder, "a masked folder needs its own complete blend");
+    }
+
+    #[test]
+    fn failed_staged_redraw_retries_then_releases_the_set_to_cpu_composition() {
+        let session = Session::new_project("Redraw retry", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        let mut compositor = SetCompositor::default();
+        let plan = |compositor: &mut SetCompositor| compositor.plan(&session, 0, 0, CompositeAvailability::default(), None, 0);
+        let program = plan(&mut compositor).unwrap().unwrap();
+        for first in [true, false] {
+            compositor.redraw = Some(FullRedraw { selection: session.selected_layer(), program: program.clone(), job: Arc::default() });
+            compositor.missed.store(true, Ordering::Release);
+            let next = plan(&mut compositor);
+            if first {
+                assert!(next.unwrap().is_some(), "an unchanged frame must replace the failed redraw");
+            } else {
+                assert!(next.is_err());
+                assert!(!compositor.uses_gpu());
+            }
+        }
     }
 
     #[test]

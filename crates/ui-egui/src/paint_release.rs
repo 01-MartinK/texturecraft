@@ -231,9 +231,10 @@ mod tests {
         };
         let ctx = Context::default();
         let canvas = egui::Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0));
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        let mut output = ctx.run_ui(Default::default(), |ui| {
             let _ = ui.interact(canvas, crate::viewport::view_3d_id(), egui::Sense::click_and_drag());
         });
+        output.textures_delta.clear();
         let button = |button, pressed| Event::PointerButton { pos: pos2(20.0, 30.0), button, pressed, modifiers: Modifiers::NONE };
         let mut input = RawInput { events: vec![button(PointerButton::Secondary, true)], ..Default::default() };
         release.order_input(&mut input, &ctx);
