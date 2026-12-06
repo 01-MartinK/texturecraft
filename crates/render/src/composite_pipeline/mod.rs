@@ -356,6 +356,11 @@ mod tests {
             }
         }
 
+        let started = std::time::Instant::now();
+        let _filters = NeighbourhoodGpu::new(&gpu.device, disk.as_ref().map(|disk| &disk.cache));
+        let filters = started.elapsed();
+        eprintln!("SPATIAL FILTER pipeline creation: {filters:?}");
+        total += filters;
         eprintln!("TOTAL pipeline compiles: {total:?}");
         if let Some(disk) = disk {
             disk.mark_changed();
