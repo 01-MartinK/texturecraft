@@ -19,14 +19,24 @@ pub struct Headless {
     pub(crate) shared_test_device: bool,
 }
 
+// Native wgpu resource IDs (including device IDs) belong to one instance
+static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+
+/// Use the window's resource namespace for independent bake and background render devices.
+pub fn use_window_instance(instance: &wgpu::Instance) -> bool {
+    INSTANCE.get_or_init(|| instance.clone()) == instance
+}
+
 /// The adapter for work without a window (renders, path tracing, GPU baking). Like the desktop app,
 /// it honours `WGPU_ADAPTER_NAME` (part of the adapter's name or backend, any case) and `WGPU_POWER_PREF`
 /// (`high`, the default, `low` or `none`); the instance reads wgpu's other variables
 /// (`WGPU_BACKEND`, `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER`, ...).
 pub fn adapter() -> Result<wgpu::Adapter, String> {
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    descriptor.memory_budget_thresholds = crate::gpu_memory::instance_thresholds();
-    let instance = wgpu::Instance::new(descriptor);
+    let instance = INSTANCE.get_or_init(|| {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        descriptor.memory_budget_thresholds = crate::gpu_memory::instance_thresholds();
+        wgpu::Instance::new(descriptor)
+    });
     let power = wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance);
     if let Ok(name) = std::env::var("WGPU_ADAPTER_NAME") {
         let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));

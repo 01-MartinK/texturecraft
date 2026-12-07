@@ -564,6 +564,11 @@ fn gpu_composite_refusal(backend: wgpu::Backend, device_type: wgpu::DeviceType, 
 
 /// `activity`: preview work (overviews, shelf warmup, the preview device) starts only while it is clear
 pub(crate) fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context, activity: Arc<crate::user_activity::UserActivity>) -> Result<GpuLink, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if !texturecraft_render::headless::use_window_instance(&rs.instance) {
+        return Err(crate::i18n::tr("The viewport and background GPU devices belong to different graphics instances.").into());
+    }
+
     let reset = Arc::new(AtomicBool::new(false));
     let recreated = Arc::new(Mutex::new(BTreeMap::new()));
     let reports = Arc::new(Mutex::new(GpuReports::default()));
