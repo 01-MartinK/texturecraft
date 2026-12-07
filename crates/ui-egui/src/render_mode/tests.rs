@@ -192,6 +192,16 @@ fn draw_gpu(app: &mut crate::TextureCraftApp, context: &egui::Context, time: f64
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn independent_viewports_can_render_while_both_are_open() {
+    let Some(first) = gpu_app() else { return };
+    let second = gpu_app().expect("the second viewport can use the same adapter");
+
+    assert!(first.gpu.is_some(), "the first viewport has a renderer");
+    assert!(second.gpu.is_some(), "the second viewport has a renderer");
+}
+
 /// A first completed callback must survive a slow frame's switch to full resolution.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
