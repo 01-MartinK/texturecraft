@@ -3,7 +3,7 @@
 #
 # Usage: packaging/web/package.sh [--skip-build]
 #
-# Needs: trunk (brew install trunk / cargo install trunk --locked) and the wasm32-unknown-unknown
+# Needs: trunk 0.22.2 or newer and the wasm32-unknown-unknown
 # target. The zip holds a self-contained static site in texturecraft-web-<version>/ that works
 # from any URL path and inside an <iframe>. Hosting notes: packaging/web/README.md.
 set -euo pipefail
@@ -31,6 +31,13 @@ if grep -Eq '(src|href)="/[^/]' "$SITE/index.html"; then
   exit 1
 fi
 
+# Trunk 0.22.2 compresses the release WASM in place and its generated loader decodes it.
+# Reject old Trunk builds or stale --skip-build directories.
+if ! grep -Fq "DecompressionStream('gzip')" "$SITE/index.html"; then
+  echo "error: missing Trunk gzip loader; rebuild with Trunk 0.22.2 or newer" >&2
+  exit 1
+fi
+
 # Size gate: Cloudflare Pages/Workers reject any single file over 25 MiB, and other
 # hosts and CDNs have similar caps. Fail well before that so a regression shows up here, not at
 # upload time. Override with TEXTURECRAFT_WASM_MAX_BYTES only to investigate.
@@ -39,6 +46,7 @@ WASM_COUNT=0
 for wasm in "$SITE"/*.wasm; do
   [[ -f "$wasm" ]] || continue
   WASM_COUNT=$((WASM_COUNT + 1))
+  gzip -t "$wasm" || { echo "error: $wasm is not a valid gzip stream" >&2; exit 1; }
   size=$(wc -c <"$wasm" | tr -d ' ')
   echo "$(basename "$wasm"): $size bytes ($((size / 1048576)) MiB; limit $MAX_WASM_BYTES)"
   if [[ "$size" -gt "$MAX_WASM_BYTES" ]]; then
@@ -47,8 +55,6 @@ for wasm in "$SITE"/*.wasm; do
     # cargo's own output (before wasm-bindgen and wasm-opt), which keeps them. Best effort only.
     report="$HERE/wasm_size_report.py"
     if command -v python3 >/dev/null && [[ -f "$report" ]]; then
-      echo "--- sections of $(basename "$wasm") ---" >&2
-      python3 "$report" "$wasm" >&2 || true
       raw="$CARGO_TARGET_DIR/wasm32-unknown-unknown/wasm-release/texturecraft-web.wasm"
       if [[ -f "$raw" ]]; then
         echo "--- largest crates and functions in cargo's output (before wasm-opt) ---" >&2

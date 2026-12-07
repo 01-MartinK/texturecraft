@@ -6,7 +6,7 @@ AddType font/ttf .ttf
 AddType image/vnd.radiance .hdr
 
 <IfModule mod_deflate.c>
-  AddOutputFilterByType DEFLATE application/wasm text/javascript text/html font/ttf image/vnd.radiance
+  AddOutputFilterByType DEFLATE text/javascript text/html font/ttf image/vnd.radiance
 </IfModule>
 
 <IfModule mod_headers.c>
