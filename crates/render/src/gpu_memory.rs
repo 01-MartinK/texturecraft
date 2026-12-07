@@ -1,14 +1,10 @@
 //! How much GPU memory TextureCraft's cached GPU inputs may hold, and how a lack of it is told apart.
 //!
-//! The operating system's budget applies where wgpu reads it (Vulkan with `VK_EXT_memory_budget`,
-//! D3D12): wgpu refuses an allocation past [`OS_BUDGET_PERCENT`] of it with an out-of-memory error,
-//! after which the compositor frees its caches and tries once more. Reading that budget's size
-//! directly needs `unsafe` access to the backend, which the workspace forbids. In Auto the cached
-//! inputs therefore grow until the GPU refuses an allocation (that threshold on Vulkan and D3D12,
-//! a real out-of-memory error elsewhere); a megabyte setting additionally evicts the least
-//! recently used texture sets' inputs past [`GpuMemoryBudget::bytes`].
-//! If the Linux desktop's device request exhausts this advisory budget, it retries with the
-//! driver's allocation limits and uses those limits for additional devices in that process.
+//! Linux relies on the graphics driver to accept or reject allocations. Other platforms also apply
+//! [`OS_BUDGET_PERCENT`] where wgpu supports a system budget (Vulkan with `VK_EXT_memory_budget`, D3D12).
+//! In Auto the cached inputs grow until an allocation fails, then the compositor frees its caches
+//! and tries once more. A megabyte setting additionally evicts the least recently used texture sets'
+//! inputs past [`GpuMemoryBudget::bytes`].
 
 mod gpu_memory_budget;
 mod staging_budget;
@@ -21,26 +17,14 @@ pub use gpu_memory_budget::GpuMemoryBudget;
 /// allocations, leaving the rest to the system and other apps
 pub const OS_BUDGET_PERCENT: u8 = 90;
 
-#[cfg(target_os = "linux")]
-static DRIVER_ALLOCATION_LIMITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Apply the desktop startup retry's memory policy to subsequent devices, including GPU bakes.
-#[cfg(target_os = "linux")]
-pub fn use_driver_allocation_limits() {
-    DRIVER_ALLOCATION_LIMITS.store(true, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// How an error caused by a lack of GPU memory starts
 const OUT_OF_MEMORY: &str = "Not enough GPU memory";
 
-/// The thresholds an instance gives wgpu, so allocations past the system's budget fail cleanly
+/// The optional early refusal threshold for desktop and headless devices.
 pub fn instance_thresholds() -> wgpu::MemoryBudgetThresholds {
-    #[cfg(target_os = "linux")]
-    if DRIVER_ALLOCATION_LIMITS.load(std::sync::atomic::Ordering::Relaxed) {
-        return wgpu::MemoryBudgetThresholds::default();
-    }
-
-    wgpu::MemoryBudgetThresholds { for_resource_creation: Some(OS_BUDGET_PERCENT), for_device_loss: None }
+    // A Linux Vulkan heap can report usage above budget before the first device is even created
+    // Let the allocator try the request on Linux so an advisory estimate cannot prevent startup
+    wgpu::MemoryBudgetThresholds { for_resource_creation: (!cfg!(target_os = "linux")).then_some(OS_BUDGET_PERCENT), for_device_loss: None }
 }
 
 /// Discrete Vulkan adapters can have a small host-visible heap even with plenty of free VRAM.

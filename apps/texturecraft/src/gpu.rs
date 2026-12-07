@@ -19,41 +19,6 @@ use eframe::NativeOptions;
 use eframe::egui_wgpu::WgpuSetup;
 use eframe::wgpu::{self, Backend, DeviceType, PowerPreference};
 
-#[cfg(not(target_os = "linux"))]
-pub(crate) use eframe::run_native;
-
-/// A Vulkan heap on Linux can report usage above its budget before wgpu creates its first uniform
-/// buffer. Retry once with the driver's allocation decisions, retaining the selected GPU and project.
-#[cfg(target_os = "linux")]
-pub(crate) fn run_native(name: &str, options: NativeOptions, app_creator: eframe::AppCreator<'_>) -> eframe::Result {
-    let mut retry = options.clone();
-    let mut app_creator = Some(app_creator);
-    let result = eframe::run_native(name, options, Box::new(|cc| app_creator.take().ok_or("TextureCraft has already started")?(cc)));
-
-    if let (Err(error), Some(app_creator)) = (&result, app_creator)
-        && retry_with_driver_budget(error, &mut retry)
-    {
-        let notice = texturecraft_ui_egui::i18n::tr("GPU device creation ran out of memory. Retrying with driver-managed allocations.");
-        eprintln!("texturecraft: {notice}");
-        texturecraft_ui_egui::gpu_memory::use_driver_allocation_limits();
-        return eframe::run_native(name, retry, app_creator);
-    }
-
-    result
-}
-
-#[cfg(target_os = "linux")]
-fn retry_with_driver_budget(error: &eframe::Error, options: &mut NativeOptions) -> bool {
-    let eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::RequestDeviceError(request)) = error else { return false };
-    let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup else { return false };
-    let instance = &mut create.instance_descriptor;
-
-    // The public request error exposes the underlying wgpu-core device error only through Display
-    instance.backends.contains(wgpu::Backends::VULKAN)
-        && request.to_string() == wgpu::wgc::device::DeviceError::OutOfMemory.to_string()
-        && instance.memory_budget_thresholds.for_resource_creation.take().is_some()
-}
-
 /// Environment variable for choosing an adapter by name or substring.
 pub const ADAPTER_NAME_ENV: &str = "WGPU_ADAPTER_NAME";
 
@@ -178,7 +143,7 @@ pub fn configure(options: &mut NativeOptions, cli_gpu: Option<String>, cli_power
     if let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup {
         create.power_preference = effective_power;
 
-        // Allocations past the system's GPU memory budget fail cleanly, so the compositor frees its caches and retries
+        // Use the same GPU memory policy as headless rendering and baking
         create.instance_descriptor.memory_budget_thresholds = texturecraft_ui_egui::gpu_memory::instance_thresholds();
         let device_descriptor = create.device_descriptor.clone();
         create.device_descriptor = Arc::new(move |adapter| {
@@ -228,22 +193,6 @@ pub fn configure(options: &mut NativeOptions, cli_gpu: Option<String>, cli_power
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn only_a_device_allocation_failure_retries_with_the_driver_budget_once() {
-        use wgpu::wgc::{device::DeviceError, instance::RequestDeviceError};
-        let startup_error = |cause| eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::RequestDeviceError(RequestDeviceError::Device(cause).into()));
-        let mut options = NativeOptions::default();
-        let WgpuSetup::CreateNew(create) = &mut options.wgpu_options.wgpu_setup else { panic!("expected a new device") };
-        create.instance_descriptor.backends = wgpu::Backends::VULKAN;
-        create.instance_descriptor.memory_budget_thresholds = texturecraft_ui_egui::gpu_memory::instance_thresholds();
-
-        assert!(!retry_with_driver_budget(&startup_error(DeviceError::Lost), &mut options));
-        let exhausted = startup_error(DeviceError::OutOfMemory);
-        assert!(retry_with_driver_budget(&exhausted, &mut options));
-        assert!(!retry_with_driver_budget(&exhausted, &mut options));
-    }
 
     fn dummy_candidate(name: &str, device_type: DeviceType, backend: Backend, surface_supported: bool) -> Candidate {
         Candidate { name: name.to_string(), vendor: 0, device: 0, device_type, backend, surface_supported }
