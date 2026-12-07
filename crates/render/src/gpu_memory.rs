@@ -22,8 +22,8 @@ const OUT_OF_MEMORY: &str = "Not enough GPU memory";
 
 /// The optional early refusal threshold for desktop and headless devices.
 pub fn instance_thresholds() -> wgpu::MemoryBudgetThresholds {
-    // A Linux Vulkan heap can report usage above budget before the first device is even created
-    // Let the allocator try the request on Linux so an advisory estimate cannot prevent startup
+    // wgpu's Vulkan budget check can reject the 208-byte device setup buffer when a host-visible heap reports usage above budget
+    // On Linux, let the driver try the allocation. See https://github.com/gfx-rs/wgpu/issues/9745
     wgpu::MemoryBudgetThresholds { for_resource_creation: (!cfg!(target_os = "linux")).then_some(OS_BUDGET_PERCENT), for_device_loss: None }
 }
 
