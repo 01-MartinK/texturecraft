@@ -502,9 +502,16 @@ fn general(
         let mut automatic = prefs.gpu_memory_budget_mb == 0;
         let toggle = ui.checkbox(&mut automatic, tr("Auto"));
         toggle.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, toggle.enabled(), automatic, tr("Auto GPU memory budget")));
-        toggle.on_hover_text(tr(
-            "How much GPU memory cached layer inputs (baked maps, images, Micro Details) may hold. Auto keeps them until the GPU refuses more memory (on Direct3D 12, and on Vulkan with memory budget support, at 90% of the system's GPU memory budget; elsewhere when an allocation fails), then frees them and composites again on the GPU. A number in megabytes frees those of the least recently used other texture sets once they hold that much; the texture set being composited keeps its own, so on its own it can hold more.",
-        ));
+        let help = if crate::gpu_memory::instance_thresholds().for_resource_creation.is_none() {
+            tr(
+                "This session uses the graphics driver's allocation limits. Auto frees cached layer inputs and retries when a GPU allocation fails. A budget in megabytes frees inputs from the least recently used other texture sets sooner.",
+            )
+        } else {
+            tr(
+                "How much GPU memory cached layer inputs (baked maps, images, Micro Details) may hold. Auto keeps them until the GPU refuses more memory (on Direct3D 12, and on Vulkan with memory budget support, at 90% of the system's GPU memory budget; elsewhere when an allocation fails), then frees them and composites again on the GPU. A number in megabytes frees those of the least recently used other texture sets once they hold that much; the texture set being composited keeps its own, so on its own it can hold more.",
+            )
+        };
+        toggle.on_hover_text(help);
         prefs.gpu_memory_budget_mb = match (automatic, prefs.gpu_memory_budget_mb) {
             (true, _) => 0,
             (false, 0) => CHOSEN_GPU_MEMORY_START_MB,

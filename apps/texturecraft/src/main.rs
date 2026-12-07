@@ -527,7 +527,7 @@ fn main() {
         move || nightly_session::finish_once(&shared, shown.load(std::sync::atomic::Ordering::Relaxed))
     };
     let window_name = os_window::name();
-    let result = eframe::run_native(
+    let result = gpu::run_native(
         window_name,
         options,
         Box::new(move |cc| {

@@ -7,6 +7,8 @@
 //! inputs therefore grow until the GPU refuses an allocation (that threshold on Vulkan and D3D12,
 //! a real out-of-memory error elsewhere); a megabyte setting additionally evicts the least
 //! recently used texture sets' inputs past [`GpuMemoryBudget::bytes`].
+//! If the Linux desktop's device request exhausts this advisory budget, it retries with the
+//! driver's allocation limits and uses those limits for additional devices in that process.
 
 mod gpu_memory_budget;
 mod staging_budget;
@@ -19,11 +21,25 @@ pub use gpu_memory_budget::GpuMemoryBudget;
 /// allocations, leaving the rest to the system and other apps
 pub const OS_BUDGET_PERCENT: u8 = 90;
 
+#[cfg(target_os = "linux")]
+static DRIVER_ALLOCATION_LIMITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Apply the desktop startup retry's memory policy to subsequent devices, including GPU bakes.
+#[cfg(target_os = "linux")]
+pub fn use_driver_allocation_limits() {
+    DRIVER_ALLOCATION_LIMITS.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// How an error caused by a lack of GPU memory starts
 const OUT_OF_MEMORY: &str = "Not enough GPU memory";
 
 /// The thresholds an instance gives wgpu, so allocations past the system's budget fail cleanly
 pub fn instance_thresholds() -> wgpu::MemoryBudgetThresholds {
+    #[cfg(target_os = "linux")]
+    if DRIVER_ALLOCATION_LIMITS.load(std::sync::atomic::Ordering::Relaxed) {
+        return wgpu::MemoryBudgetThresholds::default();
+    }
+
     wgpu::MemoryBudgetThresholds { for_resource_creation: Some(OS_BUDGET_PERCENT), for_device_loss: None }
 }
 
