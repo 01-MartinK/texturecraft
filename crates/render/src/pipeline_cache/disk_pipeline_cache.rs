@@ -303,6 +303,7 @@ mod tests {
             label: None,
             source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}".into()),
         });
+
         crate::gpu_trace::compile_checked(&second, "independent shader", || {
             second.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                 label: None,
@@ -314,6 +315,7 @@ mod tests {
             })
         })
         .unwrap();
+
         assert!(!owner.accepts_device(&second));
     }
 

@@ -949,6 +949,7 @@ fn output_directory(app: &mut TextureCraftApp, ui: &mut Ui, place: PagePlace, y:
             if let Some(directory) = paths.first() {
                 let export = &mut app.ui.export;
                 export.dir = directory.display().to_string();
+
                 // The folder picker commits the destination even if the export options are cancelled
                 if let Some(before) = export.opened_with.as_mut() {
                     before.dir.clone_from(&export.dir);
