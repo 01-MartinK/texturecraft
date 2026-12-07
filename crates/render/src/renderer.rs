@@ -1312,9 +1312,12 @@ impl Renderer {
             wire3d_depth.clone(),
         );
 
-        let [mesh_vertex_layout] = vertex_layout.clone();
         let high_layout = [
-            mesh_vertex_layout,
+            Some(wgpu::VertexBufferLayout {
+                array_stride: HighPolyGpu::VERTEX_STRIDE,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+            }),
             Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<f32>() as u64,
                 step_mode: wgpu::VertexStepMode::Vertex,
@@ -1681,36 +1684,22 @@ impl Renderer {
 
         self.bake_high = None;
         self.content_rev += 1;
-        let Some(mesh) = mesh else { return Ok(()) };
-
-        // Imported high polys can outgrow a viewport buffer even when the CPU baker accepts them
-        let limit = device.limits().max_buffer_size;
-        let buffers = [
-            (mesh.positions.len(), std::mem::size_of::<Vertex>()),
-            (mesh.indices.len(), std::mem::size_of::<u32>()),
-            (mesh.positions.len(), std::mem::size_of::<f32>()),
-        ];
-        if mesh.indices.len() > u32::MAX as usize || buffers.iter().any(|&(count, stride)| count.checked_mul(stride).is_none_or(|bytes| bytes as u64 > limit)) {
-            return Err(format!("High-poly visualization exceeds the GPU buffer limit ({limit} bytes). Use a smaller preview mesh or hide the high poly."));
+        if let Some(mesh) = mesh {
+            self.bake_high = Some(HighPolyGpu::upload(device, queue, mesh, id)?);
         }
-
-        self.bake_high = Some(HighPolyGpu {
-            id,
-            vertices: upload_buffer(device, queue, "tc_bake_high_vb", bytemuck::cast_slice(&subdivide::vertices(mesh)), wgpu::BufferUsages::VERTEX),
-            vertex_count: mesh.positions.len(),
-            indices: upload_buffer(device, queue, "tc_bake_high_ib", bytemuck::cast_slice(&mesh.indices), wgpu::BufferUsages::INDEX),
-            index_count: mesh.indices.len() as u32,
-            missed: upload_buffer(device, queue, "tc_bake_high_missed", bytemuck::cast_slice(&vec![0f32; mesh.positions.len()]), wgpu::BufferUsages::VERTEX),
-        });
         Ok(())
     }
 
     /// Which vertices of high poly `id` the bake's rays miss (1) or reach (0); ignored for another mesh or vertex count
-    pub fn set_bake_high_missed(&mut self, queue: &wgpu::Queue, id: u64, missed: &[f32]) {
-        let Some(high) = self.bake_high.as_ref().filter(|high| high.id == id && high.vertex_count == missed.len()) else { return };
-
-        queue.write_buffer(&high.missed, 0, bytemuck::cast_slice(missed));
+    pub fn set_bake_high_missed(&mut self, queue: &wgpu::Queue, id: u64, missed: &[f32]) -> Result<(), String> {
+        let Some(high) = self.bake_high.as_ref().filter(|high| high.id == id && high.vertex_count == missed.len()) else { return Ok(()) };
+        let result = high.update_missed(queue, missed);
+        if result.is_err() {
+            // A partial update would draw misleading matching errors
+            self.bake_high = None;
+        }
         self.content_rev += 1;
+        result
     }
 
     /// Texture set `texture_set`'s cage; `None` removes it. The same `topology` as before only rewrites the corners

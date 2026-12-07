@@ -607,7 +607,7 @@ fn bake_visualization_draws_the_high_poly_and_the_cage() {
     );
 
     // Vertices the bake's rays miss turn red
-    h.renderer.set_bake_high_missed(&h.queue, HIGH_POLY_ID, &vec![1.0; high.positions.len()]);
+    h.renderer.set_bake_high_missed(&h.queue, HIGH_POLY_ID, &vec![1.0; high.positions.len()]).unwrap();
     let missed = only(&mut h, high_only, "bake_high_missed");
     let [red, green, blue] = missed.at(center.0, center.1).map(i32::from);
     assert!(red > blue + COLOR_LEAD && red > green + COLOR_LEAD, "missed vertices draw red: {:?}", [red, green, blue]);
@@ -636,10 +636,10 @@ fn bake_visualization_draws_the_high_poly_and_the_cage() {
     assert_same(&clear, &low_only, "a fully transparent cage leaves the ball as it is");
 
     // High-poly vertices another set owns are left out
-    h.renderer.set_bake_high_missed(&h.queue, HIGH_POLY_ID, &vec![-1.0; high.positions.len()]);
+    h.renderer.set_bake_high_missed(&h.queue, HIGH_POLY_ID, &vec![-1.0; high.positions.len()]).unwrap();
     let background = render(&mut h, &Frame { visible: vec![false, false], ..frame.clone() }, "bake_high_hidden_background");
     assert_same(&only(&mut h, high_only, "bake_high_other_set"), &background, "a high poly owned by other sets draws nothing");
-    h.renderer.set_bake_high_missed(&h.queue, HIGH_POLY_ID, &vec![0.0; high.positions.len()]);
+    h.renderer.set_bake_high_missed(&h.queue, HIGH_POLY_ID, &vec![0.0; high.positions.len()]).unwrap();
 
     // The missing seams draw over the low poly in their color
     h.renderer.set_missing_seams(&h.device, &h.queue, MESH_ID, &ball.wire_edges());
@@ -669,21 +669,56 @@ fn bake_visualization_draws_the_high_poly_and_the_cage() {
 }
 
 #[test]
+fn large_bake_preview_uploads_leave_staging_room_for_the_ui() {
+    let Some(mut gpu) = Headless::for_required_tests() else { return };
+    let allocated = || gpu.device.generate_allocator_report().map(|report| report.total_allocated_bytes);
+    if allocated().is_none() {
+        eprintln!("the adapter does not report GPU allocations");
+        return;
+    }
+
+    let staged = || {
+        let queued = allocated().unwrap();
+        let submission = gpu.queue.submit([]);
+        gpu.device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).unwrap();
+        queued.saturating_sub(allocated().unwrap())
+    };
+    staged();
+
+    // Both the indices and the later matching-error colors exceed a native staging window
+    let vertex_count = 3 * 750_000;
+    let mesh = texturecraft_geom::Mesh { positions: vec![Vec3::ZERO; vertex_count], indices: (0..vertex_count as u32).collect(), ..Default::default() };
+    gpu.renderer.set_bake_high(&gpu.device, &gpu.queue, Some(&mesh), 1).unwrap();
+    let geometry_staged = staged();
+    let missed = vec![1.0; vertex_count];
+    gpu.renderer.set_bake_high_missed(&gpu.queue, 1, &missed).unwrap();
+    let colors_staged = staged();
+
+    assert_eq!(geometry_staged, 0, "geometry left staging memory for the next UI frame");
+    assert_eq!(colors_staged, 0, "matching errors left staging memory for the next UI frame");
+}
+
+#[test]
 fn oversized_bake_high_poly_leaves_the_view_renderable() {
-    // The WebGPU default buffer limit (256 MiB) keeps the oversized mesh small enough to build
-    let Some((mut headless, frame)) = setup_with(|| Headless::for_tests_with_limits(|_| texturecraft_render::wgpu::Limits::default())) else { return };
+    // A small device limit exercises rejection without a large CPU allocation
+    const BUFFER_LIMIT: u64 = 8 << 20;
+    let Some((mut headless, frame)) = setup_with(|| {
+        Headless::for_tests_with_limits(|_| wgpu::Limits { max_buffer_size: BUFFER_LIMIT, max_storage_buffer_binding_size: BUFFER_LIMIT, ..Default::default() })
+    }) else {
+        return;
+    };
 
     let high = primitives::sphere(0.5, 16, 8);
     headless.renderer.set_bake_high(&headless.device, &headless.queue, Some(&high), 1).unwrap();
     let limit = headless.device.limits().max_buffer_size;
 
-    // The viewport vertex contains position, normal, tangent and UV: twelve f32 values
-    let vertex_count = limit as usize / (12 * std::mem::size_of::<f32>()) + 1;
+    // Even the positions alone exceed the buffer limit
+    let vertex_count = limit as usize / size_of::<Vec3>() + 1;
     let oversized = texturecraft_geom::Mesh { positions: vec![Vec3::ZERO; vertex_count], ..Default::default() };
     let error = headless.renderer.set_bake_high(&headless.device, &headless.queue, Some(&oversized), 2).unwrap_err();
     assert!(error.contains("GPU buffer limit"), "{error}");
 
-    headless.renderer.set_bake_high_missed(&headless.queue, 2, &[]);
+    headless.renderer.set_bake_high_missed(&headless.queue, 2, &[]).unwrap();
     let bake = BakeVisualization { high_poly: shown(BakeVisualization::default().high_poly), ..BakeVisualization::default() };
     let cleared = render(&mut headless, &shaded(&frame, |shade| shade.bake = Some(bake)), "bake_oversized_cleared");
     let background = render(&mut headless, &Frame { visible: vec![false, false], ..frame.clone() }, "bake_oversized_background");
