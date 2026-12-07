@@ -59,8 +59,9 @@ texel is which surface point. Texels whose centers fall outside UV islands are f
 Create TextureCraft render and compute pipelines through the device's `CachedPipelines` methods.
 The desktop opens the cache before it creates the viewport renderer. The viewport and its previews
 share compiled compositor variants and spatial filter kernels on the same device. The native baker
-and headless renderers open caches for their own devices. All native devices in the app come from
-one wgpu instance because wgpu assigns device and pipeline cache IDs within each instance.
+and headless renderers open caches for their own devices. Devices with pipeline caches share one
+wgpu instance because resource IDs belong to the instance. Each headless OpenGL adapter gets its
+own instance so concurrent renders have independent EGL contexts.
 
 On native hardware, the compile queue gives the selected texture set and active brush priority
 over background work. An interactive request for the same variant can move that compile ahead

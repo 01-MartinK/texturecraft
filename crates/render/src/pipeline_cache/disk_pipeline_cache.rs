@@ -297,7 +297,8 @@ mod tests {
         assert!(owner.open_cache(&first.device, folder.path(), "viewport"));
 
         let adapter = crate::headless::adapter().unwrap();
-        let (second, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let descriptor = wgpu::DeviceDescriptor { required_features: wgpu::Features::PIPELINE_CACHE, ..Default::default() };
+        let (second, _queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
         let module = second.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: None,
             source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}".into()),

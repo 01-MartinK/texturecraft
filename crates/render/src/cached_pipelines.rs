@@ -25,6 +25,11 @@ pub(crate) fn register(owner: &Arc<DevicePipelines>, disk: crate::pipeline_cache
 
 #[cfg(not(target_arch = "wasm32"))]
 fn registered(device: &wgpu::Device) -> Option<Arc<DevicePipelines>> {
+    // An isolated GL instance can assign the same device ID as a Vulkan cache owner
+    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        return None;
+    }
+
     DEVICES.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(Weak::upgrade).find(|entry| entry.owner.get() == Some(device))
 }
 
