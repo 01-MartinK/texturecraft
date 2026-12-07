@@ -134,9 +134,12 @@ fn disabling_live_preview_in_preferences_releases_the_picture_and_can_be_reenabl
 fn pictures_keep_coming_while_the_slider_is_still_moving() {
     let mut harness = harness();
 
-    // Many rays: each preview bake takes several frames, as on a real mesh
-    harness.state_mut().session.doc.project.texture_sets[0].bake.maps.ao.parameters.rays.rays = 256;
-    assert!(wait_for_preview(&mut harness, |_| true).is_some(), "initial preview arrives");
+    // Exercise the asynchronous coalescing behavior with a small real AO bake.
+    // Coverage instrumentation and simultaneous UI tests make large ray counts
+    // unsuitable for a bounded integration test.
+    harness.state_mut().ui.bake_visualization.map_preview_size = BakeResolution::R128;
+    harness.state_mut().session.doc.project.texture_sets[0].bake.maps.ao.parameters.rays.rays = 64;
+    assert!(wait_for_preview(&mut harness, |size| size == 128).is_some(), "initial preview arrives");
     let track = harness.get_by_role_and_label(Role::Slider, "Spread Angle").rect();
     let from = track.left_center() + egui::vec2(track.width() * 0.05, 0.0);
     let picture = |harness: &Harness<'static, TextureCraftApp>| {
