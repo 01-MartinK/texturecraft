@@ -2101,7 +2101,12 @@ fn create_export_folders(root: &cap_std::fs::Dir, rel: &std::path::Path) -> Resu
             }
             Ok(meta) if meta.file_type().is_dir() => {}
             Ok(_) => return Err(FormatError::Invalid(format!("\"{}\" cannot use an existing file as a folder", rel.display()))),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => root.create_dir(&prefix)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                #[cfg(windows)]
+                crate::windows_export::with_child(root, &prefix, |child| std::fs::create_dir(child))?;
+                #[cfg(not(windows))]
+                root.create_dir(&prefix)?;
+            }
             Err(error) => return Err(error.into()),
         }
     }

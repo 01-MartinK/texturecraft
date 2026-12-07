@@ -41,6 +41,9 @@ base64 = { workspace = true }
 cap-std = { workspace = true }
 sysinfo = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+winx = "0.36"
+
 [dev-dependencies]
 gltf = { workspace = true }
 

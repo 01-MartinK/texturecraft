@@ -197,6 +197,12 @@ fresh session after success. Compare parsed project metadata, supported
 migrations and binary payloads. Record peak memory and bytes read or
 written alongside latency. [Project I/O workloads](optimization-refactor/optimization-verification.md#baseline-workloads)
 
+To exercise Windows SMB writes, point the test process's `TMP` and `TEMP` at a disposable
+directory on a writable share. Run the `texturecraft-formats` tests `save_and_load_through_files`,
+`write_files_is_atomic_and_refuses_paths` and `folder_templates_write_their_folders_inside_the_output_directory`.
+Run them once using the UNC path and again using its mapped drive letter. They exercise project
+replacement and reopen, export publication, nested folders and temporary-file cleanup.
+
 During a large open, repaint or filter change, replay the same input with
 background work idle and busy. Record the longest stall and time to first
 visible feedback. For browser frame budgets, check on the target backend
