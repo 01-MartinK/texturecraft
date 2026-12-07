@@ -1,3 +1,5 @@
+use crate::cached_pipelines::CachedPipelines as _;
+
 /// The smudge pipelines of one brush kernel (alpha kind, shared surfaces)
 #[derive(Clone)]
 pub(crate) struct SmudgePipelines {
@@ -26,7 +28,7 @@ impl SmudgePipelines {
         });
         let constants = [("alpha_kind", f64::from(alpha_kind)), ("shared_surfaces", f64::from(u8::from(shared_surfaces)))];
         let pipeline = |entry: &str, layout: Option<&wgpu::PipelineLayout>| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                 label: Some("tc_smudge"),
                 layout,
                 module: shader,

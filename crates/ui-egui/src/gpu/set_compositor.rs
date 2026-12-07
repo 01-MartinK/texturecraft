@@ -346,6 +346,7 @@ impl SetCompositor {
         } else if waited && same_material && self.regional && unchanged_stroke && stroke.is_some() && !missed && underlay_drawn {
             session.active_stroke_tiles()
         } else if stroke.is_none()
+
             // Only over a preview the renderer accepted: a pending one never wrote its tiles
             && !waited
             && !missed
@@ -394,6 +395,7 @@ impl SetCompositor {
                     LiveBrushTarget::Layer { layer, values: channels.into_iter().map(|channel| (channel, [0.0; 3])).collect() }
                 }
                 PaintTarget::Layer(layer) => LiveBrushTarget::Layer { layer, values: brush.values.clone() },
+
                 // A clone or smudge paints its carried values, not the tool's mask image
                 PaintTarget::Mask(effect) => {
                     let image = brush.mask_image.filter(|_| !brush.pickup).map(str::to_owned);

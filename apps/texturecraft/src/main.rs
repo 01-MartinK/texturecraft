@@ -544,8 +544,8 @@ fn main() {
 
             texturecraft_ui_egui::framework::install(&cc.egui_ctx, frame_decision, backend)?;
             let frame_guard = window_frame::service(cc, matches!(title_bar, TitleBar::App(_)));
+            TextureCraftApp::configure_shader_cache(build_flavor::BUILT_VERSION);
             let mut app = TextureCraftApp::new(cc, session);
-            app.open_shader_cache(build_flavor::BUILT_VERSION);
             app.title_bar = title_bar;
             app.set_startup_update_check(checks_for_updates_at_start(control));
             if let Some(port) = control {

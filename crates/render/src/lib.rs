@@ -16,8 +16,10 @@
 
 pub mod bake_overlay;
 pub mod bake_visualization;
+mod cached_pipelines;
 pub mod cage_geometry;
 mod cage_gpu;
+mod compile_queue;
 pub mod displace;
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu_alpha;

@@ -1,5 +1,8 @@
 use super::{Arc, CompositeProgram, DisplayKind, Output, PreviewFailure, PreviewInputs, ThumbOutput, UvGBuffer, refused};
 
+use super::preview_compositor::PendingCopies;
+use std::sync::{Mutex, PoisonError, Weak};
+
 /// A preview's layer program, compiled on the CPU with its surface inputs: what
 /// [`super::PreviewCompositor::run`] composites
 pub struct PreparedPreview {
@@ -10,9 +13,21 @@ pub struct PreparedPreview {
     pub(super) materials: usize,
     pub(super) gbuf: Arc<UvGBuffer>,
     pub(super) output: Output,
+    /// Identifies this preview's copies an asynchronous compositor collects on a later try
+    pub(super) token: Arc<()>,
+    readbacks: Mutex<Vec<Weak<PendingCopies>>>,
 }
 
 impl PreparedPreview {
+    pub(super) fn track_readbacks(&self, pending: &Arc<PendingCopies>) {
+        let pending = Arc::downgrade(pending);
+        let mut registries = self.readbacks.lock().unwrap_or_else(PoisonError::into_inner);
+        registries.retain(|registry| registry.strong_count() > 0);
+        if !registries.iter().any(|registry| registry.ptr_eq(&pending)) {
+            registries.push(pending);
+        }
+    }
+
     /// The display maps `kinds` of `inputs`
     pub fn maps(inputs: &PreviewInputs, kinds: &[DisplayKind]) -> Result<PreparedPreview, PreviewFailure> {
         let mut program = CompositeProgram::try_compile_region(inputs.project, inputs.pixels, inputs.ts, None).map_err(refused)?;
@@ -63,6 +78,18 @@ impl PreparedPreview {
             materials: inputs.project.texture_sets.iter().map(|set| set.material + 1).max().unwrap_or(1),
             gbuf: inputs.gbuf.clone(),
             output,
+            token: Arc::new(()),
+            readbacks: Mutex::default(),
         })
+    }
+}
+
+impl Drop for PreparedPreview {
+    fn drop(&mut self) {
+        let owner = Arc::downgrade(&self.token);
+        let registries = self.readbacks.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for pending in registries.iter().filter_map(Weak::upgrade) {
+            pending.lock().unwrap_or_else(PoisonError::into_inner).retain(|(copied, _)| !copied.ptr_eq(&owner));
+        }
     }
 }

@@ -20,9 +20,10 @@ impl WarmUpload {
         slot: &Arc<WarmSlot>,
         queue: &wgpu::Queue,
         available: u64,
+        resident_headroom: u64,
         upload: impl FnOnce(&wgpu::Device, &wgpu::Queue, &UploadBudget) -> Result<UploadedInput, String> + Send + 'static,
     ) -> Result<Self, String> {
-        let (control, lease) = slot.reserve(available)?;
+        let (control, lease) = slot.reserve(available, resident_headroom)?;
         let budget = Arc::downgrade(&control);
         let (slot, queue) = (slot.clone(), queue.clone());
         let (sender, receiver) = mpsc::sync_channel(1);
@@ -81,13 +82,39 @@ mod tests {
     use crate::gpu_composite::{IdBake, IdBakeCache, oracle};
 
     #[test]
+    fn a_warm_upload_distinguishes_resident_headroom_from_retiring_reservations() {
+        use crate::gpu_memory::upload_budget::MATERIAL_CACHE_BUDGET_BUSY;
+
+        let Some(gpu) = crate::headless::Headless::for_required_tests() else { return };
+        let slot = WarmSlot::for_device(&gpu.device);
+        let (queued, worker) = slot.reserve(64, 64).unwrap();
+        queued.reserve(32).unwrap();
+        drop(worker);
+        let (pending, worker) = slot.reserve(64, 64).unwrap();
+
+        assert_eq!(slot.bytes(), 32);
+        assert_ne!(pending.reserve(65).unwrap_err(), MATERIAL_CACHE_BUDGET_BUSY, "foreground occupancy blocks this input");
+        assert_eq!(pending.reserve(64).unwrap_err(), MATERIAL_CACHE_BUDGET_BUSY, "the queued result can release its reservation");
+        assert_eq!(slot.bytes(), 32, "refusals add no charge");
+
+        drop((pending, worker, queued));
+        let (retried, worker) = slot.reserve(64, 64).unwrap();
+        retried.reserve(64).unwrap();
+
+        assert_eq!(slot.bytes(), 64);
+        drop((retried, worker));
+        assert_eq!(slot.bytes(), 0);
+        eprintln!("reservation bytes: 32 while queued, 32 after refusals, 64 on retry, 0 after release");
+    }
+
+    #[test]
     fn an_unclaimed_texture_counts_against_the_budget_without_blocking_a_second_upload() {
         let Some(gpu) = oracle::headless() else { return };
         let slot = WarmSlot::for_device(&gpu.device);
         let upload = |budget_bytes| {
-            WarmUpload::start(&slot, &gpu.queue, budget_bytes, |device, queue, budget| {
+            WarmUpload::start(&slot, &gpu.queue, budget_bytes, budget_bytes, |device, queue, budget| {
                 let input = IdBake { size: [2, 1], data: Arc::new(vec![1.0; 6]) };
-                Ok(UploadedInput::IdBake(0, IdBakeCache::upload(device, queue, &input, Some(budget))?))
+                Ok(UploadedInput::IdBake(0, IdBakeCache::upload(device, queue, &input, Some(budget), false)?))
             })
             .unwrap()
         };
@@ -126,9 +153,9 @@ mod tests {
         let (ready, started) = mpsc::channel();
         let (resume, next) = mpsc::channel();
         let slot = WarmSlot::for_device(&gpu.device);
-        let mut upload = WarmUpload::start(&slot, &gpu.queue, 64, move |device, queue, budget| {
+        let mut upload = WarmUpload::start(&slot, &gpu.queue, 64, 64, move |device, queue, budget| {
             let input = IdBake { size: [2, 1], data: Arc::new(vec![1.0; 6]) };
-            let cache = IdBakeCache::upload(device, queue, &input, Some(budget))?;
+            let cache = IdBakeCache::upload(device, queue, &input, Some(budget), false)?;
             ready.send(()).unwrap();
             next.recv().unwrap();
             Ok(UploadedInput::IdBake(0, cache))
@@ -148,7 +175,7 @@ mod tests {
 
         assert!(replacement.busy());
         assert_eq!(replacement.bytes(), 32);
-        assert!(matches!(replacement.reserve(64), Err(error) if error == GPU_PIPELINES_PENDING));
+        assert!(matches!(replacement.reserve(64, 64), Err(error) if error == GPU_PIPELINES_PENDING));
         resume.send(()).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while replacement.busy() {
@@ -157,7 +184,7 @@ mod tests {
         }
 
         assert_eq!(replacement.bytes(), 0);
-        assert!(replacement.reserve(64).is_ok());
+        assert!(replacement.reserve(64, 64).is_ok());
     }
 
     /// A background upload larger than the pending limit retires its earlier bands by polling,
@@ -167,10 +194,10 @@ mod tests {
         let Some(gpu) = oracle::headless() else { return };
         let (width, height) = (2048, 3000);
         let input = IdBake { size: [width, height], data: Arc::new(vec![0.5; (width * height * 3) as usize]) };
-        let budget = UploadBudget::new(u64::MAX);
+        let budget = UploadBudget::new(u64::MAX, u64::MAX);
         crate::gpu_composite::UPLOAD_WAITS.set(0);
 
-        IdBakeCache::upload(&gpu.device, &gpu.queue, &input, Some(&budget)).unwrap();
+        IdBakeCache::upload(&gpu.device, &gpu.queue, &input, Some(&budget), false).unwrap();
         settle(&gpu.device, &gpu.queue).unwrap();
 
         assert!(budget.bytes() > crate::gpu_memory::upload_budget::INPUT_PENDING_BYTES);

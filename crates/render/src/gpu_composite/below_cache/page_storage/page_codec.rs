@@ -1,8 +1,12 @@
+use std::sync::{Mutex, mpsc};
+
 use bytemuck::Zeroable;
 
+use crate::cached_pipelines::CachedPipelines as _;
+
 use super::{
-    MATERIAL_CACHE_PAGE, Mutex, PageLayout, PageParams, PendingPackedSize, RANGE_GROUPS, RestoreRegion, StoredPage, WORKGROUP, binding, dispatch, encoder,
-    mpsc, page_count, page_size, plane_formats, raw_view,
+    MATERIAL_CACHE_PAGE, PageLayout, PageParams, PendingPackedSize, RANGE_GROUPS, RestoreRegion, StoredPage, WORKGROUP, binding, dispatch, encoder, page_count,
+    page_size, plane_formats, raw_view,
 };
 
 pub(in super::super::super) struct PageCodec {
@@ -19,7 +23,7 @@ impl PageCodec {
             source: wgpu::ShaderSource::Wgsl(include_str!("../../../shaders/material_cache_storage.wgsl").into()),
         });
         let pipeline = |entry_point| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                 label: Some(entry_point),
                 layout: None,
                 module: &module,

@@ -10,7 +10,8 @@ pub(super) struct IdBakeCache {
 }
 
 impl IdBakeCache {
-    pub(super) fn upload(device: &wgpu::Device, queue: &wgpu::Queue, id_bake: &IdBake, budget: Option<&UploadBudget>) -> Result<Self, String> {
+    /// A `preview` compositor's upload waits for its earlier bands without holding the device
+    pub(super) fn upload(device: &wgpu::Device, queue: &wgpu::Queue, id_bake: &IdBake, budget: Option<&UploadBudget>, preview: bool) -> Result<Self, String> {
         let [width, height] = id_bake.size;
 
         // Pack four RGB words per texel so complete bake rows can upload directly
@@ -33,7 +34,7 @@ impl IdBakeCache {
         for (band, source) in id_bake.data[..word_count].chunks(row_words * ROWS as usize).enumerate() {
             let rows = source.len() / row_words;
             let bytes = source.len().div_ceil(row_words) * row_words * size_of::<f32>();
-            begin_band(device, queue, budget, &mut pending, bytes as u64)?;
+            begin_band(device, queue, budget, &mut pending, bytes as u64, preview)?;
             let top = band as u32 * ROWS;
             let (full, tail) = source.split_at(rows * row_words);
             if rows > 0 {

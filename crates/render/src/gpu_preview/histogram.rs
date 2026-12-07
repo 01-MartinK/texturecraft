@@ -1,18 +1,23 @@
 use super::{PreviewCompositor, PreviewFailure};
-use texturecraft_compose::EffectHistogram;
+use crate::cached_pipelines::CachedPipelines as _;
+use std::sync::{Arc, Mutex, PoisonError};
 
 // Match the counters written by preview_histogram.wgsl
 const HISTOGRAM_BINS: usize = 64;
 
+mod staged_counts;
+pub(super) use staged_counts::StagedCounts;
+
 impl PreviewCompositor {
-    /// Count a finished preview on the device. Only the counters cross back to the properties worker.
+    /// Count a finished preview on the device and start copying the counters back. Only the
+    /// counters cross back to the properties worker; nothing here waits on the GPU.
     pub(super) fn count_histogram(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         texture: &wgpu::Texture,
         color: bool,
-    ) -> Result<EffectHistogram, PreviewFailure> {
+    ) -> Result<StagedCounts, PreviewFailure> {
         let histograms = if color { 4 } else { 1 };
         let size = (histograms * HISTOGRAM_BINS * size_of::<u32>()) as u64;
         let staging = crate::gpu_trace::scoped(device, "effect histogram", || {
@@ -21,7 +26,7 @@ impl PreviewCompositor {
                     label: Some("tc_histogram"),
                     source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/preview_histogram.wgsl").into()),
                 });
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                     label: Some("tc_histogram"),
                     layout: None,
                     module: &module,
@@ -54,26 +59,10 @@ impl PreviewCompositor {
             staging
         })
         .map_err(PreviewFailure::Device)?;
-        let slice = staging.slice(..);
-        let failed = |error: String| PreviewFailure::Device(crate::gpu_memory::device_error("histogram readback", &error));
-        crate::readback::map_read(device, &slice).map_err(failed)?;
-
-        let data = slice.get_mapped_range().map_err(|e| failed(e.to_string()))?;
-        let values: &[u32] = bytemuck::try_cast_slice(&data).map_err(|e| failed(e.to_string()))?;
-        let mut histogram = EffectHistogram::new(HISTOGRAM_BINS, color);
-        if color {
-            for (dst, src) in histogram.components.iter_mut().zip(values.as_chunks::<HISTOGRAM_BINS>().0.iter()) {
-                dst.copy_from_slice(src);
-            }
-            for (i, total) in histogram.all.iter_mut().enumerate() {
-                *total = histogram.components.iter().map(|c| c[i]).sum();
-            }
-            histogram.luminance.copy_from_slice(&values[3 * HISTOGRAM_BINS..]);
-        } else {
-            histogram.all.copy_from_slice(values);
-            histogram.luminance.copy_from_slice(values);
-        }
-        Ok(histogram)
+        let mapped = Arc::new(Mutex::new(None));
+        let flag = mapped.clone();
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |result| *flag.lock().unwrap_or_else(PoisonError::into_inner) = Some(result.is_ok()));
+        Ok(StagedCounts { staging, mapped })
     }
 }
 
@@ -83,9 +72,54 @@ mod tests {
     use crate::gpu_preview::PreviewInputs;
     use crate::gpu_preview::{PreparedPreview, PreviewResult};
     use std::sync::Arc;
-    use texturecraft_compose::{BakedMaps, ImageStore, PixelStore, ThumbOutput};
+    use texturecraft_compose::{BakedMaps, EffectHistogram, ImageStore, PixelStore, ThumbOutput};
     use texturecraft_core::{Channel, Effect, EffectKind, Fill, Layer, LayerKind, Levels, Mask, MaskBackground, Project, Source, TextureSet};
     use texturecraft_geom::{UvGBuffer, primitives};
+
+    #[test]
+    fn a_reduced_histogram_counts_the_paint_at_covered_block_centers() {
+        let Some(gpu) = crate::headless::Headless::for_required_tests() else { return };
+        const SIDE: u32 = 256;
+        let mut project = Project::new("Paint histogram", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, SIDE));
+        let owner = project.alloc_id();
+        let channel = Channel::BaseColor;
+        project.insert_layer(0, Layer::new(owner, "Paint", LayerKind::Paint, &[channel]), None, false).unwrap();
+        let mesh = Arc::new(primitives::plane(1.0, 1));
+        let mut grid = UvGBuffer::new(&mesh, 0, SIDE, SIDE);
+        let mut pixels = PixelStore::default();
+        let paint = pixels.layer_mut(owner, channel, (SIDE, SIDE));
+        let mut expected = EffectHistogram::new(HISTOGRAM_BINS, true);
+
+        // Leave contrasting paint at block corners and cover only block centres
+        for y in 0..SIDE {
+            for x in 0..SIDE {
+                let i = (y * SIDE + x) as usize;
+                if x % 2 == 1 && y % 2 == 1 {
+                    paint.set(x, y, &[65535, 0, 0, 65535]);
+                    if grid.covered(i) {
+                        expected.add_color([1.0, 0.0, 0.0]);
+                    }
+                } else {
+                    paint.set(x, y, &[0, 0, 65535, 65535]);
+                    grid.tri[i] = texturecraft_geom::NO_TRI;
+                }
+            }
+        }
+        assert!(expected.luminance.iter().sum::<u32>() > 0);
+        let grid = Arc::new(grid);
+        let (baked, images) = (BakedMaps::default(), ImageStore::default());
+        let inputs =
+            PreviewInputs { project: &project, ts: 0, pixels: &pixels, mesh: &mesh, gbuf: &grid, baked: &baked, images: &images, shift: 1, padding: None };
+        let prepared = PreparedPreview::histogram(&inputs, ThumbOutput::Flat(channel)).unwrap();
+        let mut compositor = PreviewCompositor::default();
+
+        let Some(PreviewResult::Histogram(got)) = compositor.run(&gpu.device, &gpu.queue, &prepared).unwrap() else { panic!("missing histogram") };
+
+        let upload_bytes = compositor.renderer.as_ref().unwrap().composite_update_bytes()[1];
+        eprintln!("paint upload capacity for {SIDE}x{SIDE} at shift 1: {upload_bytes} bytes");
+        assert_eq!(got, expected);
+    }
 
     #[test]
     fn counts_covered_mask_samples_and_linear_content_channels_on_the_gpu() {

@@ -1,4 +1,5 @@
-use super::{Mutex, PoisonError, TryRecvError, mpsc};
+use std::sync::mpsc::{self, TryRecvError};
+use std::sync::{Mutex, PoisonError};
 
 /// Allocator telemetry collected after the cache is usable. Shader decisions and
 /// rendered texels stay on the GPU.

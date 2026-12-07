@@ -1,22 +1,30 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+pub(crate) const MATERIAL_CACHE_BUDGET_BUSY: &str = "The GPU cache budget is temporarily in use.";
+
 /// Memory reserved for a background texture and cancellation shared with its owner.
 pub(crate) struct UploadBudget {
-    limit: u64,
+    available: u64,
+    resident_headroom: u64,
     bytes: AtomicU64,
     cancelled: AtomicBool,
 }
 
 impl UploadBudget {
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn new(limit: u64) -> Self {
-        Self { limit, bytes: 0.into(), cancelled: false.into() }
+    pub(crate) fn new(available: u64, resident_headroom: u64) -> Self {
+        Self { available, resident_headroom, bytes: 0.into(), cancelled: false.into() }
     }
 
     pub(crate) fn reserve(&self, bytes: u64) -> Result<(), String> {
         self.check()?;
-        if bytes > self.limit {
+        if bytes > self.resident_headroom {
             return Err("The GPU cache budget has no room for this material input.".into());
+        }
+
+        // Working buffers and upload reservations can retire while cached inputs stay resident
+        if bytes > self.available {
+            return Err(MATERIAL_CACHE_BUDGET_BUSY.into());
         }
 
         self.bytes.store(bytes, Ordering::Relaxed);
@@ -42,16 +50,39 @@ impl UploadBudget {
     }
 }
 
-/// Submit the staged writes and retire their staging memory before starting the next window.
-pub(crate) fn drain(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String> {
+/// Submit the staged writes and retire their staging memory before starting the next window. A
+/// `preview` waits without holding the device ([`wait_for_submission`]).
+pub(crate) fn drain(device: &wgpu::Device, queue: &wgpu::Queue, preview: bool) -> Result<(), String> {
     let submission = queue.submit([]);
     #[cfg(all(test, not(target_arch = "wasm32")))]
     crate::gpu_composite::UPLOAD_WAITS.set(crate::gpu_composite::UPLOAD_WAITS.get() + 1);
     #[cfg(not(target_arch = "wasm32"))]
-    device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).map_err(|error| error.to_string())?;
+    wait_for_submission(device, queue, Some(submission), preview)?;
     #[cfg(target_arch = "wasm32")]
-    let _ = (device, submission);
+    let _ = (device, submission, preview);
     Ok(())
+}
+
+/// Wait for `submission`. A preview waits for the completion callback and polls without blocking,
+/// so it never holds the device (which presenting a frame needs) during the GPU work.
+pub(crate) fn wait_for_submission(device: &wgpu::Device, queue: &wgpu::Queue, submission: Option<wgpu::SubmissionIndex>, preview: bool) -> Result<(), String> {
+    // Browser callbacks need the event loop to continue, so the web keeps the device's own wait
+    if !preview || cfg!(target_arch = "wasm32") {
+        return device.poll(wgpu::PollType::Wait { submission_index: submission, timeout: None }).map(drop).map_err(|e| e.to_string());
+    }
+
+    let (send, done) = std::sync::mpsc::channel();
+    queue.on_submitted_work_done(move || {
+        let _ = send.send(());
+    });
+    loop {
+        device.poll(wgpu::PollType::Poll).map_err(|e| e.to_string())?;
+        match done.recv_timeout(std::time::Duration::from_millis(1)) {
+            Ok(()) => return Ok(()),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("The GPU stopped reporting finished work.".into()),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
 }
 
 /// Submit a background upload's staged writes and let them retire without a blocking wait: the
@@ -88,13 +119,22 @@ pub(crate) const MAX_PENDING_BYTES: u64 = 32 << 20;
 /// persistent texture. A larger cold input (an atlas) uploads without a wait.
 pub(crate) const INPUT_PENDING_BYTES: u64 = 64 << 20;
 
-pub(crate) fn begin_band(device: &wgpu::Device, queue: &wgpu::Queue, budget: Option<&UploadBudget>, pending: &mut u64, bytes: u64) -> Result<(), String> {
+/// Count `bytes` more of staged input writes, first retiring the earlier ones when they would pass
+/// the input limit. A `preview` waits for them without holding the device.
+pub(crate) fn begin_band(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    budget: Option<&UploadBudget>,
+    pending: &mut u64,
+    bytes: u64,
+    preview: bool,
+) -> Result<(), String> {
     if *pending + bytes > INPUT_PENDING_BYTES {
-        // A budget marks a background upload, which never blocks the device
+        // Background uploads poll for completion so presentation can still use the device
         if budget.is_some() {
             settle(device, queue)?
         } else {
-            drain(device, queue)?
+            drain(device, queue, preview)?
         }
         *pending = 0;
     }
@@ -108,20 +148,20 @@ pub(crate) fn begin_band(device: &wgpu::Device, queue: &wgpu::Queue, budget: Opt
 /// Write `words` to `buffer` at byte `offset` in pieces of at most the pending limit, each
 /// counted against it. A draw waits for its earlier pieces before one would pass the limit, so
 /// its window never goes through staging at once. Background preparation never waits: it yields
-/// before a window instead, so its pieces only count.
+/// before a window instead, so its pieces only count. A `preview` draw waits without holding
+/// the device.
 pub(crate) fn write_words(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     background: bool,
     pending: &mut u64,
-    buffer: &wgpu::Buffer,
-    offset: u64,
-    words: &[u32],
+    (buffer, offset, words): (&wgpu::Buffer, u64, &[u32]),
+    preview: bool,
 ) -> Result<(), String> {
     let piece = MAX_PENDING_BYTES as usize;
     for (i, bytes) in bytemuck::cast_slice::<u32, u8>(words).chunks(piece).enumerate() {
         if !background && *pending > 0 && *pending + bytes.len() as u64 > MAX_PENDING_BYTES {
-            drain(device, queue)?;
+            drain(device, queue, preview)?;
             *pending = 0;
         }
         *pending += bytes.len() as u64;
@@ -147,14 +187,14 @@ mod tests {
         UPLOAD_WAITS.set(0);
         let mut pending = 0;
         for _ in 0..3 {
-            begin_band(&gpu.device, &gpu.queue, None, &mut pending, 16 << 20).unwrap();
+            begin_band(&gpu.device, &gpu.queue, None, &mut pending, 16 << 20, false).unwrap();
         }
 
         assert_eq!(UPLOAD_WAITS.get(), 0, "48 MiB of a foreground input");
-        write_words(&gpu.device, &gpu.queue, true, &mut 0, &buffer, 0, &words).unwrap();
+        write_words(&gpu.device, &gpu.queue, true, &mut 0, (&buffer, 0, &words), false).unwrap();
 
         assert_eq!(UPLOAD_WAITS.get(), 0, "a background window");
-        write_words(&gpu.device, &gpu.queue, false, &mut 0, &buffer, 0, &words).unwrap();
+        write_words(&gpu.device, &gpu.queue, false, &mut 0, (&buffer, 0, &words), false).unwrap();
 
         assert_eq!(UPLOAD_WAITS.get(), 1, "a foreground window");
         settle(&gpu.device, &gpu.queue).unwrap();

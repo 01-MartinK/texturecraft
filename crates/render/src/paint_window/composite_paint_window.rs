@@ -4,9 +4,12 @@ use super::{COMPOSITE_IMAGE_WORDS, TileImage, TileWindow};
 pub(crate) enum CompositePaintWindow {
     Uniform(TileWindow),
     PerImage(Vec<TileWindow>),
-    /// A uniform window holding only the texels at multiples of the composite's display step
-    /// (a power of two above 1): for a composite that reads paint only there
-    Sampled(TileWindow, u32),
+    /// A uniform window holding one texel per display step, starting at the given offset
+    Sampled {
+        window: TileWindow,
+        step: u32,
+        offset: [u32; 2],
+    },
 }
 
 /// The flag in the window's column count (`params.paint_window.z`) marking a sampled window
@@ -36,11 +39,10 @@ impl CompositePaintWindow {
         Self::PerImage(windows)
     }
 
-    /// This window holding only the texels at multiples of `step`, when it is uniform and
-    /// `step` is above 1
-    pub fn sampled(self, step: u32) -> Self {
+    /// Keep one texel per display block when the window is uniform and `step` is above 1
+    pub fn sampled(self, step: u32, offset: [u32; 2]) -> Self {
         match self {
-            Self::Uniform(window) if step > 1 => Self::Sampled(window, step),
+            Self::Uniform(window) if step > 1 => Self::Sampled { window, step, offset },
             window => window,
         }
     }
@@ -49,14 +51,14 @@ impl CompositePaintWindow {
         match self {
             Self::Uniform(window) => [window.origin[0], window.origin[1], window.size[0], window.size[1]],
             Self::PerImage(_) => [u32::MAX, 0, 0, 0],
-            Self::Sampled(window, _) => [window.origin[0], window.origin[1], window.size[0] | SAMPLED_PAINT, window.size[1]],
+            Self::Sampled { window, .. } => [window.origin[0], window.origin[1], window.size[0] | SAMPLED_PAINT, window.size[1]],
         }
     }
 
     pub fn words(&self, images: &[TileImage], limit: usize) -> Option<usize> {
         let windows = match self {
             Self::Uniform(window) => return window.words(images, limit),
-            Self::Sampled(window, step) => return window.sampled_words(images, *step, limit),
+            Self::Sampled { window, step, offset } => return window.sampled_words(images, *step, *offset, limit),
             Self::PerImage(windows) => windows,
         };
         let mut words = images.len().max(1);
@@ -71,7 +73,7 @@ impl CompositePaintWindow {
     pub fn pack(&self, images: &[TileImage], words: usize, output: &mut Vec<u32>) {
         let windows = match self {
             Self::Uniform(window) => return window.pack(images, words, output),
-            Self::Sampled(window, step) => return window.pack_sampled(images, *step, words, output),
+            Self::Sampled { window, step, offset } => return window.pack_sampled(images, *step, *offset, words, output),
             Self::PerImage(windows) => windows,
         };
         output.clear();

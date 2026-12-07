@@ -42,9 +42,15 @@ pub(crate) const WHOLE_SET_KINDS: Range<u32> = 48..56;
 
 mod budget;
 mod budget_guard;
+#[cfg(not(target_arch = "wasm32"))]
+mod filter_compile_state;
+#[cfg(not(target_arch = "wasm32"))]
+mod filter_pipelines;
 mod kind;
 mod neighbourhood_filter;
 mod neighbourhood_gpu;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use filter_pipelines::FilterPipelines;
 mod neighbourhood_region;
 mod params;
 mod stage_inputs;

@@ -1,4 +1,5 @@
 use super::{AA, AlphaSpec, BAND_TEXELS, DeviceExt, alpha_levels, dispatch};
+use crate::cached_pipelines::CachedPipelines as _;
 
 /// The generator's compiled passes, created on first use
 pub(crate) struct AlphaGenerator {
@@ -11,7 +12,7 @@ impl AlphaGenerator {
         let source = [include_str!("../shaders/noise.wgsl"), include_str!("../shaders/alpha_gen.wgsl")].join("\n");
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tc_alpha_gen"), source: wgpu::ShaderSource::Wgsl(source.into()) });
         let pipeline = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                 label: Some("tc_alpha_gen"),
                 layout: None,
                 module: &module,

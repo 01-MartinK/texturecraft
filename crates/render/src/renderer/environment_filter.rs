@@ -1,4 +1,5 @@
 use super::{ENV_LEVELS, PreparedEnvironment, Tex};
+use crate::cached_pipelines::CachedPipelines as _;
 use crate::ibl::{self, EnvImage};
 use rayon::prelude::*;
 use std::sync::{Arc, OnceLock};
@@ -103,7 +104,7 @@ impl EnvironmentFilter {
                         source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/environment_filter.wgsl").into()),
                     });
                     let pipeline = |entry| {
-                        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                             label: Some("tc_environment_filter"),
                             layout: None,
                             module: &module,

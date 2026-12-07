@@ -17,6 +17,12 @@ fn cli_binary() -> OsString {
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_texturecraft-cli").into())
 }
 
+/// The binary under test. Built for the tests, it links the renderer with `test-support` (a
+/// dev-dependency), so it never opens the user's GPU pipeline cache.
+fn cli_command() -> std::process::Command {
+    std::process::Command::new(cli_binary())
+}
+
 /// What `run` returned and wrote.
 pub struct Outcome {
     pub code: i32,

@@ -110,8 +110,16 @@ impl PaintTileCache {
         Some(plan)
     }
 
-    /// Write `plan`, starting over first when it says so
-    pub(super) fn upload(cache: &mut Option<Self>, device: &wgpu::Device, queue: &wgpu::Queue, plan: PaintTilePlan, staged: &mut u64) -> Result<(), String> {
+    /// Write `plan`, starting over first when it says so. A `preview` waits for earlier writes
+    /// without holding the device.
+    pub(super) fn upload(
+        cache: &mut Option<Self>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        plan: PaintTilePlan,
+        staged: &mut u64,
+        preview: bool,
+    ) -> Result<(), String> {
         if let Some(restart) = plan.restart {
             let base = plan.start;
             match (restart, cache.as_mut()) {
@@ -133,9 +141,9 @@ impl PaintTileCache {
             }
         }
         let cache = cache.as_mut().ok_or("The paint tile cache is missing.")?;
-        crate::gpu_memory::upload_budget::write_words(device, queue, false, staged, &cache.buffer, 0, &plan.header)?;
+        crate::gpu_memory::upload_budget::write_words(device, queue, false, staged, (&cache.buffer, 0, &plan.header), preview)?;
         if !plan.fresh.is_empty() {
-            crate::gpu_memory::upload_budget::write_words(device, queue, false, staged, &cache.buffer, plan.start * 4, &plan.fresh)?;
+            crate::gpu_memory::upload_budget::write_words(device, queue, false, staged, (&cache.buffer, plan.start * 4, &plan.fresh), preview)?;
         }
         cache.tiles.extend(plan.added.into_iter().map(|(tile, offset)| (std::sync::Arc::as_ptr(&tile) as usize, (tile, offset))));
         cache.next = plan.next;
@@ -175,7 +183,7 @@ mod tests {
             let window = TileWindow { origin, size: [3, 3] };
             let plan = PaintTileCache::plan(cache.as_ref(), images, window, u64::MAX >> 32).unwrap();
             let (header, fresh) = (plan.header.clone(), plan.fresh.len() / tile_words);
-            PaintTileCache::upload(&mut cache, &gpu.device, &gpu.queue, plan, &mut 0).unwrap();
+            PaintTileCache::upload(&mut cache, &gpu.device, &gpu.queue, plan, &mut 0, false).unwrap();
             (header, fresh)
         };
 

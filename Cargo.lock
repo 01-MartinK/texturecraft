@@ -6110,6 +6110,7 @@ dependencies = [
  "serde_json",
  "texturecraft-automation",
  "texturecraft-engine",
+ "texturecraft-render",
  "thiserror 2.0.21",
  "tokio",
  "winresource",
@@ -6234,6 +6235,7 @@ name = "texturecraft-render"
 version = "0.7.0"
 dependencies = [
  "bytemuck",
+ "dirs",
  "half",
  "image",
  "log",

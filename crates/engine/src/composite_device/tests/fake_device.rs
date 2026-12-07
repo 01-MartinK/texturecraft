@@ -7,12 +7,17 @@ pub(super) struct FakeDevice {
     pub(super) composites: AtomicUsize,
     /// Halvings past the job's shift (a device whose textures cannot hold the set)
     pub(super) reduced: u32,
+    pub(super) cancel_on_failure: bool,
 }
 
 impl CompositeDevice for FakeDevice {
     fn display_maps(&self, job: &CompositeJob, kinds: &[DisplayKind]) -> Result<DisplayMaps, GpuFailure> {
         self.composites.fetch_add(1, Ordering::Relaxed);
         if let Some(failure) = &self.failure {
+            if self.cancel_on_failure {
+                job.cancel.unwrap().store(true, Ordering::Release);
+            }
+
             return Err(failure.clone());
         }
 

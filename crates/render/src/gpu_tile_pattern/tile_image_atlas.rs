@@ -76,15 +76,16 @@ impl TileImageAtlas {
 
     /// Upload `gray` (one plane each), `color` (one to four planes each by encoding, plus the
     /// chosen halved levels) and `raw` (one exact-f32 plane each, `depth` rasterizing the planes
-    /// the GPU writes) into one array texture.
+    /// the GPU writes) into one array texture. A `preview` compositor's upload waits for its
+    /// earlier bands without holding the device.
     pub(crate) fn new(
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
+        (device, queue): (&wgpu::Device, &wgpu::Queue),
         gray: &[&Arc<ImageRes>],
         color: &[(&Arc<ImageRes>, AtlasMips)],
         raw: &[RawPlane],
         depth: Option<&crate::gpu_image_source::GpuProjectorDepth>,
         budget: Option<&UploadBudget>,
+        preview: bool,
     ) -> Result<Self, String> {
         let limits = device.limits();
         let size = |image: &Arc<ImageRes>| [image.width.max(1), image.height.max(1)];
@@ -122,7 +123,7 @@ impl TileImageAtlas {
                 let rows = (height - top).min(IMAGE_ROWS as u32);
                 let first = top as usize * width as usize;
                 let n = rows as usize * width as usize;
-                begin_band(device, queue, budget, &mut pending, n as u64 * 4)?;
+                begin_band(device, queue, budget, &mut pending, n as u64 * 4, preview)?;
                 pixels.clear();
                 pixels.extend((first..first + n).map(word));
                 queue.write_texture(

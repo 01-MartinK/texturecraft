@@ -65,14 +65,14 @@ impl TileWindow {
 
     /// The words of [`Self::pack_sampled`]: only the texels a composite reading every
     /// `step`-th texel samples (`stored_sample` with the sampled flag)
-    pub fn sampled_words(self, images: &[TileImage], step: u32, limit: usize) -> Option<usize> {
+    pub fn sampled_words(self, images: &[TileImage], step: u32, offset: [u32; 2], limit: usize) -> Option<usize> {
         let (texels, tile_step) = sampled_layout(step);
         let mut words = images.len().max(1);
         for image in images {
             words += (self.size[0] * self.size[1]) as usize;
             let per_tile = texels * image.comps() / 2;
-            for y in self.read_tiles(1, tile_step) {
-                let allocated = self.read_tiles(0, tile_step).filter(|&x| image.is_allocated(x, y)).count();
+            for y in self.read_tiles(1, tile_step, offset[1]) {
+                let allocated = self.read_tiles(0, tile_step, offset[0]).filter(|&x| image.is_allocated(x, y)).count();
                 words += allocated * per_tile;
                 if words > limit {
                     return None;
@@ -82,11 +82,11 @@ impl TileWindow {
         (words <= limit).then_some(words)
     }
 
-    /// [`Self::pack`] holding only the texels at multiples of `step` (a power of two): per tile
-    /// the sampled texels row-major, and only the tiles holding one
-    pub fn pack_sampled(self, images: &[TileImage], step: u32, words: usize, output: &mut Vec<u32>) {
+    /// [`Self::pack`] holding one texel per `step` at `offset` within the block
+    pub fn pack_sampled(self, images: &[TileImage], step: u32, offset: [u32; 2], words: usize, output: &mut Vec<u32>) {
         let (_, tile_step) = sampled_layout(step);
         let sub = step.min(TILE) as usize;
+        let [column_start, row_start] = offset.map(|pixel| pixel as usize % sub);
         output.clear();
         output.reserve(words);
         output.resize(images.len().max(1), 0);
@@ -95,12 +95,12 @@ impl TileWindow {
             let table = output.len();
             let comps = image.comps();
             output.resize(table + (self.size[0] * self.size[1]) as usize, 0);
-            for y in self.read_tiles(1, tile_step) {
-                for x in self.read_tiles(0, tile_step) {
+            for y in self.read_tiles(1, tile_step, offset[1]) {
+                for x in self.read_tiles(0, tile_step, offset[0]) {
                     let Some(tile) = image.tile(x, y) else { continue };
                     output[table + ((y - self.origin[1]) * self.size[0] + x - self.origin[0]) as usize] = output.len() as u32;
-                    for row in (0..TILE as usize).step_by(sub) {
-                        for column in (0..TILE as usize).step_by(sub) {
+                    for row in (row_start..TILE as usize).step_by(sub) {
+                        for column in (column_start..TILE as usize).step_by(sub) {
                             let at = (row * TILE as usize + column) * comps;
                             output.extend(tile[at..at + comps].as_chunks::<2>().0.iter().map(|&[lo, hi]| u32::from(lo) | (u32::from(hi) << 16)));
                         }
@@ -111,9 +111,10 @@ impl TileWindow {
     }
 
     /// The window's tiles along `axis` that hold a sampled texel: every `tile_step`-th atlas tile
-    fn read_tiles(self, axis: usize, tile_step: u32) -> impl Iterator<Item = u32> {
+    fn read_tiles(self, axis: usize, tile_step: u32, offset: u32) -> impl Iterator<Item = u32> {
         let (start, end) = (self.origin[axis], self.origin[axis] + self.size[axis]);
-        (start.next_multiple_of(tile_step)..end).step_by(tile_step as usize)
+        let first_sampled_tile = start + (offset / TILE + tile_step - start % tile_step) % tile_step;
+        (first_sampled_tile..end).step_by(tile_step as usize)
     }
 }
 

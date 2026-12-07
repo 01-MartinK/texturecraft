@@ -1,6 +1,3 @@
-use std::sync::mpsc::{self, TryRecvError};
-use std::sync::{Mutex, PoisonError};
-
 use bytemuck::{Pod, Zeroable};
 use texturecraft_core::Channel;
 
@@ -73,6 +70,8 @@ fn dispatch(encoder: &mut wgpu::CommandEncoder, pipeline: &wgpu::ComputePipeline
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    use std::sync::mpsc;
+
     use super::super::{BelowCache, CompositeRegion, MaterialCacheJob};
     use super::*;
     use crate::headless::Headless;

@@ -1,4 +1,5 @@
 use super::{Arc, DeviceExt, INPUT_BYTES, MAX_INTEGER_RESIZE_SIDE, OUTPUT_BYTES, TILE, TILE_AREA, TileImage, TileWindow, buffer, source_footprint};
+use crate::cached_pipelines::CachedPipelines as _;
 
 pub struct PaintResampler {
     pub(super) device: wgpu::Device,
@@ -13,7 +14,7 @@ impl PaintResampler {
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self, String> {
         let pipeline = crate::gpu_trace::scoped(device, "paint resize shader", || {
             let module = device.create_shader_module(wgpu::include_wgsl!("../shaders/paint_resize.wgsl"));
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                 label: Some("tc_paint_resize"),
                 layout: None,
                 module: &module,

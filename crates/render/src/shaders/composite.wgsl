@@ -378,7 +378,7 @@ fn fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> {
     return decal_fill_value(placed, uv, surface);
 }
 
-// Sampled paint tiles store only display-step texels in row-major order
+// Sampled paint tiles store one texel per display step, at the block centre for histograms
 const SAMPLED_PAINT = 0x80000000u;
 
 fn stored_sample(layer: Operation, table: u32, origin: vec2<u32>, size: vec2<u32>, pixel: vec2<u32>, empty: vec4<f32>, sampled: bool) -> vec4<f32> {
@@ -1059,7 +1059,12 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 
     let display_pixel = vec2(id.x + params.program.w, id.y + params.band.z);
-    let sample_pixel = display_pixel * params.source.z;
+    var sample_pixel = display_pixel * params.source.z;
+    if (composite_mask_preview || composite_thumb != 0u) && params.thumb.z == 0u && params.thumb.y >= 3u {
+        // The CPU histogram reads the centre of each source block
+        sample_pixel += min(params.source.xy, vec2(params.source.z)) / 2u;
+    }
+
     var pixel = sample_pixel;
     if params.coverage.x != 0u {
         pixel = padded_source(pixel);

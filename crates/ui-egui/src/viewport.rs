@@ -145,6 +145,10 @@ pub fn central(app: &mut TextureCraftApp, ui: &mut Ui) {
 
     // Skew painting needs the 2D view alongside the 3D Bake preview
     let layout = if mode == crate::state::Mode::Painting || bake_painting { app.ui.layout } else { ViewLayout::Only3D };
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(gpu) = app.gpu.as_mut() {
+        gpu.view_layout = layout;
+    }
     match layout {
         ViewLayout::Only3D => view_3d(app, ui, full, &mut sync),
         ViewLayout::Only2D => {

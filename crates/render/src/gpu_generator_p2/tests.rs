@@ -409,6 +409,7 @@ fn advance_warm_page(job: &crate::gpu_composite::MaterialCacheJob, mut step: imp
 #[test]
 fn warm_micro_anchor_readers_with_different_bake_inputs_finish_their_page() {
     use crate::gpu_composite::{CompositeRegion, MaterialCacheJob, MaterialCacheState};
+
     let Some(mut gpu) = headless() else { return };
     let mut project = Project::new("Micro anchor upload", "builtin:plane");
     project.texture_sets.push(TextureSet::new("Plane", 0, TILE));
@@ -424,6 +425,7 @@ fn warm_micro_anchor_readers_with_different_bake_inputs_finish_their_page() {
     }
     let active = project.alloc_id();
     project.insert_layer(0, Layer::new(active, "Active", LayerKind::Paint, &[Channel::BaseColor]), None, false).unwrap();
+
     let mut program = super::CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
     let mesh = Arc::new(primitives::plane(1.0, 1));
     let gbuf = Arc::new(texturecraft_geom::UvGBuffer::new(&mesh, 0, TILE, TILE));
@@ -436,10 +438,14 @@ fn warm_micro_anchor_readers_with_different_bake_inputs_finish_their_page() {
     };
     program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
     program.set_tile_images(&ImageStore::from([("height".into(), noise((TILE, TILE), 3))]));
+
     let captures: Vec<_> = program.micro.captures.iter().map(|capture| capture.program.id_bake.is_some()).collect();
 
     assert_eq!(captures, [false, true], "only the second anchored stack includes Color Selection");
+
     program.cache_material_below(active, Arc::default(), 0, None);
+    assert!(program.has_material_below(), "the warmup fixture must schedule lower material");
+
     let program = Arc::new(program);
     let job = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [TILE, TILE]));
     gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((TILE, TILE), 0)], 1);
@@ -502,6 +508,7 @@ fn a_micro_anchor_stack_keeps_stroke_tiles_and_resumes_its_warm_pre_pass() {
 
     let mut program = compile(None);
     program.cache_material_below(active, Arc::default(), 0, None);
+    assert!(program.has_material_below(), "the warmup fixture must schedule lower material");
     let program = Arc::new(program);
     let job = MaterialCacheJob::new(CompositeRegion::from_pixels([0, 0], [size, size]));
     let mut compositor = GpuCompositor::new(device);

@@ -82,6 +82,11 @@ mod tests {
         send.send(Err("transient histogram error".into())).unwrap();
         histograms.collect();
         histograms.request_auto(&session, request, LevelsDisplay::Luminance);
+        let previous_revision = session.revision;
+        execute(&mut session, "layer.add.fill", &json!({})).unwrap();
+        assert_ne!(session.revision, previous_revision);
+        assert!(request.snapshot(&session).is_some_and(|(input, _)| Some(&input) == histograms.input.as_ref()));
+
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !clipped_frame(&mut histograms, &session) {
             assert!(std::time::Instant::now() < deadline, "a clipped chart never supplied the requested Auto counts");
@@ -94,5 +99,27 @@ mod tests {
         execute(&mut session, "effect.set", &json!({"effect":levels,"visible":false})).unwrap();
 
         assert!(!clipped_frame(&mut histograms, &session));
+    }
+
+    #[test]
+    fn changing_a_clipped_levels_input_invalidates_the_pending_auto_request() {
+        let mut session = Session::new_project("Levels", primitives::plane(1.0, 1), "builtin:plane", None, 128).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({})).unwrap();
+        execute(&mut session, "mask.add.black", &json!({})).unwrap();
+        let levels = execute(&mut session, "effect.add.levels", &json!({"target":"mask"})).unwrap()["effect"].as_u64().unwrap();
+        let request = HistogramRequest::Levels(LayerId(levels), Channel::BaseColor);
+        let mut histograms = Histograms::default();
+        histograms.request_auto(&session, request, LevelsDisplay::Luminance);
+        execute(&mut session, "mask.invertBackground", &json!({})).unwrap();
+
+        let context = egui::Context::default();
+        let mut output = context.run_ui(Default::default(), |ui| {
+            ui.set_clip_rect(egui::Rect::NOTHING);
+            assert!(histograms.show(&session, ui, request).is_none());
+        });
+        output.textures_delta.clear();
+
+        assert!(histograms.job.is_none(), "the changed input needs a fresh Auto request");
+        assert!(!histograms.take_auto(LevelsDisplay::Luminance));
     }
 }

@@ -1066,6 +1066,7 @@ impl CompositeProgram {
             needs_surface,
             baked: None,
             id_bake: None,
+
             // Reuse the first four-byte display slot for linear grayscale
             display_outputs: display_bit(DisplayKind::BaseColor),
             glossiness: false,

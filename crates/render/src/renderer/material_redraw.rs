@@ -10,6 +10,7 @@ pub struct MaterialRedraw {
     pub(super) next_row: u32,
     pub(super) submission: Option<wgpu::SubmissionIndex>,
     pub(super) in_place: bool,
+    pub(super) displayed_rows_written: bool,
 }
 
 impl MaterialRedraw {
@@ -21,12 +22,12 @@ impl MaterialRedraw {
 
     /// Whether the displayed maps hold some rows of this redraw next to older ones.
     pub fn shows_partial_rows(&self) -> bool {
-        self.in_place && self.next_row > 0
+        self.displayed_rows_written
     }
 
     /// A redraw that has drawn its first `rows` into the displayed maps.
     #[cfg(any(test, feature = "test-support"))]
     pub fn drawn_in_place(rows: u32) -> Self {
-        Self { in_place: true, next_row: rows, ..Self::default() }
+        Self { in_place: true, next_row: rows, displayed_rows_written: rows != 0, ..Self::default() }
     }
 }

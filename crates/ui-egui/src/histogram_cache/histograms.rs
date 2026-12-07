@@ -43,8 +43,31 @@ impl Histograms {
             // An explicit retry may start a fresh snapshot after a failed count or worker launch
             self.checked = None;
         }
-        self.auto = Some((HistogramStamp::new(session, request), display));
+
+        let stamp = HistogramStamp::new(session, request);
+        self.refresh_input(session, stamp);
+        self.auto = self.input.as_ref().map(|_| (stamp, display));
         self.shown = true;
+    }
+
+    fn refresh_input(&mut self, session: &Session, stamp: HistogramStamp) {
+        if self.checked == Some(stamp) {
+            return;
+        }
+
+        let same_target = self.checked.is_some_and(|old| old.same_target(stamp));
+        let previous = self.input.as_ref().filter(|_| same_target);
+        match stamp.request.snapshot_if_changed(session, previous) {
+            Some((_, None)) => {}
+            None if same_target && self.input.is_none() => {}
+            refresh => {
+                self.cancel_job();
+                (self.input, self.next) = refresh.map_or((None, None), |(input, snapshot)| (Some(input), snapshot));
+                self.counts = None;
+                self.auto = None;
+            }
+        }
+        self.checked = Some(stamp);
     }
 
     pub(crate) fn can_request_auto(&mut self, session: &Session, request: HistogramRequest) -> bool {
@@ -97,14 +120,18 @@ impl Histograms {
         };
         let graph = egui::Rect::from_min_size(ui.next_widget_position(), egui::vec2(ui.available_width(), height));
         let stamp = HistogramStamp::new(session, request);
-        if self.auto.is_some_and(|(wanted, _)| wanted != stamp) {
-            self.auto = None;
-        }
         if !ui.is_enabled() {
+            self.auto = None;
             return None;
         }
 
-        if !ui.is_rect_visible(graph) && self.auto.is_none() {
+        // A revision alone does not identify changed histogram input
+        if self.auto.is_some_and(|(wanted, _)| !wanted.same_target(stamp)) {
+            self.auto = None;
+        }
+
+        let visible = ui.is_rect_visible(graph);
+        if !visible && self.auto.is_none() {
             // A clipped chart reuses current counts but starts work only on explicit Auto
             if self.checked == Some(stamp) && self.counts.is_some() {
                 self.shown = true;
@@ -115,21 +142,13 @@ impl Histograms {
         }
 
         self.shown = true;
-        if self.checked != Some(stamp) {
-            let same_target = self.checked.is_some_and(|old| old.same_target(stamp));
-            let previous = if same_target { self.input.as_ref() } else { None };
-            match request.snapshot_if_changed(session, previous) {
-                Some((_, None)) => {}
-                None if same_target && self.input.is_none() => {}
-                refresh => {
-                    self.cancel_job();
-                    (self.input, self.next) = refresh.map_or((None, None), |(input, snapshot)| (Some(input), snapshot));
-                    self.counts = None;
-                }
-            }
-            self.checked = Some(stamp);
-        }
+        self.refresh_input(session, stamp);
         self.collect();
+
+        if !visible && self.auto.is_none() {
+            return self.counts.as_ref();
+        }
+
         if self.job.is_none()
             && !ui.input(|i| i.pointer.any_down())
             && let Some(snap) = self.next.take()

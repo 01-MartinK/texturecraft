@@ -1,4 +1,5 @@
 use super::{Params, bake_adapter};
+use crate::cached_pipelines::CachedPipelines as _;
 use crate::gpu_trace::{entry, scoped, storage};
 use std::sync::Arc;
 
@@ -16,12 +17,14 @@ pub(super) struct BakeDevice {
 impl BakeDevice {
     pub(super) fn new() -> Result<BakeDevice, String> {
         let (adapter, name, limits) = bake_adapter()?;
-        let mut desc = wgpu::DeviceDescriptor { label: Some("tc_bake"), required_limits: limits, ..Default::default() };
+        let required_features = adapter.features() & wgpu::Features::PIPELINE_CACHE;
+        let mut desc = wgpu::DeviceDescriptor { label: Some("tc_bake"), required_limits: limits, required_features, ..Default::default() };
         crate::gpu_memory::configure_device_memory(&adapter, &mut desc);
         let (device, queue) = pollster::block_on(adapter.request_device(&desc)).map_err(|e| format!("no GPU device: {e}"))?;
 
         // Each GPU call has an error scope so the default handler should leave failures to those scopes
         device.on_uncaptured_error(Arc::new(|_| {}));
+        let cache = crate::pipeline_cache::for_device(&device, "bake");
         let (layout, transfer, hemisphere) = scoped(&device, "GPU baking: pipelines", || {
             let params = wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
@@ -38,7 +41,7 @@ impl BakeDevice {
                 immediate_size: 0,
             });
             let pipe = |entry_point: &str| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                     label: Some(entry_point),
                     layout: Some(&pipeline_layout),
                     module: &module,
@@ -50,6 +53,7 @@ impl BakeDevice {
             (layout, pipe("transfer_main"), pipe("hemisphere_main"))
         })?;
         let stride = size_of::<Params>().next_multiple_of(device.limits().min_uniform_buffer_offset_alignment.max(1) as usize);
+        cache.save();
         Ok(BakeDevice { device, queue, name, layout, transfer, hemisphere, stride })
     }
 

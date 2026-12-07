@@ -529,6 +529,10 @@ pub(super) fn compose_captures(
             wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
         );
 
+        if compositor.active_capture_bytes > 0 {
+            compositor.active_capture_bytes += u64::from(height.width()) * u64::from(height.height()) * 8;
+        }
+
         // Warm inputs can arrive on a later frame. A preceding capture must leave them intact on retry
         let key = super::gpu_compositor::micro_input_key(ts, capture.slot);
         compositor.compose(gpu, &capture.program, (key, size, 0, None), &[&height], &mut crate::mips_dirty::MipsDirty::Clean)?;

@@ -90,6 +90,9 @@ pub(crate) struct GpuCompositor {
     pub(super) asynchronous: bool,
     /// Bound each viewport upload even when a brush compiles its pickup pipeline inline.
     viewport_uploads: bool,
+    /// A preview or thumbnail compositor: its compiles queue behind the viewport's and the brush's,
+    /// and it never holds the device in a GPU wait (`set_preview`)
+    preview: bool,
     pub(super) bindings: wgpu::BindGroupLayout,
     pub(super) pipeline_layout: wgpu::PipelineLayout,
     pub(super) filter_gpu: Option<NeighbourhoodGpu>,
@@ -157,6 +160,8 @@ pub(crate) struct GpuCompositor {
     /// Working space of the micro anchor captures, apart from the draw's own retained stripes
     capture_scratch: Option<wgpu::Buffer>,
     warm_capture: Option<WarmCapture>,
+    /// Locally held raw pages, parked scratch and micro heights during a warm capture
+    pub(super) active_capture_bytes: u64,
     #[cfg(not(target_arch = "wasm32"))]
     warm_upload: Option<WarmUpload>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -274,11 +279,12 @@ impl GpuCompositor {
         let default_brush_alpha =
             input_texture(device, "tc_composite_empty_brush_alpha", (1, 1), 1, wgpu::TextureFormat::R16Uint).create_view(&Default::default());
         Self {
-            pipelines: pipelines::shared(shared, supports_curvature, supports_id, supports_fields),
+            pipelines: pipelines::shared(shared, supports_curvature, supports_id, supports_fields, compiles.device_pipelines().variants.clone()),
             compiles,
             shared_test_kernels: shared,
             asynchronous: false,
             viewport_uploads: false,
+            preview: false,
             bindings,
             pipeline_layout,
             filter_gpu: None,
@@ -326,6 +332,7 @@ impl GpuCompositor {
             capture_scratch: None,
             warm_scratch: None,
             warm_capture: None,
+            active_capture_bytes: 0,
             #[cfg(not(target_arch = "wasm32"))]
             warm_upload: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -499,12 +506,12 @@ impl GpuCompositor {
         while surface.next_row < grid.height {
             if let Some((index, done)) = &self.surface_submission {
                 if !done.load(Ordering::Acquire) {
-                    let poll = if self.viewport_uploads {
-                        wgpu::PollType::Poll
+                    if self.viewport_uploads {
+                        device.poll(wgpu::PollType::Poll).map_err(|error| error.to_string())?;
                     } else {
-                        wgpu::PollType::Wait { submission_index: Some(index.clone()), timeout: None }
-                    };
-                    device.poll(poll).map_err(|error| error.to_string())?;
+                        // A preview waits for the slice without holding the device
+                        crate::gpu_memory::upload_budget::wait_for_submission(device, queue, Some(index.clone()), self.preview)?;
+                    }
                     if !done.load(Ordering::Acquire) {
                         return Ok(false);
                     }
@@ -863,9 +870,15 @@ impl GpuCompositor {
         upload: impl FnOnce(&wgpu::Device, &wgpu::Queue, &crate::gpu_memory::upload_budget::UploadBudget) -> Result<UploadedInput, String> + Send + 'static,
     ) -> Result<T, String> {
         if self.warm_upload.is_none() {
-            // The slot deducts every staged upload from this headroom under its lock
-            let available = self.memory_budget.saturating_sub(self.cached_input_bytes());
-            self.warm_upload = Some(WarmUpload::start(&self.warm_slot, queue, available, upload)?);
+            let resident_headroom = self.memory_budget.saturating_sub(self.cached_input_bytes());
+            let working_bytes = self.active_capture_bytes
+                + self.scratch.as_ref().map_or(0, wgpu::Buffer::size)
+                + self.capture_scratch.as_ref().map_or(0, wgpu::Buffer::size)
+                + self.paint_upload.as_ref().map_or(0, wgpu::Buffer::size);
+            let available = resident_headroom.saturating_sub(working_bytes);
+
+            // The slot also deducts outstanding upload reservations under its lock
+            self.warm_upload = Some(WarmUpload::start(&self.warm_slot, queue, available, resident_headroom, upload)?);
         }
         Err(GPU_PIPELINES_PENDING.into())
     }
@@ -952,15 +965,16 @@ impl GpuCompositor {
         }
 
         self.id_bakes.remove(&ts);
+        let preview = self.preview;
         #[cfg(not(target_arch = "wasm32"))]
         if is_warm_set(ts) {
             let id_bake = id_bake.clone();
             return self.start_warm_upload(queue, move |device, queue, budget| {
-                Ok(UploadedInput::IdBake(ts, IdBakeCache::upload(device, queue, &id_bake, Some(budget))?))
+                Ok(UploadedInput::IdBake(ts, IdBakeCache::upload(device, queue, &id_bake, Some(budget), preview)?))
             });
         }
 
-        let cache = IdBakeCache::upload(device, queue, id_bake, None)?;
+        let cache = IdBakeCache::upload(device, queue, id_bake, None, preview)?;
         let view = cache.view.clone();
         self.id_bakes.insert(ts, cache);
         Ok(Some(view))
@@ -1146,6 +1160,7 @@ impl GpuCompositor {
 
         if self.tile_images.get(&ts).is_none_or(|atlas| !atlas.matches(&gray, &color, raw)) {
             self.tile_images.remove(&ts);
+            let preview = self.preview;
             #[cfg(not(target_arch = "wasm32"))]
             if is_warm_set(ts) {
                 let gray: Vec<_> = gray.into_iter().cloned().collect();
@@ -1159,7 +1174,7 @@ impl GpuCompositor {
                     }
                     let gray: Vec<_> = gray.iter().collect();
                     let color: Vec<_> = color.iter().map(|(image, mips)| (image, *mips)).collect();
-                    let atlas = TileImageAtlas::new(device, queue, &gray, &color, &raw, depth.as_ref(), Some(budget))?;
+                    let atlas = TileImageAtlas::new((device, queue), &gray, &color, &raw, depth.as_ref(), Some(budget), preview)?;
                     Ok(UploadedInput::Atlas(ts, Box::new(atlas), depth))
                 });
             }
@@ -1167,7 +1182,7 @@ impl GpuCompositor {
             if self.projector_depth.is_none() && raw.iter().any(|plane| plane.raster.is_some()) {
                 self.projector_depth = Some(crate::gpu_image_source::GpuProjectorDepth::new(device)?);
             }
-            let atlas = TileImageAtlas::new(device, queue, &gray, &color, raw, self.projector_depth.as_ref(), None)?;
+            let atlas = TileImageAtlas::new((device, queue), &gray, &color, raw, self.projector_depth.as_ref(), None, preview)?;
             self.tile_images.insert(ts, atlas);
         }
         Ok(self.tile_images.get(&ts))
@@ -1204,7 +1219,10 @@ impl GpuCompositor {
         submitted: &mut MipsDirty,
     ) -> Result<(), String> {
         self.cache_use = MaterialCacheUse::Ineligible;
-        self.compose_frame(gpu, program, target, (textures, None), submitted, None)
+        let outer_bytes = self.active_capture_bytes;
+        let result = self.compose_frame(gpu, program, target, (textures, None), submitted, None);
+        self.active_capture_bytes = outer_bytes;
+        result
     }
 
     pub(crate) fn material_cache_diagnostics(&self) -> (u64, MaterialCacheUse) {
@@ -1313,6 +1331,7 @@ impl GpuCompositor {
         // Separate scratch capacities avoid reallocating between background bands and live dabs
         std::mem::swap(&mut self.scratch, &mut self.warm_scratch);
         std::mem::swap(&mut self.paint_upload, &mut self.warm_paint_upload);
+        self.active_capture_bytes = capture.bytes;
         let captured = self.compose_frame(
             gpu,
             program,
@@ -1321,6 +1340,7 @@ impl GpuCompositor {
             &mut MipsDirty::Clean,
             Some(&mut capture.window),
         );
+        self.active_capture_bytes = 0;
         std::mem::swap(&mut self.scratch, &mut self.warm_scratch);
         std::mem::swap(&mut self.paint_upload, &mut self.warm_paint_upload);
 
@@ -1359,6 +1379,7 @@ impl GpuCompositor {
                     self.below_codec = Some(result?);
                     return Ok(());
                 }
+
                 Err(mpsc::TryRecvError::Disconnected) => return Err("GPU material cache pipeline compilation stopped.".into()),
                 Err(mpsc::TryRecvError::Empty) => return Err(GPU_PIPELINES_PENDING.into()),
             }
@@ -1368,11 +1389,29 @@ impl GpuCompositor {
         #[cfg(not(target_arch = "wasm32"))]
         if self.asynchronous {
             let (send, receive) = mpsc::sync_channel(1);
-            let device = device.clone();
-            rayon::spawn(move || {
-                let result = crate::gpu_trace::scoped(&device, "GPU material cache pipelines", || PageCodec::new(&device));
+            let (device, owner) = (device.clone(), self.compiles.clone());
+            self.compiles.start();
+
+            // Run speculative compiles after requested work and count driver failures as finished
+            let queued = self.compiles.device_pipelines().queue.submit(crate::compile_queue::Priority::Background, move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::gpu_trace::scoped(&device, "GPU material cache pipelines", || PageCodec::new(&device))
+                }))
+                .unwrap_or_else(|_| Err(crate::gpu_memory::device_error("GPU material cache pipelines", "the compiler stopped unexpectedly")));
+                if result.is_ok() {
+                    owner.compiled();
+                }
+                let last = owner.finish();
                 let _ = send.send(result);
+                if last {
+                    owner.schedule_save();
+                }
             });
+            if let Err(error) = queued {
+                self.compiles.finish();
+                return Err(error.to_string());
+            }
+
             self.pending_below_codec = Some(Mutex::new(receive));
             return Err(GPU_PIPELINES_PENDING.into());
         }
@@ -1391,6 +1430,7 @@ impl GpuCompositor {
         mut warm_window: Option<&mut WarmWindow>,
     ) -> Result<(), String> {
         let (device, queue) = gpu;
+        let preview = self.preview;
         let (ts, source_size, shift, region) = target;
         let skip_below = std::mem::take(&mut self.skip_below_once);
         self.largest_paint_words = 0;
@@ -1457,7 +1497,10 @@ impl GpuCompositor {
         let captures = if program.micro.captures_anchors() {
             // In scratch of their own: a background whole-set pre-pass resumes in the retained one
             let retained = std::mem::replace(&mut self.scratch, self.capture_scratch.take());
+            let parked_bytes = if self.active_capture_bytes > 0 { retained.as_ref().map_or(0, wgpu::Buffer::size) } else { 0 };
+            self.active_capture_bytes += parked_bytes;
             let captures = generator_p2::compose_captures(self, gpu, (ts, source_size), program);
+            self.active_capture_bytes -= parked_bytes;
             self.capture_scratch = std::mem::replace(&mut self.scratch, retained);
             captures?
         } else {
@@ -1514,14 +1557,18 @@ impl GpuCompositor {
             if tile_work == 0 {
                 band_rows = height.min(256);
             }
-            let shared = self.shared_test_kernels;
-            self.filter_gpu.get_or_insert_with(|| NeighbourhoodGpu::for_device(device, shared));
+            if !self.filter_pipelines_ready(device, self.asynchronous, self.compile_priority())? {
+                return Err(super::GPU_PIPELINES_PENDING.into());
+            }
         }
 
         // Split only mixed coverage at page boundaries so warm bands can share an upper filter halo
         let split_pages = use_pages && !self.below_cache.covers(region);
-        let (pipeline, prepare) =
-            self.pipelines().get(device, &self.pipeline_layout, program, self.asynchronous, &self.compiles)?.ok_or(GPU_PIPELINES_PENDING)?;
+        let priority = self.compile_priority();
+        let (pipeline, prepare) = self
+            .pipelines()
+            .get(device, &self.pipeline_layout, program, self.asynchronous.then_some(priority), &self.compiles)?
+            .ok_or(GPU_PIPELINES_PENDING)?;
         let coverage =
             if banded.coverage { self.uniform_coverage.clone() } else { self.coverage_buffer(device, program.coverage.as_ref().map(|(map, _)| map))? };
         let (surface, vertices) = match &program.surface {
@@ -1947,7 +1994,7 @@ impl GpuCompositor {
                         mapped_at_creation: false,
                     })),
                 };
-                crate::gpu_memory::upload_budget::write_words(device, queue, background, staged, paint, 0, packed)
+                crate::gpu_memory::upload_budget::write_words(device, queue, background, staged, (paint, 0, packed), preview)
             };
 
             // Background uploads resume at the same work unit after reaching the staging limit
@@ -1961,7 +2008,7 @@ impl GpuCompositor {
                     let submission = queue.submit([std::mem::replace(encoder, make_encoder()).finish()]);
                     #[cfg(all(test, not(target_arch = "wasm32")))]
                     super::UPLOAD_WAITS.set(super::UPLOAD_WAITS.get() + 1);
-                    device.poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None }).map_err(|e| e.to_string())?;
+                    crate::gpu_memory::upload_budget::wait_for_submission(device, queue, Some(submission), preview)?;
                     *pending = 0;
                     *staged = 0;
                 }
@@ -2218,7 +2265,7 @@ impl GpuCompositor {
 
                 #[cfg(all(test, not(target_arch = "wasm32")))]
                 super::UPLOAD_WAITS.set(super::UPLOAD_WAITS.get() + 1);
-                device.poll(wgpu::PollType::Wait { submission_index: last_submission.take(), timeout: None }).map_err(|e| e.to_string())?;
+                crate::gpu_memory::upload_budget::wait_for_submission(device, queue, last_submission.take(), preview)?;
                 pending_bytes = 0;
 
                 // The wait also retired the staged paint
@@ -2243,7 +2290,7 @@ impl GpuCompositor {
                     if !pre_pass_paint {
                         self.paint_upload = None;
                     }
-                    PaintTileCache::upload(&mut self.paint_tiles, device, queue, plan, &mut staged)?;
+                    PaintTileCache::upload(&mut self.paint_tiles, device, queue, plan, &mut staged, preview)?;
                     self.paint_tiles.as_ref().ok_or("The paint tile cache is missing.")?.buffer()
                 }
                 None => {
@@ -2260,7 +2307,7 @@ impl GpuCompositor {
                         }));
                     }
                     let paint = self.paint_upload.as_ref().ok_or("paint upload buffer is missing")?;
-                    crate::gpu_memory::upload_budget::write_words(device, queue, warm_window.is_some(), &mut staged, paint, 0, &packed)?;
+                    crate::gpu_memory::upload_budget::write_words(device, queue, warm_window.is_some(), &mut staged, (paint, 0, &packed), preview)?;
                     paint
                 }
             };
@@ -2471,9 +2518,26 @@ impl GpuCompositor {
         Ok(())
     }
 
-    /// Whether the background compile of `program`'s pipelines finished, starting it on first use
+    /// `asynchronous`: compile on the device's worker instead of in place
+    fn filter_pipelines_ready(&mut self, device: &wgpu::Device, asynchronous: bool, priority: crate::compile_queue::Priority) -> Result<bool, String> {
+        if self.filter_gpu.is_none() {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.filter_gpu = self.compiles.device_pipelines().filters.get(device, &self.compiles, asynchronous, self.shared_test_kernels, priority)?;
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = (asynchronous, priority);
+                self.filter_gpu = Some(NeighbourhoodGpu::for_device(device, self.shared_test_kernels));
+            }
+        }
+        Ok(self.filter_gpu.is_some())
+    }
+
+    /// Whether `program`'s pipelines are compiled; starts compiling them otherwise (on worker
+    /// threads when [`Self::set_asynchronous_compile`] is on). An error when their compile failed.
     pub(crate) fn pipelines_ready(&mut self, device: &wgpu::Device, program: &CompositeProgram) -> Result<bool, String> {
-        self.pipelines_compiled(device, program, true)
+        self.pipelines_compiled(device, program, self.asynchronous)
     }
 
     /// Like [`Self::pipelines_ready`], but compiles in place when `asynchronous` is off
@@ -2482,8 +2546,13 @@ impl GpuCompositor {
             return Err("The GPU cannot bind a CPU material underlay.".into());
         }
 
-        let poll = |compositor: &Self| {
-            compositor.pipelines().get(device, &compositor.pipeline_layout, program, asynchronous, &compositor.compiles).map(|pipelines| pipelines.is_some())
+        let poll = |compositor: &mut Self| {
+            let priority = compositor.compile_priority();
+            let filters_ready = program.filters.stages.is_empty() || compositor.filter_pipelines_ready(device, asynchronous, priority)?;
+            compositor
+                .pipelines()
+                .get(device, &compositor.pipeline_layout, program, asynchronous.then_some(priority), &compositor.compiles)
+                .map(|pipelines| pipelines.is_some() && filters_ready)
         };
         let result = poll(self);
         if !self.pipelines().retry_viewport_compile(program, &result) {
@@ -2503,8 +2572,11 @@ impl GpuCompositor {
     }
 
     /// Start compiling `program`'s pipelines on worker threads without compositing.
-    pub(crate) fn prewarm(&mut self, device: &wgpu::Device, program: &CompositeProgram) {
-        self.pipelines().prewarm(device, &self.pipeline_layout, program, &self.compiles);
+    pub(crate) fn prewarm(&mut self, device: &wgpu::Device, program: &CompositeProgram, priority: crate::compile_queue::Priority) {
+        if !program.filters.stages.is_empty() {
+            let _ = self.filter_pipelines_ready(device, true, priority);
+        }
+        self.pipelines().prewarm(device, &self.pipeline_layout, program, &self.compiles, priority);
     }
 
     /// Remember the pipeline variant of texture set `ts`'s viewport program
@@ -2547,7 +2619,18 @@ impl GpuCompositor {
     /// Compile new pipelines on worker threads (the app's viewport) or in place (tests, wasm).
     pub(crate) fn set_asynchronous_compile(&mut self, asynchronous: bool) {
         self.asynchronous = asynchronous && !cfg!(target_arch = "wasm32");
-        self.viewport_uploads = self.asynchronous;
+        self.viewport_uploads = self.asynchronous && !self.preview;
+    }
+
+    /// A preview or thumbnail compositor queues its compiles at background priority and waits for
+    /// the GPU without holding the device
+    pub(crate) fn set_preview(&mut self, preview: bool) {
+        self.preview = preview;
+        self.viewport_uploads = self.asynchronous && !preview;
+    }
+
+    fn compile_priority(&self) -> crate::compile_queue::Priority {
+        crate::compile_queue::Priority::for_composite(self.preview)
     }
 
     pub(super) fn pipelines(&self) -> std::sync::MutexGuard<'_, CompositePipelines> {
@@ -2821,7 +2904,7 @@ mod tests {
         compositor.memory_budget = compositor.held_bytes();
         let material = IdBake { size: [1, 1], data: Arc::new(vec![1.0; 3]) };
         let waiting = compositor.start_warm_upload::<()>(queue, move |device, queue, budget| {
-            Ok(super::UploadedInput::IdBake(0, IdBakeCache::upload(device, queue, &material, Some(budget))?))
+            Ok(super::UploadedInput::IdBake(0, IdBakeCache::upload(device, queue, &material, Some(budget), false)?))
         });
 
         assert_eq!(waiting.unwrap_err(), GPU_PIPELINES_PENDING);
@@ -2836,7 +2919,9 @@ mod tests {
             std::thread::yield_now();
         };
 
-        assert!(result.unwrap_err().contains("budget"), "the resident paint tiles have already consumed the upload headroom");
+        let refusal = result.unwrap_err();
+        assert!(refusal.contains("budget"), "the resident paint tiles have already consumed the upload headroom");
+        assert_ne!(refusal, crate::gpu_memory::upload_budget::MATERIAL_CACHE_BUDGET_BUSY, "resident pressure is a fixed refusal");
 
         compositor.update_memory_budget(compositor.held_bytes() - 1);
 
@@ -2848,6 +2933,77 @@ mod tests {
         gpu.renderer.composite_on_gpu(device, queue, 0, &whole).unwrap();
 
         assert!(gpu.renderer.paint_tile_buffer().is_none(), "a whole-set draw ends the stroke's region");
+    }
+
+    #[test]
+    fn a_warm_upload_retries_after_scratch_is_released() {
+        check_warm_upload_recovery(false);
+    }
+
+    #[test]
+    fn a_warm_upload_retries_after_a_capture_is_released() {
+        check_warm_upload_recovery(true);
+    }
+
+    fn check_warm_upload_recovery(with_capture: bool) {
+        use crate::gpu_memory::upload_budget::MATERIAL_CACHE_BUDGET_BUSY;
+
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let mut compositor = GpuCompositor::new(device);
+        let material = IdBake { size: [1, 1], data: Arc::new(vec![1.0; 3]) };
+        let input_bytes = size_of::<[u32; 4]>() as u64;
+        compositor.make_room(0);
+        compositor.memory_budget = input_bytes;
+        let capture = if with_capture {
+            let texture = input_texture(device, "warm upload test capture", (2, 2), 1, wgpu::TextureFormat::R32Uint);
+            compositor.active_capture_bytes = u64::from(texture.width() * texture.height()) * size_of::<u32>() as u64;
+            Some(texture)
+        } else {
+            compositor.scratch = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("warm upload test scratch"),
+                size: input_bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            }));
+            None
+        };
+
+        let upload = |compositor: &mut GpuCompositor| {
+            let material = material.clone();
+            let started = compositor.start_warm_upload::<()>(queue, move |device, queue, budget| {
+                Ok(super::UploadedInput::IdBake(0, IdBakeCache::upload(device, queue, &material, Some(budget), false)?))
+            });
+
+            assert_eq!(started.unwrap_err(), GPU_PIPELINES_PENDING);
+            assert!(compositor.warm_upload.is_some());
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while compositor.warm_slot.busy() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+
+            compositor.finish_warm_upload()
+        };
+
+        let refused = upload(&mut compositor).unwrap_err();
+        let working_bytes = compositor.active_capture_bytes + compositor.scratch.as_ref().map_or(0, wgpu::Buffer::size);
+        let refused_bytes = compositor.held_bytes();
+        assert_eq!(refused_bytes, 0, "the blocked input leaves no upload charge");
+        drop((capture, compositor.scratch.take()));
+        compositor.active_capture_bytes = 0;
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+
+        upload(&mut compositor).unwrap();
+        let published_bytes = compositor.held_bytes();
+        assert_eq!(published_bytes, input_bytes, "only the uploaded input is retained");
+        compositor.release_inputs(0);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let released_bytes = compositor.held_bytes();
+        assert_eq!(released_bytes, 0, "discarding the input releases its charge");
+        eprintln!("Tracked bytes: {working_bytes} working, {refused_bytes} after refusal, {published_bytes} published, {released_bytes} after release");
+
+        assert_eq!(refused, MATERIAL_CACHE_BUDGET_BUSY, "working memory can clear before the next attempt");
     }
 
     #[test]

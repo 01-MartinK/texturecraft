@@ -8,8 +8,11 @@
 //! pixel to float accumulation buffers; [`GpuTracer::resolve`] runs the à-trous denoiser and tone
 //! maps into an RGBA8 texture, so the app shows renders without reading them back.
 
+use crate::cached_pipelines::CachedPipelines as _;
+
 use std::future::Future;
 use std::sync::Arc;
+#[cfg(target_arch = "wasm32")]
 use std::task::{Context, Poll, Waker};
 
 use bytemuck::{Pod, Zeroable};
@@ -144,6 +147,12 @@ pub struct GpuTracer {
     samples: u32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn caught(future: impl Future<Output = Option<wgpu::Error>>) -> Option<wgpu::Error> {
+    pollster::block_on(future)
+}
+
+#[cfg(target_arch = "wasm32")]
 /// The error a scope caught, if wgpu reported it at once (native backends do).
 fn caught(f: impl Future<Output = Option<wgpu::Error>>) -> Option<wgpu::Error> {
     let mut f = std::pin::pin!(f);
@@ -153,12 +162,46 @@ fn caught(f: impl Future<Output = Option<wgpu::Error>>) -> Option<wgpu::Error> {
     }
 }
 
-/// Run `f` with validation and out-of-memory errors turned into an `Err` instead of wgpu's
-/// default handler (which panics).
+/// Run a pipeline compile on a worker thread and report how it went. wgpu keeps error scopes per
+/// thread and the app's uncaptured-error handler only logs, so without a scope here an invalid
+/// pipeline (a driver compile failure, a layout mismatch) would come back as a usable `Ok` and the
+/// slot would be Ready instead of Failed. Panics from a default handler are failures as well.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn compile_checked<T>(device: &wgpu::Device, label: &str, compile: impl FnOnce() -> T) -> Result<T, String> {
+    let scoped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::gpu_trace::scoped(device, label, compile)));
+    match scoped {
+        Ok(result) => result.map_err(|error| compile_error(label, error)),
+        Err(panic) => {
+            let message = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()));
+            Err(format!("GPU pipeline {label} failed to compile: {}", message.unwrap_or_default()))
+        }
+    }
+}
+
+/// A compile's error as the caller sees it: a lack of GPU memory stays as the device reported it,
+/// so callers free their caches and retry; other errors name the pipeline.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn compile_error(label: &str, error: String) -> String {
+    if crate::gpu_memory::is_out_of_memory(&error) { error } else { format!("GPU pipeline {label} failed to compile: {error}") }
+}
+
+/// Run `f` with validation, internal and out-of-memory errors turned into an `Err` instead of
+/// wgpu's default handler (which panics). A driver that fails to compile a pipeline reports an
+/// internal error. Synchronous WebGPU callers leave internal errors to the enclosing scope or device handler.
 pub(crate) fn scoped<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> T) -> Result<T, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let builds = crate::pipeline_cache::PipelineBuildScope::enter(device);
     let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    #[cfg(not(target_arch = "wasm32"))]
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let out = f();
+
+    // Scopes pop in reverse push order
+    #[cfg(not(target_arch = "wasm32"))]
+    let internal = caught(internal.pop());
+    #[cfg(target_arch = "wasm32")]
+    let internal = None;
     let (invalid, oom) = (caught(invalid.pop()), caught(oom.pop()));
 
     // Callers free their caches and try again on a lack of memory (`gpu_memory::is_out_of_memory`)
@@ -166,25 +209,23 @@ pub(crate) fn scoped<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> T
         return Err(crate::gpu_memory::out_of_memory_error(what, &e.to_string()));
     }
 
-    match invalid {
+    match invalid.or(internal) {
         Some(e) => Err(crate::gpu_memory::device_error(what, &e.to_string())),
-        None => Ok(out),
+        None => {
+            #[cfg(not(target_arch = "wasm32"))]
+            builds.commit();
+
+            Ok(out)
+        }
     }
 }
 
 /// [`scoped`] that tells running out of GPU memory apart: the error and whether memory ran out
 pub(crate) fn scoped_memory<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> T) -> Result<T, (String, bool)> {
-    let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let out = f();
-    let (invalid, oom) = (caught(invalid.pop()), caught(oom.pop()));
-
-    // An allocation that ran out of memory also makes later calls on it invalid: the out-of-memory error is the cause
-    match (oom, invalid) {
-        (Some(e), _) => Err((format!("{what}: {e}"), true)),
-        (None, Some(e)) => Err((format!("{what}: {e}"), false)),
-        (None, None) => Ok(out),
-    }
+    scoped(device, what, f).map_err(|error| {
+        let out_of_memory = crate::gpu_memory::is_out_of_memory(&error);
+        (error, out_of_memory)
+    })
 }
 
 /// What [`checked`] knows right after the call.
@@ -199,41 +240,39 @@ pub(crate) enum Checked<T> {
 }
 
 /// [`scoped`] for work whose errors may arrive later: never takes an unanswered scope as success.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn checked<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> T) -> Checked<T> {
+    Checked::Done(scoped(device, what, f))
+}
+
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn checked<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> T) -> Checked<T> {
     let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let out = f();
-    let (invalid, oom) = (invalid.pop(), oom.pop());
+    let (internal, invalid, oom) = (internal.pop(), invalid.pop(), oom.pop());
     let what = what.to_string();
     let mut answer = Box::pin(async move {
+        let internal = internal.await;
         let invalid = invalid.await;
         let oom = oom.await;
 
         // Report the allocation error that caused subsequent validation failures
         match oom {
             Some(e) => Some(crate::gpu_memory::out_of_memory_error(&what, &e.to_string())),
-            None => invalid.map(|e| crate::gpu_memory::device_error(&what, &e.to_string())),
+            None => invalid.or(internal).map(|e| crate::gpu_memory::device_error(&what, &e.to_string())),
         }
     });
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        Checked::Done(match pollster::block_on(answer.as_mut()) {
-            Some(e) => Err(e),
-            None => Ok(out),
-        })
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        match answer.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(Some(e)) => Checked::Done(Err(e)),
-            Poll::Ready(None) => Checked::Done(Ok(out)),
-            Poll::Pending => {
-                let (tx, rx) = std::sync::mpsc::channel();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let _ = tx.send(answer.await);
-                });
-                Checked::Later(out, rx)
-            }
+    match answer.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(Some(e)) => Checked::Done(Err(e)),
+        Poll::Ready(None) => Checked::Done(Ok(out)),
+        Poll::Pending => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = tx.send(answer.await);
+            });
+            Checked::Later(out, rx)
         }
     }
 }
@@ -307,20 +346,26 @@ impl GpuTracer {
         let trace_source = format!("const SET_ENTRIES: u32 = {set_capacity}u;\n{}\n{}", include_str!("shaders/rays.wgsl"), include_str!("shaders/trace.wgsl"));
         let trace_module = module("tc_trace", &trace_source);
         let post_module = module("tc_trace_post", include_str!("shaders/trace_post.wgsl"));
-        let pipe = |bgl: &wgpu::BindGroupLayout, m: &wgpu::ShaderModule, entry_point: &str| {
+
+        // `set_entries`: the set capacity a generated shader embeds, so each capacity has its own cache entry
+        let pipe = |bgl: &wgpu::BindGroupLayout, m: &wgpu::ShaderModule, entry_point: &str, set_entries: Option<u32>| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(entry_point),
                 bind_group_layouts: &[Some(bgl)],
                 immediate_size: 0,
             });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let desc = wgpu::ComputePipelineDescriptor {
                 label: Some(entry_point),
                 layout: Some(&layout),
                 module: m,
                 entry_point: Some(entry_point),
                 compilation_options: Default::default(),
                 cache: None,
-            })
+            };
+            match set_entries {
+                Some(capacity) => device.cached_compute_variant(desc, capacity),
+                None => device.cached_compute_pipeline(desc),
+            }
         };
         let post_stride = (size_of::<PostRaw>() as u32).next_multiple_of(device.limits().min_uniform_buffer_offset_alignment.max(1));
         let uniform_buffer = |label, size| {
@@ -332,10 +377,10 @@ impl GpuTracer {
             })
         };
         GpuTracer {
-            trace_pipe: pipe(&trace_bgl, &trace_module, "trace_main"),
-            init_pipe: pipe(&post_bgl, &post_module, "denoise_init"),
-            step_pipe: pipe(&post_bgl, &post_module, "denoise_step"),
-            resolve_pipe: pipe(&post_bgl, &post_module, "resolve"),
+            trace_pipe: pipe(&trace_bgl, &trace_module, "trace_main", Some(set_capacity)),
+            init_pipe: pipe(&post_bgl, &post_module, "denoise_init", None),
+            step_pipe: pipe(&post_bgl, &post_module, "denoise_step", None),
+            resolve_pipe: pipe(&post_bgl, &post_module, "resolve", None),
             trace_bgl,
             post_bgl,
             params: uniform_buffer("tc_trace_params", size_of::<Head>() as u64 + u64::from(set_capacity) * SET_BYTES),

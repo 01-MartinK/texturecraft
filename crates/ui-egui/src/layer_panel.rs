@@ -61,6 +61,11 @@ impl LayerPanel {
         self.expanded_effects = stack.filter(|stack| Some(*stack) != self.expanded_effects);
     }
 
+    /// While the user paints, drags or has just given input, no picture starts
+    pub(crate) fn set_user_active(&mut self, active: bool) {
+        self.service.set_user_active(active);
+    }
+
     /// Start drawing the panel for this frame.
     pub(crate) fn begin(&mut self, session: &Session, now: f64) {
         self.begin_pictures(session, now);
