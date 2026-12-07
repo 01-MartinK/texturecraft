@@ -694,10 +694,8 @@ fn large_bake_preview_uploads_leave_staging_room_for_the_ui() {
     gpu.renderer.set_bake_high_missed(&gpu.queue, 1, &missed).unwrap();
     let colors_staged = staged();
 
-    let indices_bytes = std::mem::size_of_val(mesh.indices.as_slice()) as u64;
-    let colors_bytes = std::mem::size_of_val(missed.as_slice()) as u64;
-    assert!(geometry_staged < indices_bytes, "geometry left {geometry_staged} bytes staged for the next UI frame");
-    assert!(colors_staged < colors_bytes, "matching errors left {colors_staged} bytes staged for the next UI frame");
+    assert_eq!(geometry_staged, 0, "geometry left staging memory for the next UI frame");
+    assert_eq!(colors_staged, 0, "matching errors left staging memory for the next UI frame");
 }
 
 #[test]

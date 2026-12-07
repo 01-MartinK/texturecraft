@@ -30,7 +30,7 @@ impl HighPolyGpu {
             return Err(format!("High-poly visualization exceeds the GPU buffer limit ({limit} bytes). Use a smaller preview mesh or hide the high poly."));
         }
 
-        StagingBudget::upload_mesh(device, queue, "high-poly visualization", |staging| {
+        StagingBudget::for_frame().upload_mesh(device, queue, "high-poly visualization", |staging| {
             let vertices = StagingBudget::mesh_buffer(device, "tc_bake_high_vb", vertex_bytes, wgpu::BufferUsages::VERTEX);
             let per_piece = StagingBudget::BYTES / size_of::<BakeVertex>();
             let mut packed = Vec::with_capacity(vertex_count.min(per_piece));
@@ -51,7 +51,7 @@ impl HighPolyGpu {
     }
 
     pub(crate) fn update_missed(&self, queue: &wgpu::Queue, missed: &[f32]) -> Result<(), String> {
-        StagingBudget::upload_mesh(&self.device, queue, "high-poly matching errors", |staging| {
+        StagingBudget::for_frame().upload_mesh(&self.device, queue, "high-poly matching errors", |staging| {
             staging.write_buffer(&self.device, queue, &self.missed, 0, bytemuck::cast_slice(missed))
         })
     }

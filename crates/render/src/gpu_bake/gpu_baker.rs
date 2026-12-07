@@ -73,13 +73,56 @@ impl GpuBaker {
             roots.push(root);
         }
 
-        let (nodes, tris) = StagingBudget::upload_mesh(&gpu.device, &gpu.queue, "GPU baking: mesh upload", |staging| {
-            let mut upload =
-                |label, rows: Vec<[u32; 4]>| staging.upload_buffer(&gpu.device, &gpu.queue, label, bytemuck::cast_slice(&rows), wgpu::BufferUsages::STORAGE);
-            Ok((upload("tc_bake_nodes", nodes)?, upload("tc_bake_tris", tris)?))
-        })
-        .map_err(BakeError::Tracer)?;
+        // A cancelled bake can drop its scene before the first dispatch
+        let (nodes, tris) = StagingBudget::default()
+            .upload_mesh(&gpu.device, &gpu.queue, "GPU baking: mesh upload", |staging| {
+                let mut upload = |label, rows: Vec<[u32; 4]>| {
+                    staging.upload_buffer(&gpu.device, &gpu.queue, label, bytemuck::cast_slice(&rows), wgpu::BufferUsages::STORAGE)
+                };
+                Ok((upload("tc_bake_nodes", nodes)?, upload("tc_bake_tris", tris)?))
+            })
+            .map_err(BakeError::Tracer)?;
 
         Ok(Box::new(GpuScene { gpu, nodes, tris, roots, buffers: None, cancel }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+    use texturecraft_bake::tracing::Ray;
+    use texturecraft_geom::{Bvh, glam::Vec3, primitives};
+
+    #[test]
+    fn cancelling_small_scenes_before_dispatch_releases_gpu_memory() {
+        let Some(gpu) = crate::headless::Headless::for_required_tests() else { return };
+        let allocated = || gpu.device.generate_allocator_report().map(|report| report.total_allocated_bytes);
+        if allocated().is_none() {
+            eprintln!("the adapter does not report GPU allocations");
+            return;
+        }
+
+        let device = BakeDevice::from_device(gpu.device.clone(), gpu.queue.clone(), gpu.adapter_name.clone()).unwrap();
+        let baker = GpuBaker { gpu: OnceLock::from(Ok(device)) };
+        let mesh = primitives::plane(1.0, 1);
+        let bvh = Bvh::new(&mesh);
+        let meshes = [TraceMesh { mesh: &mesh, bvh: &bvh, keys: &[], backface_culling: &[] }];
+        let ray = Ray { origin: Vec3::Y, direction: Vec3::NEG_Y, max_distance: 2.0, key: 0 };
+        gpu.queue.submit([]);
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let baseline = allocated().unwrap();
+
+        for _ in 0..3 {
+            let progress = Progress::new();
+            let mut scene = baker.scene_for_bake(&meshes, &progress).unwrap();
+            progress.cancel.store(true, Ordering::Relaxed);
+            assert!(matches!(scene.closest(0, &[ray], false), Err(BakeError::Cancelled)));
+        }
+
+        // Poll submitted work without giving the baker another submission to flush its writes
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let after = allocated().unwrap();
+        assert!(after <= baseline, "cancelled scenes left {} bytes allocated", after.saturating_sub(baseline));
     }
 }

@@ -2,11 +2,16 @@
 #[derive(Default)]
 pub(crate) struct StagingBudget {
     staged: usize,
-    submitted: bool,
+    defer_to_frame: bool,
 }
 
 impl StagingBudget {
     pub(crate) const BYTES: usize = 8 << 20;
+
+    /// A small, successful viewport upload can share the frame's submission.
+    pub(crate) fn for_frame() -> Self {
+        Self { defer_to_frame: true, ..Self::default() }
+    }
 
     /// Flush outstanding writes before staging another band. The receiving GPU buffer
     /// or texture may be much larger than one transfer.
@@ -14,30 +19,30 @@ impl StagingBudget {
         if self.staged > 0 && self.staged.saturating_add(bytes) > Self::BYTES {
             super::upload_budget::drain(device, queue, false)?;
             self.staged = 0;
-            self.submitted = true;
+            self.defer_to_frame = false;
         }
         self.staged += bytes;
         Ok(())
     }
 
-    /// Leave the next UI frame room after a large transfer or a refused allocation
+    /// Retire pending writes before returning unless a single window can share the next frame.
     pub(crate) fn upload_mesh<T>(
+        mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         label: &str,
         upload: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Result<T, String> {
-        let mut staging = Self::default();
         #[cfg(not(target_arch = "wasm32"))]
-        let result = crate::gpu_trace::scoped(device, label, || upload(&mut staging)).flatten();
+        let result = crate::gpu_trace::scoped(device, label, || upload(&mut self)).flatten();
         // WebGPU reports asynchronous allocation errors to the device handler
         #[cfg(target_arch = "wasm32")]
         let result = {
             let _ = label;
-            upload(&mut staging)
+            upload(&mut self)
         };
 
-        if staging.submitted || (result.is_err() && staging.staged > 0) {
+        if self.staged > 0 && (!self.defer_to_frame || result.is_err()) {
             let drained = super::upload_budget::drain(device, queue, false);
             return result.and_then(|mesh| drained.map(|()| mesh));
         }

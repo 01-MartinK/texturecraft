@@ -24,6 +24,10 @@ impl BakeDevice {
 
         // Each GPU call has an error scope so the default handler should leave failures to those scopes
         device.on_uncaptured_error(Arc::new(|_| {}));
+        Self::from_device(device, queue, name)
+    }
+
+    pub(super) fn from_device(device: wgpu::Device, queue: wgpu::Queue, name: String) -> Result<BakeDevice, String> {
         let cache = crate::pipeline_cache::for_device(&device, "bake");
         let (layout, transfer, hemisphere) = scoped(&device, "GPU baking: pipelines", || {
             let params = wgpu::BindingType::Buffer {
