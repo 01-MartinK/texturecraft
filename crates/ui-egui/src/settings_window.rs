@@ -504,7 +504,7 @@ fn general(
         toggle.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, toggle.enabled(), automatic, tr("Auto GPU memory budget")));
         let help = if crate::gpu_memory::instance_thresholds().for_resource_creation.is_none() {
             tr(
-                "This session uses the graphics driver's allocation limits. Auto frees cached layer inputs and retries when a GPU allocation fails. A budget in megabytes frees inputs from the least recently used other texture sets sooner.",
+                "This session uses the graphics driver's allocation limits. Auto frees cached layer inputs and retries when a GPU allocation fails. The budget in megabytes applies only to cached layer inputs. When the cache exceeds the budget, TextureCraft frees inputs from other texture sets, least recently used first. The active texture set keeps its inputs even if they exceed the budget.",
             )
         } else {
             tr(
