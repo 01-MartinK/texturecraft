@@ -308,7 +308,9 @@ mod tests {
             let mut worker = PreviewWorker::start_with_device(&context, activity.clone(), move || Some(device.clone()));
             let request = PreviewRequest { key: preview.key(), preview, size_px: 8, hover: false };
             assert!(worker.request(&context, request, &activity));
-            started.recv_timeout(Duration::from_secs(60)).expect("the device received its shelf preview");
+            // Instrumented rendering can take much longer to reach the deliberately paused
+            // device. Cancellation itself must still complete within the existing 3s bound.
+            started.recv_timeout(Duration::from_secs(180)).expect("the device received its shelf preview");
 
             drop(worker);
             let cancelled = completion.recv_timeout(Duration::from_secs(3));
