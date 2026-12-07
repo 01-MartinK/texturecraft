@@ -401,12 +401,14 @@ fn read_all(reader: &mut impl Read, cap: u64, budget: &LoadBudget, what: &str) -
     // Read at most one byte beyond either limit to detect overflow without a full entry allocation
     let read_limit = cap.min(budget.remaining()).saturating_add(1);
     let read_result = reader.take(read_limit).read_to_end(&mut out);
-    if out.len() as u64 > cap {
-        return (0, Err(FormatError::TooLarge(format!("{what} is larger than {cap} bytes"))));
+
+    // Charge what was read even past the cap, so the project limit wins alike for a worker's budget snapshot and the one-pass read
+    let bytes = out.len() as u64;
+    if bytes > cap {
+        return (bytes, Err(FormatError::TooLarge(format!("{what} is larger than {cap} bytes"))));
     }
 
     // Charge partial reads before a caller can recover from a damaged optional entry
-    let bytes = out.len() as u64;
     if let Err(e) = read_result {
         return (bytes, Err(malformed(KIND, format!("{what}: {e}"))));
     }

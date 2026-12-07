@@ -898,6 +898,19 @@ fn entry_reads_stop_at_the_smaller_of_the_entry_and_project_limits() {
 }
 
 #[test]
+fn an_entry_over_its_cap_reports_the_same_limit_from_a_worker_budget_snapshot() {
+    // The live budget has less left than the entry cap; a worker reads with the larger snapshot taken earlier
+    let error = |snapshot: &LoadBudget| {
+        let read = read_all(&mut Cursor::new(vec![1; 1000]), 8, snapshot, "thumbnail.png");
+        charge(&mut LoadBudget::new(5), read).unwrap_err().to_string()
+    };
+
+    let one_pass = error(&LoadBudget::new(5));
+    assert_eq!(error(&LoadBudget::new(100)), one_pass);
+    assert!(one_pass.contains("Max project size on open"), "{one_pass}");
+}
+
+#[test]
 fn oversized_baked_data_is_rejected_before_reading_its_payload() {
     let mut reader = Cursor::new(header(16, 16, 1, 0));
     let mut budget = LoadBudget::new(BIN_HEADER_BYTES as u64 + 16 * 16 * 4 - 1);
