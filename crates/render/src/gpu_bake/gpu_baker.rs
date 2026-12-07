@@ -1,5 +1,6 @@
 use super::{BakeDevice, GpuScene, err};
-use crate::gpu_trace::{STACK, append_bvh_rows, buffer, bvh_row_counts, scoped};
+use crate::gpu_memory::StagingBudget;
+use crate::gpu_trace::{STACK, append_bvh_rows, bvh_row_counts};
 use std::sync::{OnceLock, atomic::AtomicBool};
 use texturecraft_bake::{
     BakeError, Progress,
@@ -72,8 +73,10 @@ impl GpuBaker {
             roots.push(root);
         }
 
-        let (nodes, tris) = scoped(&gpu.device, "GPU baking: mesh upload", || {
-            (buffer(&gpu.device, "tc_bake_nodes", bytemuck::cast_slice(&nodes)), buffer(&gpu.device, "tc_bake_tris", bytemuck::cast_slice(&tris)))
+        let (nodes, tris) = StagingBudget::upload_mesh(&gpu.device, &gpu.queue, "GPU baking: mesh upload", |staging| {
+            let mut upload =
+                |label, rows: Vec<[u32; 4]>| staging.upload_buffer(&gpu.device, &gpu.queue, label, bytemuck::cast_slice(&rows), wgpu::BufferUsages::STORAGE);
+            Ok((upload("tc_bake_nodes", nodes)?, upload("tc_bake_tris", tris)?))
         })
         .map_err(BakeError::Tracer)?;
 
