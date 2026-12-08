@@ -136,11 +136,17 @@ fn release_cook_results(app: &mut TextureCraftApp) {
 
 /// Write the project to its autosave copy in `folder`, as autosave does but at once
 fn save_copy(app: &mut TextureCraftApp, folder: &Path) -> Result<PathBuf, String> {
+    save_copy_after(app, folder, texturecraft_engine::link_cmds::stop_running_cooks)
+}
+
+/// [`save_copy`] with the way to stop the MaterialCraft cooks given (the tests must not end the
+/// process-wide cook service)
+fn save_copy_after(app: &mut TextureCraftApp, folder: &Path, stop_cooks: impl FnOnce()) -> Result<PathBuf, String> {
     // Waits for a save or autosave in progress; a MaterialCraft cook holding the allowance is stopped, as at exit
     let mut reservation = match RamReservation::for_save() {
         Ok(reservation) => reservation,
         Err(_) => {
-            texturecraft_engine::link_cmds::stop_running_cooks();
+            stop_cooks();
             release_cook_results(app);
             RamReservation::for_save().map_err(|error| error.to_string())?
         }
@@ -173,6 +179,7 @@ mod tests {
 
     #[test]
     fn a_driver_reset_saves_the_changed_project_to_a_copy_and_asks_to_reopen_it() {
+        let _allowance = ALLOWANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let folder = tempfile::tempdir().unwrap();
         let own = folder.path().join("own.tcraft");
         let mut app = app(Session::new_project("hero", primitives::cube(1.0), "builtin:cube", None, 128).unwrap());
@@ -215,10 +222,11 @@ mod tests {
     }
 
     #[test]
-    fn a_driver_reset_drops_a_finished_cook_so_the_save_can_start() {
+    fn a_recovery_save_drops_a_finished_cook_result_that_holds_the_allowance() {
         use texturecraft_engine::link_cmds::CookedMaterial;
 
         let _allowance = ALLOWANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let folder = tempfile::tempdir().unwrap();
         let mut app = app(Session::new_project("hero", primitives::cube(1.0), "builtin:cube", None, 128).unwrap());
         let interface = serde_json::from_value(serde_json::json!({"name": "cooked", "graph": "", "parameters": [], "inputs": [], "presets": []})).unwrap();
         let (sender, rx) = std::sync::mpsc::channel();
@@ -243,10 +251,10 @@ mod tests {
         sender.send(Ok(CookedMaterial::new(interface, Vec::new(), 128).with_reservation(reservation))).unwrap();
         assert!(RamReservation::for_save().is_err(), "the finished cook holds the allowance");
 
-        release_cook_results(&mut app);
+        let copy = save_copy_after(&mut app, &folder.path().join("autosave"), || {});
 
+        assert!(copy.is_ok_and(|copy| copy.is_file()), "the save starts once the cook result is dropped");
         assert!(app.link_cooks.is_empty());
-        assert!(RamReservation::for_save().is_ok(), "the save can start once the cook result is dropped");
     }
 
     #[test]
