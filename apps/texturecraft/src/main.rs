@@ -230,6 +230,8 @@ struct Shell {
     /// Cmd+Q ends the process inside AppKit's terminate, after eframe's `on_exit` and before
     /// `eframe::run_native` returns, so the Nightly session record is finished here, not there.
     exit_hook: Option<Box<dyn FnOnce()>>,
+    /// The pen reader for the main window (craft-tablet); `None` without a window.
+    tablet: Option<craft_tablet::egui::Tablet>,
 }
 
 impl eframe::App for Shell {
@@ -242,6 +244,11 @@ impl eframe::App for Shell {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // The pen first: its pressure (touch force) and, on native Wayland, its pointer input reach the app's hook
+        if let Some(tablet) = self.tablet.as_mut() {
+            tablet.raw_input_hook(ctx, raw);
+        }
+
         // Restore the frameless style after winit changes the window flags
         if let Some(guard) = self.window_frame.as_mut() {
             guard();
@@ -563,7 +570,8 @@ fn main() {
                 });
                 notice_shown_in_window.store(previous_nightly_unclean, std::sync::atomic::Ordering::Relaxed);
             }
-            Ok(Box::new(Shell { app, window_frame: frame_guard, exit_hook: Some(Box::new(finish_at_exit)) }))
+            let tablet = craft_tablet::egui::Tablet::start(&cc.egui_ctx, cc.winit_window().cloned(), craft_tablet::egui::Options::new("texturecraft"));
+            Ok(Box::new(Shell { app, window_frame: frame_guard, exit_hook: Some(Box::new(finish_at_exit)), tablet: Some(tablet) }))
         }),
     );
 
@@ -772,7 +780,7 @@ mod tests {
         let builder = egui_kittest::Harness::builder()
             .with_size(egui::vec2(DEFAULT_SIZE[0], DEFAULT_SIZE[1]))
             .with_context_setup(texturecraft_ui_egui::framework::install_headless);
-        let mut harness = builder.build_eframe(|cc| Shell { app: TextureCraftApp::new(cc, session), window_frame: None, exit_hook: None });
+        let mut harness = builder.build_eframe(|cc| Shell { app: TextureCraftApp::new(cc, session), window_frame: None, exit_hook: None, tablet: None });
         harness.run_steps(4);
         let layer = harness.state_mut().app.run("layer.add.fill", serde_json::json!({})).unwrap()["layer"].clone();
         harness.state_mut().app.run("layer.fill.projection", serde_json::json!({"layer": layer, "projection": "triplanar"})).unwrap();
