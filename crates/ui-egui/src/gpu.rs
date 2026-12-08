@@ -976,7 +976,7 @@ impl GpuLink {
         #[cfg(target_arch = "wasm32")]
         let overview_device = false;
         #[cfg(not(target_arch = "wasm32"))]
-        let mut padding_building = session.caches.iter().any(|cache| cache.dilation.is_building());
+        let mut padding_building = texturecraft_engine::session::DisplayPadding::any_building();
         for (ts, state) in self.compositors.iter_mut().enumerate() {
             let release = state.stroke.is_some() && !session.stroke_active();
 
@@ -1348,7 +1348,7 @@ impl GpuLink {
             let mut not_ready = padding_pending;
 
             // Start at most one dense map at a time, with the active material first; one the GPU planning started counts
-            let mut building = session.caches.iter().any(|cache| cache.dilation.is_building());
+            let mut building = texturecraft_engine::session::DisplayPadding::any_building();
             let first = active.min(count);
             let (before, from_active) = session.caches.split_at_mut(first);
             let candidates = (first..count)
@@ -2950,6 +2950,26 @@ pub(crate) mod tests {
 
             let building = session.caches.iter().filter(|cache| cache.dilation.is_building()).count();
             assert_eq!(building, 0, "the GPU planning started the padding maps of sets it refuses");
+        });
+    }
+
+    /// A set whose padding is replaced while its map builds (its UV padding mode changed and back) does not
+    /// start a second map beside the one still being built
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_replaced_padding_still_holds_back_the_next_map() {
+        let (mut session, mut link, worker) = seam_padded_sets_and_one_worker(["3d", "3d"]);
+
+        worker.install(|| {
+            session.caches[0].dilation.prepare_on_worker();
+            execute(&mut session, "textureSet.settings", &json!({"ts":0,"uvPadding":"2d"})).unwrap();
+            execute(&mut session, "textureSet.settings", &json!({"ts":0,"uvPadding":"3d"})).unwrap();
+            assert!(session.caches[0].dilation.needs_seam_padding() && !session.caches[0].dilation.is_building(), "the test needs the replacement unbuilt");
+
+            link.plan_gpu_composites(&mut session, 0, false, false, &mut SceneSync::default(), 0.0);
+
+            let building = session.caches.iter().filter(|cache| cache.dilation.is_building()).count();
+            assert_eq!(building, 0, "a map started while the replaced padding's worker was still building");
         });
     }
 

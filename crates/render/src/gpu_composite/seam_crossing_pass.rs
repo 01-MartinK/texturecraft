@@ -96,7 +96,8 @@ impl SeamCrossingPass {
         }
 
         // The set's earlier list is replaced, not added to
-        let pairs = u64::try_from(crossings.pairs.len()).unwrap_or(u64::MAX);
+        // Only the pairs the display shows are uploaded
+        let pairs = u64::try_from(crossings.shown_count(shift)).unwrap_or(u64::MAX);
         ResidentCrossings::bytes_for(pairs, shift).saturating_sub(self.bytes(ts))
     }
 
@@ -121,6 +122,12 @@ impl SeamCrossingPass {
             self.resident.insert(ts, resident);
         }
         self.resident.get(&ts).ok_or_else(|| "The padding across UV seams is not on the GPU.".into())
+    }
+
+    /// Bytes a buffer of `bytes` for texture set `ts`'s source words adds: nothing while the one it has is large enough
+    pub(super) fn missing_words(&self, ts: usize, bytes: u64) -> u64 {
+        let held = self.words.get(&ts).map_or(0, wgpu::Buffer::size);
+        if held >= bytes { 0 } else { bytes - held }
     }
 
     /// Texture set `ts`'s buffer for the words of its reduced display's sources, `bytes` large

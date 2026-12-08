@@ -1326,17 +1326,26 @@ impl GpuCompositor {
             self.evict_for(ts, incoming);
         }
 
-        // The pass is out of the compositor while the sources composite, and back whatever happens
-        let mut pass = self.seam_crossing.take().unwrap_or_else(|| SeamCrossingPass::new(gpu.0));
-        let result = self.copy_across_seams(&mut pass, gpu, (ts, shift), (program, crossings, &regions), (&maps, occlusion, occlusion_word), submitted);
-        self.seam_crossing = Some(pass);
-        result
+        self.copy_across_seams(gpu, (ts, shift), (program, crossings, &regions), (&maps, occlusion, occlusion_word), submitted)
+    }
+
+    fn seam_pass(&mut self, device: &wgpu::Device) -> &mut SeamCrossingPass {
+        self.seam_crossing.get_or_insert_with(|| SeamCrossingPass::new(device))
+    }
+
+    /// Texture set `ts`'s buffer of `bytes` for the words of its reduced display's sources, after
+    /// older sets gave way for the increase over the one it holds
+    fn reserve_source_words(&mut self, device: &wgpu::Device, ts: usize, bytes: u64) -> wgpu::Buffer {
+        let missing = self.seam_pass(device).missing_words(ts, bytes);
+        if missing != 0 {
+            self.evict_for(ts, missing);
+        }
+        self.seam_pass(device).slot_words(device, ts, bytes)
     }
 
     /// Copy the padding texels of `crossings` that a composite of `regions` changes
     fn copy_across_seams(
         &mut self,
-        pass: &mut SeamCrossingPass,
         gpu: (&wgpu::Device, &wgpu::Queue),
         (ts, shift): (usize, u32),
         (program, crossings, regions): (&CompositeProgram, &super::SeamCrossings, &[CompositeRegion]),
@@ -1344,8 +1353,8 @@ impl GpuCompositor {
         submitted: &mut MipsDirty,
     ) -> Result<(), String> {
         let (device, _) = gpu;
-        let Some(update) = pass.plan(device, (ts, shift), crossings, regions, (maps, occlusion))? else { return Ok(()) };
-        let Some(exact) = &update.exact else { return pass.draw(gpu, &update, (None, (0, 0)), (maps, occlusion), submitted) };
+        let Some(update) = self.seam_pass(device).plan(device, (ts, shift), crossings, regions, (maps, occlusion))? else { return Ok(()) };
+        let Some(exact) = &update.exact else { return self.seam_pass(device).draw(gpu, &update, (None, (0, 0)), (maps, occlusion), submitted) };
 
         // The display holds the composite only at each block's first texel: the sources' tiles
         // composite at full resolution and their words are gathered from each band's working space
@@ -1357,8 +1366,8 @@ impl GpuCompositor {
             return Err("Padding across UV seams at a reduced display exceeds the adapter's storage-buffer limit.".into());
         }
 
-        let slot_words = pass.slot_words(device, ts, bytes);
-        let pipeline = pass.source_gather_pipeline(device);
+        let slot_words = self.reserve_source_words(device, ts, bytes);
+        let pipeline = self.seam_pass(device).source_gather_pipeline(device);
         let gather = SourceGather {
             regions: &exact.regions,
             texels: &exact.texels,
@@ -1385,7 +1394,7 @@ impl GpuCompositor {
         self.active_capture_bytes = outer_bytes;
         self.update_bytes = outer_update;
         composed?;
-        pass.draw(gpu, &update, (Some(&slot_words), (words, occlusion_word)), (maps, occlusion), submitted)
+        self.seam_pass(device).draw(gpu, &update, (Some(&slot_words), (words, occlusion_word)), (maps, occlusion), submitted)
     }
 
     pub(crate) fn material_cache_diagnostics(&self) -> (u64, MaterialCacheUse) {
@@ -3661,6 +3670,38 @@ mod tests {
         let seams = compositor.seam_crossing.as_ref().unwrap();
         assert_eq!(seams.bytes(0), 0, "the older set's list is evicted");
         assert!(seams.bytes(1) > 0, "the set just composited keeps its list");
+    }
+
+    /// A reduced display is charged for the pairs it shows, not for every pair of the set
+    #[test]
+    fn a_reduced_display_is_charged_for_the_pairs_it_shows() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let crossings = seam_crossings_of(4096);
+        let pass = super::super::SeamCrossingPass::new(&gpu.device);
+
+        // A display halved twice shows every fourth texel of every fourth row: rows 0 and 4 hold 256 such pairs
+        let full = pass.missing_bytes(0, 0, &crossings);
+        let reduced = pass.missing_bytes(0, 2, &crossings);
+
+        assert_eq!(full, super::super::resident_crossings::ResidentCrossings::bytes_for(4096, 0));
+        assert_eq!(reduced, super::super::resident_crossings::ResidentCrossings::bytes_for(256, 2));
+    }
+
+    /// Source words that outgrow the buffer a set holds make older sets give way before the buffer
+    /// is allocated, and a buffer that fits charges nothing
+    #[test]
+    fn source_words_make_room_before_they_are_allocated() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let mut compositor = two_cached_sets(&gpu, 64, crate::gpu_memory::GpuMemoryBudget::default());
+        compositor.seam_crossing = Some(super::super::SeamCrossingPass::new(&gpu.device));
+        assert!(compositor.baked.contains_key(&0) && compositor.baked.contains_key(&1), "both sets keep their inputs");
+        compositor.memory_budget = compositor.held_bytes() + 100;
+
+        compositor.reserve_source_words(&gpu.device, 1, 1000);
+
+        assert!(!compositor.baked.contains_key(&0), "the older set's inputs gave way for the words");
+        let seams = compositor.seam_crossing.as_ref().unwrap();
+        assert_eq!((seams.missing_words(1, 1000), seams.missing_words(1, 600), seams.missing_words(1, 1500)), (0, 0, 500));
     }
 
     /// A seam padding list whose padding map expired is freed with the other unused inputs, and so

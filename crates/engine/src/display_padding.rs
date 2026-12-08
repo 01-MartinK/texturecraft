@@ -118,6 +118,13 @@ impl DisplayPadding {
         self.worker_started && !self.is_ready()
     }
 
+    /// Whether any padding map is being built on a worker, also one of a padding that was replaced
+    /// meanwhile and keeps its memory until the worker ends: one map builds at a time
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn any_building() -> bool {
+        crate::worker_admission::WorkerAdmission::any_running()
+    }
+
     /// Why the worker failed, for the session log, when it did
     #[cfg(not(target_arch = "wasm32"))]
     pub fn worker_error(&self) -> Option<&str> {
@@ -143,7 +150,9 @@ impl DisplayPadding {
         let seam_geometry = self.seam_geometry.as_ref().map(Arc::downgrade);
         let failed = Arc::clone(&self.worker_failed);
         self.worker_started = true;
+        let admission = crate::worker_admission::WorkerAdmission::admit();
         rayon::spawn(move || {
+            let _admission = admission;
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let (Some(dense), Some(gbuf)) = (dense.upgrade(), gbuf.upgrade()) else { return };
                 let seam_geometry = seam_geometry.and_then(|geometry| geometry.upgrade());
@@ -217,6 +226,22 @@ mod tests {
     /// A map builder that panics, as hostile coverage data might make the real one do
     fn panicking_build(_: &UvGBuffer, _: (u32, u32), _: Option<&DisplaySeamGeometry>) -> PaddingMaps {
         panic!("injected failure")
+    }
+
+    /// A padding replaced while its map builds (another UV padding mode, a resized set) leaves
+    /// the worker running: it still counts, so no second map starts beside it
+    #[test]
+    fn a_replaced_padding_keeps_its_worker_counted() {
+        let worker = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+
+        // The worker runs nothing until the closure returns
+        worker.install(|| {
+            let mut padding = mixed_padding();
+            padding.prepare_on_worker();
+            drop(padding);
+
+            assert!(DisplayPadding::any_building());
+        });
     }
 
     /// A panic on the worker must not abort the process or leave the set waiting forever: the

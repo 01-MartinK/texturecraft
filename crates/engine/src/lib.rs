@@ -87,6 +87,8 @@ mod stroke_visibility;
 mod display_padding;
 mod display_seam_geometry;
 #[cfg(not(target_arch = "wasm32"))]
+mod worker_admission;
+#[cfg(not(target_arch = "wasm32"))]
 mod preserve;
 pub mod preset_cmds;
 pub mod preview;
