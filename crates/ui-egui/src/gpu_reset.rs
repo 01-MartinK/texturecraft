@@ -154,7 +154,7 @@ mod tests {
     fn a_driver_reset_saves_the_changed_project_to_a_copy_and_asks_to_reopen_it() {
         let folder = tempfile::tempdir().unwrap();
         let own = folder.path().join("own.tcraft");
-        let mut app = app(Session::new_project("hero", primitives::cube(1.0), "builtin:cube", None, 64).unwrap());
+        let mut app = app(Session::new_project("hero", primitives::cube(1.0), "builtin:cube", None, 128).unwrap());
         app.session.path = Some(own.display().to_string());
         app.session.modified = true;
         let autosave = folder.path().join("autosave");
@@ -177,7 +177,7 @@ mod tests {
     #[test]
     fn a_device_the_app_destroys_is_no_reset() {
         let folder = tempfile::tempdir().unwrap();
-        let mut app = app(Session::new_project("hero", primitives::cube(1.0), "builtin:cube", None, 64).unwrap());
+        let mut app = app(Session::new_project("hero", primitives::cube(1.0), "builtin:cube", None, 128).unwrap());
         app.session.modified = true;
 
         lose_device(&app, texturecraft_render::wgpu::DeviceLostReason::Destroyed);
