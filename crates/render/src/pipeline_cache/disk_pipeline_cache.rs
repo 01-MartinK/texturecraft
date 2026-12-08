@@ -288,6 +288,38 @@ mod tests {
     }
 
     #[test]
+    fn a_second_render_device_compiles_without_borrowing_the_first_devices_cache() {
+        use crate::cached_pipelines::CachedPipelines;
+
+        let Some(first) = device() else { return };
+        let folder = tempfile::tempdir().unwrap();
+        let owner = first.renderer.pipeline_compiles();
+        assert!(owner.open_cache(&first.device, folder.path(), "viewport"));
+
+        let adapter = crate::headless::adapter().unwrap();
+        let descriptor = wgpu::DeviceDescriptor { required_features: wgpu::Features::PIPELINE_CACHE, ..Default::default() };
+        let (second, _queue) = pollster::block_on(adapter.request_device(&descriptor)).unwrap();
+        let module = second.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl("@compute @workgroup_size(1) fn main() {}".into()),
+        });
+
+        crate::gpu_trace::compile_checked(&second, "independent shader", || {
+            second.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        })
+        .unwrap();
+
+        assert!(!owner.accepts_device(&second));
+    }
+
+    #[test]
     fn generator_and_neighbourhood_pipelines_have_disjoint_cache_keys() {
         use crate::gpu_composite::CompositeProgram;
         use std::sync::Arc;

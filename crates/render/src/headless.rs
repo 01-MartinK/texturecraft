@@ -19,26 +19,55 @@ pub struct Headless {
     pub(crate) shared_test_device: bool,
 }
 
+// Devices with pipeline caches need a common wgpu resource namespace
+static INSTANCE: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
+
+/// Use the window's resource namespace for independent bake and background render devices.
+pub fn use_window_instance(instance: &wgpu::Instance) -> bool {
+    INSTANCE.get_or_init(|| instance.clone()) == instance
+}
+
+fn instance(backends: wgpu::Backends) -> wgpu::Instance {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+    descriptor.backends = backends;
+    descriptor.memory_budget_thresholds = crate::gpu_memory::instance_thresholds();
+    wgpu::Instance::new(descriptor)
+}
+
 /// The adapter for work without a window (renders, path tracing, GPU baking). Like the desktop app,
 /// it honours `WGPU_ADAPTER_NAME` (part of the adapter's name or backend, any case) and `WGPU_POWER_PREF`
 /// (`high`, the default, `low` or `none`); the instance reads wgpu's other variables
 /// (`WGPU_BACKEND`, `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER`, ...).
 pub fn adapter() -> Result<wgpu::Adapter, String> {
-    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
-    descriptor.memory_budget_thresholds = crate::gpu_memory::instance_thresholds();
-    let instance = wgpu::Instance::new(descriptor);
+    let enabled = wgpu::Backends::from_env().unwrap_or_default() & wgpu::Instance::enabled_backend_features();
+    let shared = enabled - wgpu::Backends::GL;
+    let mut adapters = Vec::new();
+    if !shared.is_empty() {
+        let native = INSTANCE.get_or_init(|| instance(shared));
+        adapters = pollster::block_on(native.enumerate_adapters(shared));
+    }
+
+    // wgpu gives each GL adapter its own lock, but all adapters on one instance use the same EGL context
+    if enabled.contains(wgpu::Backends::GL) {
+        let gl = instance(wgpu::Backends::GL);
+        adapters.extend(pollster::block_on(gl.enumerate_adapters(wgpu::Backends::GL)));
+    }
+
+    let infos: Vec<_> = adapters.iter().map(wgpu::Adapter::get_info).collect();
     let power = wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::HighPerformance);
-    if let Ok(name) = std::env::var("WGPU_ADAPTER_NAME") {
-        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
-        let infos: Vec<wgpu::AdapterInfo> = adapters.iter().map(wgpu::Adapter::get_info).collect();
-        if let Some(a) = pick_adapter(&infos, &name, power).and_then(|i| adapters.into_iter().nth(i)) {
-            return Ok(a);
+    let named = std::env::var("WGPU_ADAPTER_NAME").ok().and_then(|name| {
+        let chosen = pick_adapter(&infos, &name, power);
+        if chosen.is_none() {
+            log::warn!("no GPU adapter matches WGPU_ADAPTER_NAME `{name}`; choosing by power preference");
         }
 
-        log::warn!("no GPU adapter matches WGPU_ADAPTER_NAME `{name}`; choosing by power preference");
-    }
-    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: power, ..Default::default() }))
-        .map_err(|e| format!("no GPU adapter: {e}"))
+        chosen
+    });
+    let chosen = named.or_else(|| match power {
+        wgpu::PowerPreference::None => Some(0),
+        _ => pick_adapter(&infos, "", power),
+    });
+    chosen.and_then(|i| adapters.into_iter().nth(i)).ok_or_else(|| format!("no GPU adapter for {enabled:?}"))
 }
 
 /// Which of `infos` `WGPU_ADAPTER_NAME=name` picks. Several adapters may match (the same GPU on two

@@ -6200,6 +6200,7 @@ dependencies = [
  "texturecraft-geom",
  "texturecraft-texel",
  "thiserror 2.0.21",
+ "winx",
  "zip",
 ]
 
