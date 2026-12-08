@@ -580,6 +580,7 @@ pub(crate) fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context, activity: A
         log::error!("GPU error: {e}");
         let mut r = sink.lock().unwrap_or_else(PoisonError::into_inner);
         let text = e.to_string();
+        crate::gpu_incident::record_error(&text);
         if r.errors.len() < MAX_GPU_ERRORS && !r.errors.contains(&text) {
             r.errors.push(text);
         }
@@ -587,6 +588,12 @@ pub(crate) fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context, activity: A
         // The UI may be idle: draw a frame to show it
         wake.request_repaint();
     }));
+
+    // A lost device fails every later GPU call: keep its reason for the crash report
+    rs.device.set_device_lost_callback(|reason, message| {
+        log::error!("GPU device lost ({reason:?}): {message}");
+        crate::gpu_incident::record_lost(reason, &message);
+    });
 
     #[cfg(not(target_arch = "wasm32"))]
     let mut renderer = Renderer::try_new_for_viewport(&rs.device, &rs.queue, rs.target_format)?;
@@ -612,6 +619,7 @@ pub(crate) fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context, activity: A
         diagnostics: diagnostics.clone(),
     });
     let info = rs.adapter.get_info();
+    crate::gpu_incident::record_adapter(&info);
     let dx12_override = dx12_composite_allowed(std::env::var(DX12_OVERRIDE_ENV).ok().as_deref(), std::env::var(DX12_COMPILER_ENV).ok().as_deref());
     let composite_refusal = gpu_composite_refusal(info.backend, info.device_type, dx12_override);
     if let Some(reason) = composite_refusal {

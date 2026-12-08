@@ -3,6 +3,7 @@ use super::PRE_PASS_CHUNK_WINDOWS;
 use super::below_cache::{BelowCache, CacheLayout, MATERIAL_CACHE_BATCH, MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState, PageCodec, RestoreRegion};
 use super::{FIRST_GENERATOR, MaterialCacheUse, MaterialUnderlay, generator_p2, generator_p3a, p3b};
 use super::{paint_tile_cache::PaintTileCache, paint_tile_plan::PaintTilePlan};
+use crate::buffer_init::BufferInit as _;
 use crate::gpu_memory::StagingBudget;
 use crate::mips_dirty::MipsDirty;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,12 +11,12 @@ use std::sync::{Mutex, PoisonError, mpsc};
 
 use super::{
     Arc, BTreeMap, BakeCache, BakedInputs, BandInputs, BandedInputs, COLOR_SELECTION_OPCODE, CompositePaintWindow, CompositePipelines, CompositeProgram,
-    CompositeRegion, Cow, CurvatureCache, CurvatureGpu, CurvatureInput, CurvatureLevels, CurvatureResources, DECAL_PROJECTION, DeviceExt, DisplayKind,
-    ENVIRONMENT_WORDS, FIELD_WORDS, GPU_PIPELINES_PENDING, GpuStencil, IMAGE_SOURCE_OPCODE, INPUT2, IdBake, IdBakeCache, IntoParallelIterator, LOOKUP_WORDS,
-    LateEnvironment, MAX_TILE_WORK_PER_SUBMISSION, Mesh, NeighbourhoodFilter, NeighbourhoodGpu, NeighbourhoodRegion, Operation, ParallelIterator,
-    ParallelSlice, ROWS, SEPARATE_MAPS, SurfaceCache, TILE_GENERATOR_OPCODE, TileImageAtlas, UvGBuffer, Vec3, WORKGROUP, Weak, WholeSetPass, Zeroable,
-    channel_slot, check_texel_work, chunk_paint, composite_band_size, coverage_word, field_bounds, input_rows, input_texture, max_paint_words, packages,
-    paint_windows, pipelines, pre_pass_budget, pre_pass_paint_words, scratch_limit, udim, validate_triangle_grid, write_input, write_separate_bakes,
+    CompositeRegion, Cow, CurvatureCache, CurvatureGpu, CurvatureInput, CurvatureLevels, CurvatureResources, DECAL_PROJECTION, DisplayKind, ENVIRONMENT_WORDS,
+    FIELD_WORDS, GPU_PIPELINES_PENDING, GpuStencil, IMAGE_SOURCE_OPCODE, INPUT2, IdBake, IdBakeCache, IntoParallelIterator, LOOKUP_WORDS, LateEnvironment,
+    MAX_TILE_WORK_PER_SUBMISSION, Mesh, NeighbourhoodFilter, NeighbourhoodGpu, NeighbourhoodRegion, Operation, ParallelIterator, ParallelSlice, ROWS,
+    SEPARATE_MAPS, SurfaceCache, TILE_GENERATOR_OPCODE, TileImageAtlas, UvGBuffer, Vec3, WORKGROUP, Weak, WholeSetPass, Zeroable, channel_slot,
+    check_texel_work, chunk_paint, composite_band_size, coverage_word, field_bounds, input_rows, input_texture, max_paint_words, packages, paint_windows,
+    pipelines, pre_pass_budget, pre_pass_paint_words, scratch_limit, udim, validate_triangle_grid, write_input, write_separate_bakes,
 };
 
 /// Bytes per texel a flatten capture writes: four f32 ([`super::FlattenCapture`])
@@ -259,18 +260,18 @@ impl GpuCompositor {
             immediate_size: 0,
         });
         let values = texturecraft_texel::srgb_lut().map(u32::from);
-        let lookup = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let lookup = device.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_composite_srgb"),
             contents: bytemuck::cast_slice(&values),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let uniform_coverage = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniform_coverage = device.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_composite_uniform_coverage"),
             contents: &[0; 4],
             usage: wgpu::BufferUsages::STORAGE,
         });
         let default_surface = input_texture(device, "tc_composite_empty_surface", (1, 1), 1, wgpu::TextureFormat::Rg32Uint).create_view(&Default::default());
-        let default_vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let default_vertices = device.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_composite_empty_vertices"),
             contents: &[0; 32],
             usage: wgpu::BufferUsages::STORAGE,

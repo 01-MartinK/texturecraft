@@ -1,5 +1,6 @@
 //! GPU brush coverage and projection. Only finished stroke tiles return to the document.
 
+use crate::buffer_init::BufferInit as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -11,7 +12,6 @@ use texturecraft_geom::{
 };
 use texturecraft_paint::{BrushAlpha, BrushSettings, CloneSource, EyeDepth, SmudgeSource, Stamp, UvStamp};
 use texturecraft_texel::{TILE, TileImage};
-use wgpu::util::DeviceExt;
 
 use crate::gpu_stencil::{self, GpuStencil};
 
@@ -127,11 +127,7 @@ fn buffer(device: &wgpu::Device, label: &str, size: u64, usage: wgpu::BufferUsag
 }
 
 fn storage<T: Pod>(device: &wgpu::Device, label: &str, data: &[T]) -> wgpu::Buffer {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some(label),
-        contents: bytemuck::cast_slice(data),
-        usage: wgpu::BufferUsages::STORAGE,
-    })
+    device.buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytemuck::cast_slice(data), usage: wgpu::BufferUsages::STORAGE })
 }
 
 fn tile_copy(texture: &wgpu::Texture, x: u32, y: u32) -> wgpu::TexelCopyTextureInfo<'_> {

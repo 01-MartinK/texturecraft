@@ -425,7 +425,7 @@ fn main() {
     let previous_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // A message box needs the main thread on macOS; other threads' panics are only logged
-        fatal(&format!("internal error: {info}"), std::thread::current().name() == Some("main"));
+        fatal(&format!("internal error: {info}{}", texturecraft_ui_egui::gpu_incident::crash_report()), std::thread::current().name() == Some("main"));
         previous_hook(info);
     }));
 

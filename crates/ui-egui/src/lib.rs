@@ -70,6 +70,7 @@ mod generator_section_rows;
 mod generator_slot;
 mod generator_wear_rows;
 pub mod gpu;
+pub mod gpu_incident;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod gpu_port_gate;
 mod gray_slider;

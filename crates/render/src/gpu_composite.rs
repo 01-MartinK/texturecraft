@@ -27,7 +27,6 @@ use crate::gpu_stencil::GpuStencil;
 use crate::gpu_tile_pattern::{TILE_GENERATOR_OPCODE, TileImageAtlas, TilePatterns};
 use crate::material_underlay::MaterialUnderlay;
 use crate::paint_window::CompositePaintWindow;
-use wgpu::util::DeviceExt;
 
 #[path = "gpu_generator_p1.rs"]
 mod generator_p1;

@@ -1,0 +1,74 @@
+//! What a crash report says about the GPU. After a driver reset or a lost device every later GPU
+//! call fails, often far from the cause, so the report names the adapter, why the device was
+//! lost and the GPU errors no error scope caught before.
+
+use std::sync::{Mutex, PoisonError, TryLockError};
+
+use texturecraft_render::wgpu;
+
+/// Most distinct uncaptured GPU errors a crash report lists
+const MAX_ERRORS: usize = 4;
+/// Longest error text a crash report quotes; wgpu errors can carry long shader dumps
+const MAX_ERROR_CHARS: usize = 300;
+
+static INCIDENT: Mutex<GpuIncident> = Mutex::new(GpuIncident { adapter: None, lost: None, errors: Vec::new() });
+
+/// The viewport device's adapter and what went wrong on it
+pub(crate) struct GpuIncident {
+    adapter: Option<String>,
+    lost: Option<String>,
+    errors: Vec<String>,
+}
+
+impl GpuIncident {
+    fn report(&self) -> String {
+        let mut lines = Vec::new();
+        if let Some(adapter) = &self.adapter {
+            lines.push(format!("GPU: {adapter}"));
+        }
+        if let Some(lost) = &self.lost {
+            lines.push(format!("The GPU device was lost: {lost}"));
+        }
+        lines.extend(self.errors.iter().map(|error| format!("GPU error before: {error}")));
+        lines.iter().map(|line| format!("\n{line}")).collect()
+    }
+}
+
+fn update(change: impl FnOnce(&mut GpuIncident)) {
+    change(&mut INCIDENT.lock().unwrap_or_else(PoisonError::into_inner));
+}
+
+/// The adapter the viewport draws with: name, backend, type and driver
+pub(crate) fn record_adapter(info: &wgpu::AdapterInfo) {
+    let driver = [info.driver.as_str(), info.driver_info.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" ");
+    let adapter = format!("{} ({:?}, {:?}, driver {})", info.name, info.backend, info.device_type, if driver.is_empty() { "unknown" } else { &driver });
+    update(|incident| incident.adapter = Some(adapter));
+}
+
+pub(crate) fn record_lost(reason: wgpu::DeviceLostReason, message: &str) {
+    let lost = if message.is_empty() { format!("{reason:?}") } else { format!("{reason:?}: {message}") };
+    update(|incident| incident.lost = Some(lost));
+}
+
+pub(crate) fn record_error(error: &str) {
+    let mut error = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((cut, _)) = error.char_indices().nth(MAX_ERROR_CHARS) {
+        error.truncate(cut);
+        error.push('…');
+    }
+    update(|incident| {
+        if incident.errors.len() < MAX_ERRORS && !incident.errors.contains(&error) {
+            incident.errors.push(error);
+        }
+    });
+}
+
+/// Lines to append to a crash report, each starting with a line break; empty before the GPU started
+pub fn crash_report() -> String {
+    // A panic while this thread holds the record must not wait for itself
+    match INCIDENT.try_lock() {
+        Ok(incident) => incident.report(),
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().report(),
+        Err(TryLockError::WouldBlock) => String::new(),
+    }
+}
