@@ -40,23 +40,6 @@ impl SeamCrossings {
         });
         Self { pairs, size, components, occlusion }
     }
-
-    /// The pairs a display halved `shift` times shows, as its texel indices: it shows each
-    /// 2^shift-th set texel, so only those padding texels, each with the display texel holding its
-    /// source (the source itself at full size)
-    pub(super) fn shown(&self, shift: u32) -> Vec<[u32; 2]> {
-        let width = self.size.0.max(1);
-        let display_width = (self.size.0 >> shift).max(1);
-        let skipped = (1 << shift) - 1;
-        let at = |texel: u32| (texel % width, texel / width);
-        let display = |(x, y): (u32, u32)| (y >> shift) * display_width + (x >> shift);
-        self.pairs
-            .iter()
-            .map(|&(texel, source)| (at(texel), at(source)))
-            .filter(|&((x, y), _)| x & skipped == 0 && y & skipped == 0)
-            .map(|(texel, source)| [display(texel), display(source)])
-            .collect()
-    }
 }
 
 /// The channel each component of `kind` shows, as `compose::display` packs it; None where it

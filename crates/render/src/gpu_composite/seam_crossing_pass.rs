@@ -1,7 +1,8 @@
+use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 
 use super::gpu_compositor::upload_composite_buffer;
-use super::resident_crossings::{CrossedList, ResidentCrossings, VALUE_BYTES};
+use super::resident_crossings::{CrossedList, PAIR_BYTES, ResidentCrossings, VALUE_BYTES};
 use super::{CompositeRegion, SeamCrossings};
 use crate::cached_pipelines::CachedPipelines as _;
 use crate::mips_dirty::MipsDirty;
@@ -18,10 +19,10 @@ pub(crate) struct SeamCrossingPass {
     gather_occlusion: Option<wgpu::ComputePipeline>,
     /// One per target format, written components and whether it multiplies in the padding texel's bake
     scatter: Vec<((wgpu::TextureFormat, wgpu::ColorWrites, bool), wgpu::RenderPipeline)>,
-    /// Each padding map's pairs on the device, at the display shift last drawn
-    resident: Vec<ResidentCrossings>,
-    /// The padding map and shift whose pairs the device cannot hold, with why, so an update does not build them again
-    refused: Option<(Weak<CrossedList>, u32, String)>,
+    /// Each texture set's padding map on the device, kept while the set's other inputs stay cached
+    resident: BTreeMap<usize, ResidentCrossings>,
+    /// The padding map whose pairs the device cannot hold, with why, so an update does not build them again
+    refused: Option<(Weak<CrossedList>, String)>,
 }
 
 impl SeamCrossingPass {
@@ -31,7 +32,7 @@ impl SeamCrossingPass {
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/seam_crossing.wgsl").into()),
         });
         let gather = gather_pipeline(device, &module, "gather");
-        Self { module, gather, gather_occlusion: None, scatter: Vec::new(), resident: Vec::new(), refused: None }
+        Self { module, gather, gather_occlusion: None, scatter: Vec::new(), resident: BTreeMap::new(), refused: None }
     }
 
     /// Free the uploaded lists
@@ -40,12 +41,66 @@ impl SeamCrossingPass {
         self.refused = None;
     }
 
+    /// Free texture set `ts`'s uploaded list
+    pub(super) fn release_set(&mut self, ts: usize) {
+        self.resident.remove(&ts);
+    }
+
+    /// Free the lists of the texture sets from `count` on
+    pub(super) fn retain_sets(&mut self, count: usize) {
+        self.resident.retain(|&ts, _| ts < count);
+    }
+
+    /// Free the lists whose padding map is gone
+    pub(super) fn release_unused(&mut self) {
+        self.resident.retain(|_, resident| !resident.orphaned());
+        if self.refused.as_ref().is_some_and(|(list, _)| list.strong_count() == 0) {
+            self.refused = None;
+        }
+    }
+
+    /// Bytes texture set `ts`'s list holds on the device
+    pub(super) fn bytes(&self, ts: usize) -> u64 {
+        self.resident.get(&ts).map_or(0, ResidentCrossings::bytes)
+    }
+
+    /// Bytes uploading `crossings` for texture set `ts` would add, none when it is on the device or refused
+    pub(super) fn missing_bytes(&self, ts: usize, crossings: &SeamCrossings) -> u64 {
+        let known = self.resident.get(&ts).is_some_and(|resident| resident.holds(&crossings.pairs)) || self.refused_reason(crossings).is_some();
+        if known { 0 } else { u64::try_from(crossings.pairs.len()).unwrap_or(u64::MAX).saturating_mul(PAIR_BYTES) }
+    }
+
+    fn refused_reason(&self, crossings: &SeamCrossings) -> Option<&str> {
+        let list = Arc::downgrade(&crossings.pairs);
+        self.refused.as_ref().filter(|(refused, _)| refused.ptr_eq(&list)).map(|(_, reason)| reason.as_str())
+    }
+
+    /// Texture set `ts`'s list on the device, uploaded when it holds another padding map or none
+    pub(super) fn resident_for(&mut self, device: &wgpu::Device, ts: usize, crossings: &SeamCrossings) -> Result<&ResidentCrossings, String> {
+        if !self.resident.get(&ts).is_some_and(|resident| resident.holds(&crossings.pairs)) {
+            if let Some(reason) = self.refused_reason(crossings) {
+                return Err(reason.to_owned());
+            }
+
+            // The set's earlier padding map is not shown any more
+            self.resident.remove(&ts);
+            let limits = device.limits();
+            let largest = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+            let resident = ResidentCrossings::new(device, &crossings.pairs, (crossings.size.0, largest))
+                .inspect_err(|reason| self.refused = Some((Arc::downgrade(&crossings.pairs), reason.clone())))?;
+            self.resident.insert(ts, resident);
+        }
+        self.resident.get(&ts).ok_or_else(|| "The padding across UV seams is not on the GPU.".into())
+    }
+
     /// Copy the crossing padding texels a composite of `regions` (set texels, none: the whole set)
-    /// touched in each display map of `maps`, in its components that cross, adding them to
-    /// `submitted`. `occlusion`: the composite's seam occlusion output when the Orm map needs it.
+    /// of texture set `ts` touched in each display map of `maps`, in its components that cross,
+    /// adding them to `submitted`. `occlusion`: the composite's seam occlusion output when the Orm
+    /// map needs it.
     pub(super) fn run(
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
+        ts: usize,
         crossings: &SeamCrossings,
         regions: &[CompositeRegion],
         (maps, occlusion): (&[(&wgpu::Texture, wgpu::ColorWrites, bool)], Option<&wgpu::Texture>),
@@ -56,39 +111,17 @@ impl SeamCrossingPass {
             return Ok(());
         }
 
-        // The display halves the set `shift` times (`display_dims`)
+        // A reduced display shows the composite only at each block's first texel, not at the sources the copy reads
         let (width, height) = (first.width(), first.height());
-        let shift = (0..u32::BITS)
-            .find(|&shift| ((crossings.size.0 >> shift).max(1), (crossings.size.1 >> shift).max(1)) == (width, height))
-            .ok_or("The display maps do not match the texture set's padding across UV seams.")?;
-        if maps.iter().any(|(texture, _, _)| (texture.width(), texture.height()) != (width, height))
+        if (width, height) != crossings.size
+            || maps.iter().any(|(texture, _, _)| (texture.width(), texture.height()) != (width, height))
             || occlusion.is_some_and(|texture| (texture.width(), texture.height()) != (width, height))
         {
-            return Err("The display maps do not match the texture set's padding across UV seams.".into());
+            return Err("Padding across UV seams needs display maps of the texture set's full size.".into());
         }
 
         // The pairs live on the device once; an update selects its tiles' pairs
-        self.resident.retain(|resident| !resident.orphaned());
-        let index = match self.resident.iter().position(|resident| resident.holds(&crossings.pairs, shift)) {
-            Some(index) => index,
-            None => {
-                if let Some((_, _, reason)) =
-                    self.refused.as_ref().filter(|(list, refused, _)| *refused == shift && list.ptr_eq(&Arc::downgrade(&crossings.pairs)))
-                {
-                    return Err(reason.clone());
-                }
-
-                // Another shift of the same map is not shown any more
-                self.resident.retain(|resident| !resident.lists(&crossings.pairs));
-                let limits = device.limits();
-                let largest = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-                let resident = ResidentCrossings::new(device, (&crossings.pairs, shift), crossings.shown(shift), (width, largest))
-                    .inspect_err(|reason| self.refused = Some((Arc::downgrade(&crossings.pairs), shift, reason.clone())))?;
-                self.resident.push(resident);
-                self.resident.len() - 1
-            }
-        };
-        let resident = &self.resident[index];
+        let resident = self.resident_for(device, ts, crossings)?;
         let Some((selected, count, written)) = resident.select(device, regions)? else { return Ok(()) };
         let (pairs, values) = (resident.pairs.clone(), resident.values.clone());
         let groups = count.div_ceil(GATHER_GROUP);

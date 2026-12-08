@@ -589,8 +589,8 @@ impl GpuCompositor {
         self.baked.get(&ts).is_some_and(|cache| cache.maps.iter().flatten().any(|cached| cached.upgrade().is_some_and(|cached| Arc::ptr_eq(&cached, map))))
     }
 
-    /// Bytes texture set `ts`'s cached inputs hold, its CPU material underlay and its micro height
-    /// captures' (`usize::MAX - ts`) included; the UV grids count once for all sets ([`Self::grid_bytes`])
+    /// Bytes texture set `ts`'s cached inputs hold, its CPU material underlay, its padding across UV
+    /// seams and its micro height captures' (`usize::MAX - ts`) included; the UV grids count once for all sets ([`Self::grid_bytes`])
     fn cached_bytes(&self, ts: usize) -> u64 {
         let key_bytes = |key: usize| {
             let baked = self.baked.get(&key).map_or(0, |cache| cache.bytes);
@@ -610,7 +610,8 @@ impl GpuCompositor {
         } else {
             0
         };
-        key_bytes(ts) + key_bytes(usize::MAX - ts) + below
+        let seams = self.seam_crossing.as_ref().map_or(0, |pass| pass.bytes(ts));
+        key_bytes(ts) + key_bytes(usize::MAX - ts) + below + seams
     }
 
     /// Bytes the UV surfaces (their vertices included) and coverage buffers of the tracked grids
@@ -794,6 +795,9 @@ impl GpuCompositor {
 
         self.tile_images.retain(|&ts, _| ts < count);
         self.underlays.retain(|&ts, _| ts < count);
+        if let Some(seams) = &mut self.seam_crossing {
+            seams.retain_sets(count);
+        }
         if self.below_cache.release_if(|ts| ts >= count) {
             self.release_warm_inputs();
         }
@@ -806,6 +810,9 @@ impl GpuCompositor {
 
         self.tile_images.retain(|_, atlas| atlas.is_live());
         self.underlays.retain(|_, (material, _)| material.strong_count() != 0);
+        if let Some(seams) = &mut self.seam_crossing {
+            seams.release_unused();
+        }
         if self.below_cache.release_if(|_| false) {
             self.release_warm_inputs();
         }
@@ -867,6 +874,9 @@ impl GpuCompositor {
 
         self.tile_images.remove(&ts);
         self.underlays.remove(&ts);
+        if let Some(seams) = &mut self.seam_crossing {
+            seams.release_set(ts);
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1231,11 +1241,12 @@ impl GpuCompositor {
         result
     }
 
-    /// After [`Self::compose`] drew `program`'s display maps `textures` for `region`, continue its
-    /// padding across UV seams ([`CompositeProgram::set_seam_crossings`]) in them
+    /// After [`Self::compose`] drew texture set `ts`'s display maps `textures` of `program` for
+    /// `region`, continue its padding across UV seams ([`CompositeProgram::set_seam_crossings`]) in them
     pub(crate) fn pad_across_seams(
         &mut self,
         gpu: (&wgpu::Device, &wgpu::Queue),
+        ts: usize,
         program: &CompositeProgram,
         region: Option<CompositeRegion>,
         textures: &[&wgpu::Texture],
@@ -1259,8 +1270,13 @@ impl GpuCompositor {
 
         // The seam occlusion output follows the display maps
         let occlusion = textures.get(DisplayKind::ALL.len()).copied().filter(|_| program.writes_seam_occlusion());
+        // The set's list counts against the budget like its other inputs, so older sets give way for it
+        let incoming = self.seam_crossing.get_or_insert_with(|| super::SeamCrossingPass::new(gpu.0)).missing_bytes(ts, crossings);
+        if incoming != 0 {
+            self.evict_for(ts, incoming);
+        }
         let pass = self.seam_crossing.get_or_insert_with(|| super::SeamCrossingPass::new(gpu.0));
-        pass.run(gpu, crossings, &regions, (&maps, occlusion), submitted)
+        pass.run(gpu, ts, crossings, &regions, (&maps, occlusion), submitted)
     }
 
     pub(crate) fn material_cache_diagnostics(&self) -> (u64, MaterialCacheUse) {
@@ -3516,5 +3532,59 @@ mod tests {
         let Some(gpu) = Headless::for_required_tests() else { return };
         let compositor = two_cached_sets(&gpu, 64, crate::gpu_memory::GpuMemoryBudget::default());
         assert!(compositor.baked.contains_key(&0) && compositor.baked.contains_key(&1), "both sets keep their inputs");
+    }
+
+    /// The padding map of a 512² set that lists `pairs` texels past seams
+    fn seam_crossings_of(pairs: u32) -> super::super::SeamCrossings {
+        super::super::SeamCrossings::new(Arc::new((0..pairs).map(|texel| (texel, texel + 1)).collect()), (512, 512), (false, false, false))
+    }
+
+    /// A megabyte setting counts the seam padding lists on the device and evicts the least recently
+    /// composited set's list with its other inputs, keeping the list of the set just composited
+    #[test]
+    fn a_chosen_budget_counts_and_evicts_seam_padding_lists() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let lists = [0, 1].map(|_| seam_crossings_of(1000));
+        let mut compositor = GpuCompositor::new(&gpu.device);
+        compositor.seam_crossing = Some(super::super::SeamCrossingPass::new(&gpu.device));
+        compositor.make_room(0);
+        compositor.seam_crossing.as_mut().unwrap().resident_for(&gpu.device, 0, &lists[0]).unwrap();
+        assert!(compositor.cached_bytes(0) > 0, "the list counts toward its set's cached bytes");
+
+        // Room for one list and a half: the second set's list pushes the first set's out
+        compositor.memory_budget = compositor.cached_bytes(0) * 3 / 2;
+        compositor.make_room(1);
+        assert!(compositor.seam_crossing.as_ref().unwrap().bytes(0) > 0, "the first list fits");
+        compositor.seam_crossing.as_mut().unwrap().resident_for(&gpu.device, 1, &lists[1]).unwrap();
+        compositor.make_room(1);
+
+        let seams = compositor.seam_crossing.as_ref().unwrap();
+        assert_eq!(seams.bytes(0), 0, "the older set's list is evicted");
+        assert!(seams.bytes(1) > 0, "the set just composited keeps its list");
+    }
+
+    /// A seam padding list whose padding map expired is freed with the other unused inputs, and so
+    /// are the lists of removed sets, while the lists of live sets stay for reuse
+    #[test]
+    fn expired_and_removed_seam_padding_lists_are_released() {
+        let Some(gpu) = Headless::for_required_tests() else { return };
+        let mut lists = [0, 1, 2].map(|_| Some(seam_crossings_of(16)));
+        let mut compositor = GpuCompositor::new(&gpu.device);
+        compositor.seam_crossing = Some(super::super::SeamCrossingPass::new(&gpu.device));
+        for (ts, crossings) in lists.iter().enumerate() {
+            compositor.seam_crossing.as_mut().unwrap().resident_for(&gpu.device, ts, crossings.as_ref().unwrap()).unwrap();
+        }
+        let held = |compositor: &GpuCompositor| [0, 1, 2].map(|ts| compositor.seam_crossing.as_ref().unwrap().bytes(ts) > 0);
+        assert_eq!(held(&compositor), [true; 3]);
+
+        // Set 0's padding map expires, as when another project replaces the one it belonged to
+        lists[0] = None;
+        compositor.release_unused_surfaces();
+
+        assert_eq!(held(&compositor), [false, true, true], "only the expired list is freed");
+
+        compositor.retain_texture_sets(2);
+
+        assert_eq!(held(&compositor), [false, true, false], "the removed set's list is freed");
     }
 }

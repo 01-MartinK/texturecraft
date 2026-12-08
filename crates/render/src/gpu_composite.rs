@@ -2690,94 +2690,127 @@ mod procedural_tests {
         assert!(reds[0] > reds[1], "missing AO leaves the ambient light at full strength in the gutter");
     }
 
-    /// Padding past a UV seam continues from the seam's other side as on the CPU, tangent-space
-    /// normals from their own island, an occlusion channel times the padding texel's own bake,
-    /// also where a partial update draws that padding again and on a halved display
-    #[test]
-    fn padding_continues_across_uv_seams_as_on_the_cpu() {
-        use super::oracle::{OracleCase, Tolerance, assert_matches_cpu};
+    /// The ball's second material has texels just past its seams at this size
+    const SEAM_SIZE: u32 = 512;
+    const SEAM_MATERIAL: usize = 1;
+    const SEAM_PADDING: u32 = 8;
+
+    /// The ball with the second material's padding across UV seams, and a padding texel that
+    /// continues from far across a seam
+    fn ball_padded_across_seams() -> (Arc<texturecraft_geom::Mesh>, texturecraft_compose::PaddingMaps, u32) {
         use texturecraft_compose::{PaddingMaps, SeamPaddingInput};
         use texturecraft_core::UvPaddingMode;
         use texturecraft_geom::UvSeam;
 
-        let Some(mut gpu) = Headless::for_required_tests() else { return };
-
-        // The ball's second material has texels just past its seams at this size
-        const SIZE: u32 = 512;
-        const MATERIAL: usize = 1;
-        const PADDING: u32 = 8;
         let mesh = Arc::new(primitives::material_ball());
-        let gbuf = UvGBuffer::new(&mesh, MATERIAL, SIZE, SIZE);
-        let seams = UvSeam::of_material(&mesh, MATERIAL);
-        let input = SeamPaddingInput::with_material_seams(&mesh, MATERIAL, &gbuf.tri, &seams);
+        let gbuf = UvGBuffer::new(&mesh, SEAM_MATERIAL, SEAM_SIZE, SEAM_SIZE);
+        let seams = UvSeam::of_material(&mesh, SEAM_MATERIAL);
+        let input = SeamPaddingInput::with_material_seams(&mesh, SEAM_MATERIAL, &gbuf.tri, &seams);
         let covered = gbuf.coverage_mask();
-        let padding = |mode| PaddingMaps::new(mode, &covered, (SIZE, SIZE), Some(PADDING), (SIZE, SIZE), Some(&input));
+        let padding = |mode| PaddingMaps::new(mode, &covered, (SEAM_SIZE, SEAM_SIZE), Some(SEAM_PADDING), (SEAM_SIZE, SEAM_SIZE), Some(&input));
         let (across, flat) = (padding(UvPaddingMode::Space3d), padding(UvPaddingMode::Space2d));
         let far_across = across.crossed.iter().find(|&&(texel, source)| {
-            let (x, y) = (texel % SIZE, texel / SIZE);
-            flat.source(false, x, y).is_some_and(|(flat_x, flat_y)| flat_x.abs_diff(source % SIZE) + flat_y.abs_diff(source / SIZE) > TILE)
+            let (x, y) = (texel % SEAM_SIZE, texel / SEAM_SIZE);
+            flat.source(false, x, y).is_some_and(|(flat_x, flat_y)| flat_x.abs_diff(source % SEAM_SIZE) + flat_y.abs_diff(source / SEAM_SIZE) > TILE)
         });
         let &(texel, _) = far_across.expect("some padding continues from far across a seam");
+        (mesh, across, texel)
+    }
 
-        // Paint that changes across the atlas in 2x2 blocks, so the two sides of a seam differ and a halved display shows each block
-        let painted = |occlusion: bool| {
-            let mut channels = vec![Channel::BaseColor, Channel::Roughness, Channel::Normal, Channel::Height];
-            channels.extend(occlusion.then_some(Channel::AmbientOcclusion));
-            let mut project = Project::new("Seam padding", "builtin:material_ball");
-            let mut set = TextureSet::new("Ball", MATERIAL, SIZE);
-            set.channels.retain(|(channel, _)| channels.contains(channel));
-            set.channels.extend(occlusion.then(|| (Channel::AmbientOcclusion, texturecraft_core::ChannelFormat::default_for(Channel::AmbientOcclusion))));
-            project.texture_sets.push(set);
-            let paint = project.alloc_id();
-            project.insert_layer(0, Layer::new(paint, "Paint", LayerKind::Paint, &channels), None, false).unwrap();
-            let mut pixels = PixelStore::default();
-            for y in 0..SIZE {
-                for x in 0..SIZE {
-                    let (u, v) = ((x & !1) as f32 / SIZE as f32, (y & !1) as f32 / SIZE as f32);
-                    pixels.layer_mut(paint, Channel::BaseColor, (SIZE, SIZE)).set(x, y, &[to_u16(u), to_u16(v), to_u16(0.3), u16::MAX]);
-                    pixels.layer_mut(paint, Channel::Roughness, (SIZE, SIZE)).set(x, y, &[to_u16(v), u16::MAX]);
-                    pixels.layer_mut(paint, Channel::Normal, (SIZE, SIZE)).set(x, y, &[to_u16(0.3 + 0.4 * u), to_u16(0.7 - 0.4 * v), to_u16(0.9), u16::MAX]);
-                    pixels.layer_mut(paint, Channel::Height, (SIZE, SIZE)).set(x, y, &[to_u16(u * v), u16::MAX]);
-                    if occlusion {
-                        pixels.layer_mut(paint, Channel::AmbientOcclusion, (SIZE, SIZE)).set(x, y, &[to_u16(0.2 + 0.7 * v), u16::MAX]);
-                    }
+    /// The ball's second material painted with values that change at every texel, so the two sides of a seam differ
+    fn ball_painted_for_seams(occlusion: bool) -> (Project, PixelStore) {
+        let mut channels = vec![Channel::BaseColor, Channel::Roughness, Channel::Normal, Channel::Height];
+        channels.extend(occlusion.then_some(Channel::AmbientOcclusion));
+        let mut project = Project::new("Seam padding", "builtin:material_ball");
+        let mut set = TextureSet::new("Ball", SEAM_MATERIAL, SEAM_SIZE);
+        set.channels.retain(|(channel, _)| channels.contains(channel));
+        set.channels.extend(occlusion.then(|| (Channel::AmbientOcclusion, texturecraft_core::ChannelFormat::default_for(Channel::AmbientOcclusion))));
+        project.texture_sets.push(set);
+        let paint = project.alloc_id();
+        project.insert_layer(0, Layer::new(paint, "Paint", LayerKind::Paint, &channels), None, false).unwrap();
+        let mut pixels = PixelStore::default();
+        let size = (SEAM_SIZE, SEAM_SIZE);
+        for y in 0..SEAM_SIZE {
+            for x in 0..SEAM_SIZE {
+                let (u, v) = (x as f32 / SEAM_SIZE as f32, y as f32 / SEAM_SIZE as f32);
+                pixels.layer_mut(paint, Channel::BaseColor, size).set(x, y, &[to_u16(u), to_u16(v), to_u16(0.3), u16::MAX]);
+                pixels.layer_mut(paint, Channel::Roughness, size).set(x, y, &[to_u16(v), u16::MAX]);
+                pixels.layer_mut(paint, Channel::Normal, size).set(x, y, &[to_u16(0.3 + 0.4 * u), to_u16(0.7 - 0.4 * v), to_u16(0.9), u16::MAX]);
+                pixels.layer_mut(paint, Channel::Height, size).set(x, y, &[to_u16(u * v), u16::MAX]);
+                if occlusion {
+                    pixels.layer_mut(paint, Channel::AmbientOcclusion, size).set(x, y, &[to_u16(0.2 + 0.7 * v), u16::MAX]);
                 }
             }
-            (project, pixels)
-        };
+        }
+        (project, pixels)
+    }
 
-        // A baked occlusion that changes across the atlas per texel: the padding texel's own shows in the Orm map
-        let occlusion = (0..SIZE * SIZE).map(|index| 0.3 + 0.6 * (index % SIZE) as f32 / SIZE as f32).collect();
-        let occluded = BakedMaps { resolution: SIZE, maps: BTreeMap::from([(BakedMap::AmbientOcclusion, Arc::new(occlusion))]) };
-        let (unbaked, images) = (BakedMaps::default(), ImageStore::default());
+    /// A baked occlusion that changes across the atlas per texel: the padding texel's own shows in the Orm map
+    fn baked_occlusion_for_seams() -> BakedMaps {
+        let occlusion = (0..SEAM_SIZE * SEAM_SIZE).map(|index| 0.3 + 0.6 * (index % SEAM_SIZE) as f32 / SEAM_SIZE as f32).collect();
+        BakedMaps { resolution: SEAM_SIZE, maps: BTreeMap::from([(BakedMap::AmbientOcclusion, Arc::new(occlusion))]) }
+    }
 
-        // A halved display shows the display texel holding each source: the source's own block, unless that texel is off the island
-        let off_island = across
-            .crossed
-            .iter()
-            .filter(|&&(texel, source)| {
-                let grid = ((source % SIZE) & !1, (source / SIZE) & !1);
-                (texel % SIZE).is_multiple_of(2) && (texel / SIZE).is_multiple_of(2) && !covered[(grid.1 * SIZE + grid.0) as usize]
-            })
-            .count();
+    /// Padding past a UV seam continues from the seam's other side as on the CPU, tangent-space
+    /// normals from their own island, an occlusion channel times the padding texel's own bake,
+    /// also where a partial update draws that padding again
+    #[test]
+    fn padding_continues_across_uv_seams_as_on_the_cpu() {
+        use super::oracle::{OracleCase, Tolerance, assert_matches_cpu};
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let (mesh, across, texel) = ball_padded_across_seams();
+        let (unbaked, occluded, images) = (BakedMaps::default(), baked_occlusion_for_seams(), ImageStore::default());
         let cases = [
-            (false, &unbaked, 0, "padding across UV seams"),
-            (false, &occluded, 0, "padding across UV seams over baked occlusion"),
-            (true, &occluded, 0, "padding an occlusion channel across UV seams over baked occlusion"),
-            (true, &occluded, 1, "padding across UV seams on a halved display"),
+            (false, &unbaked, "padding across UV seams"),
+            (false, &occluded, "padding across UV seams over baked occlusion"),
+            (true, &occluded, "padding an occlusion channel across UV seams over baked occlusion"),
         ];
-        for (occlusion, baked, shift, label) in cases {
-            let (project, pixels) = painted(occlusion);
+        for (occlusion, baked, label) in cases {
+            let (project, pixels) = ball_painted_for_seams(occlusion);
             let mut case = OracleCase::new(&project, &pixels, baked, &images, &mesh);
-            case.padding = Some((&across, PADDING));
-            case.shift = shift;
+            case.padding = Some((&across, SEAM_PADDING));
 
             // The tile holding the padding texel, which a partial update composites from island edges first
-            case.region = CompositeRegion::from_tiles([(texel % SIZE / TILE, texel / SIZE / TILE)]);
+            case.region = CompositeRegion::from_tiles([(texel % SEAM_SIZE / TILE, texel / SEAM_SIZE / TILE)]);
 
-            let tolerance = if shift == 0 { Tolerance::POINT } else { Tolerance::POINT.with_flips(off_island) };
-            assert_matches_cpu(&mut gpu, &case, tolerance, label);
+            assert_matches_cpu(&mut gpu, &case, Tolerance::POINT, label);
         }
+    }
+
+    /// A composite that runs out of GPU memory and is retried still pads across seams as on the CPU
+    #[test]
+    fn padding_continues_across_uv_seams_after_a_retried_composite() {
+        use super::oracle::{OracleCase, Tolerance, assert_matches_cpu};
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let (mesh, across, _) = ball_padded_across_seams();
+        let (project, pixels) = ball_painted_for_seams(true);
+        let (occluded, images) = (baked_occlusion_for_seams(), ImageStore::default());
+        let mut case = OracleCase::new(&project, &pixels, &occluded, &images, &mesh);
+        case.padding = Some((&across, SEAM_PADDING));
+
+        gpu.renderer.fail_next_gpu_attempts(1);
+        assert_matches_cpu(&mut gpu, &case, Tolerance::POINT, "padding across UV seams after a retried composite");
+    }
+
+    /// A display halved for the viewport holds the composite only at each block's first texel, not
+    /// at the sources the copy reads, so the copy refuses it and the CPU pads that display
+    #[test]
+    fn padding_across_uv_seams_refuses_a_halved_display() {
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let (mesh, across, _) = ball_padded_across_seams();
+        let (project, pixels) = ball_painted_for_seams(false);
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, SEAM_MATERIAL, SEAM_SIZE, SEAM_SIZE));
+        gpu.renderer.set_display_shift(1);
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((SEAM_SIZE, SEAM_SIZE), SEAM_MATERIAL)], SEAM_MATERIAL + 1);
+        let mut program = CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
+        program.set_surface_inputs(&mesh, &gbuf, Some(&BakedMaps::default())).unwrap();
+        program.set_seam_crossings(across.crossed.clone(), (SEAM_SIZE, SEAM_SIZE));
+
+        let refused = gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program);
+
+        assert!(refused.is_err_and(|reason| reason.contains("full size")), "the copy must not read a halved display's block texels as its sources");
     }
 
     #[test]

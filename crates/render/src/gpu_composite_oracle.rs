@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use texturecraft_compose::eval::{Composite, Inputs, composite_tiles, mask_image_sized, pad_tiles};
-use texturecraft_compose::{BakedMaps, DisplayKind, ImageStore, PaddingMaps, PixelStore, display_tile_bytes};
+use texturecraft_compose::{BakedMaps, DisplayKind, ImageStore, PaddingMaps, PixelStore, tile_bytes};
 use texturecraft_core::{Channel, ContentsOffset, Effect, EffectKind, Fill, Layer, LayerId, LayerKind, Mask, MaskBackground, Project, Source, TextureSet};
 use texturecraft_geom::{Mesh, UvGBuffer};
 use texturecraft_texel::TILE;
@@ -73,7 +73,6 @@ pub(crate) fn assert_matches_cpu(gpu: &mut Headless, case: &OracleCase, toleranc
 
     let sets: Vec<_> = case.project.texture_sets.iter().map(|set| (set.size(), set.material)).collect();
     let materials = case.project.texture_sets.iter().map(|set| set.material + 1).max().unwrap_or(1);
-    gpu.renderer.set_display_shift(case.shift);
     gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &sets, materials);
     let mut program = CompositeProgram::try_compile_region(case.project, case.pixels, case.ts, None).unwrap_or_else(|reason| panic!("{label}: {reason}"));
     if let Some((_, radius)) = case.padding {
@@ -86,24 +85,21 @@ pub(crate) fn assert_matches_cpu(gpu: &mut Headless, case: &OracleCase, toleranc
     program.set_tile_images(case.images);
     gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, case.ts, &program).unwrap_or_else(|error| panic!("{label}: {error}"));
     let kinds: Vec<DisplayKind> = DisplayKind::ALL.into_iter().filter(|&kind| program.writes_display(kind)).collect();
-
-    // The display shows each 2^shift-th texel, as the viewport's tiles do
-    let (display_width, display_height, display_tile) = (width >> case.shift, height >> case.shift, TILE >> case.shift);
     let read = |gpu: &Headless, kind: DisplayKind| {
         let texture = gpu.renderer.display_textures()[case.ts][kind as usize];
         let (w, h, bytes) = Readback::blocking(&gpu.device, &gpu.queue, texture).unwrap_or_else(|| panic!("{label}: {kind:?} readback"));
 
         // A neutral program displays one texel
-        if (w, h) == (1, 1) { bytes.repeat((display_width * display_height) as usize) } else { bytes }
+        if (w, h) == (1, 1) { bytes.repeat((width * height) as usize) } else { bytes }
     };
     let full: Vec<Vec<u8>> = kinds.iter().map(|&kind| read(&*gpu, kind)).collect();
     for (&kind, actual) in kinds.iter().zip(&full) {
         let bytes = kind.bytes_per_texel();
         let mut expected = vec![0; actual.len()];
         for &(tx, ty) in &tiles {
-            let tile = display_tile_bytes(&oracle, case.baked, texturecraft_core::AoMixing::Multiply, kind, tx, ty, case.shift);
-            for (y, row) in tile.chunks_exact(display_tile as usize * bytes).enumerate() {
-                let start = ((ty * display_tile + y as u32) * display_width + tx * display_tile) as usize * bytes;
+            let tile = tile_bytes(&oracle, case.baked, texturecraft_core::AoMixing::Multiply, kind, tx, ty);
+            for (y, row) in tile.chunks_exact(TILE as usize * bytes).enumerate() {
+                let start = ((ty * TILE + y as u32) * width + tx * TILE) as usize * bytes;
                 expected[start..start + row.len()].copy_from_slice(row);
             }
         }
