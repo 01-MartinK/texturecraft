@@ -4418,8 +4418,7 @@ mod tests {
         // are smaller than the compositor's 16 KiB sRGB lookup
         let adapter = crate::headless::adapter().unwrap();
         let limits = wgpu::Limits { max_buffer_size: 4096, max_storage_buffer_binding_size: 4096, ..adapter.limits() };
-        let (device, _queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() })).unwrap();
+        let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() })).unwrap();
         let (compiles, cache_bytes) = (Arc::new(crate::PipelineCompiles::default()), Arc::default());
         let mut slot = None;
 
