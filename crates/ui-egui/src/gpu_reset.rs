@@ -177,11 +177,8 @@ mod tests {
             return true;
         }
 
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture"])
-            .env(CHILD_TEST, name)
-            .status()
-            .unwrap();
+        let status =
+            std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name, "--nocapture"]).env(CHILD_TEST, name).status().unwrap();
         assert!(status.success(), "{name} returned {status}");
         false
     }
