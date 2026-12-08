@@ -59,6 +59,10 @@ mod tests {
 
     #[test]
     fn a_lost_device_returns_a_buffer_instead_of_closing_the_app() {
+        // Holds the GPU turn (and skips without a hardware GPU) until this test's own device is gone;
+        // the device below is declared after it, so it drops first
+        let Some(_gpu) = crate::headless::Headless::for_required_tests() else { return };
+
         // Its own device: the tests share the default one
         let adapter = crate::headless::adapter().unwrap();
         let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
