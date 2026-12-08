@@ -2290,6 +2290,14 @@ impl Renderer {
         result
     }
 
+    /// Whether `program` writes a display map whose texture is not the set's display size
+    fn redraw_resized(&self, ts: usize, program: &CompositeProgram) -> bool {
+        let Some(set) = self.sets.get(ts) else { return false };
+
+        let size = display_dims(set.size, set.shift);
+        DisplayKind::ALL.iter().zip(&set.tex).any(|(&kind, old)| program.writes_display(kind) && (old.texture.width(), old.texture.height()) != size)
+    }
+
     fn composite_with_retry(
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
@@ -2307,6 +2315,18 @@ impl Renderer {
             if let Err(error) = &ready
                 && self.retry_compositor_build(error, program, retry)
             {
+                // A staged redraw resumes with its maps still allocated: release them as the composite's
+                // retry does, and let the next frame draw the rows again
+                if let Some(job) = redraw.as_deref_mut() {
+                    let resized = self.redraw_resized(ts, program);
+                    job.maps.clear();
+                    job.next_row = 0;
+                    job.submission = None;
+                    job.in_place = !resized;
+                    wake();
+                    return Err(MATERIAL_REDRAW_PENDING.into());
+                }
+
                 ready = self.composite_pipelines_ready(device, program);
             }
             if !ready? {
@@ -4553,6 +4573,39 @@ mod tests {
             assert!(crate::gpu_memory::is_out_of_memory(&error), "the {label}: {error}");
             h.renderer.set_asynchronous_compile(false);
         }
+    }
+
+    /// A staged redraw that resumes without a compositor frees its staged maps before the build is
+    /// retried, and draws its rows again on the next frame
+    #[test]
+    fn a_compositor_build_retry_releases_the_staged_redraw() {
+        let Some(mut h) = Headless::for_required_tests() else { return };
+        let mut project = texturecraft_core::Project::new("Staged build retry", "builtin:plane");
+        project.texture_sets.push(texturecraft_core::TextureSet::new("Plane", 0, 64));
+        let id = project.alloc_id();
+        let color = texturecraft_core::Source::Uniform([0.6, 0.3, 0.2]);
+        let fill = texturecraft_core::Fill { sources: [(texturecraft_core::Channel::BaseColor, color)].into(), ..Default::default() };
+        let layer = texturecraft_core::Layer::new(id, "Fill", texturecraft_core::LayerKind::Fill(fill), &[texturecraft_core::Channel::BaseColor]);
+        project.insert_layer(0, layer, None, false).unwrap();
+        let program = crate::gpu_composite::CompositeProgram::try_compile_region(&project, &Default::default(), 0, None).unwrap();
+        h.renderer.set_texture_sets(&h.device, &h.queue, &[((64, 64), 0)], 1);
+        h.renderer.set_asynchronous_compile(true);
+        let mut job = MaterialRedraw::default();
+        job.maps = vec![Tex::new(&h.device, "tc_staged_test", 64, 64, display_format(DisplayKind::BaseColor), 1)];
+        job.next_row = 32;
+        *h.renderer.compositor_slot() = None;
+        h.renderer.fail_next_compositor_builds(1);
+        let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wake = woken.clone();
+
+        let result =
+            h.renderer.composite_step(&h.device, &h.queue, 0, &program, Some(&mut job), move || wake.store(true, std::sync::atomic::Ordering::Relaxed));
+
+        assert_eq!(result, Err(MATERIAL_REDRAW_PENDING.to_string()));
+        assert!(job.maps.is_empty(), "the staged maps are released before the build is retried");
+        assert_eq!(job.next_row, 0, "the redraw starts again at its first row");
+        assert!(woken.load(std::sync::atomic::Ordering::Relaxed), "the next frame is requested");
+        h.renderer.set_asynchronous_compile(false);
     }
 
     /// A compositor whose buffers the device refuses is an error of its own, and none is kept
