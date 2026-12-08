@@ -1936,10 +1936,10 @@ impl Renderer {
             brush.forget_failed_start();
         }
 
-        // A GPU error may have hit the micro maps the pickup composite built (an atlas never filled)
-        // and the next stroke would find them cached
+        // A GPU error may have hit an input the pickup composite built (a micro atlas or field array
+        // never filled): free them all, as the composite's allocation retry does
         if stroke.is_err() {
-            compositor.release_micro_maps();
+            compositor.release_all_inputs();
         }
         self.compositor = Some(compositor);
         self.brush = Some(brush);

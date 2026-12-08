@@ -216,7 +216,8 @@ fn releasing_sets_drops_their_micro_maps() {
 }
 
 /// A GPU error while a brush stroke starts leaves no micro maps cached: an upload that failed would
-/// otherwise stay in the cache unfilled, and the next stroke would read it
+/// otherwise stay in the cache unfilled, and the next stroke would read it (every other cached input
+/// is freed the same way)
 #[test]
 fn a_failed_brush_start_drops_the_micro_maps() {
     let Some(mut gpu) = headless() else { return };

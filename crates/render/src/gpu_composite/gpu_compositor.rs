@@ -816,13 +816,6 @@ impl GpuCompositor {
         }
     }
 
-    /// Drop every texture set's micro maps, for a GPU error that may have left one built on an invalid buffer
-    pub(crate) fn release_micro_maps(&mut self) {
-        if let Some(micro) = &mut self.micro {
-            micro.retain_texture_sets(0);
-        }
-    }
-
     pub(crate) fn clear_baked_inputs(&mut self) {
         if let Some(micro) = &mut self.micro {
             micro.retain_texture_sets(0);
