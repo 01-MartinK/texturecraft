@@ -772,6 +772,9 @@ pub struct Renderer {
     shadow_pipeline: wgpu::RenderPipeline,
     compositor: Option<GpuCompositor>,
     composite_inputs_changed: bool,
+    /// The material cache bytes the last cache sample counted: a copy that completes later on the GPU
+    /// changes them without a renderer call
+    sampled_material_bytes: u64,
     paint_retries: BTreeMap<(usize, CompositeOutput), PaintRetry>,
     /// How much GPU memory the compositor's cached inputs may hold (`set_memory_budget`)
     memory_budget: crate::gpu_memory::GpuMemoryBudget,
@@ -1535,6 +1538,7 @@ impl Renderer {
             mip_pipelines: HashMap::new(),
             compositor: None,
             composite_inputs_changed: true,
+            sampled_material_bytes: 0,
             paint_retries: BTreeMap::new(),
             memory_budget: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -2008,12 +2012,13 @@ impl Renderer {
 
     /// Whether a viewport cache report is due. Callers can limit how often they count the inputs.
     pub fn composite_inputs_changed(&self) -> bool {
-        self.composite_inputs_changed
+        self.composite_inputs_changed || self.material_cache_bytes.load(std::sync::atomic::Ordering::Relaxed) != self.sampled_material_bytes
     }
 
     /// Bytes counted by the compositor's input-cache eviction, excluding other GPU allocations.
     pub fn sample_composite_input_bytes(&mut self) -> u64 {
         self.composite_inputs_changed = false;
+        self.sampled_material_bytes = self.material_cache_bytes.load(std::sync::atomic::Ordering::Relaxed);
         self.compositor.as_ref().map_or(0, GpuCompositor::held_bytes)
     }
 
@@ -4253,6 +4258,22 @@ mod tests {
             assert!(!compositor.last_use.contains_key(&1), "the {label} freed the other set's cached inputs");
             assert!(compositor.last_use.contains_key(&0), "the {label} counts toward the budget");
         }
+    }
+
+    /// A material page copy that finishes on the GPU after the frame lowers the held bytes with no renderer call
+    #[test]
+    fn a_material_cache_change_from_a_gpu_callback_makes_the_cache_report_due() {
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        gpu.renderer.sample_composite_input_bytes();
+        assert!(!gpu.renderer.composite_inputs_changed());
+
+        gpu.renderer.material_cache_bytes.store(4096, std::sync::atomic::Ordering::Relaxed);
+        assert!(gpu.renderer.composite_inputs_changed());
+        gpu.renderer.sample_composite_input_bytes();
+        assert!(!gpu.renderer.composite_inputs_changed());
+
+        gpu.renderer.material_cache_bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(gpu.renderer.composite_inputs_changed());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
