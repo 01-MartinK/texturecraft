@@ -1,9 +1,8 @@
 //! How much GPU memory TextureCraft's cached GPU inputs may hold, and how a lack of it is told apart.
 //!
-//! Linux relies on the graphics driver to accept or reject allocations. Other platforms also apply
-//! [`OS_BUDGET_PERCENT`] where wgpu supports a system budget (Vulkan with `VK_EXT_memory_budget`, D3D12).
-//! In Auto the cached inputs grow until an allocation fails, then the compositor frees its caches
-//! and tries once more. A megabyte setting additionally evicts the least recently used texture sets'
+//! Every platform relies on the graphics driver to accept or reject allocations. In Auto the
+//! cached inputs grow until an allocation fails, then the compositor frees its caches and tries
+//! once more. A megabyte setting additionally evicts the least recently used texture sets'
 //! inputs past [`GpuMemoryBudget::bytes`].
 
 mod gpu_memory_budget;
@@ -13,18 +12,16 @@ pub(crate) mod upload_budget;
 
 pub use gpu_memory_budget::GpuMemoryBudget;
 
-/// Percent of the operating system's GPU memory budget at which wgpu starts refusing new
-/// allocations, leaving the rest to the system and other apps
-pub const OS_BUDGET_PERCENT: u8 = 90;
-
 /// How an error caused by a lack of GPU memory starts
 const OUT_OF_MEMORY: &str = "Not enough GPU memory";
 
-/// The optional early refusal threshold for desktop and headless devices.
+/// The memory budget thresholds for desktop and headless devices: none, so wgpu refuses no
+/// allocation the driver would accept.
 pub fn instance_thresholds() -> wgpu::MemoryBudgetThresholds {
-    // wgpu's Vulkan budget check can reject the 208-byte device setup buffer when a host-visible heap reports usage above budget
-    // On Linux, let the driver try the allocation. See https://github.com/gfx-rs/wgpu/issues/9745
-    wgpu::MemoryBudgetThresholds { for_resource_creation: (!cfg!(target_os = "linux")).then_some(OS_BUDGET_PERCENT), for_device_loss: None }
+    // wgpu's budget check refuses even a 48-byte uniform buffer when a host-visible heap reports
+    // usage above budget (Vulkan on Linux and Windows), see https://github.com/gfx-rs/wgpu/issues/9745.
+    // The instance serves every backend, so the check cannot stay on for D3D12 alone.
+    wgpu::MemoryBudgetThresholds { for_resource_creation: None, for_device_loss: None }
 }
 
 /// Discrete Vulkan adapters can have a small host-visible heap even with plenty of free VRAM.
