@@ -52,6 +52,8 @@ pub(super) struct SetCompositor {
     pub(super) missed: Arc<AtomicBool>,
     /// Whether the renderer has drawn the current hybrid material.
     pub(super) underlay_drawn: Option<Arc<AtomicBool>>,
+    /// The padding texels past UV seams the current program continues, None while it pads from island edges
+    seam_crossings: Option<Arc<Vec<(u32, u32)>>>,
 }
 
 /// A solid top fill replaces every enabled channel. Draw it alone while the original
@@ -72,6 +74,26 @@ fn covering_fill(project: &texturecraft_engine::core::Project, ts: usize) -> Opt
         && fill.sources.values().all(|source| matches!(source, Source::Uniform(_)))
         && set.channels.iter().all(|(channel, _)| layer.blend(*channel) == Some(ChannelBlend::default())))
     .then_some(id)
+}
+
+/// Why a set padded across UV seams composites on the CPU, when it must: its display at `material_shift`
+/// lacks texels the padding copies, or its padding would mix a baked occlusion the GPU's copy loses
+fn seam_padding_refusal(session: &Session, ts: usize, cache: &texturecraft_engine::SetCache, material_shift: u32) -> Option<&'static str> {
+    use texturecraft_engine::core::{AoMixing, BakedMap, Channel};
+
+    if material_shift != 0 {
+        return Some(n_("Padding across UV seams at a reduced viewport texture size uses CPU compositing."));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if cache.dilation.worker_error().is_some() {
+        return Some(n_("The padding map across UV seams failed to build, so the display uses CPU compositing."));
+    }
+
+    let set = session.doc.project.texture_sets.get(ts)?;
+    let baked_occlusion = session.doc.baked.get(&ts).is_some_and(|baked| baked.maps.get(&BakedMap::AmbientOcclusion).is_some_and(|map| !map.is_empty()));
+    (set.has_channel(Channel::AmbientOcclusion) && set.ao_mixing == AoMixing::Multiply && baked_occlusion)
+        .then_some(n_("Padding across UV seams of an Ambient Occlusion channel over baked occlusion uses CPU compositing."))
 }
 
 impl SetCompositor {
@@ -207,12 +229,17 @@ impl SetCompositor {
             return Err(GPU_COMPOSITE_REFUSED);
         }
 
-        if mask.is_none() && cache.dilation.needs_seam_padding() {
-            let reason = n_("Padding across UV seams uses CPU compositing.");
+        // The padding texels past a seam count the set's texels, all of which only a full-resolution display has
+        let seams = mask.is_none() && cache.dilation.needs_seam_padding();
+        let max_side = if availability.max_texture_side == 0 { u32::MAX } else { availability.max_texture_side };
+        if seams && let Some(reason) = seam_padding_refusal(session, ts, cache, texturecraft_render::set_shift(cache.size, shift, max_side)) {
             self.rejected = Some((key, reason));
             self.drop_underlay();
             return Err(reason);
         }
+
+        // Until the dense map is built the display pads from island edges, then draws again across seams
+        let seam_crossings = seams.then(|| cache.dilation.seam_crossings()).flatten();
 
         let edits_view = !session.quick_mask.editing && mask.is_none_or(|id| session.stroke_mask_owner() == Some(session.doc.project.mask_owner(id)));
         let padding = mask.is_none().then(|| cache.dilation.mixed_coverage()).flatten();
@@ -272,7 +299,8 @@ impl SetCompositor {
 
         // If the frame was dropped before drawing, its acknowledgement has only this owner
         let dropped = self.underlay_drawn.as_ref().is_some_and(|drawn| Arc::strong_count(drawn) == 1 && !drawn.load(Ordering::Acquire));
-        let same_inputs = self.current == Some(key) && same_underlay && self.environment.as_ref().is_none_or(|lit| lit.matches(session));
+        let same_seams = self.seam_crossings.as_ref().map(Arc::as_ptr) == seam_crossings.as_ref().map(Arc::as_ptr);
+        let same_inputs = self.current == Some(key) && same_underlay && same_seams && self.environment.as_ref().is_none_or(|lit| lit.matches(session));
         let same_material = same_inputs && !dropped;
 
         // A redraw drawn in place is either resumed below or replaced by a whole new one
@@ -352,6 +380,9 @@ impl SetCompositor {
             && !missed
             && underlay_drawn
             && same_underlay
+
+            // Padding newly continued across seams reaches beyond the stroke's tiles
+            && same_seams
             && let Some(previous_id) = self.stroke
             && let Some(previous) = self.current.filter(|old| old.mesh == key.mesh && old.size == key.size && old.shift == key.shift)
         {
@@ -488,6 +519,16 @@ impl SetCompositor {
             return Err(reason);
         }
 
+        if let Some(crossed) = &seam_crossings
+            && let Err(reason) = program.set_seam_crossings(Arc::clone(crossed), cache.size)
+        {
+            if stroke_id.is_none() {
+                self.rejected = Some((key, reason));
+            }
+            self.drop_underlay();
+            return Err(reason);
+        }
+
         program.set_tile_images(&session.images);
         #[cfg(not(target_arch = "wasm32"))]
         if program.has_material_below()
@@ -527,6 +568,7 @@ impl SetCompositor {
         }
         self.current = Some(key);
         self.stroke = stroke_id;
+        self.seam_crossings = seam_crossings;
         self.pending = Arc::default();
         Ok(Some(program))
     }
@@ -671,7 +713,7 @@ mod tests {
 
         assert!(compositor.plan(&session, 0, 0, CompositeAvailability::default(), None, 0).unwrap().is_some());
         assert!(Arc::ptr_eq(&before, compositor.gpu_below().unwrap().1));
-        let auxiliary = CompositeAvailability { reason: "Auxiliary view", temporarily_hidden: true };
+        let auxiliary = CompositeAvailability { reason: "Auxiliary view", temporarily_hidden: true, ..Default::default() };
 
         assert!(compositor.plan(&session, 0, 0, auxiliary, None, 0).is_err());
         let (_, after) = compositor.gpu_below().unwrap();

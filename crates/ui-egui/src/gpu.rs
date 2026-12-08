@@ -508,6 +508,8 @@ pub struct GpuLink {
     gpu_composite_in_flight: Arc<AtomicUsize>,
     cpu_composite_started: Option<f64>,
     cpu_padding_pending: bool,
+    /// A set the GPU composites waits for its padding map to continue across UV seams
+    seam_padding_pending: bool,
     bake_scene: BakeSceneLink,
 }
 
@@ -686,6 +688,7 @@ pub(crate) fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context, activity: A
         gpu_composite_in_flight: Arc::default(),
         cpu_composite_started: None,
         cpu_padding_pending: false,
+        seam_padding_pending: false,
         bake_scene: BakeSceneLink::default(),
     })
 }
@@ -875,7 +878,7 @@ impl GpuLink {
     }
 
     pub(crate) fn cpu_padding_pending(&self) -> bool {
-        self.cpu_padding_pending
+        self.cpu_padding_pending || self.seam_padding_pending
     }
 
     pub(crate) fn compositor_status(&self) -> (&'static str, &'static str) {
@@ -965,6 +968,7 @@ impl GpuLink {
         let availability = CompositeAvailability {
             reason: self.gpu_composite_reason(interactive),
             temporarily_hidden: interactive && self.gpu_composite_enabled && self.prefer_gpu_layers,
+            max_texture_side: self.max_texture_side,
         };
         let mut submitted_stroke = false;
         let mut cpu_changed = false;
@@ -974,8 +978,23 @@ impl GpuLink {
         let overview_device = false;
         for (ts, state) in self.compositors.iter_mut().enumerate() {
             let release = state.stroke.is_some() && !session.stroke_active();
+
+            // Padding across seams waits for the dense map on a worker while the display pads from island edges; one map builds at a time
+            #[cfg(not(target_arch = "wasm32"))]
+            let waits_for_seams = availability.reason.is_empty()
+                && session.caches.get_mut(ts).is_some_and(|cache| {
+                    let waits = cache.dilation.needs_seam_padding() && cache.dilation.seam_crossings().is_none() && cache.dilation.worker_error().is_none();
+                    if waits && !self.seam_padding_pending {
+                        cache.dilation.prepare_on_worker();
+                    }
+                    waits
+                });
             let reason = match state.plan(session, ts, shift, availability, None, self.underlay_budget) {
                 Ok(program) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        self.seam_padding_pending |= waits_for_seams;
+                    }
                     if release && texturecraft_engine::log::gpu_diagnostics_enabled() {
                         session.log.performance(format!(
                             "GPU trace released display: set={ts} redraw={} bounds={:?}",
@@ -1061,7 +1080,7 @@ impl GpuLink {
         let global_reason = self.gpu_composite_reason(baking);
         let Some(preview) = self.mask_preview.as_mut() else { return false };
         let state = &mut preview.compositor;
-        let reason = match state.plan(session, ts, shift, CompositeAvailability { reason: global_reason, temporarily_hidden: false }, Some(layer), 0) {
+        let reason = match state.plan(session, ts, shift, CompositeAvailability { reason: global_reason, ..Default::default() }, Some(layer), 0) {
             Ok(program) => {
                 if let Some(program) = program {
                     out.composites.push(state.submission(ts, program));
@@ -1273,6 +1292,7 @@ impl GpuLink {
         }
 
         self.cpu_padding_pending = false;
+        self.seam_padding_pending = false;
         if aux_map != Some(AuxView::QuickMask) && self.quick_mask_failed.load(Ordering::Acquire) {
             self.quick_mask_failed = Arc::default();
         }
@@ -2182,6 +2202,7 @@ pub(crate) mod tests {
             gpu_composite_in_flight: Arc::default(),
             cpu_composite_started: None,
             cpu_padding_pending: false,
+            seam_padding_pending: false,
             bake_scene: BakeSceneLink::default(),
         }
     }
@@ -2847,19 +2868,38 @@ pub(crate) mod tests {
         assert!(completed.upgrade().is_none(), "the planner retained a program whose frame did not defer it");
     }
 
+    /// A set padded across seams composites on the GPU, from island edges until its padding map
+    /// is ready and then across seams; a viewport that halves its textures leaves it to the CPU
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn seam_padding_falls_back_per_set_and_switching_to_island_padding_retries_gpu() {
+    fn seam_padding_composites_on_the_gpu_once_its_map_is_ready() {
         let mut session = Session::new_project("seams", primitives::material_ball(), "builtin:material_ball", None, 256).unwrap();
         let mut state = SetCompositor::default();
         execute(&mut session, "layer.add.fill", &json!({"ts":1,"color":[1.0,0.0,0.0]})).unwrap();
+        execute(&mut session, "textureSet.settings", &json!({"ts":1,"uvPadding":"3d"})).unwrap();
+        assert!(session.caches[1].dilation.needs_seam_padding() && session.caches[1].dilation.seam_crossings().is_none(), "the test needs the map unbuilt");
 
-        let initial = state.plan(&session, 1, 0, CompositeAvailability::default(), None, 0);
+        let island_edges = state.plan(&session, 1, 0, CompositeAvailability::default(), None, 0).unwrap();
 
-        assert!(matches!(initial, Err(reason) if reason.contains("UV seams")));
+        assert!(island_edges.is_some(), "the GPU draws the set before the padding map is ready");
+
+        session.caches[1].dilation.prepare_on_worker();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while session.caches[1].dilation.seam_crossings().is_none() {
+            assert!(std::time::Instant::now() < deadline, "the padding map never became ready");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let across = state.plan(&session, 1, 0, CompositeAvailability::default(), None, 0).unwrap();
+        let settled = state.plan(&session, 1, 0, CompositeAvailability::default(), None, 0).unwrap();
+
+        assert!(across.is_some(), "the ready map draws the set again across seams");
+        assert!(settled.is_none(), "then the display is current");
+        let halved = state.plan(&session, 1, 1, CompositeAvailability::default(), None, 0);
+        assert!(matches!(halved, Err(reason) if reason.contains("UV seams")));
 
         execute(&mut session, "textureSet.settings", &json!({"ts":1,"uvPadding":"2d"})).unwrap();
 
-        assert!(state.plan(&session, 1, 0, CompositeAvailability::default(), None, 0).unwrap().is_some());
+        assert!(state.plan(&session, 1, 1, CompositeAvailability::default(), None, 0).unwrap().is_some(), "island padding retries the GPU");
     }
 
     /// A set that falls back to the CPU for its seam padding no longer keeps preparing a material underlay for a paint layer.
@@ -2868,6 +2908,7 @@ pub(crate) mod tests {
     fn a_set_rejected_for_seam_padding_drops_its_underlay() {
         let mut session = Session::new_project("seams", primitives::material_ball(), "builtin:material_ball", None, 256).unwrap();
         execute(&mut session, "layer.add.fill", &json!({"ts":1,"color":[1.0,0.0,0.0]})).unwrap();
+        execute(&mut session, "textureSet.settings", &json!({"ts":1,"uvPadding":"3d"})).unwrap();
         let layer = session.selected_layer().unwrap();
         let cache = &session.caches[1];
         let key = CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift: 0 };
@@ -2876,7 +2917,8 @@ pub(crate) mod tests {
 
         assert!(state.underlay.is_some(), "the test needs a prepared underlay");
 
-        let rejected = state.plan(&session, 1, 0, CompositeAvailability::default(), None, 1 << 20);
+        // Halved viewport textures leave seam padding to the CPU
+        let rejected = state.plan(&session, 1, 1, CompositeAvailability::default(), None, 1 << 20);
 
         assert!(matches!(rejected, Err(reason) if reason.contains("UV seams")));
         assert!(state.underlay.is_none());

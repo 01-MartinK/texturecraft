@@ -7177,7 +7177,7 @@ soft {soft:?}"
         covered[10 * 64 + 10] = true;
         let padding = crate::PaddingMaps {
             flat: texturecraft_texel::DilationMap::new(&covered, 64, 64, Some(4)),
-            crossed: Vec::new(),
+            crossed: Default::default(),
             row_starts: Vec::new(),
             crossed_into: Default::default(),
         };

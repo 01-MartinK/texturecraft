@@ -133,6 +133,8 @@ mod paint_inputs;
 mod paint_tile_cache;
 mod paint_tile_plan;
 mod procedural_inputs;
+mod seam_crossing_pass;
+mod seam_crossings;
 mod surface_cache;
 #[cfg(not(target_arch = "wasm32"))]
 mod uploaded_input;
@@ -165,6 +167,8 @@ pub use live_brush_target::LiveBrushTarget;
 use operation::Operation;
 use paint_inputs::PaintInputs;
 use procedural_inputs::ProceduralInputs;
+use seam_crossing_pass::SeamCrossingPass;
+use seam_crossings::SeamCrossings;
 use surface_cache::SurfaceCache;
 use whole_pass::WholePass;
 use whole_set::WholeSet;
@@ -2677,6 +2681,67 @@ mod procedural_tests {
         assert!(reds[0] > reds[1], "missing AO leaves the ambient light at full strength in the gutter");
     }
 
+    /// Padding past a UV seam continues from the seam's other side as on the CPU, tangent-space
+    /// normals from their own island, also where a partial update draws that padding again
+    #[test]
+    fn padding_continues_across_uv_seams_as_on_the_cpu() {
+        use super::oracle::{OracleCase, Tolerance, assert_matches_cpu};
+        use texturecraft_compose::{PaddingMaps, SeamPaddingInput};
+        use texturecraft_core::UvPaddingMode;
+        use texturecraft_geom::UvSeam;
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+
+        // The ball's second material has texels just past its seams at this size
+        const SIZE: u32 = 512;
+        const MATERIAL: usize = 1;
+        const PADDING: u32 = 8;
+        let mesh = Arc::new(primitives::material_ball());
+        let gbuf = UvGBuffer::new(&mesh, MATERIAL, SIZE, SIZE);
+        let seams = UvSeam::of_material(&mesh, MATERIAL);
+        let input = SeamPaddingInput::with_material_seams(&mesh, MATERIAL, &gbuf.tri, &seams);
+        let covered = gbuf.coverage_mask();
+        let padding = |mode| PaddingMaps::new(mode, &covered, (SIZE, SIZE), Some(PADDING), (SIZE, SIZE), Some(&input));
+        let (across, flat) = (padding(UvPaddingMode::Space3d), padding(UvPaddingMode::Space2d));
+        let far_across = across.crossed.iter().find(|&&(texel, source)| {
+            let (x, y) = (texel % SIZE, texel / SIZE);
+            flat.source(false, x, y).is_some_and(|(flat_x, flat_y)| flat_x.abs_diff(source % SIZE) + flat_y.abs_diff(source / SIZE) > TILE)
+        });
+        let &(texel, _) = far_across.expect("some padding continues from far across a seam");
+
+        // Paint that changes across the atlas, so the two sides of a seam differ
+        let channels = [Channel::BaseColor, Channel::Roughness, Channel::Normal, Channel::Height];
+        let mut project = Project::new("Seam padding", "builtin:material_ball");
+        let mut set = TextureSet::new("Ball", MATERIAL, SIZE);
+        set.channels.retain(|(channel, _)| channels.contains(channel));
+        project.texture_sets.push(set);
+        let paint = project.alloc_id();
+        project.insert_layer(0, Layer::new(paint, "Paint", LayerKind::Paint, &channels), None, false).unwrap();
+        let mut pixels = PixelStore::default();
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let (u, v) = (x as f32 / SIZE as f32, y as f32 / SIZE as f32);
+                pixels.layer_mut(paint, Channel::BaseColor, (SIZE, SIZE)).set(x, y, &[to_u16(u), to_u16(v), to_u16(0.3), u16::MAX]);
+                pixels.layer_mut(paint, Channel::Roughness, (SIZE, SIZE)).set(x, y, &[to_u16(v), u16::MAX]);
+                pixels.layer_mut(paint, Channel::Normal, (SIZE, SIZE)).set(x, y, &[to_u16(0.3 + 0.4 * u), to_u16(0.7 - 0.4 * v), to_u16(0.9), u16::MAX]);
+                pixels.layer_mut(paint, Channel::Height, (SIZE, SIZE)).set(x, y, &[to_u16(u * v), u16::MAX]);
+            }
+        }
+        // A baked occlusion that changes across the atlas too: the padding texel's own shows in the Orm map
+        let occlusion = (0..SIZE * SIZE).map(|index| 0.3 + 0.6 * (index % SIZE) as f32 / SIZE as f32).collect();
+        let occluded = BakedMaps { resolution: SIZE, maps: BTreeMap::from([(BakedMap::AmbientOcclusion, Arc::new(occlusion))]) };
+        let images = ImageStore::default();
+        for (baked, label) in [(&BakedMaps::default(), "padding across UV seams"), (&occluded, "padding across UV seams over baked occlusion")] {
+            let mut case = OracleCase::new(&project, &pixels, baked, &images, &mesh);
+            case.padding = Some((&across, PADDING));
+
+            // The tile holding the padding texel, which a partial update composites from island edges first
+            case.region = CompositeRegion::from_tiles([(texel % SIZE / TILE, texel / SIZE / TILE)]);
+
+            assert_matches_cpu(&mut gpu, &case, Tolerance::POINT, label);
+        }
+    }
+
     #[test]
     fn coverage_upload_rejects_an_incomplete_final_row() {
         let Some(gpu) = Headless::for_required_tests() else { return };
@@ -3278,6 +3343,8 @@ mod paint_window_tests {
             display_outputs: 0,
             glossiness: false,
             mix_baked_ao: false,
+            ambient_occlusion: false,
+            seam_crossings: None,
             mask_preview: false,
             mask_layer: 0,
             mask_layers: Vec::new(),

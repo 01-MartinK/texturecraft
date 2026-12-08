@@ -84,9 +84,16 @@ impl DisplayPadding {
             .min_by_key(|&(sx, sy)| (sx.abs_diff(x).max(sy.abs_diff(y)), sy, sx))
     }
 
-    /// Seam continuation needs the CPU when the atlas has uncovered texels.
+    /// Whether the set pads across UV seams: its atlas has uncovered texels and its padding is 3D.
     pub fn needs_seam_padding(&self) -> bool {
         self.seam_geometry.is_some()
+    }
+
+    /// The padding texels that continue across a seam, with their sources (`PaddingMaps::crossed`),
+    /// once the dense map exists; None before then, without waiting for it, or without seam padding
+    pub fn seam_crossings(&self) -> Option<Arc<Vec<(u32, u32)>>> {
+        self.seam_geometry.as_ref()?;
+        self.dense.get().map(|maps| Arc::clone(&maps.crossed))
     }
 
     /// Whether every texel has a surface sample and the display needs no padding.

@@ -2316,13 +2316,9 @@ impl Renderer {
                     })
                     .collect();
                 let targets: &[Tex; DisplayKind::ALL.len()] = maps.as_slice().try_into().map_err(|_| "The GPU display textures are missing.")?;
-                compositor.compose(
-                    (device, queue),
-                    program,
-                    (ts, set.size, set.shift, region),
-                    &targets.each_ref().map(|target| &target.texture),
-                    &mut submitted,
-                )?;
+                let textures = targets.each_ref().map(|target| &target.texture);
+                compositor.compose((device, queue), program, (ts, set.size, set.shift, region), &textures, &mut submitted)?;
+                compositor.pad_across_seams((device, queue), program, region, &textures, &mut submitted)?;
                 maps.extend(set.tex.last().cloned());
                 compositor.make_room(ts);
                 Ok::<_, String>(maps)

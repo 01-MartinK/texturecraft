@@ -11,8 +11,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use texturecraft_compose::eval::{Composite, Inputs, composite_tiles, mask_image_sized};
-use texturecraft_compose::{BakedMaps, DisplayKind, ImageStore, PixelStore, tile_bytes};
+use texturecraft_compose::eval::{Composite, Inputs, composite_tiles, mask_image_sized, pad_tiles};
+use texturecraft_compose::{BakedMaps, DisplayKind, ImageStore, PaddingMaps, PixelStore, tile_bytes};
 use texturecraft_core::{Channel, ContentsOffset, Effect, EffectKind, Fill, Layer, LayerId, LayerKind, Mask, MaskBackground, Project, Source, TextureSet};
 use texturecraft_geom::{Mesh, UvGBuffer};
 use texturecraft_texel::TILE;
@@ -67,12 +67,21 @@ pub(crate) fn assert_matches_cpu(gpu: &mut Headless, case: &OracleCase, toleranc
     // A UV tile atlas's displays read the bakes and tile scales per block, as the session's do
     let mut oracle = Composite { block_scales: set.block_scales(), ..Composite::with_size(&channels, width, height) };
     composite_tiles(&inputs, &mut oracle, &tiles);
+    if let Some((padding, _)) = case.padding {
+        pad_tiles(&mut oracle, padding, &tiles);
+    }
 
     let sets: Vec<_> = case.project.texture_sets.iter().map(|set| (set.size(), set.material)).collect();
     let materials = case.project.texture_sets.iter().map(|set| set.material + 1).max().unwrap_or(1);
     gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &sets, materials);
     let mut program = CompositeProgram::try_compile_region(case.project, case.pixels, case.ts, None).unwrap_or_else(|reason| panic!("{label}: {reason}"));
+    if let Some((_, radius)) = case.padding {
+        program.set_coverage(gbuf.clone(), radius);
+    }
     program.set_surface_inputs(case.mesh, &gbuf, Some(case.baked)).unwrap_or_else(|reason| panic!("{label}: {reason}"));
+    if let Some((padding, _)) = case.padding.filter(|(padding, _)| !padding.crossed.is_empty()) {
+        program.set_seam_crossings(padding.crossed.clone(), (width, height)).unwrap_or_else(|reason| panic!("{label}: {reason}"));
+    }
     program.set_tile_images(case.images);
     gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, case.ts, &program).unwrap_or_else(|error| panic!("{label}: {error}"));
     let kinds: Vec<DisplayKind> = DisplayKind::ALL.into_iter().filter(|&kind| program.writes_display(kind)).collect();

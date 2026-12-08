@@ -170,6 +170,8 @@ pub(crate) struct GpuCompositor {
     warm_paint_upload: Option<wgpu::Buffer>,
     /// Bytes of the last update's working space and paint upload (tests report them)
     pub(super) update_bytes: [u64; 2],
+    /// Continues the display's padding across UV seams, created the first time a set pads across them
+    seam_crossing: Option<super::SeamCrossingPass>,
 }
 
 impl GpuCompositor {
@@ -340,6 +342,7 @@ impl GpuCompositor {
             warm_fence: None,
             warm_paint_upload: None,
             update_bytes: [0; 2],
+            seam_crossing: None,
         }
     }
 
@@ -706,6 +709,9 @@ impl GpuCompositor {
         self.surfaces.clear();
         self.warming_surfaces.clear();
         self.coverage.clear();
+        if let Some(seam_crossing) = &mut self.seam_crossing {
+            seam_crossing.release();
+        }
         self.grids.clear();
         self.orphan_grids.clear();
         self.scratch = None;
@@ -1223,6 +1229,35 @@ impl GpuCompositor {
         let result = self.compose_frame(gpu, program, target, (textures, None), submitted, None);
         self.active_capture_bytes = outer_bytes;
         result
+    }
+
+    /// After [`Self::compose`] drew `program`'s display maps `textures` for `region`, continue its
+    /// padding across UV seams ([`CompositeProgram::set_seam_crossings`]) in them
+    pub(crate) fn pad_across_seams(
+        &mut self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        program: &CompositeProgram,
+        region: Option<CompositeRegion>,
+        textures: &[&wgpu::Texture],
+        submitted: &mut MipsDirty,
+    ) -> Result<(), String> {
+        let Some(crossings) = &program.seam_crossings else { return Ok(()) };
+
+        // `compose` draws the program's separate regions in place of the one it is given
+        let regions = match (region, program.separate_regions) {
+            (None, _) => Vec::new(),
+            (Some(_), Some(separate)) => separate.to_vec(),
+            (Some(region), None) => vec![region],
+        };
+        let maps: Vec<_> = DisplayKind::ALL
+            .into_iter()
+            .zip(textures)
+            .zip(crossings.components)
+            .filter(|((kind, _), components)| program.writes_display(*kind) && !components.is_empty())
+            .map(|((_, &texture), components)| (texture, components))
+            .collect();
+        let pass = self.seam_crossing.get_or_insert_with(|| super::SeamCrossingPass::new(gpu.0));
+        pass.run(gpu, crossings, &regions, &maps, submitted)
     }
 
     pub(crate) fn material_cache_diagnostics(&self) -> (u64, MaterialCacheUse) {
