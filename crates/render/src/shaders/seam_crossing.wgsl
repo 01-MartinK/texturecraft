@@ -1,7 +1,7 @@
 // Padding across UV seams: each listed padding texel of a display map takes its source texel's value
 
 struct Crossing {
-    // Pairs listed, the map's width and height, and invocations per dispatch row
+    // Pairs selected, the map's width and height, and invocations per dispatch row
     count: u32,
     width: u32,
     height: u32,
@@ -15,6 +15,9 @@ struct Crossing {
 @group(0) @binding(2) var<storage, read> pairs: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read_write> values: array<vec4<f32>>;
 
+// The pairs this update copies, indices into pairs and values
+@group(0) @binding(5) var<storage, read> selected: array<u32>;
+
 // Per texel the baked occlusion the Orm map multiplies in and the occlusion channel, as f32 bits (SEAM_OCCLUSION_OUTPUT)
 @group(0) @binding(4) var occlusion_map: texture_2d<u32>;
 
@@ -26,8 +29,9 @@ fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
 
-    let source = pairs[index].y;
-    values[index] = textureLoad(source_map, vec2(source % crossing.width, source / crossing.width), 0);
+    let pair = selected[index];
+    let source = pairs[pair].y;
+    values[pair] = textureLoad(source_map, vec2(source % crossing.width, source / crossing.width), 0);
 }
 
 // The Orm map's source texel with its unmultiplied occlusion channel in red
@@ -38,9 +42,10 @@ fn gather_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
 
-    let source = vec2(pairs[index].y % crossing.width, pairs[index].y / crossing.width);
+    let pair = selected[index];
+    let source = vec2(pairs[pair].y % crossing.width, pairs[pair].y / crossing.width);
     let orm = textureLoad(source_map, source, 0);
-    values[index] = vec4(bitcast<f32>(textureLoad(occlusion_map, source, 0).y), orm.yzw);
+    values[pair] = vec4(bitcast<f32>(textureLoad(occlusion_map, source, 0).y), orm.yzw);
 }
 
 struct Placed {

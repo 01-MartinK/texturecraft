@@ -1,18 +1,13 @@
 use std::sync::{Arc, Weak};
 
 use super::gpu_compositor::upload_composite_buffer;
+use super::resident_crossings::{CrossedList, ResidentCrossings, VALUE_BYTES};
 use super::{CompositeRegion, SeamCrossings};
 use crate::cached_pipelines::CachedPipelines as _;
 use crate::mips_dirty::MipsDirty;
 
 /// Invocations of one `gather` workgroup (`seam_crossing.wgsl`)
 const GATHER_GROUP: u32 = 64;
-
-/// Bytes of one gathered value: four f32
-const VALUE_BYTES: u64 = 16;
-
-/// A padding map's list of texels past seams (`PaddingMaps::crossed`)
-type CrossedList = Vec<(u32, u32)>;
 
 /// Copies each padding texel past a UV seam from its source after the composite: a compute pass
 /// reads the sources, then points drawn on the padding texels write the components that cross
@@ -23,8 +18,10 @@ pub(crate) struct SeamCrossingPass {
     gather_occlusion: Option<wgpu::ComputePipeline>,
     /// One per target format, written components and whether it multiplies in the padding texel's bake
     scatter: Vec<((wgpu::TextureFormat, wgpu::ColorWrites, bool), wgpu::RenderPipeline)>,
-    /// Each padding map's whole list, uploaded once per display shift
-    pairs: Vec<(Weak<CrossedList>, u32, wgpu::Buffer)>,
+    /// Each padding map's pairs on the device, at the display shift last drawn
+    resident: Vec<ResidentCrossings>,
+    /// The padding map and shift whose pairs the device cannot hold, with why, so an update does not build them again
+    refused: Option<(Weak<CrossedList>, u32, String)>,
 }
 
 impl SeamCrossingPass {
@@ -34,12 +31,13 @@ impl SeamCrossingPass {
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/seam_crossing.wgsl").into()),
         });
         let gather = gather_pipeline(device, &module, "gather");
-        Self { module, gather, gather_occlusion: None, scatter: Vec::new(), pairs: Vec::new() }
+        Self { module, gather, gather_occlusion: None, scatter: Vec::new(), resident: Vec::new(), refused: None }
     }
 
     /// Free the uploaded lists
     pub(super) fn release(&mut self) {
-        self.pairs.clear();
+        self.resident.clear();
+        self.refused = None;
     }
 
     /// Copy the crossing padding texels a composite of `regions` (set texels, none: the whole set)
@@ -69,27 +67,32 @@ impl SeamCrossingPass {
             return Err("The display maps do not match the texture set's padding across UV seams.".into());
         }
 
-        let touched = crossings.touched_by(regions, shift);
-        if touched.is_empty() {
-            return Ok(());
-        }
+        // The pairs live on the device once; an update selects its tiles' pairs
+        self.resident.retain(|resident| !resident.orphaned());
+        let index = match self.resident.iter().position(|resident| resident.holds(&crossings.pairs, shift)) {
+            Some(index) => index,
+            None => {
+                if let Some((_, _, reason)) =
+                    self.refused.as_ref().filter(|(list, refused, _)| *refused == shift && list.ptr_eq(&Arc::downgrade(&crossings.pairs)))
+                {
+                    return Err(reason.clone());
+                }
 
-        let count = u32::try_from(touched.len()).map_err(|_| "Too many texels pad across UV seams for the GPU.")?;
-        let limits = device.limits();
-        let largest = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
-        if u64::from(count) * VALUE_BYTES > largest {
-            return Err("Padding across UV seams exceeds the adapter's storage-buffer limit.".into());
-        }
-
-        let pairs = if regions.is_empty() { self.whole_list(device, (&crossings.pairs, shift), &touched)? } else { upload_pairs(device, &touched)? };
-        let values = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tc_seam_crossing_values"),
-            size: u64::from(count) * VALUE_BYTES,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX,
-            mapped_at_creation: false,
-        });
+                // Another shift of the same map is not shown any more
+                self.resident.retain(|resident| !resident.lists(&crossings.pairs));
+                let limits = device.limits();
+                let largest = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+                let resident = ResidentCrossings::new(device, (&crossings.pairs, shift), crossings.shown(shift), (width, largest))
+                    .inspect_err(|reason| self.refused = Some((Arc::downgrade(&crossings.pairs), shift, reason.clone())))?;
+                self.resident.push(resident);
+                self.resident.len() - 1
+            }
+        };
+        let resident = &self.resident[index];
+        let Some((selected, count, written)) = resident.select(device, regions)? else { return Ok(()) };
+        let (pairs, values) = (resident.pairs.clone(), resident.values.clone());
         let groups = count.div_ceil(GATHER_GROUP);
-        let columns = groups.min(limits.max_compute_workgroups_per_dimension);
+        let columns = groups.min(device.limits().max_compute_workgroups_per_dimension);
         let rows = groups.div_ceil(columns);
         let uniform = upload_composite_buffer(
             device,
@@ -112,6 +115,7 @@ impl SeamCrossingPass {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&source) },
                 wgpu::BindGroupEntry { binding: 2, resource: pairs.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 3, resource: values.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: selected.as_entire_binding() },
             ];
             entries.extend(occlusion_view.map(|view| wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(view) }));
             let gathering = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -148,33 +152,14 @@ impl SeamCrossingPass {
             pass.set_bind_group(0, &placement, &[]);
             pass.set_vertex_buffer(0, pairs.slice(..));
             pass.set_vertex_buffer(1, values.slice(..));
-            pass.draw(0..count, 0..1);
+            pass.set_index_buffer(selected.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..count, 0, 0..1);
         }
         queue.submit([encoder.finish()]);
 
         // The padding texels written, for the mip chain
-        let mut min = [u32::MAX; 2];
-        let mut max = [0; 2];
-        for &[texel, _] in &touched {
-            let at = [texel % width, texel / width];
-            min = [min[0].min(at[0]), min[1].min(at[1])];
-            max = [max[0].max(at[0] + 1), max[1].max(at[1] + 1)];
-        }
-        submitted.include(CompositeRegion::from_pixels(min, max));
+        submitted.include(written);
         Ok(())
-    }
-
-    /// The whole list's buffer for a display halved `shift` times, uploaded the first time it is drawn
-    fn whole_list(&mut self, device: &wgpu::Device, (crossed, shift): (&Arc<CrossedList>, u32), pairs: &[[u32; 2]]) -> Result<wgpu::Buffer, String> {
-        self.pairs.retain(|(list, _, _)| list.strong_count() != 0);
-        let key = Arc::downgrade(crossed);
-        if let Some((_, _, buffer)) = self.pairs.iter().find(|(list, listed, _)| list.ptr_eq(&key) && *listed == shift) {
-            return Ok(buffer.clone());
-        }
-
-        let buffer = upload_pairs(device, pairs)?;
-        self.pairs.push((key, shift, buffer.clone()));
-        Ok(buffer)
     }
 
     fn scatter_pipeline(
@@ -230,8 +215,4 @@ fn gather_pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, entry_poi
         compilation_options: Default::default(),
         cache: None,
     })
-}
-
-fn upload_pairs(device: &wgpu::Device, pairs: &[[u32; 2]]) -> Result<wgpu::Buffer, String> {
-    upload_composite_buffer(device, "tc_seam_crossing_pairs", bytemuck::cast_slice(pairs), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX)
 }

@@ -133,6 +133,7 @@ mod paint_inputs;
 mod paint_tile_cache;
 mod paint_tile_plan;
 mod procedural_inputs;
+mod resident_crossings;
 mod seam_crossing_pass;
 mod seam_crossings;
 mod surface_cache;

@@ -3,8 +3,6 @@ use std::sync::Arc;
 use texturecraft_compose::{DisplayKind, PaddingMaps};
 use texturecraft_core::Channel;
 
-use super::CompositeRegion;
-
 /// The display's padding texels that continue across UV seams, each copied from its source
 /// texel after the composite, in the components that pad across seams (`compose::pad_tiles`)
 #[derive(Clone, Debug)]
@@ -43,29 +41,19 @@ impl SeamCrossings {
         Self { pairs, size, components, occlusion }
     }
 
-    /// The pairs a composite of `regions` (set texels) changes, the whole list when it has none:
-    /// those whose padding texel was written again or whose source changed. As texel indices of the
-    /// display halved `shift` times, which shows each 2^shift-th set texel: only the padding texels
-    /// it shows, each with the display texel holding its source (the source itself at full size)
-    pub(super) fn touched_by(&self, regions: &[CompositeRegion], shift: u32) -> Vec<[u32; 2]> {
+    /// The pairs a display halved `shift` times shows, as its texel indices: it shows each
+    /// 2^shift-th set texel, so only those padding texels, each with the display texel holding its
+    /// source (the source itself at full size)
+    pub(super) fn shown(&self, shift: u32) -> Vec<[u32; 2]> {
         let width = self.size.0.max(1);
         let display_width = (self.size.0 >> shift).max(1);
         let skipped = (1 << shift) - 1;
         let at = |texel: u32| (texel % width, texel / width);
-
-        // The composite redraws each display texel a region meets, so whole 2^shift blocks
-        let block = 1 << shift;
-        let inside = |(x, y): (u32, u32)| {
-            regions.iter().any(|region| {
-                let (min, max) = (region.min.map(|side| side & !skipped), region.max.map(|side| side.next_multiple_of(block)));
-                (min[0]..max[0]).contains(&x) && (min[1]..max[1]).contains(&y)
-            })
-        };
         let display = |(x, y): (u32, u32)| (y >> shift) * display_width + (x >> shift);
         self.pairs
             .iter()
             .map(|&(texel, source)| (at(texel), at(source)))
-            .filter(|&((x, y), source)| x & skipped == 0 && y & skipped == 0 && (regions.is_empty() || inside((x, y)) || inside(source)))
+            .filter(|&((x, y), _)| x & skipped == 0 && y & skipped == 0)
             .map(|(texel, source)| [display(texel), display(source)])
             .collect()
     }
