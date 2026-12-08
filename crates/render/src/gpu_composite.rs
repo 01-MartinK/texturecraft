@@ -2697,7 +2697,7 @@ mod procedural_tests {
 
     /// The ball with the second material's padding across UV seams, and a padding texel that
     /// continues from far across a seam
-    fn ball_padded_across_seams() -> (Arc<texturecraft_geom::Mesh>, texturecraft_compose::PaddingMaps, u32) {
+    fn ball_padded_across_seams() -> Option<(Arc<texturecraft_geom::Mesh>, texturecraft_compose::PaddingMaps, u32)> {
         use texturecraft_compose::{PaddingMaps, SeamPaddingInput};
         use texturecraft_core::UvPaddingMode;
         use texturecraft_geom::UvSeam;
@@ -2713,12 +2713,12 @@ mod procedural_tests {
             let (x, y) = (texel % SEAM_SIZE, texel / SEAM_SIZE);
             flat.source(false, x, y).is_some_and(|(flat_x, flat_y)| flat_x.abs_diff(source % SEAM_SIZE) + flat_y.abs_diff(source / SEAM_SIZE) > TILE)
         });
-        let &(texel, _) = far_across.expect("some padding continues from far across a seam");
-        (mesh, across, texel)
+        let &(texel, _) = far_across?;
+        Some((mesh, across, texel))
     }
 
     /// The ball's second material painted with values that change at every texel, so the two sides of a seam differ
-    fn ball_painted_for_seams(occlusion: bool) -> (Project, PixelStore) {
+    fn ball_painted_for_seams(occlusion: bool) -> Result<(Project, PixelStore), String> {
         let mut channels = vec![Channel::BaseColor, Channel::Roughness, Channel::Normal, Channel::Height];
         channels.extend(occlusion.then_some(Channel::AmbientOcclusion));
         let mut project = Project::new("Seam padding", "builtin:material_ball");
@@ -2727,7 +2727,7 @@ mod procedural_tests {
         set.channels.extend(occlusion.then(|| (Channel::AmbientOcclusion, texturecraft_core::ChannelFormat::default_for(Channel::AmbientOcclusion))));
         project.texture_sets.push(set);
         let paint = project.alloc_id();
-        project.insert_layer(0, Layer::new(paint, "Paint", LayerKind::Paint, &channels), None, false).unwrap();
+        project.insert_layer(0, Layer::new(paint, "Paint", LayerKind::Paint, &channels), None, false).map_err(|error| error.to_string())?;
         let mut pixels = PixelStore::default();
         let size = (SEAM_SIZE, SEAM_SIZE);
         for y in 0..SEAM_SIZE {
@@ -2742,7 +2742,7 @@ mod procedural_tests {
                 }
             }
         }
-        (project, pixels)
+        Ok((project, pixels))
     }
 
     /// A baked occlusion that changes across the atlas per texel: the padding texel's own shows in the Orm map
@@ -2759,7 +2759,7 @@ mod procedural_tests {
         use super::oracle::{OracleCase, Tolerance, assert_matches_cpu};
 
         let Some(mut gpu) = Headless::for_required_tests() else { return };
-        let (mesh, across, texel) = ball_padded_across_seams();
+        let (mesh, across, texel) = ball_padded_across_seams().expect("some padding continues from far across a seam");
         let (unbaked, occluded, images) = (BakedMaps::default(), baked_occlusion_for_seams(), ImageStore::default());
         let cases = [
             (false, &unbaked, "padding across UV seams"),
@@ -2767,7 +2767,7 @@ mod procedural_tests {
             (true, &occluded, "padding an occlusion channel across UV seams over baked occlusion"),
         ];
         for (occlusion, baked, label) in cases {
-            let (project, pixels) = ball_painted_for_seams(occlusion);
+            let (project, pixels) = ball_painted_for_seams(occlusion).unwrap();
             let mut case = OracleCase::new(&project, &pixels, baked, &images, &mesh);
             case.padding = Some((&across, SEAM_PADDING));
 
@@ -2784,8 +2784,8 @@ mod procedural_tests {
         use super::oracle::{OracleCase, Tolerance, assert_matches_cpu};
 
         let Some(mut gpu) = Headless::for_required_tests() else { return };
-        let (mesh, across, _) = ball_padded_across_seams();
-        let (project, pixels) = ball_painted_for_seams(true);
+        let (mesh, across, _) = ball_padded_across_seams().expect("some padding continues from far across a seam");
+        let (project, pixels) = ball_painted_for_seams(true).unwrap();
         let (occluded, images) = (baked_occlusion_for_seams(), ImageStore::default());
         let mut case = OracleCase::new(&project, &pixels, &occluded, &images, &mesh);
         case.padding = Some((&across, SEAM_PADDING));
@@ -2799,8 +2799,8 @@ mod procedural_tests {
     #[test]
     fn padding_across_uv_seams_refuses_a_halved_display() {
         let Some(mut gpu) = Headless::for_required_tests() else { return };
-        let (mesh, across, _) = ball_padded_across_seams();
-        let (project, pixels) = ball_painted_for_seams(false);
+        let (mesh, across, _) = ball_padded_across_seams().expect("some padding continues from far across a seam");
+        let (project, pixels) = ball_painted_for_seams(false).unwrap();
         let gbuf = Arc::new(UvGBuffer::new(&mesh, SEAM_MATERIAL, SEAM_SIZE, SEAM_SIZE));
         gpu.renderer.set_display_shift(1);
         gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((SEAM_SIZE, SEAM_SIZE), SEAM_MATERIAL)], SEAM_MATERIAL + 1);
