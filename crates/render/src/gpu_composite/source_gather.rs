@@ -1,11 +1,12 @@
 use super::CompositeRegion;
+use super::gathered_band::GatheredBand;
 use super::gpu_compositor::upload_composite_buffer;
 
 /// Invocations of one workgroup of `seam_source_gather.wgsl`
 const GROUP: u32 = 64;
 
 /// Display maps and the seam occlusion output: the kinds whose words the gather copies
-pub(super) const GATHERED_KINDS: usize = 9;
+const GATHERED_KINDS: usize = 9;
 
 /// The sources of a reduced display's seam copy: the composite runs over `regions` at full
 /// resolution, and each band's words at the source texels are copied out before the band's
@@ -21,20 +22,6 @@ pub(super) struct SourceGather<'a> {
     pub(super) slot_words: &'a wgpu::Buffer,
     pub(super) pipeline: &'a wgpu::ComputePipeline,
     pub(super) set_width: u32,
-}
-
-/// A composited band as the compose pass left it in the working space
-pub(super) struct GatheredBand<'a> {
-    /// Texel of its first column and row, and its columns and rows
-    pub(super) origin: [u32; 2],
-    pub(super) size: [u32; 2],
-    /// Texels per row of each plane, and words per plane
-    pub(super) pitch: u32,
-    pub(super) area: u32,
-    /// Words of one slot
-    pub(super) words: u32,
-    /// Each kind's offset in words per texel and bytes per texel
-    pub(super) kinds: &'a [Option<(u64, u32)>],
 }
 
 impl SourceGather<'_> {

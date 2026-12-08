@@ -1357,12 +1357,7 @@ impl GpuCompositor {
             return Err("Padding across UV seams at a reduced display exceeds the adapter's storage-buffer limit.".into());
         }
 
-        let slot_words = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("tc_seam_source_words"),
-            size: bytes.max(4),
-            usage: wgpu::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        });
+        let slot_words = pass.slot_words(device, ts, bytes);
         let pipeline = pass.source_gather_pipeline(device);
         let gather = SourceGather {
             regions: &exact.regions,
@@ -1372,7 +1367,7 @@ impl GpuCompositor {
             pipeline: &pipeline,
             set_width: crossings.size.0,
         };
-        let Some(bounds) = exact.regions.iter().copied().reduce(CompositeRegion::union) else { return Ok(()) };
+        let Some(bounds) = exact.regions.iter().copied().reduce(CompositeRegion::union) else { return Err("A reduced display's seam copy has no source to composite.".into()) };
 
         // Their own working buffer and paint upload keep the display's retained ones from being replaced
         std::mem::swap(&mut self.scratch, &mut self.gather_scratch);
@@ -1809,9 +1804,7 @@ impl GpuCompositor {
         };
 
         // Reserve stripe scratch for the whole-set pre-pass before sizing the bands
-        // A reduced display's sources are composited by bands of their own, but the pre-pass's results cover the whole set
-        let whole_region = if gather.is_some() { CompositeRegion { min: [0; 2], max: [source_size.0, source_size.1] } } else { region };
-        let whole = whole.map(|whole| WholeSetPass::plan(whole, (whole_region, shift), source_size, halo, wraps, texel_words, program.filters.stages.len()));
+        let whole = whole.map(|whole| WholeSetPass::plan(whole, (region, shift), source_size, halo, wraps, texel_words, program.filters.stages.len()));
         let whole_bytes = whole.as_ref().map_or(0, WholeSetPass::result_bytes);
         if whole_bytes >= scratch_limit {
             return Err("The whole-set filter results exceed the adapter's working memory limit.".into());

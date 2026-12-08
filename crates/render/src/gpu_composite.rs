@@ -119,8 +119,10 @@ mod composite_region;
 mod curvature_cache;
 mod curvature_resources;
 mod filter_plan;
+mod exact_sources;
 mod filter_stage;
 mod flatten_capture;
+mod gathered_band;
 mod geometry_masks;
 mod gpu_compositor;
 mod id_bake;
@@ -178,7 +180,6 @@ use seam_crossing_pass::SeamCrossingPass;
 use seam_crossings::SeamCrossings;
 use seam_map::SeamMap;
 use selected_pairs::SelectedPairs;
-use source_gather::SourceGather;
 use surface_cache::SurfaceCache;
 use whole_pass::WholePass;
 use whole_set::WholeSet;
@@ -2718,9 +2719,12 @@ mod procedural_tests {
         let covered = gbuf.coverage_mask();
         let padding = |mode| PaddingMaps::new(mode, &covered, (SEAM_SIZE, SEAM_SIZE), Some(SEAM_PADDING), (SEAM_SIZE, SEAM_SIZE), Some(&input));
         let (across, flat) = (padding(UvPaddingMode::Space3d), padding(UvPaddingMode::Space2d));
+        // A display halved twice shows it: its texel is a multiple of four across and down
         let far_across = across.crossed.iter().find(|&&(texel, source)| {
             let (x, y) = (texel % SEAM_SIZE, texel / SEAM_SIZE);
-            flat.source(false, x, y).is_some_and(|(flat_x, flat_y)| flat_x.abs_diff(source % SEAM_SIZE) + flat_y.abs_diff(source / SEAM_SIZE) > TILE)
+            x % 4 == 0
+                && y % 4 == 0
+                && flat.source(false, x, y).is_some_and(|(flat_x, flat_y)| flat_x.abs_diff(source % SEAM_SIZE) + flat_y.abs_diff(source / SEAM_SIZE) > TILE)
         });
         let &(texel, _) = far_across?;
         Some((mesh, across, texel))

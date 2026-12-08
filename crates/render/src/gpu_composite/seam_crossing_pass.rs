@@ -27,6 +27,8 @@ pub(crate) struct SeamCrossingPass {
     scatter: Vec<((wgpu::TextureFormat, wgpu::ColorWrites, bool), wgpu::RenderPipeline)>,
     /// Each texture set's padding map on the device, kept while the set's other inputs stay cached
     resident: BTreeMap<usize, ResidentCrossings>,
+    /// Each texture set's gathered words of a reduced display's sources, one slot per source, reused by its updates
+    words: BTreeMap<usize, wgpu::Buffer>,
     /// The padding map whose pairs the device cannot hold, with why, so an update does not build them again
     refused: Option<(Weak<CrossedList>, u32, String)>,
 }
@@ -46,6 +48,7 @@ impl SeamCrossingPass {
             source_gather: None,
             scatter: Vec::new(),
             resident: BTreeMap::new(),
+            words: BTreeMap::new(),
             refused: None,
         }
     }
@@ -53,22 +56,26 @@ impl SeamCrossingPass {
     /// Free the uploaded lists
     pub(super) fn release(&mut self) {
         self.resident.clear();
+        self.words.clear();
         self.refused = None;
     }
 
     /// Free texture set `ts`'s uploaded list
     pub(super) fn release_set(&mut self, ts: usize) {
         self.resident.remove(&ts);
+        self.words.remove(&ts);
     }
 
     /// Free the lists of the texture sets from `count` on
     pub(super) fn retain_sets(&mut self, count: usize) {
         self.resident.retain(|&ts, _| ts < count);
+        self.words.retain(|&ts, _| ts < count);
     }
 
     /// Free the lists whose padding map is gone
     pub(super) fn release_unused(&mut self) {
         self.resident.retain(|_, resident| !resident.orphaned());
+        self.words.retain(|ts, _| self.resident.contains_key(ts));
         if self.refused.as_ref().is_some_and(|(list, _, _)| list.strong_count() == 0) {
             self.refused = None;
         }
@@ -76,7 +83,7 @@ impl SeamCrossingPass {
 
     /// Bytes texture set `ts`'s list holds on the device
     pub(super) fn bytes(&self, ts: usize) -> u64 {
-        self.resident.get(&ts).map_or(0, ResidentCrossings::bytes)
+        self.resident.get(&ts).map_or(0, ResidentCrossings::bytes) + self.words.get(&ts).map_or(0, wgpu::Buffer::size)
     }
 
     /// Bytes uploading `crossings` for texture set `ts` at a display halved `shift` times would add,
@@ -113,6 +120,22 @@ impl SeamCrossingPass {
             self.resident.insert(ts, resident);
         }
         self.resident.get(&ts).ok_or_else(|| "The padding across UV seams is not on the GPU.".into())
+    }
+
+    /// Texture set `ts`'s buffer for the words of its reduced display's sources, `bytes` large
+    pub(super) fn slot_words(&mut self, device: &wgpu::Device, ts: usize, bytes: u64) -> wgpu::Buffer {
+        if let Some(buffer) = self.words.get(&ts).filter(|buffer| buffer.size() >= bytes) {
+            return buffer.clone();
+        }
+
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tc_seam_source_words"),
+            size: bytes.max(4),
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        self.words.insert(ts, buffer.clone());
+        buffer
     }
 
     /// The pipeline that copies the composited sources' words out of a band
