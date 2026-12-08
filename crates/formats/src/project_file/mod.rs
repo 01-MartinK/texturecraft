@@ -366,7 +366,8 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<ProjectFile> {
 pub fn load_project(path: &std::path::Path) -> Result<ProjectFile> {
     let read_error = |error: std::io::Error| std::io::Error::new(error.kind(), format!("cannot read {}: {error}", path.display()));
     let file = load_threads::SharedFile::new(std::fs::File::open(path).map_err(read_error)?).map_err(read_error)?;
-    let size = file.current_len().map_err(read_error)?;
+    // The length the archive reader seeks by, so a write that finishes after it was taken is an error too
+    let size = file.len();
     let project = crate::guard(KIND, || load(std::io::BufReader::new(file.clone()), &|| file.open_worker_archive()));
     if file.current_len().map_err(read_error)? != size {
         return Err(FormatError::Invalid(format!("{} changed while it was read: try again once it is saved", path.display())));
