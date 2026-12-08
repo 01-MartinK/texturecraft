@@ -126,8 +126,7 @@ impl SeamCrossingPass {
 
     /// Bytes a buffer of `bytes` for texture set `ts`'s source words adds: nothing while the one it has is large enough
     pub(super) fn missing_words(&self, ts: usize, bytes: u64) -> u64 {
-        let held = self.words.get(&ts).map_or(0, wgpu::Buffer::size);
-        if held >= bytes { 0 } else { bytes - held }
+        bytes.saturating_sub(self.words.get(&ts).map_or(0, wgpu::Buffer::size))
     }
 
     /// Texture set `ts`'s buffer for the words of its reduced display's sources, `bytes` large

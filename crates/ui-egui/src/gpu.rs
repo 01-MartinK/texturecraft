@@ -2968,6 +2968,7 @@ pub(crate) mod tests {
 
             link.plan_gpu_composites(&mut session, 0, false, false, &mut SceneSync::default(), 0.0);
 
+            assert!(link.cpu_padding_pending(), "the GPU set still waits for its map");
             let building = session.caches.iter().filter(|cache| cache.dilation.is_building()).count();
             assert_eq!(building, 0, "a map started while the replaced padding's worker was still building");
         });
