@@ -638,10 +638,16 @@ impl GpuCompositor {
     }
 
     pub(crate) fn held_bytes(&self) -> u64 {
-        let held = self.cached_input_bytes();
+        self.cached_input_bytes() + self.warm_slot_bytes()
+    }
+
+    /// Bytes background warm uploads reserve. A cancelled upload releases them later, on its worker.
+    pub(crate) fn warm_slot_bytes(&self) -> u64 {
         #[cfg(not(target_arch = "wasm32"))]
-        let held = held + self.warm_slot.bytes();
-        held
+        return self.warm_slot.bytes();
+
+        #[cfg(target_arch = "wasm32")]
+        0
     }
 
     /// Free the UV surfaces and coverage buffers of `grids` that no texture set's last composite
