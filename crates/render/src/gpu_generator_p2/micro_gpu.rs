@@ -1,3 +1,4 @@
+use crate::cached_pipelines::CachedPipelines as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
@@ -93,7 +94,7 @@ impl MicroGpu {
         });
         let module = device.create_shader_module(wgpu::include_wgsl!("../shaders/generator_p2_micro.wgsl"));
         let pipeline = |name| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                 label: Some(name),
                 layout: Some(&pipeline_layout),
                 module: &module,
@@ -424,14 +425,17 @@ fn levels_pipelines(device: &wgpu::Device, vec4s: u32) -> (wgpu::BindGroupLayout
     let source = format!("const LAYOUT_VEC4S: u32 = {vec4s}u;\n{}", include_str!("../shaders/generator_p2_levels.wgsl"));
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("tc_micro_levels"), source: wgpu::ShaderSource::Wgsl(source.into()) });
     let pipeline = |name| {
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(name),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some(name),
-            compilation_options: Default::default(),
-            cache: None,
-        })
+        device.cached_compute_variant(
+            wgpu::ComputePipelineDescriptor {
+                label: Some(name),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(name),
+                compilation_options: Default::default(),
+                cache: None,
+            },
+            vec4s,
+        )
     };
     let (copy, header) = (pipeline("copy_levels"), pipeline("write_header"));
     (layout, copy, header)

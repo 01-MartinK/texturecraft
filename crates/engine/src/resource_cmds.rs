@@ -484,6 +484,7 @@ fn resolve_resource_name(s: &Session, name: &str) -> Result<String> {
     if s.images.contains_key(name) {
         return Ok(name.to_string());
     }
+
     let matches: Vec<&String> = s.images.keys().filter(|k| std::path::Path::new(k).file_stem().and_then(|stem| stem.to_str()) == Some(name)).collect();
     match matches.as_slice() {
         [single] => Ok((*single).clone()),

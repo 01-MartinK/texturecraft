@@ -42,6 +42,8 @@ pub mod mesh_import;
 pub mod pbr_maps;
 pub mod presets;
 pub mod project_file;
+#[cfg(windows)]
+mod windows_export;
 pub mod zip_read;
 
 /// Common filesystem limit for one path component
@@ -230,6 +232,9 @@ impl BatchRoot<'_> {
     fn remove_file(self, path: &std::path::Path) -> std::io::Result<()> {
         match self {
             Self::Ambient => std::fs::remove_file(path),
+            #[cfg(windows)]
+            Self::Dir(dir) => windows_export::with_child(dir, path, |child| std::fs::remove_file(child)),
+            #[cfg(not(windows))]
             Self::Dir(dir) => dir.remove_file(path),
         }
     }
@@ -237,6 +242,9 @@ impl BatchRoot<'_> {
     fn rename(self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
         match self {
             Self::Ambient => std::fs::rename(from, to),
+            #[cfg(windows)]
+            Self::Dir(dir) => windows_export::with_child(dir, from, |source| windows_export::with_child(dir, to, |target| std::fs::rename(source, target))),
+            #[cfg(not(windows))]
             Self::Dir(dir) => dir.rename(from, dir, to),
         }
     }
@@ -286,9 +294,11 @@ impl BatchRoot<'_> {
                     if meta.file_type().is_symlink() {
                         return std::fs::read_link(target_path).map(|t| Some(RollbackBackup::Symlink(t)));
                     }
+
                     if !meta.file_type().is_file() {
                         return Err(std::io::Error::other(format!("{} is not a regular file", target_path.display())));
                     }
+
                     let (backup_path, backup_file) =
                         create_temp_with_mode(self, target_path, reserved, Some(0o600)).map_err(|e| std::io::Error::other(e.to_string()))?;
                     reserved.insert(backup_path.clone());
@@ -297,6 +307,7 @@ impl BatchRoot<'_> {
                         let BatchFile::Std(mut dst) = backup_file else {
                             return Err(std::io::Error::other("unexpected capability handle"));
                         };
+
                         std::io::copy(&mut src, &mut dst)?;
                         dst.set_permissions(meta.permissions())?;
                         dst.sync_all()?;
@@ -306,6 +317,7 @@ impl BatchRoot<'_> {
                         let _ = std::fs::remove_file(&backup_path);
                         return Err(error);
                     }
+
                     Ok(Some(RollbackBackup::File(backup_path)))
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -317,9 +329,11 @@ impl BatchRoot<'_> {
                     if meta.file_type().is_symlink() {
                         return dir.read_link_contents(target_path).map(|t| Some(RollbackBackup::Symlink(t)));
                     }
+
                     if !meta.file_type().is_file() {
                         return Err(std::io::Error::other(format!("{} is not a regular file", target_path.display())));
                     }
+
                     let (backup_path, backup_file) =
                         create_temp_with_mode(self, target_path, reserved, Some(0o600)).map_err(|e| std::io::Error::other(e.to_string()))?;
                     reserved.insert(backup_path.clone());
@@ -328,15 +342,17 @@ impl BatchRoot<'_> {
                         let BatchFile::Cap(mut dst) = backup_file else {
                             return Err(std::io::Error::other("unexpected std file handle"));
                         };
+
                         std::io::copy(&mut src, &mut dst)?;
                         dst.set_permissions(meta.permissions())?;
                         dst.sync_all()?;
                         Ok(())
                     })();
                     if let Err(error) = copy_result {
-                        let _ = dir.remove_file(&backup_path);
+                        let _ = self.remove_file(&backup_path);
                         return Err(error);
                     }
+
                     Ok(Some(RollbackBackup::File(backup_path)))
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),

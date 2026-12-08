@@ -129,13 +129,7 @@ impl ShelfPreview {
             | ShelfPreview::Curvature { .. }
             | ShelfPreview::GeneratorSet { .. }
             | ShelfPreview::SmartMaterial(_) => None,
-            ShelfPreview::Filter(id) => match preview::filter(id, size, crate::preview_device::current().as_deref()) {
-                Ok(samples) => Some(sphere_image(size, &samples?)),
-                Err(error) => {
-                    crate::preview_device::report_error(id, &error.to_string());
-                    None
-                }
-            },
+            ShelfPreview::Filter(id) => filter_image(id, size, crate::preview_device::current().as_deref(), None),
             ShelfPreview::Procedural(kind) => Some(procedural_image(*kind, size)),
             ShelfPreview::Alpha(alpha) => Some(alpha_image(alpha, size)),
             ShelfPreview::Brush(preset) => Some(stroke_preview(&preset.applied(&BrushSettings::default()), size, None)),
@@ -149,6 +143,24 @@ impl ShelfPreview {
             }
             ShelfPreview::Image(_, image) => Some(image_preview(image, size)),
             ShelfPreview::Environment(name) => Some(environment_image(name, size)),
+        }
+    }
+}
+
+pub(crate) fn filter_image(
+    id: &str,
+    size: usize,
+    device: Option<&dyn texturecraft_engine::composite_device::CompositeDevice>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<ColorImage> {
+    match preview::filter_with_cancel(id, size, device, cancel) {
+        Ok(samples) => Some(sphere_image(size, &samples?)),
+        Err(error) => {
+            if !cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+                crate::preview_device::report_error(id, &error);
+            }
+
+            None
         }
     }
 }

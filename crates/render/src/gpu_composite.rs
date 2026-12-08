@@ -65,8 +65,13 @@ mod p3b;
 mod generator_p2;
 use groups::{BEGIN_GROUP, END_GROUP, GroupPlan, StackWork};
 use pipelines::CompositePipelines;
+pub(crate) use pipelines::DeviceVariants;
 
 const LOOKUP_WORDS: u32 = 4096;
+
+mod material_cache_use;
+pub use material_cache_use::MaterialCacheUse;
+
 const NO_PAINT_IMAGE: u32 = u32::MAX;
 const BAKED_LIGHTING_OPCODE: u32 = 35;
 const NEIGHBOURHOOD_OPCODE: u32 = 36;
@@ -101,12 +106,14 @@ const BAKE_MAPS: [BakedMap; 4] = [BakedMap::AmbientOcclusion, BakedMap::Normal, 
 const BAKE_ROW_MAPS: [BakedMap; 2] = [BakedMap::Height, BakedMap::WorldNormal];
 /// Side-table words of the environment's diffuse light (`ProceduralInputs::reserve_environment`)
 const ENVIRONMENT_WORDS: usize = 28;
-const MAX_ID_UPLOAD_BYTES: usize = 64 << 20;
 
 mod anchor_inputs;
 mod bake_cache;
 mod baked_inputs;
 mod banded_inputs;
+mod below_cache;
+pub use below_cache::{MATERIAL_CACHE_BATCH, MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState};
+mod composite_output;
 mod composite_program;
 mod composite_region;
 mod curvature_cache;
@@ -123,8 +130,15 @@ mod live_brush;
 mod live_brush_target;
 mod operation;
 mod paint_inputs;
+mod paint_tile_cache;
+mod paint_tile_plan;
 mod procedural_inputs;
 mod surface_cache;
+#[cfg(not(target_arch = "wasm32"))]
+mod uploaded_input;
+mod uv_coverage;
+#[cfg(not(target_arch = "wasm32"))]
+mod warm_upload;
 mod whole_pass;
 mod whole_set;
 mod whole_set_pass;
@@ -133,6 +147,7 @@ use anchor_inputs::AnchorInputs;
 use bake_cache::BakeCache;
 use baked_inputs::BakedInputs;
 use banded_inputs::{BandInputs, BandedInputs};
+pub(crate) use composite_output::CompositeOutput;
 pub use composite_program::CompositeProgram;
 pub use composite_region::CompositeRegion;
 use curvature_cache::CurvatureCache;
@@ -1089,6 +1104,12 @@ fn write_input<T: Pod>(queue: &wgpu::Queue, texture: &wgpu::Texture, size: (u32,
 /// asks again.
 pub const GPU_PIPELINES_PENDING: &str = "GPU pipelines are compiling.";
 
+/// The input fits beside resident inputs once working buffers or outstanding reservations retire.
+pub(crate) use crate::gpu_memory::upload_budget::MATERIAL_CACHE_BUDGET_BUSY;
+
+/// A bounded UV upload will continue on the next viewport update.
+pub const GPU_SURFACE_PENDING: &str = "GPU surface data is uploading.";
+
 /// The work one submission of the whole-set pre-pass's kernels may hold
 fn pre_pass_budget() -> u64 {
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1115,6 +1136,8 @@ thread_local! {
     pub(crate) static PRE_PASS_TEST_BUDGET: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// Test seam: a smaller paint upload for the pre-pass (its per-chunk windows)
     pub(crate) static PRE_PASS_TEST_PAINT_WORDS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Test seam: shorter whole-set pre-pass stripes
+    pub(crate) static PRE_PASS_TEST_STRIPE_ROWS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// Tests: the per-chunk paint windows the pre-pass uploaded
     pub(crate) static PRE_PASS_CHUNK_WINDOWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: the chunks that uploaded banded inputs (`BandedInputs::upload`)
@@ -1196,8 +1219,8 @@ fn input_rows(chunk: CompositeRegion, shift: u32, reach: u32, height: u32) -> [u
 
 /// Split only when the paint for this viewport window exceeds the device budget. Include a
 /// source halo because the UV padding shader can choose a texel from an adjoining window.
-/// `sampled`: the composite reads paint only at its display texels (every 2^shift-th texel), so
-/// the windows hold only those texels. `inputs` says whether the banded inputs of a chunk's
+/// `sampled`: the composite reads paint at one texel per display block, so the windows hold
+/// only those texels. `inputs` says whether the banded inputs of a chunk's
 /// input rows ([`input_rows`]) fit the device; chunks whose inputs do not split by rows.
 fn paint_windows(
     program: &CompositeProgram,
@@ -1208,6 +1231,12 @@ fn paint_windows(
     limit: usize,
     inputs: &dyn Fn(CompositeRegion) -> bool,
 ) -> Result<Vec<(CompositeRegion, CompositePaintWindow, usize)>, String> {
+    let step = 1 << shift;
+
+    // Match the histogram coordinates in composite.wgsl, including a source narrower than a block
+    let histogram = (program.mask_preview || program.thumb[0] != 0) && program.thumb[3] == 0 && program.thumb[2] >= 3;
+    let sample_offset = if histogram { [size.0, size.1].map(|side| side.min(step) / 2) } else { [0; 2] };
+
     let mut work = vec![region];
     let mut windows = Vec::new();
     while let Some(chunk) = work.pop() {
@@ -1235,8 +1264,9 @@ fn paint_windows(
         }
         let mut window = CompositePaintWindow::covering(source.min, source.max, [size.0, size.1], &program.paint);
         if sampled {
-            window = window.sampled(1 << shift);
+            window = window.sampled(step, sample_offset);
         }
+
         if let Some(words) = window.words(&program.paint, limit) {
             windows.push((chunk, window, words));
             continue;
@@ -2985,6 +3015,7 @@ mod procedural_tests {
             }
         }
     }
+
     #[test]
     fn tile_generator_matches_cpu_with_shaped_and_authored_tiles() {
         use texturecraft_compose::{ImageRes, ImageStore, PatternContext, pattern::procedural_in};
@@ -3220,7 +3251,10 @@ mod paint_window_tests {
     /// A program of one paint image and nothing else
     fn program_of(paint: TileImage) -> CompositeProgram {
         CompositeProgram {
+            retry_identity: Default::default(),
             underlay: None,
+            below_cache: None,
+            cached_suffix: None,
             filters: FilterPlan::default(),
             groups: GroupPlan::default(),
             geometry: GeometryMasks::default(),
@@ -3234,6 +3268,7 @@ mod paint_window_tests {
             brush_alpha: None,
             brush_stencil: None,
             brush_carried: None,
+            separate_regions: None,
             region: None,
             coverage: None,
             surface: None,
@@ -3318,6 +3353,32 @@ mod paint_window_tests {
                 assert_eq!([packed[texel], packed[texel + 1]], [pixel[0] | (pixel[1] << 16), 7 | (9 << 16)], "texel {pixel:?} at step {step}");
             }
         }
+    }
+
+    #[test]
+    fn a_wide_histogram_step_packs_the_tile_containing_the_block_center() {
+        let mut paint = TileImage::new(256, 256, 4);
+        let step = 2 * TILE;
+        let center = step + step / 2;
+        paint.set(step, step, &[3, 0, 0, 0]);
+        paint.set(center, center, &[7, 0, 0, 0]);
+        let mut program = program_of(paint);
+        program.thumb[0] = 1;
+        program.set_histogram_output();
+        let region = CompositeRegion { min: [1, 1], max: [2, 2] };
+
+        let windows = paint_windows(&program, region, (256, 256), (step.ilog2(), true), 0, usize::MAX, &|_| true).unwrap();
+        let (_, window, words) = &windows[0];
+        let [origin_x, origin_y, columns, _] = window.params();
+        let columns = columns & !(1 << 31);
+        let mut packed = Vec::new();
+        window.pack(&program.paint, *words, &mut packed);
+
+        let tile_index = (center / TILE - origin_y) * columns + center / TILE - origin_x;
+        let offset = packed[(packed[0] + tile_index) as usize] as usize;
+        assert_eq!(packed.len(), *words);
+        assert!(offset > 0, "the sampled tile must be the tile containing the centre");
+        assert_eq!(packed[offset], 7);
     }
 
     #[test]

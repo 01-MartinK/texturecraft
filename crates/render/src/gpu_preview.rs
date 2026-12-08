@@ -16,9 +16,9 @@ use texturecraft_core::Project;
 use texturecraft_geom::{Mesh, UvGBuffer};
 
 use crate::gpu_composite::{CompositeProgram, GPU_PIPELINES_PENDING};
-use crate::readback::Readback;
 use crate::renderer::Renderer;
 
+mod histogram;
 mod preview_inputs;
 pub use preview_inputs::PreviewInputs;
 
@@ -36,6 +36,9 @@ pub use preview_result::PreviewResult;
 
 mod preview_compositor;
 pub use preview_compositor::PreviewCompositor;
+
+mod preview_copies;
+use preview_copies::PreviewCopies;
 
 /// The display maps' size and each map's bytes
 pub type DisplayMaps = ((u32, u32), Vec<Vec<u8>>);
@@ -71,14 +74,6 @@ thread_local! {
     static FAIL_SETUP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Read `texture` back; the staging allocation and copy run in an error scope, so a GPU that
-/// refuses them is a device error
-fn read(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Result<(u32, u32, Vec<u8>), PreviewFailure> {
-    crate::gpu_trace::scoped(device, "preview readback", || Readback::blocking(device, queue, texture))
-        .map_err(PreviewFailure::Device)?
-        .ok_or_else(|| PreviewFailure::Device(crate::gpu_memory::device_error("preview readback", "the map could not be read")))
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -94,7 +89,7 @@ mod tests {
     use super::*;
 
     /// A procedural fill with a blur over it, the kind of material the shelf previews show
-    fn material(size: u32) -> Project {
+    pub(super) fn material(size: u32) -> Project {
         let mut project = Project::new("preview", "");
         project.texture_sets.push(TextureSet::new("preview", 0, size));
         let mut fill = Fill::default();
@@ -110,6 +105,79 @@ mod tests {
         layer.content_effects.push(Effect::new(project.alloc_id(), EffectKind::Filter(Filter::Invert)));
         project.insert_layer(0, layer, None, false).unwrap();
         project
+    }
+
+    #[test]
+    fn interleaved_overviews_and_thumbnails_finish_under_a_shared_surface_budget() {
+        let Some(gpu) = crate::headless::Headless::for_required_tests() else { return };
+        let size = 2048;
+        let plane = primitives::plane(1.0, 1);
+        let mut mesh = plane.clone();
+        mesh.append(&plane);
+        let mesh = Arc::new(mesh);
+        let mut project = Project::new("Previews", "");
+        let colors = [[0.9, 0.1, 0.1], [0.1, 0.1, 0.9]];
+        for (ts, color) in colors.into_iter().enumerate() {
+            project.texture_sets.push(TextureSet::new("Plane", ts, size));
+            let checker = Source::Procedural { pattern: Procedural::new(ProceduralKind::Checker), low: color.map(|v| v * 0.5), high: color, ramp: Vec::new() };
+            let projection = texturecraft_core::Projection::Triplanar {
+                scale: 1.0,
+                sharpness: 6.0,
+                offset: [0.0; 3],
+                uv: Default::default(),
+                projector: Default::default(),
+            };
+            let mut fill = Fill { projection, ..Fill::default() };
+            fill.sources.insert(Channel::BaseColor, checker);
+            let layer = Layer::new(project.alloc_id(), "Checker", LayerKind::Fill(fill), &[Channel::BaseColor]);
+            project.insert_layer(ts, layer, None, false).unwrap();
+        }
+
+        let grids = [0, 1].map(|ts| Arc::new(UvGBuffer::new(&mesh, ts, size, size)));
+        let (pixels, baked, images) = (PixelStore::default(), BakedMaps::default(), ImageStore::default());
+        let inputs = |ts: usize, shift| PreviewInputs {
+            project: &project,
+            ts,
+            pixels: &pixels,
+            mesh: &mesh,
+            gbuf: &grids[ts],
+            baked: &baked,
+            images: &images,
+            shift,
+            padding: None,
+        };
+        let mut compositor = PreviewCompositor::asynchronous();
+        compositor.set_memory_budget(crate::gpu_memory::GpuMemoryBudget::from_megabytes(16));
+        let overview = PreparedPreview::maps(&inputs(0, 4), &[DisplayKind::BaseColor]).unwrap();
+        let bytes = |result| match result {
+            PreviewResult::Maps((_, mut maps)) => maps.remove(0),
+            PreviewResult::Thumbnail(_, _, rgba) => rgba,
+            PreviewResult::Histogram(_) => panic!("these jobs make display maps and thumbnails"),
+        };
+
+        for shift in [4, 5] {
+            let thumb = PreparedPreview::thumbnail(&inputs(1, shift), ThumbOutput::Composite(Channel::BaseColor)).unwrap();
+            let jobs = [&overview, &thumb];
+            let expected = jobs.map(|job| bytes(run_until_ready(job, None, |job| compositor.run(&gpu.device, &gpu.queue, job)).unwrap()));
+            assert!(expected[0] != expected[1]);
+            compositor.renderer.as_mut().unwrap().release_all_composite_inputs();
+
+            let mut results = [None, None];
+            let slices = (size as usize * size as usize * 8).div_ceil(crate::gpu_memory::StagingBudget::BYTES);
+            for _ in 0..jobs.len() * (slices + 1) {
+                gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                for (job, result) in jobs.iter().zip(&mut results) {
+                    if result.is_none() {
+                        *result = compositor.run(&gpu.device, &gpu.queue, job).unwrap().map(bytes);
+                    }
+                }
+                if results.iter().all(Option::is_some) {
+                    break;
+                }
+            }
+
+            assert!(results == expected.map(Some), "overlapping previews must reach the pixels they produced in isolation at shift {shift}");
+        }
     }
 
     /// The GPU preview's display maps match the CPU composite the previews used before

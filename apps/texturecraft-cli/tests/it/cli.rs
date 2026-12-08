@@ -38,11 +38,7 @@ fn relative_data_folder_in_a_non_unicode_working_directory_reports_a_usage_error
     let cwd = root.join(std::ffi::OsStr::from_bytes(b"cwd-\xff"));
     std::fs::create_dir(&cwd).unwrap();
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_texturecraft-cli"))
-        .current_dir(cwd)
-        .args(["--no-prefs", "--data-folder", "studio", "info", "builtin:cube"])
-        .output()
-        .unwrap();
+    let output = super::cli_command().current_dir(cwd).args(["--no-prefs", "--data-folder", "studio", "info", "builtin:cube"]).output().unwrap();
 
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("--data-folder"));
@@ -327,6 +323,7 @@ fn a_closed_stdout_is_not_an_error() {
         fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
             Err(std::io::ErrorKind::BrokenPipe.into())
         }
+
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }

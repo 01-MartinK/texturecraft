@@ -7,6 +7,8 @@
 //! same code the viewport uses (just on a small G-buffer), so a thumbnail always agrees with
 //! what the stack really computes. Nothing here mutates the caller's project.
 
+use std::collections::BTreeSet;
+
 use texturecraft_core::{BlendMode, Channel, ChannelBlend, ChannelKind, LayerId, Project};
 use texturecraft_texel::{TILE, from_u16, from_u16_signed, linear_to_srgb};
 
@@ -25,6 +27,33 @@ pub enum ThumbTarget {
     /// The result up to and including `effect`, in the layer's content (`channel`) or in its
     /// mask (the channel is ignored). An effect that is hidden shows the bypassed result.
     Stage { effect: LayerId, channel: Channel },
+}
+
+impl ThumbTarget {
+    /// Whether a pixel edit can reach the layer drawn by this picture. A picture
+    /// drawing the surrounding stack also depends on its anchors and compare inputs.
+    pub fn reads_paint(self, project: &Project, content: &BTreeSet<LayerId>, masks: &BTreeSet<LayerId>) -> bool {
+        let root = match self {
+            Self::Content { layer, .. } | Self::Mask { layer } => layer,
+            Self::Stage { effect, .. } => {
+                let Some((owner, _)) = project.effect(effect) else { return true };
+                owner
+            }
+        };
+        let tree = project.render_tree(&[root]);
+        if !tree.is_disjoint(content) || reads_surrounding_stack(project, &tree) {
+            return true;
+        }
+
+        // content_plan clears the root and source masks, but a folder still draws its children with theirs
+        let content_only = matches!(self, Self::Content { .. });
+        let owner = project.content_layer(root).map(|layer| layer.id);
+        tree.intersection(masks).any(|&id| !(content_only && (id == root || Some(id) == owner)))
+    }
+}
+
+fn reads_surrounding_stack(project: &Project, tree: &BTreeSet<LayerId>) -> bool {
+    tree.iter().any(|id| crate::eval::reads_stack(project, *id))
 }
 
 /// An 8-bit RGBA thumbnail (straight alpha). Alpha is 0 where the mesh does not cover the
@@ -59,7 +88,7 @@ fn solo(project: &Project, texture_set: usize, id: LayerId, channel: Option<Chan
     let mut cut = project.clone();
 
     // Ordinary previews need no neighbouring layers or their filter allocations
-    if !project.render_tree(&[id]).iter().any(|layer| crate::eval::reads_stack(project, *layer)) {
+    if !reads_surrounding_stack(project, &project.render_tree(&[id])) {
         cut.texture_sets.get_mut(texture_set)?.stack = vec![id];
     }
 
@@ -119,12 +148,14 @@ fn encode_flat(flat: &[FlatTile], channel: Channel, w: u32, h: u32) -> ThumbImag
         if *c != channel {
             continue;
         }
+
         for (o, px) in buf.chunks_exact(comps + 1).enumerate() {
             let (x, y) = (tx * TILE + o as u32 % TILE, ty * TILE + o as u32 / TILE);
             let a = px.get(comps).map_or(0.0, |v| from_u16(*v));
             if x >= w || y >= h || a <= 0.0 {
                 continue;
             }
+
             let mut v = [0.0f32; 3];
             for (k, slot) in v.iter_mut().enumerate() {
                 let raw = px.get(k.min(comps - 1)).copied().unwrap_or(0);

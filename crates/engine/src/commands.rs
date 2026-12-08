@@ -359,6 +359,7 @@ pub(crate) fn color_of(v: &Value) -> Option<[f32; 3]> {
                 if !f.is_finite() {
                     return None;
                 }
+
                 out[i] = f;
             }
             Some(out)
@@ -369,6 +370,7 @@ pub(crate) fn color_of(v: &Value) -> Option<[f32; 3]> {
             if s.len() != 6 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
+
             let c = |i: usize| u8::from_str_radix(s.get(i..i + 2)?, 16).ok().map(|v| texturecraft_texel::srgb_to_linear(v as f32 / 255.0));
             Some([c(0)?, c(2)?, c(4)?])
         }

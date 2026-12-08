@@ -114,15 +114,20 @@ impl UvGBuffer {
         let (overlaps, shared_surfaces) = tri
             .par_chunks_mut(band_texels)
             .zip(bary.par_chunks_mut(band_texels))
+            .zip(bands.par_iter())
             .enumerate()
-            .map(|(band_index, (band_tri, band_bary))| -> Result<_, std::collections::TryReserveError> {
+            .map(|(band_index, ((band_tri, band_bary), triangles))| -> Result<_, std::collections::TryReserveError> {
+                if triangles.is_empty() {
+                    return Ok((0, false));
+                }
+
                 // Keep cover counts and strict interiors independent of triangle order
                 let mut covers = filled_vec(0u32, band_tri.len())?;
                 let mut shared_surfaces = false;
                 let mut strict_cover = filled_vec(false, band_tri.len())?;
                 let first_row = band_index as u32 * BAND_ROWS;
                 let band_rows = (band_tri.len() / width as usize) as u32;
-                for &triangle in bands.get(band_index).map(Vec::as_slice).unwrap_or(&[]) {
+                for &triangle in triangles {
                     let Some(vertices) = mesh.tri(triangle as usize) else { continue };
                     let Some(uvs) = corner_uvs(vertices) else { continue };
                     let [a, b, c] = uvs.map(|uv| uv * size);
@@ -168,7 +173,11 @@ impl UvGBuffer {
                     }
                 }
 
-                // Shared edges alone do not count as overlapping interiors
+                // Every repeated cover with a strict interior already marked the band as shared
+                if !shared_surfaces {
+                    return Ok((0, false));
+                }
+
                 let overlaps =
                     covers.iter().zip(&strict_cover).filter(|(_, strict)| **strict).map(|(count, _)| count.saturating_sub(1)).fold(0u32, u32::saturating_add);
                 Ok((overlaps, shared_surfaces))
@@ -196,6 +205,7 @@ impl UvGBuffer {
         if t == NO_TRI {
             return None;
         }
+
         let [b1, b2] = *self.bary.get(i)?;
         surface_at(mesh, t, b1, b2)
     }

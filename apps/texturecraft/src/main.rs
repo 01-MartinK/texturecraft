@@ -50,6 +50,7 @@ fn version() -> String {
     if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 {
         return build_flavor::version(build_flavor::COMPILED);
     }
+
     let sha = env!("TEXTURECRAFT_BUILD_SHA");
     let short = sha.get(..7).unwrap_or(sha);
     let date = env!("TEXTURECRAFT_BUILD_DATE");
@@ -271,26 +272,28 @@ impl eframe::App for Shell {
     }
 }
 
-/// Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI agents) names
-/// TextureCraft, the agent link serves the control channel for `texturecraft-cli mcp` and publishes
+/// Agents in the open window: while agents may use TextureCraft (with the suite's `AI-MCP` flag the
+/// ArtCraft Launcher's switch, Settings › AI agents; without it Edit › Settings › AI Agents › *Let AI
+/// agents use this window*), the agent link serves the control channel for `texturecraft-cli mcp` and publishes
 /// `agent-connection.json` in the settings folder `dir` (`texturecraft_ui_egui::agents`), with the
 /// agent settings Edit › Settings › AI Agents saves there. `--control` manages its own server for the
 /// whole run instead.
 fn agents(ctx: &egui::Context, dir: Option<std::path::PathBuf>, control: Option<u16>) -> texturecraft_ui_egui::agents::Agents {
-    use texturecraft_automation::agents::{LAUNCHER_APP_ID, read_settings, write_settings};
+    use texturecraft_automation::agents::{LAUNCHER_APP_ID, read_agents_file, write_settings};
     // A file a crashed (or, on macOS, quit) launch left behind names a port nothing serves.
     if let Some(dir) = &dir {
         craft_control::agents::remove_stale_connection(dir);
     }
     let wake = ctx.clone();
     let switch = craft_control::agents::AgentSwitch::watch(LAUNCHER_APP_ID, move || wake.request_repaint());
-    let settings = dir.as_deref().map(read_settings).unwrap_or_default();
+    // The settings and the consent from one read, so they come from the same saved revision.
+    let (settings, connect_agents) = dir.as_deref().map(read_agents_file).unwrap_or_default();
     let save_dir = dir.clone();
-    let save: texturecraft_ui_egui::agents::SaveFn = Box::new(move |settings| match &save_dir {
-        Some(dir) => write_settings(dir, settings),
+    let save: texturecraft_ui_egui::agents::SaveFn = Box::new(move |settings, connect_agents| match &save_dir {
+        Some(dir) => write_settings(dir, settings, connect_agents),
         None => Err("TextureCraft has no settings folder, so the agent settings can't be saved".into()),
     });
-    let agents = texturecraft_ui_egui::agents::Agents::new(dir, version(), switch, settings, save);
+    let agents = texturecraft_ui_egui::agents::Agents::new(dir, version(), switch, settings, connect_agents, save);
     match control {
         Some(port) => agents.launched_with_control(port),
         None => agents,
@@ -327,6 +330,7 @@ fn report_launch_profile_error(error: &str) {
             eprintln!("texturecraft: {error}");
             return;
         }
+
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         let _ = rfd::MessageDialog::new()
             .set_title(os_window::name_for(LaunchIdentity::NightlyV1))
@@ -349,6 +353,7 @@ fn prepare_launch() -> Option<Vec<OsString>> {
         let _ = writeln!(std::io::stdout(), "{}", build_flavor::version(build_flavor::COMPILED));
         return None;
     }
+
     let early = launch_profile::prepare(build_flavor::COMPILED, argv).unwrap_or_else(|error| {
         report_launch_profile_error(&error.to_string());
         std::process::exit(2)
@@ -360,6 +365,7 @@ fn prepare_launch() -> Option<Vec<OsString>> {
         let _ = writeln!(std::io::stdout(), "{}", build_flavor::version(build_flavor::COMPILED));
         return None;
     }
+
     let identity = if early.profile.is_nightly() { LaunchIdentity::NightlyV1 } else { LaunchIdentity::Stable };
     if let Err(error) = initialize_nightly_process_identity().map_err(|error| error.to_string()).and_then(|()| os_window::select_identity(identity)) {
         report_launch_profile_error(&error);
@@ -430,8 +436,14 @@ fn main() {
     // An explicit eframe path keeps app.ron beside ui.json despite the app ID
     let persistence_path = no_prefs_path.clone().or_else(|| storage_dir().map(|dir| dir.join("app.ron")));
     let ui_file = no_prefs_path.as_ref().map(|path| path.with_extension("json")).or_else(|| storage_dir().map(|folder| folder.join("ui.json")));
-    if let Some(file) = &ui_file {
-        let log = if persistence_path.is_some() { file.with_extension("performance.log") } else { file.with_file_name("performance.log") };
+    let diagnostic_log = texturecraft_engine::log::gpu_diagnostics_enabled()
+        .then(|| std::env::var_os("TEXTURECRAFT_GPU_DIAGNOSTICS_LOG"))
+        .flatten()
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from);
+    if let Some(log) = diagnostic_log.or_else(|| {
+        ui_file.as_ref().map(|file| if persistence_path.is_some() { file.with_extension("performance.log") } else { file.with_file_name("performance.log") })
+    }) {
         texturecraft_engine::log::set_performance_log_path(log);
     }
     if let Some(file) = &ui_file {
@@ -532,8 +544,8 @@ fn main() {
 
             texturecraft_ui_egui::framework::install(&cc.egui_ctx, frame_decision, backend)?;
             let frame_guard = window_frame::service(cc, matches!(title_bar, TitleBar::App(_)));
+            TextureCraftApp::configure_shader_cache(build_flavor::BUILT_VERSION);
             let mut app = TextureCraftApp::new(cc, session);
-            app.open_shader_cache(build_flavor::BUILT_VERSION);
             app.title_bar = title_bar;
             app.set_startup_update_check(checks_for_updates_at_start(control));
             if let Some(port) = control {

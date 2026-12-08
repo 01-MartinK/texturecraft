@@ -316,6 +316,7 @@ fn image_result(r: Result<Value, AutomationError>, note: &str, refit: bool) -> R
             check_png(b64.len() / 4 * 3)?;
             return Ok(b64.to_string());
         }
+
         let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| AutomationError::Other(format!("bad PNG data: {e}")))?;
         Ok(base64::engine::general_purpose::STANDARD.encode(fit_png(bytes, MAX_PNG_SIDE)?))
     });
@@ -503,6 +504,7 @@ impl TexturecraftMcp {
         if p.steps.len() > MAX_BATCH_STEPS {
             return Ok(fail(format!("at most {MAX_BATCH_STEPS} steps per batch")));
         }
+
         let on = match self.on().await {
             Ok(on) => on,
             Err(e) => return Ok(fail(e)),

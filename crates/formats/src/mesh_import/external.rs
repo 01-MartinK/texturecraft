@@ -174,6 +174,7 @@ pub(crate) fn below(asset: &str) -> Option<String> {
     if s.starts_with('/') || s.contains(':') {
         return None;
     }
+
     let mut parts = Vec::new();
     for c in s.split('/') {
         match c {

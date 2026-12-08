@@ -1,4 +1,5 @@
 use super::{BTreeMap, DeviceExt, QuickMaskAlpha, QuickMaskOverlay, TileImage, coverage_texture, upload_coverage};
+use crate::cached_pipelines::CachedPipelines as _;
 
 pub(crate) struct QuickMaskGpu {
     pub(crate) pipeline: wgpu::RenderPipeline,
@@ -37,7 +38,7 @@ impl QuickMaskGpu {
             label: Some("tc_quick_mask"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/quick_mask.wgsl").into()),
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.cached_render_pipeline(wgpu::RenderPipelineDescriptor {
             label: Some("tc_quick_mask"),
             layout: Some(&layout),
             vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },

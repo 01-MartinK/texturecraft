@@ -607,6 +607,7 @@ fn failed_commands_leave_the_document_unchanged() {
         if spec.id == "project.sample" {
             continue; // slow (bakes); covered elsewhere
         }
+
         for p in &hostile {
             let mut s = session_at(MIN_RESOLUTION);
             for texture_set in &mut s.doc.project.texture_sets {
@@ -1217,6 +1218,39 @@ fn smart_materials_save_and_load_with_pixels() {
     assert_eq!(walked, 1 + (before - 1), "the folder and its children arrive");
     assert!(s.add_smart_material_bytes(b"junk").is_err());
     s.doc.project.validate().unwrap();
+}
+
+/// A solo project can spend the whole frame preparing its view before any committed tile runs.
+#[test]
+fn soloed_commit_makes_progress_even_when_setup_exhausts_each_frame() {
+    use texturecraft_engine::geom::glam::Vec2;
+
+    let mut s = Session::new_project("solo", primitives::plane(2.0, 1), "builtin:plane", None, 2048).unwrap();
+    execute(&mut s, "layer.add.paint", &Value::Null).unwrap();
+    execute(&mut s, "view.solo", &Value::Null).unwrap();
+    s.update();
+    s.begin_stroke_uv(Vec2::splat(0.5), 1.0).unwrap();
+    s.update();
+    s.end_stroke().unwrap();
+    let tick = std::cell::Cell::new(0.0);
+    let mut editing = false;
+    assert!(s.caches[0].settle.len() > 1);
+    while !s.caches[0].settle.is_empty() {
+        let before = s.caches[0].settle.len();
+        if editing {
+            s.caches[0].dirty.insert((0, 0));
+        }
+        editing = !editing;
+        s.update_for(5.0, || {
+            tick.set(tick.get() + 10.0);
+            tick.get()
+        });
+        assert!(s.caches[0].settle.len() < before);
+    }
+    let settled = s.caches[0].composite.clone();
+    s.caches[0].invalidate_all();
+    s.update();
+    assert_eq!(settled, s.caches[0].composite);
 }
 
 /// Strokes drawn frame by frame (paint, erase, a mask) commit their staged tiles, which then

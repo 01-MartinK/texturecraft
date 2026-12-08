@@ -49,6 +49,7 @@ fn number(parameters: &Value, name: &str, default: f32, minimum: f32, maximum: f
     if parameters.get(name).is_none() {
         return Ok(default);
     }
+
     f32p(parameters, name)
         .filter(|value| (minimum..=maximum).contains(value))
         .ok_or_else(|| bad("bake.paint", format!("{name} must be in {minimum}..={maximum}")))

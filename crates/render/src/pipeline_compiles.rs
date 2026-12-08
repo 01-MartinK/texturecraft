@@ -1,9 +1,9 @@
 //! Composite pipelines compiling on worker threads: how far the current round is, for the
 //! viewport's notice, and the app's pipeline cache on disk they read from and add to.
 
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::OnceLock;
-use std::sync::{Mutex, PoisonError};
+mod device_pipelines;
+pub(crate) use device_pipelines::DevicePipelines;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::PipelineCompileProgress;
 #[cfg(not(target_arch = "wasm32"))]
@@ -15,13 +15,23 @@ pub struct PipelineCompiles {
     /// Pipelines finished and started in the current round. A round lasts while any started one
     /// has not finished, so its total stays put as more start; the next start after it begins anew.
     round: Mutex<PipelineCompileProgress>,
-    #[cfg(not(target_arch = "wasm32"))]
-    disk: OnceLock<DiskPipelineCache>,
-    #[cfg(not(target_arch = "wasm32"))]
-    cache_size_changed: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    device: Arc<DevicePipelines>,
 }
 
 impl PipelineCompiles {
+    pub(crate) fn accepts_device(&self, device: &wgpu::Device) -> bool {
+        self.device.owner.get_or_init(|| device.clone()) == device
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn for_previews(&self) -> Self {
+        Self { device: self.device.clone(), round: Mutex::default() }
+    }
+
+    pub(crate) fn device_pipelines(&self) -> &DevicePipelines {
+        &self.device
+    }
+
     /// A pipeline starts compiling
     pub fn start(&self) {
         let mut round = self.round.lock().unwrap_or_else(PoisonError::into_inner);
@@ -50,49 +60,51 @@ impl PipelineCompiles {
     /// pipeline cache or one is already open.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_cache(&self, device: &wgpu::Device, folder: &std::path::Path, app_version: &str) -> bool {
-        if self.disk.get().is_some() {
+        if self.device.disk.get().is_some() {
             return false;
         }
 
-        DiskPipelineCache::open(device, folder, app_version).is_some_and(|cache| self.disk.set(cache).is_ok())
+        if !self.accepts_device(device) {
+            return false;
+        }
+
+        let Some(cache) = DiskPipelineCache::open(device, folder, app_version) else { return false };
+        crate::cached_pipelines::register(&self.device, cache)
     }
 
-    /// Write the cache file when pipelines compiled since it was last written (after a round,
-    /// and at exit). A failed write is logged: the next start compiles as without it.
+    /// Write the cache file now when pipelines compiled since it was last written (at exit; the
+    /// compile queue saves in the background). A failed write is logged: the next start compiles
+    /// as without it.
     pub fn save(&self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(disk) = self.disk.get() {
-            match disk.save() {
-                Ok(true) => {
-                    if let Some(notify) = self.cache_size_changed.get() {
-                        notify();
-                    }
-                }
-                Ok(false) => {}
-                Err(error) => log::warn!("the GPU pipeline cache could not be saved: {error}"),
-            }
-        }
+        self.device.save_disk();
     }
 
     /// Register the wakeup for a changed pipeline-cache file size. Only the first registration is used.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn on_cache_size_changed(&self, notify: impl Fn() + Send + Sync + 'static) {
-        let _ = self.cache_size_changed.set(Box::new(notify));
+        let _ = self.device.cache_size_changed.set(Box::new(notify));
     }
 
     /// Last known size of this adapter's pipeline cache file, without reading the file or driver.
     pub fn persisted_cache_bytes(&self) -> Option<u64> {
         #[cfg(not(target_arch = "wasm32"))]
-        return self.disk.get().and_then(DiskPipelineCache::persisted_bytes);
+        return self.device.disk.get().and_then(DiskPipelineCache::persisted_bytes);
 
         #[cfg(target_arch = "wasm32")]
         None
     }
 
+    /// Write the cache file in the background once no compile is queued
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn schedule_save(&self) {
+        self.device.schedule_save();
+    }
+
     /// The cache new pipelines compile with
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn cache(&self) -> Option<&wgpu::PipelineCache> {
-        self.disk.get().map(|disk| &disk.cache)
+        self.device.disk.get().map(|disk| &disk.cache)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -100,11 +112,12 @@ impl PipelineCompiles {
         None
     }
 
-    /// A pipeline compiled with the cache: the next save writes it
+    /// A pipeline compiled with the cache: a background save writes it soon
     pub(crate) fn compiled(&self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(disk) = self.disk.get() {
+        if let Some(disk) = self.device.disk.get() {
             disk.mark_changed();
+            self.device.schedule_save();
         }
     }
 }

@@ -4,8 +4,8 @@
 //! the band's first row (`Params.inputs`, [`packages::INPUTS`]). Sizes follow the device limits.
 
 use super::{
-    BAKE_ROW_MAPS, BakedInputs, CompositeProgram, DeviceExt, IndexedParallelIterator, IntoParallelIterator, ParallelIterator, ROWS, UvGBuffer, coverage_word,
-    encode_baked_normal, input_texture, packages, write_input,
+    BAKE_ROW_MAPS, BakedInputs, CompositeProgram, IndexedParallelIterator, IntoParallelIterator, ParallelIterator, ROWS, UvGBuffer, coverage_word,
+    encode_baked_normal, gpu_compositor::upload_composite_buffer, input_texture, packages, write_input,
 };
 
 /// Which of a program's row-addressed inputs the device cannot hold whole, so each chunk of
@@ -170,7 +170,7 @@ impl BandedInputs {
             _ => None,
         };
         let coverage = match &program.coverage {
-            Some((map, _)) if self.coverage => Some(coverage_band(device, map, [low, high])),
+            Some((map, _)) if self.coverage => Some(coverage_band(device, map, [low, high])?),
             _ => None,
         };
         let baked = match &program.baked {
@@ -215,7 +215,7 @@ fn surface_band(device: &wgpu::Device, queue: &wgpu::Queue, gbuf: &UvGBuffer, fu
 }
 
 /// The UV coverage words of the set rows [low, high) of `map`
-fn coverage_band(device: &wgpu::Device, map: &UvGBuffer, [low, high]: [u32; 2]) -> wgpu::Buffer {
+fn coverage_band(device: &wgpu::Device, map: &UvGBuffer, [low, high]: [u32; 2]) -> Result<wgpu::Buffer, String> {
     let width = map.width as usize;
     let pitch = width.div_ceil(32);
     let words: Vec<u32> = (low as usize * pitch..high as usize * pitch)
@@ -226,11 +226,7 @@ fn coverage_band(device: &wgpu::Device, map: &UvGBuffer, [low, high]: [u32; 2]) 
             coverage_word(&map.tri[start..(start + 32).min(row + width)])
         })
         .collect();
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("tc_composite_coverage_band"),
-        contents: bytemuck::cast_slice(&words),
-        usage: wgpu::BufferUsages::STORAGE,
-    })
+    upload_composite_buffer(device, "tc_composite_coverage_band", bytemuck::cast_slice(&words), wgpu::BufferUsages::STORAGE)
 }
 
 /// The bake rows [first, last) of each block, block after block

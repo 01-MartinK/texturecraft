@@ -939,7 +939,7 @@ impl Session {
             doc.project.mesh_rebuild_uvs = rebuild_uvs;
         }
 
-        let mut next = Session::new(doc, mesh, replacement_source)?;
+        let mut next = Session::new_for_project(doc, mesh, replacement_source, self.project_id)?;
         next.log.warnings("Importer", warnings);
         next.path = self.path.clone();
         next.sync_images();
@@ -956,7 +956,6 @@ impl Session {
         }
 
         next.modified = true;
-        next.project_id = self.project_id;
 
         // Keep the stroke counter aligned with the painted regions in the cloned document
         next.painted_strokes = self.painted_strokes;

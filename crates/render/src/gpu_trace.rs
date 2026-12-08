@@ -8,8 +8,11 @@
 //! pixel to float accumulation buffers; [`GpuTracer::resolve`] runs the à-trous denoiser and tone
 //! maps into an RGBA8 texture, so the app shows renders without reading them back.
 
+use crate::cached_pipelines::CachedPipelines as _;
+
 use std::future::Future;
 use std::sync::Arc;
+#[cfg(target_arch = "wasm32")]
 use std::task::{Context, Poll, Waker};
 
 use bytemuck::{Pod, Zeroable};
@@ -144,6 +147,12 @@ pub struct GpuTracer {
     samples: u32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn caught(future: impl Future<Output = Option<wgpu::Error>>) -> Option<wgpu::Error> {
+    pollster::block_on(future)
+}
+
+#[cfg(target_arch = "wasm32")]
 /// The error a scope caught, if wgpu reported it at once (native backends do).
 fn caught(f: impl Future<Output = Option<wgpu::Error>>) -> Option<wgpu::Error> {
     let mut f = std::pin::pin!(f);
@@ -153,12 +162,46 @@ fn caught(f: impl Future<Output = Option<wgpu::Error>>) -> Option<wgpu::Error> {
     }
 }
 
-/// Run `f` with validation and out-of-memory errors turned into an `Err` instead of wgpu's
-/// default handler (which panics).
+/// Run a pipeline compile on a worker thread and report how it went. wgpu keeps error scopes per
+/// thread and the app's uncaptured-error handler only logs, so without a scope here an invalid
+/// pipeline (a driver compile failure, a layout mismatch) would come back as a usable `Ok` and the
+/// slot would be Ready instead of Failed. Panics from a default handler are failures as well.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn compile_checked<T>(device: &wgpu::Device, label: &str, compile: impl FnOnce() -> T) -> Result<T, String> {
+    let scoped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::gpu_trace::scoped(device, label, compile)));
+    match scoped {
+        Ok(result) => result.map_err(|error| compile_error(label, error)),
+        Err(panic) => {
+            let message = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string()));
+            Err(format!("GPU pipeline {label} failed to compile: {}", message.unwrap_or_default()))
+        }
+    }
+}
+
+/// A compile's error as the caller sees it: a lack of GPU memory stays as the device reported it,
+/// so callers free their caches and retry; other errors name the pipeline.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn compile_error(label: &str, error: String) -> String {
+    if crate::gpu_memory::is_out_of_memory(&error) { error } else { format!("GPU pipeline {label} failed to compile: {error}") }
+}
+
+/// Run `f` with validation, internal and out-of-memory errors turned into an `Err` instead of
+/// wgpu's default handler (which panics). A driver that fails to compile a pipeline reports an
+/// internal error. Synchronous WebGPU callers leave internal errors to the enclosing scope or device handler.
 pub(crate) fn scoped<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> T) -> Result<T, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let builds = crate::pipeline_cache::PipelineBuildScope::enter(device);
     let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    #[cfg(not(target_arch = "wasm32"))]
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let out = f();
+
+    // Scopes pop in reverse push order
+    #[cfg(not(target_arch = "wasm32"))]
+    let internal = caught(internal.pop());
+    #[cfg(target_arch = "wasm32")]
+    let internal = None;
     let (invalid, oom) = (caught(invalid.pop()), caught(oom.pop()));
 
     // Callers free their caches and try again on a lack of memory (`gpu_memory::is_out_of_memory`)
@@ -166,25 +209,23 @@ pub(crate) fn scoped<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> T
         return Err(crate::gpu_memory::out_of_memory_error(what, &e.to_string()));
     }
 
-    match invalid {
+    match invalid.or(internal) {
         Some(e) => Err(crate::gpu_memory::device_error(what, &e.to_string())),
-        None => Ok(out),
+        None => {
+            #[cfg(not(target_arch = "wasm32"))]
+            builds.commit();
+
+            Ok(out)
+        }
     }
 }
 
 /// [`scoped`] that tells running out of GPU memory apart: the error and whether memory ran out
 pub(crate) fn scoped_memory<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> T) -> Result<T, (String, bool)> {
-    let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let out = f();
-    let (invalid, oom) = (caught(invalid.pop()), caught(oom.pop()));
-
-    // An allocation that ran out of memory also makes later calls on it invalid: the out-of-memory error is the cause
-    match (oom, invalid) {
-        (Some(e), _) => Err((format!("{what}: {e}"), true)),
-        (None, Some(e)) => Err((format!("{what}: {e}"), false)),
-        (None, None) => Ok(out),
-    }
+    scoped(device, what, f).map_err(|error| {
+        let out_of_memory = crate::gpu_memory::is_out_of_memory(&error);
+        (error, out_of_memory)
+    })
 }
 
 /// What [`checked`] knows right after the call.
@@ -199,41 +240,39 @@ pub(crate) enum Checked<T> {
 }
 
 /// [`scoped`] for work whose errors may arrive later: never takes an unanswered scope as success.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn checked<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> T) -> Checked<T> {
+    Checked::Done(scoped(device, what, f))
+}
+
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn checked<T>(device: &wgpu::Device, what: &str, f: impl FnOnce() -> T) -> Checked<T> {
     let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let invalid = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let out = f();
-    let (invalid, oom) = (invalid.pop(), oom.pop());
+    let (internal, invalid, oom) = (internal.pop(), invalid.pop(), oom.pop());
     let what = what.to_string();
     let mut answer = Box::pin(async move {
+        let internal = internal.await;
         let invalid = invalid.await;
         let oom = oom.await;
 
         // Report the allocation error that caused subsequent validation failures
         match oom {
             Some(e) => Some(crate::gpu_memory::out_of_memory_error(&what, &e.to_string())),
-            None => invalid.map(|e| crate::gpu_memory::device_error(&what, &e.to_string())),
+            None => invalid.or(internal).map(|e| crate::gpu_memory::device_error(&what, &e.to_string())),
         }
     });
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        Checked::Done(match pollster::block_on(answer.as_mut()) {
-            Some(e) => Err(e),
-            None => Ok(out),
-        })
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        match answer.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(Some(e)) => Checked::Done(Err(e)),
-            Poll::Ready(None) => Checked::Done(Ok(out)),
-            Poll::Pending => {
-                let (tx, rx) = std::sync::mpsc::channel();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let _ = tx.send(answer.await);
-                });
-                Checked::Later(out, rx)
-            }
+    match answer.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(Some(e)) => Checked::Done(Err(e)),
+        Poll::Ready(None) => Checked::Done(Ok(out)),
+        Poll::Pending => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = tx.send(answer.await);
+            });
+            Checked::Later(out, rx)
         }
     }
 }
@@ -258,23 +297,6 @@ fn bits(v: Vec3, w: u32) -> [u32; 4] {
     [v.x.to_bits(), v.y.to_bits(), v.z.to_bits(), w]
 }
 
-/// Depth of the deepest leaf (the root is 1), or None for a malformed tree.
-pub(crate) fn bvh_depth(nodes: &[(Vec3, Vec3, u32, u32)]) -> Option<usize> {
-    let mut stack = vec![(0usize, 1usize)];
-    let mut deepest = 0;
-    let mut visited = 0usize;
-    while let Some((i, d)) = stack.pop() {
-        visited += 1;
-        let &(_, _, first, count) = nodes.get(i)?;
-        deepest = deepest.max(d);
-        if count == 0 && visited <= nodes.len() {
-            stack.push((first as usize, d + 1));
-            stack.push((first as usize + 1, d + 1));
-        }
-    }
-    (visited <= nodes.len()).then_some(deepest)
-}
-
 impl GpuTracer {
     /// Whether `device` can run the tracer (compute shaders and enough bindings: not WebGL2).
     pub fn supported(device: &wgpu::Device) -> bool {
@@ -293,6 +315,7 @@ impl GpuTracer {
         if !Self::supported(device) {
             return Err("GPU path tracing needs compute shaders (WebGPU, Vulkan, Metal or DirectX 12)".into());
         }
+
         scoped(device, "GPU path tracing: pipelines", || Self::create(device))
     }
 
@@ -323,20 +346,26 @@ impl GpuTracer {
         let trace_source = format!("const SET_ENTRIES: u32 = {set_capacity}u;\n{}\n{}", include_str!("shaders/rays.wgsl"), include_str!("shaders/trace.wgsl"));
         let trace_module = module("tc_trace", &trace_source);
         let post_module = module("tc_trace_post", include_str!("shaders/trace_post.wgsl"));
-        let pipe = |bgl: &wgpu::BindGroupLayout, m: &wgpu::ShaderModule, entry_point: &str| {
+
+        // `set_entries`: the set capacity a generated shader embeds, so each capacity has its own cache entry
+        let pipe = |bgl: &wgpu::BindGroupLayout, m: &wgpu::ShaderModule, entry_point: &str, set_entries: Option<u32>| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(entry_point),
                 bind_group_layouts: &[Some(bgl)],
                 immediate_size: 0,
             });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let desc = wgpu::ComputePipelineDescriptor {
                 label: Some(entry_point),
                 layout: Some(&layout),
                 module: m,
                 entry_point: Some(entry_point),
                 compilation_options: Default::default(),
                 cache: None,
-            })
+            };
+            match set_entries {
+                Some(capacity) => device.cached_compute_variant(desc, capacity),
+                None => device.cached_compute_pipeline(desc),
+            }
         };
         let post_stride = (size_of::<PostRaw>() as u32).next_multiple_of(device.limits().min_uniform_buffer_offset_alignment.max(1));
         let uniform_buffer = |label, size| {
@@ -348,10 +377,10 @@ impl GpuTracer {
             })
         };
         GpuTracer {
-            trace_pipe: pipe(&trace_bgl, &trace_module, "trace_main"),
-            init_pipe: pipe(&post_bgl, &post_module, "denoise_init"),
-            step_pipe: pipe(&post_bgl, &post_module, "denoise_step"),
-            resolve_pipe: pipe(&post_bgl, &post_module, "resolve"),
+            trace_pipe: pipe(&trace_bgl, &trace_module, "trace_main", Some(set_capacity)),
+            init_pipe: pipe(&post_bgl, &post_module, "denoise_init", None),
+            step_pipe: pipe(&post_bgl, &post_module, "denoise_step", None),
+            resolve_pipe: pipe(&post_bgl, &post_module, "resolve", None),
             trace_bgl,
             post_bgl,
             params: uniform_buffer("tc_trace_params", size_of::<Head>() as u64 + u64::from(set_capacity) * SET_BYTES),
@@ -394,16 +423,17 @@ impl GpuTracer {
         };
         let same_geometry = self.geometry.as_ref().is_some_and(|g| Arc::ptr_eq(&g.mesh, &scene.mesh) && g.tri_set == scene.tri_set);
         if !same_geometry {
-            let depth = bvh_depth(&scene.bvh.nodes().collect::<Vec<_>>());
-            if depth.is_none_or(|depth| depth >= STACK) {
+            if scene.bvh.depth().is_none_or(|depth| depth >= STACK) {
                 return Err("the mesh's BVH is too deep for GPU traversal".into());
+            }
+
+            let (node_rows, triangle_rows) = bvh_row_counts(&scene.bvh);
+            for (what, rows) in [("BVH", node_rows), ("triangle list", triangle_rows), ("vertex list", scene.mesh.positions.len().max(1).saturating_mul(2))] {
+                fits(what, rows.saturating_mul(size_of::<[u32; 4]>()))?;
             }
 
             let (data, verts) = geometry_data(&scene.mesh, &scene.bvh, &scene.tri_set);
             let (nodes, tris) = data;
-            for (what, b) in [("BVH", nodes.len()), ("triangle list", tris.len()), ("vertex list", verts.len())] {
-                fits(what, b * 16)?;
-            }
             self.geometry = Some(scoped(device, "GPU path tracing: mesh upload", || Geometry {
                 mesh: scene.mesh.clone(),
                 tri_set: scene.tri_set.clone(),
@@ -828,7 +858,8 @@ type GeometryData = ((Vec<[u32; 4]>, Vec<[u32; 4]>), Vec<[f32; 4]>);
 
 fn geometry_data(mesh: &Mesh, bvh: &texturecraft_geom::Bvh, tri_set: &[usize]) -> GeometryData {
     let vertex_count = mesh.positions.len();
-    let rows = bvh_rows(bvh, (0, 0), |triangle| {
+    let (mut nodes, mut triangles) = (Vec::new(), Vec::new());
+    append_bvh_rows(bvh, &mut nodes, &mut triangles, |triangle| {
         let indices = [0, 1, 2].map(|k| mesh.indices.get(triangle * 3 + k).copied().filter(|i| (*i as usize) < vertex_count).unwrap_or(0));
         let set = tri_set.get(triangle).and_then(|&set| u32::try_from(set).ok()).unwrap_or(u32::MAX);
         let sign: f32 = mesh.tangents.get(indices[0] as usize).map_or(1.0, |tangent| if tangent.w < 0.0 { -1.0 } else { 1.0 });
@@ -842,35 +873,41 @@ fn geometry_data(mesh: &Mesh, bvh: &texturecraft_geom::Bvh, tri_set: &[usize]) -
             [[normal.x, normal.y, normal.z, uv.x], [tangent.x, tangent.y, tangent.z, uv.y]]
         })
         .collect();
-    (rows, vertices)
+    ((nodes, triangles), vertices)
 }
 
-/// `bvh` in the layout of `shaders/rays.wgsl`, numbered from `base` (first node, first
-/// triangle) so several BVHs can share one buffer: per node (lo, first), (hi, count); per
-/// triangle (p0, w0), (p1, w1), (p2, w2), `last`, where `(w, last) = per_tri(original index)`.
-/// An empty BVH gets one leaf over one degenerate triangle.
-pub(crate) fn bvh_rows(
+/// Two rows per node and four per triangle in `shaders/rays.wgsl`, including the empty-tree sentinel.
+pub(crate) fn bvh_row_counts(bvh: &texturecraft_geom::Bvh) -> (usize, usize) {
+    (bvh.nodes().len().max(1).saturating_mul(2), bvh.triangles().0.len().max(1).saturating_mul(4))
+}
+
+/// Append one tree to the shared GPU buffers and return its root index.
+pub(crate) fn append_bvh_rows(
     bvh: &texturecraft_geom::Bvh,
-    (node_base, tri_base): (u32, u32),
+    nodes: &mut Vec<[u32; 4]>,
+    triangles: &mut Vec<[u32; 4]>,
     per_tri: impl Fn(usize) -> ([u32; 3], [u32; 4]),
-) -> (Vec<[u32; 4]>, Vec<[u32; 4]>) {
+) -> u32 {
+    let node_base = (nodes.len() / 2) as u32;
+    let tri_base = (triangles.len() / 4) as u32;
     let (tris, order) = bvh.triangles();
     if tris.is_empty() {
-        return (vec![bits(Vec3::ZERO, tri_base), bits(Vec3::ZERO, 1)], vec![[0; 4]; 4]);
+        nodes.extend([bits(Vec3::ZERO, tri_base), bits(Vec3::ZERO, 1)]);
+        triangles.extend([[0; 4]; 4]);
+        return node_base;
     }
-    let nodes = bvh
-        .nodes()
-        .flat_map(|(lo, hi, first, count)| [bits(lo, first.saturating_add(if count > 0 { tri_base } else { node_base })), bits(hi, count)])
-        .collect();
-    let rows = tris
-        .iter()
-        .zip(order)
-        .flat_map(|(t, &orig)| {
-            let (w, last) = per_tri(orig as usize);
-            [bits(t[0], w[0]), bits(t[1], w[1]), bits(t[2], w[2]), last]
-        })
-        .collect();
-    (nodes, rows)
+
+    let (node_rows, triangle_rows) = bvh_row_counts(bvh);
+    nodes.reserve_exact(node_rows);
+    triangles.reserve_exact(triangle_rows);
+    nodes
+        .extend(bvh.nodes().flat_map(|(lo, hi, first, count)| [bits(lo, first.saturating_add(if count > 0 { tri_base } else { node_base })), bits(hi, count)]));
+    triangles.extend(tris.iter().zip(order).flat_map(|(t, &original)| {
+        let (w, last) = per_tri(original as usize);
+        [bits(t[0], w[0]), bits(t[1], w[1]), bits(t[2], w[2]), last]
+    }));
+
+    node_base
 }
 
 #[cfg(test)]
@@ -949,6 +986,7 @@ mod tests {
             eprintln!("skipping: no GPU adapter");
             return None;
         };
+
         let t = match GpuTracer::new(&h.device) {
             Ok(t) => t,
             Err(e) if !GpuTracer::supported(&h.device) => {
@@ -1284,14 +1322,5 @@ mod tests {
         }
         let cpu = 16.0 / t0.elapsed().as_secs_f64();
         eprintln!("1080p material ball: GPU {gpu:.0} samples/s, CPU {cpu:.1} samples/s, {:.1}x", gpu / cpu);
-    }
-
-    #[test]
-    fn bvh_depth_counts_levels_and_rejects_cycles() {
-        let leaf = (Vec3::ZERO, Vec3::ONE, 0, 1);
-        let inner = (Vec3::ZERO, Vec3::ONE, 1, 0);
-        assert_eq!(bvh_depth(&[leaf]), Some(1));
-        assert_eq!(bvh_depth(&[inner, leaf, leaf]), Some(2));
-        assert_eq!(bvh_depth(&[(Vec3::ZERO, Vec3::ONE, 0, 0), leaf]), None, "a node that is its own child");
     }
 }

@@ -75,8 +75,7 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
     let frame_width = egui::Frame::window(&ctx.global_style()).total_margin().sum().x;
     let content_width = (viewport.width() - frame_width).clamp(0.0, PAGE_BUTTON.x + PAGE_WIDTH + CONTENT_WIDTH_ALLOWANCE_POINTS);
 
-    // The AI Agents page: on the desktop, with the suite's `AI-MCP` flag (TextureCraft had no agent settings before the
-    // ArtCraft Launcher's switch, so without the flag there is nothing to set)
+    // The AI Agents page: on the desktop, where the window can take agents
     let agents_page = agents_page_shown(app);
     if draft.page == SettingsPage::Agents && !agents_page {
         draft.page = SettingsPage::General;
@@ -148,7 +147,11 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
                                             #[cfg(not(target_arch = "wasm32"))]
                                             if let Some(agents) = &app.agents {
                                                 let status = agents.status().clone();
-                                                craft_automation::ui::agents::AgentsPage::new(AGENTS, &mut draft.agents, &status).mcp_flag(true).show(ui);
+                                                let mcp_flag = agents.mcp_flag();
+                                                craft_automation::ui::agents::AgentsPage::new(AGENTS, &mut draft.agents, &status).mcp_flag(mcp_flag).show(ui);
+                                                if !mcp_flag {
+                                                    own_consent(ui, &mut draft.agents, &status);
+                                                }
                                             }
                                         }
                                         SettingsPage::Libraries => {
@@ -187,10 +190,38 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
     }
 }
 
-/// Whether Edit > Settings shows the AI Agents page: on the desktop with the suite's `AI-MCP` flag.
+/// Whether Edit > Settings shows the AI Agents page: on the desktop, where the window can take agents (not a Nightly
+/// profile or a run without saved settings).
 #[cfg(not(target_arch = "wasm32"))]
 fn agents_page_shown(app: &TextureCraftApp) -> bool {
-    app.agents.as_ref().is_some_and(crate::agents::Agents::mcp_flag)
+    app.agents.is_some()
+}
+
+/// Under the AI Agents page without the suite's `AI-MCP` flag: TextureCraft's own consent (`connectAgents`, off by
+/// default), what it does, and where the link stands (the shared page shows its status only with the flag).
+#[cfg(not(target_arch = "wasm32"))]
+fn own_consent(ui: &mut Ui, draft: &mut craft_ui::patterns::preferences::SettingsDraft, status: &craft_automation::agents::AgentLinkStatus) {
+    let key = format!("{AGENTS}.{}", texturecraft_automation::agents::CONNECT_AGENTS);
+    let mut on = draft.get::<bool>(&key).unwrap_or(false);
+    ui.add_space(6.0);
+    if ui.checkbox(&mut on, tr("Let AI agents use this window")).changed() {
+        draft.set(&key, &on);
+    }
+    ui.label(tr("AI apps on this computer then reach this window through texturecraft-cli mcp, which finds it by itself."));
+    let env = craft_ui::runtime::env::Env::of(ui);
+    let words = env.words::<craft_automation::ui::agents::AgentsWords>();
+    let line = if status.launch_flags {
+        words.managed.as_str().to_owned()
+    } else if let Some(problem) = &status.problem {
+        words.problem(problem, texturecraft_automation::agents::APP_NAME)
+    } else if let Some(port) = status.port {
+        words.listening.fill(&[("port", &port.to_string())])
+    } else {
+        tr("Agents can't connect now.").to_owned()
+    };
+    // The link's state changes on its own (a busy port retried, a switch elsewhere), so it is announced.
+    let response = ui.label(line);
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_live(egui::accesskit::Live::Polite));
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -204,10 +235,12 @@ fn agents_page_shown(_: &TextureCraftApp) -> bool {
 fn apply_agent_settings(app: &mut TextureCraftApp, draft: &SettingsDraft) {
     let Some(agents) = app.agents.as_mut() else { return };
     let Some(next) = draft.agent_settings() else { return };
-    if &next == agents.settings() {
+    let connect_agents = draft.connect_agents().unwrap_or(agents.connect_agents());
+    if &next == agents.settings() && connect_agents == agents.connect_agents() {
         return;
     }
-    if let Err(error) = agents.set(next) {
+
+    if let Err(error) = agents.set(next, connect_agents) {
         app.toast(trf("The AI agent settings were not saved: {error}", &[("error", &error)]), true);
     }
 }
@@ -469,9 +502,16 @@ fn general(
         let mut automatic = prefs.gpu_memory_budget_mb == 0;
         let toggle = ui.checkbox(&mut automatic, tr("Auto"));
         toggle.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, toggle.enabled(), automatic, tr("Auto GPU memory budget")));
-        toggle.on_hover_text(tr(
-            "How much GPU memory cached layer inputs (baked maps, images, Micro Details) may hold. Auto keeps them until the GPU refuses more memory (on Direct3D 12, and on Vulkan with memory budget support, at 90% of the system's GPU memory budget; elsewhere when an allocation fails), then frees them and composites again on the GPU. A number in megabytes frees those of the least recently used other texture sets once they hold that much; the texture set being composited keeps its own, so on its own it can hold more.",
-        ));
+        let help = if crate::gpu_memory::instance_thresholds().for_resource_creation.is_none() {
+            tr(
+                "This session uses the graphics driver's allocation limits. Auto frees cached layer inputs and retries when a GPU allocation fails. The budget in megabytes applies only to cached layer inputs. When the cache exceeds the budget, TextureCraft frees inputs from other texture sets, least recently used first. The active texture set keeps its inputs even if they exceed the budget.",
+            )
+        } else {
+            tr(
+                "How much GPU memory cached layer inputs (baked maps, images, Micro Details) may hold. Auto keeps them until the GPU refuses more memory (on Direct3D 12, and on Vulkan with memory budget support, at 90% of the system's GPU memory budget; elsewhere when an allocation fails), then frees them and composites again on the GPU. A number in megabytes frees those of the least recently used other texture sets once they hold that much; the texture set being composited keeps its own, so on its own it can hold more.",
+            )
+        };
+        toggle.on_hover_text(help);
         prefs.gpu_memory_budget_mb = match (automatic, prefs.gpu_memory_budget_mb) {
             (true, _) => 0,
             (false, 0) => CHOSEN_GPU_MEMORY_START_MB,
@@ -704,18 +744,22 @@ fn general(
 /// The built-in library locations as (name, path): the user's assets in the data folder, the
 /// assets built into TextureCraft, and the font folders text alphas read.
 pub fn built_in_locations() -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    #[cfg(not(target_arch = "wasm32"))]
-    out.push(("your_assets".to_owned(), crate::data_dir().display().to_string()));
-    out.push(("starter_assets".to_owned(), tr("(built in)").to_owned()));
+    let starter = ("starter_assets".to_owned(), tr("(built in)").to_owned());
+    #[cfg(target_arch = "wasm32")]
+    {
+        vec![starter]
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let (system, user) = texturecraft_engine::formats::fonts::font_folders();
         let joined = |dirs: Vec<std::path::PathBuf>| dirs.iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>().join("; ");
-        out.push(("system_fonts".to_owned(), joined(system)));
-        out.push(("user_fonts".to_owned(), joined(user)));
+        vec![
+            ("your_assets".to_owned(), crate::data_dir().display().to_string()),
+            starter,
+            ("system_fonts".to_owned(), joined(system)),
+            ("user_fonts".to_owned(), joined(user)),
+        ]
     }
-    out
 }
 
 /// `text` cut at its start with "…" to fit `width` points in `font`.

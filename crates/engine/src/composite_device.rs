@@ -19,6 +19,11 @@ pub use composite_job::CompositeJob;
 pub type DisplayMaps = ((u32, u32), Vec<Vec<u8>>);
 
 pub trait CompositeDevice: Send + Sync {
+    /// Count a small effect-input preview into 64 bins, keeping the pixels on the device.
+    fn histogram(&self, _job: &CompositeJob, _output: ThumbOutput) -> Result<texturecraft_compose::EffectHistogram, GpuFailure> {
+        Err(GpuFailure::Refused("this device has no histogram pass".into()))
+    }
+
     /// The display maps `kinds` of `job` and their size (the set's size halved by the job's
     /// shift, or more where the device's textures cannot hold it), row-major and packed as
     /// [`texturecraft_compose::tile_bytes`] packs them. A refusal composites on the CPU; a
@@ -81,7 +86,7 @@ mod tests {
     use crate::orb_preview::OrbPreview;
 
     fn device(failure: Option<GpuFailure>) -> FakeDevice {
-        FakeDevice { failure, composites: AtomicUsize::new(0), reduced: 0 }
+        FakeDevice { failure, composites: AtomicUsize::new(0), reduced: 0, cancel_on_failure: false }
     }
 
     /// The material overview composites on the device at the overview's step; a device error is
@@ -118,6 +123,26 @@ mod tests {
         let filter = crate::preview::filter("levels", 8, Some(&reduced)).unwrap().unwrap();
         let samples: Vec<_> = filter.iter().flatten().copied().collect();
         assert!(!samples.is_empty() && samples.iter().all(|sample| sample.metallic == 1.0 && sample.height == 0.25), "{samples:?}");
+    }
+
+    #[test]
+    fn a_cancelled_shelf_filter_without_a_device_returns_an_error() {
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+
+        let result = crate::preview::filter_with_cancel("levels", 8, None, Some(&cancelled));
+
+        assert_eq!(result.unwrap_err(), "the preview was cancelled");
+    }
+
+    #[test]
+    fn a_shelf_filter_cancelled_during_device_refusal_returns_an_error() {
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let refusing = FakeDevice { cancel_on_failure: true, ..device(Some(GpuFailure::Refused("a test refusal".into()))) };
+
+        let result = crate::preview::filter_with_cancel("levels", 8, Some(&refusing), Some(&cancelled));
+
+        assert!(cancelled.load(Ordering::Acquire));
+        assert_eq!(result.unwrap_err(), "the preview was cancelled");
     }
 
     /// The shelf's filter preview and the orb's material preview take their values from the device

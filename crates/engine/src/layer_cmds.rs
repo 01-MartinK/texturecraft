@@ -397,6 +397,7 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     if name.chars().count() > 256 {
         return Err(bad("layer.rename", "name is longer than 256 characters"));
     }
+
     s.edit("Rename layer", |s| {
         s.doc.project.layer_mut(id)?.name = name;
         Ok(())

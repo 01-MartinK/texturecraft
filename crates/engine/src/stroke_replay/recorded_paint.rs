@@ -160,7 +160,7 @@ impl RecordedPaint {
             clone: None,
             smudge: None,
         };
-        match brush.start(surface) {
+        match brush.start_for_view(surface, matches!(self.placement, PaintPlacement::Uv { .. })) {
             Ok(stroke) => Ok(ReplayPainter::Device { stroke, tiles: BrushTiles::new() }),
             Err(GpuFailure::Refused(_)) => Ok(ReplayPainter::Cpu),
             Err(GpuFailure::Device(error)) => Err(device_failed(error)),

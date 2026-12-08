@@ -1,3 +1,4 @@
+use crate::cached_pipelines::CachedPipelines as _;
 use std::sync::Arc;
 
 use wgpu::util::DeviceExt;
@@ -46,7 +47,7 @@ impl AuxViewGpu {
             label: Some("tc_aux_view"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/aux_view.wgsl").into()),
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = device.cached_render_pipeline(wgpu::RenderPipelineDescriptor {
             label: Some("tc_aux_view"),
             layout: Some(&layout),
             vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },

@@ -18,6 +18,11 @@ impl CurvatureLevels {
         }
     }
 
+    pub(crate) fn bytes(&self) -> u64 {
+        let atlas = self.image.texture();
+        atlas.format().theoretical_memory_footprint(atlas.size()) + self.layout.size()
+    }
+
     pub(crate) fn empty(device: &wgpu::Device) -> Self {
         Self::new(device, [1, 1], &Layout::zeroed())
     }

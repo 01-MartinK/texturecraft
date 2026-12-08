@@ -28,6 +28,13 @@ impl TextureCraftApp {
             return false;
         }
 
+        if let Some(queued) = self.paint_release.defer_save(path, adopt, for_prompt, remember) {
+            if !queued {
+                self.toast(tr("A project save is already running"), true);
+            }
+            return queued;
+        }
+
         if let Err(error) = self.session.end_stroke() {
             self.toast(error.to_string(), true);
             return false;
@@ -64,7 +71,7 @@ impl TextureCraftApp {
         }
 
         self.quit_after_stroke = None;
-        if project_id == self.session.project_id && !crate::windows::ask_to_save(self, Unsaved::Quit) {
+        if project_id == self.session.project_id && !crate::windows::close_requested(self) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -195,6 +202,21 @@ mod tests {
 
     fn prompt_is_usable(h: &Harness<'_, TextureCraftApp>) -> bool {
         ["Save", "Don't save", "Cancel"].iter().all(|label| !h.get_by_label(label).accesskit_node().is_disabled())
+    }
+
+    #[test]
+    fn closing_after_a_released_stroke_waits_for_a_running_save() {
+        let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut h = harness();
+        let file = temp_file("close-after-release");
+        let (task, sender) = start_held_save(&mut h, &file, true);
+        let app = h.state_mut();
+        app.session.modified = false;
+        app.quit_after_stroke = Some(app.session.project_id);
+
+        assert!(!sends_close(&mut h));
+        assert!(finish(&mut h, task, &sender));
+        assert!(file.exists());
     }
 
     #[test]

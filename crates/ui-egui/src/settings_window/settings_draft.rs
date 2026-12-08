@@ -46,7 +46,7 @@ impl SettingsDraft {
             agents: {
                 let mut draft = craft_ui::patterns::preferences::SettingsDraft::default();
                 if let Some(agents) = &app.agents
-                    && let Err(error) = draft.replace(&serde_json::json!({ AGENTS: agents.settings() }))
+                    && let Err(error) = draft.replace(&serde_json::json!({ AGENTS: shown_agent_settings(agents) }))
                 {
                     log::warn!("the agent settings could not be shown: {error}");
                 }
@@ -61,6 +61,12 @@ impl SettingsDraft {
         self.agents.get(AGENTS)
     }
 
+    /// TextureCraft's own agents consent the AI Agents page shows now (`connectAgents`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn connect_agents(&self) -> Option<bool> {
+        self.agents.get(&format!("{AGENTS}.{}", texturecraft_automation::agents::CONNECT_AGENTS))
+    }
+
     /// Whether the Name and Path fields make a new location: both filled, a name not taken yet.
     pub fn can_add_library(&self) -> bool {
         let name = self.library_name.trim();
@@ -69,4 +75,14 @@ impl SettingsDraft {
             && !built_in_locations().iter().any(|(built_in, _)| built_in == name)
             && !self.prefs.libraries.iter().any(|location| location.name == name)
     }
+}
+
+/// The agent settings as the AI Agents page edits them: the framework's, and TextureCraft's own consent.
+#[cfg(not(target_arch = "wasm32"))]
+fn shown_agent_settings(agents: &crate::agents::Agents) -> serde_json::Value {
+    let mut shown = serde_json::to_value(agents.settings()).unwrap_or_default();
+    if let Some(fields) = shown.as_object_mut() {
+        fields.insert(texturecraft_automation::agents::CONNECT_AGENTS.into(), serde_json::Value::Bool(agents.connect_agents()));
+    }
+    shown
 }

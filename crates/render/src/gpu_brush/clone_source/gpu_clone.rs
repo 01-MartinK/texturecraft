@@ -19,7 +19,7 @@ impl GpuClone {
         let source = match maps {
             Some(maps) => maps,
             None if clone.composited.is_some() => return Err("The clone's composited source is missing.".into()),
-            None => upload_source(device, queue, size, &clone.channels, &channels),
+            None => upload_source(device, queue, size, &clone.channels, &channels)?,
         };
         Ok(GpuClone { channels, source })
     }

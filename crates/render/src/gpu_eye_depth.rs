@@ -2,6 +2,7 @@
 //! screen points and depth keys as the software raster ([`DepthRaster`]) and to the same rules,
 //! at any size the device's buffers allow.
 
+use crate::cached_pipelines::CachedPipelines as _;
 use texturecraft_geom::glam::Vec2;
 use texturecraft_geom::{Mesh, OrbitCamera};
 use texturecraft_paint::visibility::MIN_SCREEN_AREA;
@@ -65,7 +66,7 @@ impl GpuEyeDepth {
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/eye_depth.wgsl").into()),
         });
         let pipeline = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                 label: Some("tc_eye_depth"),
                 layout: Some(&pipeline_layout),
                 module: &module,

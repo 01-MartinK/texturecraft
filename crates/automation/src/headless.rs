@@ -282,6 +282,10 @@ impl Headless {
             return self.import_mesh(path, None, None);
         }
 
+        if matches!(self.fs, Filesystem::TrustedLocal) {
+            return Ok(self.replace(file_cmds::open_path(path)?));
+        }
+
         let mut next = Session::from_project_bytes(&self.read(path)?)?;
         next.path = Some(path.to_string());
         next.modified = false;
@@ -393,7 +397,11 @@ impl Headless {
             None => return Err(bad("the project has no file yet: give `path`")),
         };
 
-        self.write(&target, &self.session.to_project_bytes()?)?;
+        if matches!(self.fs, Filesystem::TrustedLocal) {
+            self.session.save_task(&target, false).run(None)?;
+        } else {
+            self.write(&target, &self.session.to_project_bytes()?)?;
+        }
 
         self.session.path = Some(target.clone());
         self.session.modified = false;

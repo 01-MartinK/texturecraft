@@ -1,7 +1,6 @@
 //! Settings and authored images for the GPU Tile Generator. Placement and random draws
 //! are constant per cell. The shader evaluates shapes and blends at each material texel.
 
-use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Weak};
 use texturecraft_compose::{ImageRes, ImageStore, TileLayout, prepare_tile_layout};
@@ -12,8 +11,6 @@ const NO_IMAGE: u32 = u32::MAX;
 
 // Keep uploads banded even for an image that fills an entire atlas slice
 const IMAGE_ROWS: usize = 64;
-
-const MAX_PENDING_UPLOAD_BYTES: u64 = 64 << 20;
 
 mod atlas_mips;
 mod image_region;
@@ -145,7 +142,8 @@ mod tests {
         let image = Arc::new(ImageRes::new(8, 4, (0..32).map(|i| [i as f32 / 31.0, 0.5, 0.25, 1.0]).collect(), true));
         let bytes = Arc::new(ImageRes::new(2, 2, vec![[1.0, 0.0, 0.0, 1.0]; 4], true));
         let plain = [(&image, AtlasMips::None), (&bytes, AtlasMips::None)];
-        let atlas = TileImageAtlas::new(&gpu.device, &gpu.queue, &[], &plain, &[], None).unwrap();
+        let atlas = TileImageAtlas::new((&gpu.device, &gpu.queue), &[], &plain, &[], None, None, false).unwrap();
+
         assert!(atlas.matches(&[], &plain, &[]));
         for (index, (image, _)) in plain.iter().enumerate() {
             let mut words = Vec::new();
@@ -157,21 +155,27 @@ mod tests {
         }
 
         let with_mips = [(&image, AtlasMips::LinearColor), (&bytes, AtlasMips::None)];
+
         assert!(!atlas.matches(&[], &with_mips, &[]));
         let plane = RawPlane { size: [3, 2], texels: Arc::new(vec![0.5, -1.0, f32::NEG_INFINITY, 2.0, 3.0, 4.0]), raster: None };
-        let atlas = TileImageAtlas::new(&gpu.device, &gpu.queue, &[], &with_mips, std::slice::from_ref(&plane), None).unwrap();
+        let atlas = TileImageAtlas::new((&gpu.device, &gpu.queue), &[], &with_mips, std::slice::from_ref(&plane), None, None, false).unwrap();
+
         assert!(atlas.matches(&[], &with_mips, std::slice::from_ref(&plane)));
         assert!(!atlas.matches(&[], &with_mips, &[RawPlane { texels: Arc::new(plane.texels.to_vec()), ..plane.clone() }]));
         let mut words = Vec::new();
         atlas.append_rgba(&mut words, 0, true);
+
         assert_ne!(words[2] & (1 << 9), 0);
         let levels = image.linear_mip_chain();
         let planes = atlas.color[0].planes.len();
+
         assert_eq!(words[3 + planes * 3] as usize, levels.len());
         let first_level = words[4 + planes * 3] as usize;
+
         assert_eq!(words[first_level..first_level + 2], [levels[0].width, levels[0].height]);
         let mut raw = Vec::new();
         atlas.append_raw(&mut raw, 0);
+
         assert_eq!(raw[..2], [3, 2]);
     }
 

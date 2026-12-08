@@ -51,7 +51,9 @@ const PACKAGE_SLOTS: usize = 48;
 /// `whole_rect`), after the package vec4s.
 pub(super) const WHOLE_SET: usize = PACKAGE_SLOTS + 8 * 4;
 /// Words of the band uniform.
-pub(super) const UNIFORM_WORDS: usize = INPUTS + 4;
+pub(super) const UNIFORM_WORDS: usize = BELOW_CACHE + 4;
+/// Word offset of the cached raw material, root-layer cut, and whether the band is cached.
+pub(super) const BELOW_CACHE: usize = INPUTS + 4;
 /// Tiling (`inputs` in composite.wgsl, `BandedInputs`): the first set row of the UV surface and
 /// coverage inputs, the first bake row, the bake rows per block (0: the whole bake) and the
 /// bake's full height.

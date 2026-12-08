@@ -2,7 +2,7 @@
 //! Presets use `mask.smart.apply`, materials use [`materials::apply`], both read back from the compositor
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use serde_json::json;
 use texturecraft_compose::{BakedMaps, ImageRes};
@@ -165,6 +165,16 @@ impl OrbPreview {
     /// Returns None for unknown materials or sizes outside 1..=[`MAX_PREVIEW_SIZE_PX`], and the
     /// composite device's error when it reports one (the CPU does not composite it instead)
     pub fn material(&mut self, id: &str, size: usize) -> std::result::Result<Option<Vec<Option<MaterialPreviewPixel>>>, String> {
+        self.material_with_cancel(id, size, None)
+    }
+
+    /// Render a smart material while its shelf is open.
+    pub fn material_with_cancel(
+        &mut self,
+        id: &str,
+        size: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> std::result::Result<Option<Vec<Option<MaterialPreviewPixel>>>, String> {
         if !valid_size(size) {
             return Ok(None);
         }
@@ -172,6 +182,7 @@ impl OrbPreview {
         // Each material goes on the bare shape, not over the previous one
         (self.session.doc, self.session.selected) = self.bare.clone();
         let applied = materials::apply(&mut self.session, id);
+
         // Previews need no undo history; retaining snapshots grows memory across materials
         self.session.undo.clear();
         if applied.is_err() {
@@ -179,7 +190,7 @@ impl OrbPreview {
         }
 
         let Some(camera) = camera_for(&mut self.cameras, &self.session, size) else { return Ok(None) };
-        let Some(values) = material_at(&self.session, &camera.texels)? else { return Ok(None) };
+        let Some(values) = material_at(&self.session, &camera.texels, cancel)? else { return Ok(None) };
 
         let sub_pixels = (SUPERSAMPLE * SUPERSAMPLE) as f32;
         let pixels = (0..size * size)
@@ -230,7 +241,7 @@ fn pixel_hits(camera: &OrbCamera, size: usize, pixel: usize) -> impl Iterator<It
 /// The material values at `texels`: on the session's composite device unless it refuses the
 /// material, else on the CPU compositing only the tiles that hold them. The device's error is
 /// returned, not redone on the CPU.
-fn material_at(session: &Session, texels: &[(u32, u32)]) -> std::result::Result<Option<Vec<Sample>>, String> {
+fn material_at(session: &Session, texels: &[(u32, u32)], cancel: Option<&AtomicBool>) -> std::result::Result<Option<Vec<Sample>>, String> {
     if let Some(cache) = session.caches.get(SET) {
         let empty = BakedMaps::default();
         let job = CompositeJob {
@@ -243,7 +254,7 @@ fn material_at(session: &Session, texels: &[(u32, u32)]) -> std::result::Result<
             images: &session.images,
             shift: 0,
             padding: None,
-            cancel: None,
+            cancel,
         };
         if let Some(samples) = crate::composite_device::samples(session.composite_device.as_deref(), &job, texels.iter().copied())? {
             return Ok(Some(samples));

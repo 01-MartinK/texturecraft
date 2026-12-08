@@ -363,8 +363,15 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<ProjectFile> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn load_project(path: &std::path::Path) -> Result<ProjectFile> {
-    let file = std::fs::File::open(path)?;
-    crate::guard(KIND, || load(std::io::BufReader::new(file)))
+    let read_error = |error: std::io::Error| std::io::Error::new(error.kind(), format!("cannot read {}: {error}", path.display()));
+    let file = std::fs::File::open(path).map_err(read_error)?;
+    let size = file.metadata().map_err(read_error)?.len();
+    let project = crate::guard(KIND, || load(std::io::BufReader::new(&file)));
+    if file.metadata().map_err(read_error)?.len() != size {
+        return Err(FormatError::Invalid(format!("{} changed while it was read: try again once it is saved", path.display())));
+    }
+
+    project
 }
 
 /// Read a native smart material in place. MaterialCraft packages go to the bounded cook reader.

@@ -600,6 +600,7 @@ fn a_failing_entry_is_an_error_not_a_hang() {
                     if i == fail_at {
                         return Err(std::io::Error::other("boom"));
                     }
+
                     if i == 5 && fail_at == 9 {
                         panic!("worker panic");
                     }

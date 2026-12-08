@@ -2,6 +2,7 @@
 //! raster's own setup (`GridSetup`) and to its rules, on every cell of the grid: no coarser grid
 //! for a mesh whose triangles cover many cells.
 
+use crate::cached_pipelines::CachedPipelines as _;
 use texturecraft_compose::projector_depth::{EDGE_TOLERANCE, MAX_SLOPE, MIN_SCREEN_AREA};
 use wgpu::util::DeviceExt;
 
@@ -17,6 +18,7 @@ const ROW_STRIDE: u32 = 65_535 * WORKGROUP;
 const MAX_CELLS_PER_INVOCATION: u32 = 32_768;
 
 /// The compiled passes of projector_depth.wgsl
+#[derive(Clone)]
 pub(crate) struct GpuProjectorDepth {
     layout: wgpu::BindGroupLayout,
     clear: wgpu::ComputePipeline,
@@ -64,7 +66,7 @@ impl GpuProjectorDepth {
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/projector_depth.wgsl").into()),
         });
         let pipeline = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                 label: Some("tc_projector_depth"),
                 layout: Some(&pipeline_layout),
                 module: &module,

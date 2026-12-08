@@ -9,7 +9,7 @@ pub enum SettingsPage {
     General,
     Shortcuts,
     Libraries,
-    /// AI agents in the open window: shown on the desktop with the suite's `AI-MCP` flag.
+    /// AI agents in the open window: shown on the desktop.
     Agents,
 }
 
