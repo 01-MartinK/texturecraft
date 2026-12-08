@@ -1920,7 +1920,14 @@ impl Renderer {
         let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles, &self.material_cache_bytes);
         let mut compositor = Self::take_compositor(&mut self.compositor, device, compile, self.preview)?;
         compositor.memory_budget = self.memory_budget.bytes();
-        let mut brush = self.brush.take().unwrap_or_else(|| crate::gpu_brush::BrushPipeline::new(device));
+        let mut brush = match Self::take_brush(&mut self.brush, device) {
+            Ok(brush) => brush,
+            Err(error) => {
+                // The compositor is fine: keep it for the retry
+                self.compositor = Some(compositor);
+                return Err(error);
+            }
+        };
         let stroke = crate::gpu_trace::scoped(device, "GPU brush startup", || {
             let (surface, coverage) = if uv_coverage_only {
                 (compositor.empty_surface_inputs(), Some(compositor.coverage_buffer(device, Some(&input.uv))?))
@@ -2092,6 +2099,16 @@ impl Renderer {
         match slot.take() {
             Some(compositor) => Ok(compositor),
             None => crate::gpu_trace::scoped(device, "GPU compositor setup", || Self::new_compositor(device, compile, preview)),
+        }
+    }
+
+    /// The GPU brush pipeline in `slot`, or a new one built inside an error scope: one whose
+    /// allocation failed is dropped with the error, so the brush's memory retry builds it again
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_brush(slot: &mut Option<crate::gpu_brush::BrushPipeline>, device: &wgpu::Device) -> Result<crate::gpu_brush::BrushPipeline, String> {
+        match slot.take() {
+            Some(brush) => Ok(brush),
+            None => crate::gpu_trace::scoped(device, "GPU brush setup", || crate::gpu_brush::BrushPipeline::new(device)),
         }
     }
 
@@ -3255,6 +3272,12 @@ impl Renderer {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn has_brush_covers(&self) -> bool {
         self.brush.as_ref().is_some_and(crate::gpu_brush::BrushPipeline::has_covers)
+    }
+
+    /// Tests: whether the GPU brush keeps its mesh (BVH) buffers
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn has_brush_rays(&self) -> bool {
+        self.brush.as_ref().is_some_and(crate::gpu_brush::BrushPipeline::has_rays)
     }
 
     /// Tests: the side of the library alpha the GPU brush generated last
@@ -4660,6 +4683,25 @@ mod tests {
         let mut slot = None;
 
         let error = Renderer::take_compositor(&mut slot, &device, (false, false, &compiles, &cache_bytes), false).err().unwrap();
+
+        assert!(crate::gpu_memory::is_device_error(&error), "{error}");
+        assert!(slot.is_none());
+    }
+
+    /// A brush pipeline whose buffers the device refuses is an error of its own, and none is kept
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_brush_pipeline_whose_allocations_fail_is_reported_and_not_kept() {
+        let Some(_gpu) = Headless::for_required_tests() else { return };
+
+        // A device of its own, declared after the test's turn so it drops first, whose buffers
+        // are smaller than the pipeline's 12-byte empty cover list
+        let adapter = crate::headless::adapter().unwrap();
+        let limits = wgpu::Limits { max_buffer_size: 8, max_storage_buffer_binding_size: 8, ..adapter.limits() };
+        let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() })).unwrap();
+        let mut slot = None;
+
+        let error = Renderer::take_brush(&mut slot, &device).err().unwrap();
 
         assert!(crate::gpu_memory::is_device_error(&error), "{error}");
         assert!(slot.is_none());

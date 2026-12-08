@@ -564,8 +564,27 @@ fn gpu_composite_refusal(backend: wgpu::Backend, device_type: wgpu::DeviceType, 
     }
 }
 
+/// What the viewport device runs when it is lost. Every later GPU call fails: keep the reason for
+/// the crash report, and on a driver reset raise `device_lost` and wake the window, so its next
+/// frame saves the project and restarts (`gpu_reset`) before anything draws
+pub(crate) fn device_lost_callback(device_lost: Arc<AtomicBool>, wake: egui::Context) -> impl Fn(wgpu::DeviceLostReason, String) + Send + 'static {
+    move |reason, message| {
+        log::error!("GPU device lost ({reason:?}): {message}");
+        crate::gpu_incident::record_lost(reason, &message);
+        if crate::gpu_incident::is_reset(reason) {
+            device_lost.store(true, Ordering::Release);
+            wake.request_repaint();
+        }
+    }
+}
+
 /// `activity`: preview work (overviews, shelf warmup, the preview device) starts only while it is clear
-pub(crate) fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context, activity: Arc<crate::user_activity::UserActivity>) -> Result<GpuLink, String> {
+pub(crate) fn init(
+    rs: &egui_wgpu::RenderState,
+    ctx: &egui::Context,
+    activity: Arc<crate::user_activity::UserActivity>,
+    device_lost: Arc<AtomicBool>,
+) -> Result<GpuLink, String> {
     // Named in a crash report whether or not the renderer below starts
     let info = rs.adapter.get_info();
     crate::gpu_incident::record_adapter(&info);
@@ -595,11 +614,7 @@ pub(crate) fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context, activity: A
         wake.request_repaint();
     }));
 
-    // A lost device fails every later GPU call: keep its reason for the crash report
-    rs.device.set_device_lost_callback(|reason, message| {
-        log::error!("GPU device lost ({reason:?}): {message}");
-        crate::gpu_incident::record_lost(reason, &message);
-    });
+    rs.device.set_device_lost_callback(device_lost_callback(device_lost, ctx.clone()));
 
     #[cfg(not(target_arch = "wasm32"))]
     let mut renderer = Renderer::try_new_for_viewport(&rs.device, &rs.queue, rs.target_format)?;
