@@ -2276,22 +2276,9 @@ impl Renderer {
             DisplayKind::ALL.iter().zip(&set.tex).any(|(&kind, old)| program.writes_display(kind) && (old.texture.width(), old.texture.height()) != size);
 
         // The seam occlusion output keeps the last composite's texels outside a partial update, so a new one is drawn whole
-        let occlusion = program.writes_seam_occlusion().then(|| set.seam_occlusion.clone().filter(|texture| (texture.width(), texture.height()) == size));
-        let fresh_occlusion = occlusion.as_ref().is_some_and(Option::is_none);
-        let occlusion = occlusion.map(|texture| {
-            texture.unwrap_or_else(|| {
-                device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("tc_seam_occlusion"),
-                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rg32Uint,
-                    usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
-            })
-        });
+        let wants_occlusion = program.writes_seam_occlusion();
+        let mut occlusion = set.seam_occlusion.clone().filter(|texture| wants_occlusion && (texture.width(), texture.height()) == size);
+        let fresh_occlusion = wants_occlusion && occlusion.is_none();
         let region = if (resized && !set.neutral_material) || fresh_occlusion { None } else { program.region };
         let strip = redraw.as_ref().map(|job| {
             // Bound the command encoding and queued GPU work between two UI frames
@@ -2318,6 +2305,20 @@ impl Renderer {
             compositor.make_room(ts);
             let result = crate::gpu_trace::scoped(device, "viewport GPU composite", || {
                 compositor.prewarm_surface(device, queue, ts, program)?;
+
+                // Allocated in the attempt, so running out of memory here is retried like the other allocations
+                if wants_occlusion && occlusion.is_none() {
+                    occlusion = Some(device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("tc_seam_occlusion"),
+                        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rg32Uint,
+                        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    }));
+                }
                 let staged = redraw.as_ref().filter(|job| !job.maps.is_empty());
                 let in_place_redraw = redraw.as_ref().is_some_and(|job| job.in_place);
                 let prior = staged.map_or(&set.tex, |job| &job.maps);
@@ -2377,6 +2378,11 @@ impl Renderer {
                 self.invalidate_gpu_writes(ts, std::mem::take(&mut submitted), slots);
                 compositor.release_all_inputs();
                 self.compositor = Some(compositor);
+
+                // A texture this attempt allocated may be invalid or half drawn: the next one allocates it again
+                if fresh_occlusion {
+                    occlusion = None;
+                }
 
                 // Restart at the first strip so releasing the failed staging maps leaves no skipped rows
                 // Retry in the displayed maps when their size matches to avoid a second full set
