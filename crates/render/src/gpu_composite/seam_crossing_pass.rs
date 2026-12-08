@@ -67,7 +67,12 @@ impl SeamCrossingPass {
     /// Bytes uploading `crossings` for texture set `ts` would add, none when it is on the device or refused
     pub(super) fn missing_bytes(&self, ts: usize, crossings: &SeamCrossings) -> u64 {
         let known = self.resident.get(&ts).is_some_and(|resident| resident.holds(&crossings.pairs)) || self.refused_reason(crossings).is_some();
-        if known { 0 } else { u64::try_from(crossings.pairs.len()).unwrap_or(u64::MAX).saturating_mul(PAIR_BYTES) }
+        if known {
+            return 0;
+        }
+
+        // The set's earlier list is replaced, not added to
+        u64::try_from(crossings.pairs.len()).unwrap_or(u64::MAX).saturating_mul(PAIR_BYTES).saturating_sub(self.bytes(ts))
     }
 
     fn refused_reason(&self, crossings: &SeamCrossings) -> Option<&str> {

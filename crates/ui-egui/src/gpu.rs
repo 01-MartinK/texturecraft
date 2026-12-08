@@ -2910,11 +2910,11 @@ pub(crate) mod tests {
         assert!(settled.is_none(), "then the display is current");
     }
 
-    /// Two material sets of 256² texels padded across seams, each with a fill, their padding maps
+    /// The crate's first two material sets of 256² texels padded as `paddings` say, each with a fill, their padding maps
     /// not built, and a single worker thread that runs nothing until the closure it installs returns
     #[cfg(not(target_arch = "wasm32"))]
     fn seam_padded_sets_and_one_worker(paddings: [&str; 2]) -> (Session, GpuLink, rayon::ThreadPool) {
-        let mut session = Session::new_project("seams", primitives::material_ball(), "builtin:material_ball", None, 256).unwrap();
+        let mut session = Session::new_project("seams", primitives::crate_scene(), "builtin:crate", None, 256).unwrap();
         for (ts, padding) in paddings.into_iter().enumerate() {
             execute(&mut session, "layer.add.fill", &json!({"ts":ts,"color":[1.0,0.0,0.0]})).unwrap();
             execute(&mut session, "textureSet.settings", &json!({"ts":ts,"uvPadding":padding})).unwrap();
@@ -2935,10 +2935,10 @@ pub(crate) mod tests {
         // A halved display pads across seams on the CPU
         worker.install(|| {
             link.sync(&mut session, None, None, 1, 0.0);
-        });
 
-        let building = session.caches.iter().filter(|cache| cache.dilation.is_building()).count();
-        assert_eq!(building, 0, "the GPU planning started the padding maps of sets it refuses");
+            let building = session.caches.iter().filter(|cache| cache.dilation.is_building()).count();
+            assert_eq!(building, 0, "the GPU planning started the padding maps of sets it refuses");
+        });
     }
 
     /// A padding map already being built, as the CPU loop starts one, holds back the map of a set the GPU draws

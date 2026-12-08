@@ -1271,7 +1271,8 @@ impl GpuCompositor {
         // The seam occlusion output follows the display maps
         let occlusion = textures.get(DisplayKind::ALL.len()).copied().filter(|_| program.writes_seam_occlusion());
         // The set's list counts against the budget like its other inputs, so older sets give way for it
-        let incoming = self.seam_crossing.get_or_insert_with(|| super::SeamCrossingPass::new(gpu.0)).missing_bytes(ts, crossings);
+        let shown = maps.first().is_some_and(|&(texture, _, _)| (texture.width(), texture.height()) == crossings.size);
+        let incoming = if shown { self.seam_crossing.get_or_insert_with(|| super::SeamCrossingPass::new(gpu.0)).missing_bytes(ts, crossings) } else { 0 };
         if incoming != 0 {
             self.evict_for(ts, incoming);
         }
