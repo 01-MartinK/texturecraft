@@ -2096,6 +2096,7 @@ impl Renderer {
 
     /// The GPU brush pipeline in `slot`, or a new one built inside an error scope: one whose
     /// allocation failed is dropped with the error, so the brush's memory retry builds it again
+    #[cfg(not(target_arch = "wasm32"))]
     fn take_brush(slot: &mut Option<crate::gpu_brush::BrushPipeline>, device: &wgpu::Device) -> Result<crate::gpu_brush::BrushPipeline, String> {
         match slot.take() {
             Some(brush) => Ok(brush),
@@ -4597,6 +4598,7 @@ mod tests {
     }
 
     /// A brush pipeline whose buffers the device refuses is an error of its own, and none is kept
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_brush_pipeline_whose_allocations_fail_is_reported_and_not_kept() {
         let Some(_gpu) = Headless::for_required_tests() else { return };
