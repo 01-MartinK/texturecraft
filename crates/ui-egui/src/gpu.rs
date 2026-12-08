@@ -2944,8 +2944,9 @@ pub(crate) mod tests {
             let cache = &session.caches[ts];
             compositor.failed_key = Some(CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift: 0 });
         }
+        // The frame's CPU compositing of the refused sets would build their maps at once, so only the planning runs
         worker.install(|| {
-            link.sync(&mut session, None, None, 0, 0.0);
+            link.plan_gpu_composites(&mut session, 0, false, false, &mut SceneSync::default(), 0.0);
 
             let building = session.caches.iter().filter(|cache| cache.dilation.is_building()).count();
             assert_eq!(building, 0, "the GPU planning started the padding maps of sets it refuses");
