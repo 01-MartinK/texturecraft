@@ -23,6 +23,9 @@ use crate::state::ViewLayout;
 use crate::theme::Tokens;
 use crate::toolbar::{MAX_BRUSH_SIZE, MIN_BRUSH_SIZE};
 
+mod material_priority;
+pub(crate) use material_priority::MaterialPriority;
+
 /// Hold this key with a brush tool to rotate, scale or move the stencil with the mouse
 pub const STENCIL_KEY: egui::Key = egui::Key::S;
 /// Hold this key with the Clone tool and click to set the source
@@ -142,6 +145,10 @@ pub fn central(app: &mut TextureCraftApp, ui: &mut Ui) {
 
     // Skew painting needs the 2D view alongside the 3D Bake preview
     let layout = if mode == crate::state::Mode::Painting || bake_painting { app.ui.layout } else { ViewLayout::Only3D };
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(gpu) = app.gpu.as_mut() {
+        gpu.view_layout = layout;
+    }
     match layout {
         ViewLayout::Only3D => view_3d(app, ui, full, &mut sync),
         ViewLayout::Only2D => {
@@ -495,6 +502,10 @@ const MAX_NAME_CHARS: usize = 32;
 pub struct PendingSync {
     first: Option<(egui::Painter, egui::layers::ShapeIdx, ViewCallback)>,
     uv_size: Option<[u32; 2]>,
+    #[cfg(not(target_arch = "wasm32"))]
+    scene_size: Option<[u32; 2]>,
+    #[cfg(not(target_arch = "wasm32"))]
+    hover_uv: Option<Vec2>,
 }
 
 impl PendingSync {
@@ -507,20 +518,61 @@ impl PendingSync {
             .zip(app.session.caches.get(app.session.ts()))
             .map(|(size, cache)| visible_uv_bounds(size, cache.size, app.ui.uv_zoom, app.ui.uv_pan, app.ui.uv_rotation));
         gpu.prefer_gpu_layers = app.ui.prefs.gpu_compositing;
+        gpu.memory_budget_mb = app.ui.prefs.gpu_memory_budget_mb;
         gpu.material_start_preview = app.ui.prefs.material_start_preview;
-        let scene = gpu.sync_view(
-            &mut app.session,
-            aux,
-            callback.frame.shade.bake,
-            u32::from(app.ui.prefs.viewport_texture.min(2)),
-            f64::from(app.profiler.logic_ms),
-            visible_uv,
-        );
+        let shift = u32::from(app.ui.prefs.viewport_texture.min(2));
+        #[cfg(not(target_arch = "wasm32"))]
+        let (scene, camera_pending) = {
+            let mut priority = MaterialPriority { hover_uv: self.hover_uv, ..Default::default() };
+            if let Some(viewport) = self.scene_size
+                && let Some(cache) = app.session.caches.get(app.session.ts())
+                && gpu.wants_material_priority(&app.session)
+                && app.ui.mode == crate::state::Mode::Painting
+            {
+                let shift = gpu.effective_material_shift(cache.size, shift);
+                (priority.camera_tiles, priority.camera_pending) = material_priority::camera_tiles(ui.ctx(), &app.session, viewport, shift);
+            }
+            let scene = gpu.sync_view_with_material_priority(
+                &mut app.session,
+                aux,
+                callback.frame.shade.bake,
+                shift,
+                f64::from(app.profiler.logic_ms),
+                (visible_uv, &priority),
+            );
+            (scene, priority.camera_pending)
+        };
+        #[cfg(target_arch = "wasm32")]
+        let scene = gpu.sync_view(&mut app.session, aux, callback.frame.shade.bake, shift, f64::from(app.profiler.logic_ms), visible_uv);
         let reports = gpu.take_reports();
-        if scene.compositor_changed || gpu.display_pending(&app.session) || gpu.gpu_composite_pending() || gpu.bake_busy() {
+        let display_pending = gpu.display_pending(&app.session);
+        let composite_pending = gpu.gpu_composite_pending();
+        let bake_busy = gpu.bake_busy();
+        if scene.compositor_changed || display_pending || composite_pending || bake_busy {
             ui.ctx().request_repaint();
         }
-        app.profiler.sync_ms += (crate::now_ms() - start) as f32;
+        #[cfg(not(target_arch = "wasm32"))]
+        let cache_poll = gpu.material_cache_poll_after();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(delay) = cache_poll {
+            ui.ctx().request_repaint_after(delay);
+        }
+        let sync_cpu_ms = crate::now_ms() - start;
+        #[cfg(not(target_arch = "wasm32"))]
+        gpu.record_diagnostics(
+            &mut app.session,
+            ui.ctx(),
+            crate::gpu::ViewportWake {
+                composite_changed: scene.compositor_changed,
+                display_pending,
+                composite_pending,
+                bake_busy,
+                warmup_pending: cache_poll.is_some(),
+                camera_pending,
+            },
+            sync_cpu_ms,
+        );
+        app.profiler.sync_ms += sync_cpu_ms as f32;
         gpu_report_toasts(app, reports);
         callback.sync = Mutex::new(Some(scene));
         painter.set(slot, eframe::egui_wgpu::Callback::new_paint_callback(callback.rect, callback));
@@ -566,6 +618,10 @@ fn add_callback(app: &mut TextureCraftApp, ui: &Ui, rect: Rect, mut frame: Frame
         return;
     };
 
+    #[cfg(not(target_arch = "wasm32"))]
+    if frame.kind == ViewKind::Scene {
+        sync.scene_size = Some(frame.size);
+    }
     let callback = ViewCallback { frame, sync: Mutex::new(None), rect, lost: gpu.lost.clone() };
     if sync.first.is_none() {
         let painter = ui.painter().clone();
@@ -1152,7 +1208,7 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
                 }
             }
             if response.clicked_by(PointerButton::Primary)
-                && let Err(error) = app.session.end_stroke()
+                && let Err(error) = app.release_paint(ui.ctx(), crate::paint_release::AfterPaintCommit::None)
             {
                 app.toast(error.to_string(), true);
             }
@@ -1168,7 +1224,7 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
     // Finish a stroke even if a later keypress blocks painting
     if response.drag_stopped_by(PointerButton::Primary)
         && app.session.stroke_active()
-        && let Err(error) = app.session.end_stroke()
+        && let Err(error) = app.release_paint(ui.ctx(), crate::paint_release::AfterPaintCommit::None)
     {
         app.toast(error.to_string(), true);
     }
@@ -1217,6 +1273,10 @@ fn view_3d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
         && let Some(hover_pos) = if adjusting { ui.input(|input| input.pointer.press_origin()) } else { response.hover_pos() }
         && let Some(hit) = app.session.pick(local(hover_pos), app.session.viewport)
     {
+        #[cfg(not(target_arch = "wasm32"))]
+        if app.session.texture_set_of_material(hit.material) == Some(app.session.ts()) {
+            sync.hover_uv = Some(hit.uv);
+        }
         ui.ctx().set_cursor_icon(egui::CursorIcon::None);
         let (bounds_min, bounds_max) = app.viewport_mesh_bounds.get(&app.session.mesh);
         let radius = app.session.tool.brush.size * (bounds_max - bounds_min).length();
@@ -1468,6 +1528,7 @@ fn path_hit(app: &TextureCraftApp, ui: &Ui, (rect, uv): (Rect, bool), at: Pos2, 
         if let Some(i) = path.points.iter().position(|p| show(app, *p).is_some_and(|s| s.distance(at) < HANDLE_GRAB)) {
             return PathHit::Point(i);
         }
+
         if let Some((i, on)) = segment_near(&curve_on_screen(app, ui, (rect, uv, false), path, path.editing, show), at) {
             return PathHit::Curve(i, on);
         }
@@ -1937,7 +1998,7 @@ fn projection_hint_shown(app: &TextureCraftApp) -> bool {
 /// Both views must close gestures even when the selection disables their input handlers.
 fn finish_unavailable_tool_gestures(app: &mut TextureCraftApp, pending_2d_endpoint: Option<crate::uv_paint_point::UvPaintPoint>) {
     if !tool_acts(app) {
-        if app.session.stroke_active() {
+        if !app.paint_release.pending() && app.session.stroke_active() {
             match app.session.end_stroke() {
                 Ok(()) => {
                     if let Some(endpoint) = pending_2d_endpoint {
@@ -2360,6 +2421,13 @@ fn view_2d(app: &mut TextureCraftApp, ui: &mut Ui, rect: Rect, sync: &mut Pendin
     let [scale_x, scale_y] = texturecraft_render::uv_view_scale(size.x / size.y.max(1.0), app.ui.uv_zoom, set.map_or((1, 1), |texture_set| texture_set.size()));
     let view_map = crate::uv_view_map::UvViewMap { rect, scale: [scale_x, scale_y], pan: app.ui.uv_pan, rotation: app.ui.uv_rotation };
     let to_uv = |pointer: egui::Pos2| view_map.to_uv(pointer);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(pointer) = response.hover_pos() {
+        let uv = to_uv(pointer);
+        if uv.cmpge(Vec2::ZERO).all() && uv.cmple(Vec2::ONE).all() {
+            sync.hover_uv = Some(uv);
+        }
+    }
     let to_screen = |u: f32, v: f32| view_map.to_screen(u, v);
     let show = |_: &TextureCraftApp, point: Vec3| Some(to_screen(point.x, point.y));
     let path_tool = app.session.tool.tool == Tool::Path;
@@ -2632,17 +2700,16 @@ fn paint_2d_input(
 
     // Escape cancels the stroke and ends the drag without a primary release, so a cancelled stroke never gets here
     if response.clicked_by(PointerButton::Primary) || response.drag_stopped_by(PointerButton::Primary) {
-        let finishing = app.session.stroke_active();
-        match app.session.end_stroke() {
-            Ok(()) if finishing => {
-                app.last_paint_uv = ui.data_mut(|data| {
-                    let endpoint = data.get_temp(stroke_end);
-                    data.remove::<crate::uv_paint_point::UvPaintPoint>(stroke_end);
-                    endpoint
-                });
-            }
-            Ok(()) => {}
-            Err(error) => app.toast(error.to_string(), true),
+        let endpoint = ui.data_mut(|data| {
+            let endpoint = data.get_temp(stroke_end);
+            data.remove::<crate::uv_paint_point::UvPaintPoint>(stroke_end);
+            endpoint
+        });
+        if app.session.stroke_active()
+            && let Err(error) =
+                app.release_paint(ui.ctx(), endpoint.map_or(crate::paint_release::AfterPaintCommit::None, crate::paint_release::AfterPaintCommit::UvAnchor))
+        {
+            app.toast(error.to_string(), true);
         }
     }
 }
@@ -2655,6 +2722,7 @@ fn bake_paint_input(app: &mut TextureCraftApp, ui: &Ui, resp: &egui::Response, t
     if !(started || resp.dragged_by(PointerButton::Primary)) {
         return;
     }
+
     let Some(p) = resp.interact_pointer_pos() else { return };
     let uv = to_uv(p);
     let previous: Option<[f32; 2]> = if started { None } else { ui.data(|d| d.get_temp(last)) };

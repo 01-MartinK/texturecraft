@@ -61,6 +61,11 @@ impl LayerPanel {
         self.expanded_effects = stack.filter(|stack| Some(*stack) != self.expanded_effects);
     }
 
+    /// While the user paints, drags or has just given input, no picture starts
+    pub(crate) fn set_user_active(&mut self, active: bool) {
+        self.service.set_user_active(active);
+    }
+
     /// Start drawing the panel for this frame.
     pub(crate) fn begin(&mut self, session: &Session, now: f64) {
         self.begin_pictures(session, now);
@@ -80,6 +85,7 @@ impl LayerPanel {
         if !self.pictures_begun {
             self.pictures_begun = true;
             self.frame += 1;
+            self.service.set_composite_device(crate::preview_device::current());
             self.service.begin_frame(session, now);
         }
     }
@@ -95,14 +101,23 @@ impl LayerPanel {
         let view = self.service.get(session, target);
         let image = view.image?;
         let frame = self.frame;
-        if let Some((version, tex, used)) = self.textures.get_mut(&target)
-            && *version == view.version
-        {
-            *used = frame;
-            return Some(tex.id());
+        let size = [image.width as usize, image.height as usize];
+        if let Some((version, tex, used)) = self.textures.get_mut(&target) {
+            if *version == view.version {
+                *used = frame;
+                return Some(tex.id());
+            }
+
+            if tex.size() == size {
+                let pixels = egui::ColorImage::from_rgba_unmultiplied(size, &image.rgba);
+                tex.set_partial([0, 0], pixels, TextureOptions::LINEAR);
+                *version = view.version;
+                *used = frame;
+                return Some(tex.id());
+            }
         }
 
-        let pixels = egui::ColorImage::from_rgba_unmultiplied([image.width as usize, image.height as usize], &image.rgba);
+        let pixels = egui::ColorImage::from_rgba_unmultiplied(size, &image.rgba);
         let tex = ctx.load_texture("layer-thumb", pixels, TextureOptions::LINEAR);
         let id = tex.id();
         self.textures.insert(target, (view.version, tex, frame));
@@ -120,6 +135,10 @@ impl LayerPanel {
 
         if self.service.poll(session) {
             ctx.request_repaint_after(Duration::from_millis(POLL_INTERVAL_MS));
+        }
+
+        for error in self.service.take_errors() {
+            crate::preview_device::show_error(error);
         }
 
         // Textures of rows no longer drawn go once they outnumber the service's pictures

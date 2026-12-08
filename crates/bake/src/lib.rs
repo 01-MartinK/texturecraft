@@ -44,7 +44,7 @@ use texturecraft_texel::DilationMap;
 use texturecraft_texel::dilate::DilationError;
 
 mod bake_paint_map;
-use crate::tracing::{CpuTracer, RayScene, Tracer};
+use crate::tracing::{RayScene, Tracer};
 pub use bake_paint_map::BakePaintMap;
 
 pub const MAX_RAYS: u32 = 4096;
@@ -56,7 +56,7 @@ const CURVATURE_BATCH: usize = 1 << 15;
 /// Smallest mesh extent the maps are normalized by, so a flat mesh never divides by zero
 const MIN_MESH_EXTENT: f32 = 1e-6;
 
-fn validate(request: &BakeRequest) -> Result<(), BakeError> {
+fn validate_settings(request: &BakeRequest) -> Result<(), BakeError> {
     let settings = request.settings;
     let invalid = |message: String| Err(BakeError::Invalid(message));
     let (resolution, resolution_height) = settings.common.output_size();
@@ -145,6 +145,11 @@ fn validate(request: &BakeRequest) -> Result<(), BakeError> {
         return invalid("ground plane offset must be finite and nonnegative".into());
     }
 
+    Ok(())
+}
+
+fn validate_geometry(request: &BakeRequest) -> Result<(), BakeError> {
+    let invalid = |message: String| Err(BakeError::Invalid(message));
     request.mesh.validate().map_err(|e| BakeError::Invalid(e.to_string()))?;
     if request.material >= request.mesh.materials.len().max(1) {
         return invalid(format!("material {} out of range ({} materials)", request.material, request.mesh.materials.len()));
@@ -229,11 +234,11 @@ fn bake_prepared(
     request: &BakeRequest,
     context: &map::BakeContext,
     progress: &Progress,
-    strip_texels: usize,
-    tracer: &dyn Tracer,
-    excluded_tiles: &[(u32, u32)],
-    region: Option<RegionBake>,
+    window: bake_passes::BakeWindow,
+    scene: &mut dyn RayScene,
+    tracer_name: String,
 ) -> Result<BakeOutput, BakeError> {
+    let bake_passes::BakeWindow { excluded_tiles, region, strip_texels } = window;
     if progress.cancel.load(Relaxed) {
         return Err(BakeError::Cancelled);
     }
@@ -243,9 +248,6 @@ fn bake_prepared(
     let tile_size = (tile_width as usize, tile_height as usize);
     let samples_per_axis = settings.common.antialiasing.samples_per_axis() as usize;
     let (width, height) = (tile_size.0 * request.tiles.0 as usize, tile_size.1 * request.tiles.1 as usize);
-    let tracer = if context.casts_rays() { tracer } else { &CpuTracer };
-    let meshes = context.trace_meshes();
-    let mut scene = tracer.scene(&meshes)?;
     progress.done.store(0, Relaxed);
 
     // Normal-map curvature needs a world normal bake even when that output is disabled
@@ -270,8 +272,10 @@ fn bake_prepared(
     for strip_start in (0..height).step_by(rows_per_strip) {
         let rows = rows_per_strip.min(height - strip_start);
         let (sample_start_y, strip_sample_height) = (strip_start * samples_per_axis, rows * samples_per_axis);
-        strip_mesh.uvs =
-            request.mesh.uvs.iter().map(|uv| Vec2::new(uv.x, (uv.y * sample_height as f32 - sample_start_y as f32) / strip_sample_height as f32)).collect();
+        strip_mesh.uvs.clear();
+        strip_mesh
+            .uvs
+            .extend(request.mesh.uvs.iter().map(|uv| Vec2::new(uv.x, (uv.y * sample_height as f32 - sample_start_y as f32) / strip_sample_height as f32)));
         let mut gbuffer = UvGBuffer::try_new(&strip_mesh, request.material, sample_width as u32, strip_sample_height as u32)
             .map_err(|error| BakeError::OutOfMemory(error.to_string()))?;
         for &(column, row) in excluded_tiles {
@@ -285,20 +289,26 @@ fn bake_prepared(
         }
 
         let coverage_rows = covered.get_mut(strip_start * width..(strip_start + rows) * width).ok_or_else(strip_error)?;
-        coverage_rows.par_chunks_mut(width).enumerate().for_each(|(row_index, row)| {
-            for (x, covered_pixel) in row.iter_mut().enumerate() {
-                *covered_pixel = (0..samples_per_axis * samples_per_axis).any(|sample_index| {
-                    gbuffer
-                        .tri
-                        .get(
-                            (row_index * samples_per_axis + sample_index / samples_per_axis) * sample_width
-                                + x * samples_per_axis
-                                + sample_index % samples_per_axis,
-                        )
-                        .is_some_and(|triangle_index| *triangle_index != NO_TRI)
-                });
+        if samples_per_axis == 1 {
+            for (pixel, &triangle) in coverage_rows.iter_mut().zip(&gbuffer.tri) {
+                *pixel = triangle != NO_TRI;
             }
-        });
+        } else {
+            coverage_rows.par_chunks_mut(width).enumerate().for_each(|(row_index, row)| {
+                for (x, covered_pixel) in row.iter_mut().enumerate() {
+                    *covered_pixel = (0..samples_per_axis * samples_per_axis).any(|sample_index| {
+                        gbuffer
+                            .tri
+                            .get(
+                                (row_index * samples_per_axis + sample_index / samples_per_axis) * sample_width
+                                    + x * samples_per_axis
+                                    + sample_index % samples_per_axis,
+                            )
+                            .is_some_and(|triangle_index| *triangle_index != NO_TRI)
+                    });
+                }
+            });
+        }
 
         // Coverage stays the whole map's, so padding matches a whole bake; only the region is sampled
         if let Some(region) = region {
@@ -331,7 +341,7 @@ fn bake_prepared(
                     &maps,
                     request.mesh,
                     &gbuffer,
-                    scene.as_mut(),
+                    scene,
                     batch,
                     batch_index * rows_per_batch,
                     (width, samples_per_axis, sample_start_y * sample_width),
@@ -375,16 +385,18 @@ fn bake_prepared(
     }
 
     let mut output: BTreeMap<BakedMap, Vec<f32>> = maps.into_iter().zip(buffers).collect();
-    if from_normal {
-        let world_normal =
-            if settings.maps.is_enabled(BakedMap::WorldNormal) { output.get(&BakedMap::WorldNormal).cloned() } else { output.remove(&BakedMap::WorldNormal) };
-        if let (Some(world_normal), Some(curvature_pixels)) = (world_normal, output.get_mut(&BakedMap::Curvature)) {
+    if from_normal && let Some(world_normal) = output.remove(&BakedMap::WorldNormal) {
+        if let Some(curvature_pixels) = output.get_mut(&BakedMap::Curvature) {
             let parameters = settings.maps.curvature.parameters.normal_map;
             let grid = map::TexelGrid { covered: &covered, size: (width, height), tile_size };
             map::curvature_from_normal(&world_normal, request.mesh, request.material, &grid, parameters, curvature_pixels);
             if parameters.enable_seams {
                 map::fix_seams(request.mesh, request.material, &covered, (width, height), parameters.seams_intensity, curvature_pixels);
             }
+        }
+
+        if settings.maps.is_enabled(BakedMap::WorldNormal) {
+            output.insert(BakedMap::WorldNormal, world_normal);
         }
     }
 
@@ -406,7 +418,7 @@ fn bake_prepared(
 
     progress.done.store(Progress::DONE, Relaxed);
 
-    Ok(BakeOutput { resolution: width as u32, height: height as u32, maps: output, tracer: tracer.name() })
+    Ok(BakeOutput { resolution: width as u32, height: height as u32, maps: output, tracer: tracer_name })
 }
 
 #[allow(clippy::too_many_arguments)]

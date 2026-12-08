@@ -520,19 +520,10 @@ fn changed_tiles(before: &PixelStore, after: &PixelStore, eid: LayerId) -> BTree
 
     let mut tiles = BTreeSet::new();
     for channel in channels {
-        let (before_image, after_image) = (before_images.get(&channel), after_images.get(&channel));
-        let Some(image) = before_image.or(after_image) else { continue };
-        for ty in 0..image.tiles_y() {
-            for tx in 0..image.tiles_x() {
-                let same = match (before_image.and_then(|i| i.tile_handle(tx, ty)), after_image.and_then(|i| i.tile_handle(tx, ty))) {
-                    (None, None) => true,
-                    (Some(before_tile), Some(after_tile)) => Arc::ptr_eq(before_tile, after_tile),
-                    _ => false,
-                };
-                if !same {
-                    tiles.insert((tx, ty));
-                }
-            }
+        if let Some(&image) = before_images.get(&channel) {
+            tiles.extend(image.changed_tiles(after_images.get(&channel).copied()));
+        } else if let Some(image) = after_images.get(&channel) {
+            tiles.extend(image.allocated());
         }
     }
     tiles
@@ -1321,7 +1312,7 @@ impl Session {
 
             let path = SurfacePath::new(context, &points, &corners, closed, &hidden_materials);
             let samples = path.first().into_iter().chain(path.segments(STEP_PX).flat_map(|(_, samples)| samples));
-            return Ok(json!({ "stamps": self.stroke_surface_points(samples, viewport, path.all_visible())? }));
+            return Ok(json!({ "stamps": self.stroke_surface_points(samples, viewport)? }));
         }
 
         let (points, corners): (Vec<Vec2>, Vec<bool>) =

@@ -92,6 +92,7 @@ impl Mesh {
         if self.positions.is_empty() {
             return (Vec3::ZERO, Vec3::ZERO);
         }
+
         self.positions.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), p| (lo.min(*p), hi.max(*p)))
     }
 
@@ -225,6 +226,7 @@ impl Mesh {
                 self.tangents.len()
             )));
         }
+
         if !self.colors.is_empty() && self.colors.len() != n {
             return Err(GeomError::Invalid(format!("{} vertex colors for {n} vertices", self.colors.len())));
         }
@@ -334,6 +336,7 @@ impl Mesh {
         if !self.diagonals.contains(&QUAD_FIRST_MARK) || !(0..triangles).any(|t| self.quad_at(t).is_some()) {
             return Vec::new();
         }
+
         let mut faces = Vec::with_capacity(triangles);
         let mut t = 0;
         while t < triangles {
@@ -342,6 +345,7 @@ impl Mesh {
                 t += 2;
                 continue;
             }
+
             let c = |k: usize| self.indices.get(t * 3 + k).copied().unwrap_or(0);
             faces.push(TangentFace { corners: [c(0), c(1), c(2), 0], count: 3 });
             t += 1;
@@ -358,15 +362,18 @@ impl Mesh {
         if self.diagonals.get(t).copied()? != QUAD_FIRST_MARK || self.diagonals.get(t + 1).copied()? != QUAD_SECOND_MARK {
             return None;
         }
+
         let a = self.indices.get(t * 3..t * 3 + 3)?;
         let b = self.indices.get(t * 3 + 3..t * 3 + 6)?;
         if a[0] != b[0] || a[2] != b[1] {
             return None;
         }
+
         let corners = [a[0], a[1], a[2], b[2]];
         if (1..4).any(|i| corners[..i].contains(&corners[i])) {
             return None;
         }
+
         let point = |c: usize| self.positions.get(corners[c] as usize).copied();
         let (p0, p1, p2, p3) = (point(0)?, point(1)?, point(2)?, point(3)?);
         let points = [p0, p1, p2, p3];
@@ -375,6 +382,7 @@ impl Mesh {
         if (1..4).any(|i| points[..i].contains(&points[i])) {
             return None;
         }
+
         let area = |p: Vec3, q: Vec3, r: Vec3| (q - p).cross(r - p).length_squared() > 0.0;
         if area(p0, p1, p2) && area(p0, p2, p3) && corners.iter().all(|&c| self.uvs.get(c as usize).is_some_and(|uv| uv.is_finite())) {
             Some(corners)
@@ -647,21 +655,26 @@ impl mikktspace::Geometry for Mikk<'_> {
     fn num_faces(&self) -> usize {
         if self.faces.is_empty() { self.mesh.indices.len() / 3 } else { self.faces.len() }
     }
+
     fn num_vertices_of_face(&self, face: usize) -> usize {
         self.faces.get(face).map_or(3, |f| f.count)
     }
+
     fn position(&self, face: usize, vert: usize) -> [f32; 3] {
         self.mesh.positions.get(self.vi(face, vert)).copied().unwrap_or_default().to_array()
     }
+
     fn normal(&self, face: usize, vert: usize) -> [f32; 3] {
         self.mesh.normals.get(self.vi(face, vert)).copied().unwrap_or(Vec3::Y).to_array()
     }
+
     fn tex_coord(&self, face: usize, vert: usize) -> [f32; 2] {
         // MikkTSpace expects OpenGL texture coordinates (v up); our UVs are glTF (v down). With
         // v flipped, the bitangent `cross(N, T) * w` points up the image, as glTF requires.
         let uv = self.mesh.uvs.get(self.vi(face, vert)).copied().unwrap_or_default();
         [uv.x, 1.0 - uv.y]
     }
+
     fn set_tangent_encoded(&mut self, tangent: [f32; 4], face: usize, vert: usize) {
         let i = self.vi(face, vert);
         if let Some(t) = self.mesh.tangents.get_mut(i) {
@@ -845,18 +858,23 @@ mod tests {
         fn num_faces(&self) -> usize {
             1
         }
+
         fn num_vertices_of_face(&self, _face: usize) -> usize {
             4
         }
+
         fn position(&self, _face: usize, vert: usize) -> [f32; 3] {
             self.mesh.positions[vert].to_array()
         }
+
         fn normal(&self, _face: usize, vert: usize) -> [f32; 3] {
             self.mesh.normals[vert].to_array()
         }
+
         fn tex_coord(&self, _face: usize, vert: usize) -> [f32; 2] {
             [self.mesh.uvs[vert].x, 1.0 - self.mesh.uvs[vert].y]
         }
+
         fn set_tangent_encoded(&mut self, tangent: [f32; 4], _face: usize, vert: usize) {
             self.out[vert] = Vec4::from_array(tangent);
         }

@@ -380,11 +380,11 @@ fn box_passes(
     let mut source = first;
     for step in 0..2 * BOX_PASSES {
         let vertical = step >= BOX_PASSES;
-        let line_count = if vertical { width } else { height };
+        let groups = super::box_groups(width, height, vertical, radius);
         let target = region.blur[step % 2];
 
         // The built-in box kernel reads no first line, so it runs whole
-        run(box_blur, [first, source, target, u32::from(vertical)], radius, step == 0, [line_count.div_ceil(LINE_WORKGROUP), 1], (LINE_WORKGROUP, 0));
+        run(box_blur, [first, source, target, u32::from(vertical)], radius, step == 0, groups, (LINE_WORKGROUP, 0));
         source = target;
     }
     source

@@ -128,6 +128,11 @@ impl SharedFile {
         Ok(Self { file: std::sync::Arc::new(file), len, position: 0 })
     }
 
+    /// Size of the file now, to notice a file that changes while it is read.
+    pub(super) fn current_len(&self) -> std::io::Result<u64> {
+        Ok(self.file.metadata()?.len())
+    }
+
     #[cfg(windows)]
     fn reopen_for_worker(&self) -> std::io::Result<Self> {
         // Independent handles let Windows overlap reads while keeping the original file identity

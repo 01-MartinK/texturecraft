@@ -4,10 +4,24 @@
 
 mod cli;
 mod man_and_completions;
+mod process;
 mod protocol;
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+
+/// Nextest supplies the runtime path when a test archive runs on another machine.
+fn cli_binary() -> OsString {
+    std::env::var_os("CARGO_BIN_EXE_texturecraft-cli")
+        .or_else(|| std::env::var_os("NEXTEST_BIN_EXE_texturecraft-cli"))
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_texturecraft-cli").into())
+}
+
+/// The binary under test. Built for the tests, it links the renderer with `test-support` (a
+/// dev-dependency), so it never opens the user's GPU pipeline cache.
+fn cli_command() -> std::process::Command {
+    std::process::Command::new(cli_binary())
+}
 
 /// What `run` returned and wrote.
 pub struct Outcome {

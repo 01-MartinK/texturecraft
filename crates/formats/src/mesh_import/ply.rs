@@ -179,6 +179,7 @@ fn header(bytes: &[u8]) -> Result<(Vec<Element>, Encoding, usize)> {
     if !bytes.starts_with(b"ply") {
         return Err(malformed(KIND, "missing \"ply\" signature"));
     }
+
     let mut pos = 0usize;
     let mut enc = None;
     let mut elements: Vec<Element> = Vec::new();

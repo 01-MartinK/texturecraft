@@ -72,6 +72,8 @@ pub struct SetCache {
     pub below: BelowCache,
     /// Tiles per composite chunk that fit the last frame's budget (0: not measured yet).
     pub chunk: usize,
+    /// Recent high cost of a chunk that may rebuild a neighbourhood filter field.
+    filter_chunk_ms: f64,
     /// Invalidated when the document stack is synchronized.
     paint_margin: Option<(PaintTarget, Option<u32>)>,
 }
@@ -107,6 +109,7 @@ impl SetCache {
             material_revision: 0,
             below: BelowCache::default(),
             chunk: 0,
+            filter_chunk_ms: 0.0,
             paint_margin: None,
         })
     }
@@ -265,6 +268,7 @@ impl Tool {
             Tool::GeometryMask => "Geometry mask",
         }
     }
+
     pub fn id(self) -> &'static str {
         match self {
             Tool::Paint => "paint",
@@ -278,6 +282,7 @@ impl Tool {
             Tool::GeometryMask => "geometryMask",
         }
     }
+
     pub fn parse(s: &str) -> Option<Tool> {
         let n = |x: &str| x.to_ascii_lowercase().replace([' ', '_', '-'], "");
         Tool::ALL.into_iter().find(|t| n(t.id()) == n(s) || n(t.label()) == n(s))
@@ -491,6 +496,8 @@ pub enum StackTarget {
 }
 
 pub(crate) struct ActiveStroke {
+    /// A native mouse release owns the readback while the compositor still sees the stroke.
+    pub releasing: bool,
     pub display_id: u64,
     pub display_tiles: BTreeSet<(u32, u32)>,
     pub ts: usize,
@@ -518,11 +525,14 @@ pub(crate) struct ActiveStroke {
     pub before: Document,
     /// Document revision before any edits made during the stroke.
     pub start_revision: u64,
+    pub start_save_revision: u64,
     pub label: String,
     /// The commit's destination tiles, copied as the stroke reaches them.
     pub staging: texturecraft_paint::Staging,
     pub device: Option<Box<dyn crate::brush_device::DeviceStroke>>,
-    pub device_uv_stamps: Vec<texturecraft_paint::UvStamp>,
+    /// The GPU brush's error: the stroke paints nothing more and its commit fails with it
+    /// (the CPU does not redo GPU work).
+    pub device_error: Option<String>,
     pub(crate) replay: Option<crate::stroke_replay::PaintPlacement>,
 }
 
@@ -570,6 +580,10 @@ pub fn stroke_template(tool: Tool, on_mask: bool) -> &'static str {
 
 pub struct Session {
     pub brush_device: Option<crate::brush_device::BrushBackend>,
+    /// Rasterizes the paint camera's depth on the GPU (None: in software)
+    pub depth_device: Option<Arc<dyn crate::depth_device::DepthDevice>>,
+    /// Composites the orb previews on the GPU (None: on the CPU)
+    pub composite_device: Option<Arc<dyn crate::composite_device::CompositeDevice>>,
     /// Flattens layers and folders on the GPU while set (see [`crate::flatten_device`])
     pub flatten_device: Option<Arc<dyn crate::flatten_device::FlattenDevice>>,
     pub doc: Document,
@@ -658,7 +672,6 @@ pub struct Session {
     pub project_open: bool,
     pub modified: bool,
     /// Edits to saved data, independent of viewport and tool changes.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) save_revision: u64,
     /// Bumps on every document change.
     pub revision: u64,
@@ -686,7 +699,12 @@ pub struct Session {
 impl Session {
     /// A session for `project` on `mesh` (its sets must reference mesh materials), with UV-tiled sets' UVs mapped into their atlas ([`Session::source_mesh`])
     pub fn new(doc: Document, mesh: Mesh, mesh_source: Option<(String, Vec<u8>)>) -> Result<Session> {
+        Self::new_for_project(doc, mesh, mesh_source, next_mesh_id())
+    }
+
+    pub(crate) fn new_for_project(mut doc: Document, mesh: Mesh, mesh_source: Option<(String, Vec<u8>)>, project_id: u64) -> Result<Session> {
         mesh.validate().map_err(|error| EngineError::Other(error.to_string()))?;
+        doc.bake_meshes.project_id = project_id;
 
         let source = Arc::new(mesh);
         let mesh = tiled_mesh(&source, &doc.project);
@@ -700,10 +718,12 @@ impl Session {
 
         Ok(Session {
             brush_device: None,
+            depth_device: None,
+            composite_device: None,
             flatten_device: None,
             doc,
             mesh_id: next_mesh_id(),
-            project_id: next_mesh_id(),
+            project_id,
             source,
             low_poly_fingerprint: Default::default(),
             low_material_file_fingerprint: Default::default(),
@@ -750,7 +770,6 @@ impl Session {
             path: None,
             project_open: true,
             modified: false,
-            #[cfg(not(target_arch = "wasm32"))]
             save_revision: 0,
             revision: 1,
             log: crate::log::SessionLog::new(),
@@ -781,10 +800,7 @@ impl Session {
     pub fn switch_to(&mut self, mut next: Session) {
         // Invalidate caches even when both projects were loaded with the same revision
         next.revision = self.revision.wrapping_add(1);
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            next.save_revision = self.save_revision.wrapping_add(1);
-        }
+        next.save_revision = self.save_revision.wrapping_add(1);
 
         next.viewport = self.viewport;
         next.flatten_device = self.flatten_device.take();
@@ -1174,10 +1190,7 @@ impl Session {
     pub fn mark_modified(&mut self) {
         self.modified = true;
         self.revision = self.revision.wrapping_add(1);
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.save_revision = self.save_revision.wrapping_add(1);
-        }
+        self.save_revision = self.save_revision.wrapping_add(1);
     }
 
     /// Make caches agree with the project's texture sets (resolution or channel changes). Fails,
@@ -1449,7 +1462,7 @@ impl Session {
     /// next call (at least one chunk runs). The UI calls this every frame so a full recomposite
     /// of a large texture set spreads over frames instead of freezing. The active texture set
     /// goes first; settling tiles (see [`SetCache::settle`]) get at most [`SETTLE_BUDGET_MS`]
-    /// of a finite budget, after the dirty ones.
+    /// of a finite budget. A finite frame reserves progress for one committed tile even under continuous editing.
     pub fn update_for(&mut self, budget_ms: f64, clock: impl Fn() -> f64) -> bool {
         self.update_for_view(budget_ms, clock, crate::TileDemand::default())
     }
@@ -1535,9 +1548,22 @@ impl Session {
         }
         let solo_view = if self.pending_tiles() > 0 { self.solo_view() } else { None };
         let order = std::iter::once(active).chain((0..self.caches.len()).filter(|ts| *ts != active));
+
+        // Include one committed tile in a finite frame even while new edits keep the dirty queue busy
+        let mut settle_due = if budget_ms.is_finite() {
+            order.clone().find(|&ts| include(ts) && self.caches.get(ts).is_some_and(|cache| !cache.settle.is_empty()))
+        } else {
+            None
+        };
+        let mut out_of_time = false;
         let mut mesh_bounds = None;
         let mut changed = false;
+        let mut settle_start = None;
         for ts in order.filter(|&ts| include(ts)) {
+            if out_of_time && settle_due != Some(ts) {
+                continue;
+            }
+
             let Some(cache) = self.caches.get_mut(ts) else { continue };
             if ts == active
                 && budget_ms.is_finite()
@@ -1556,24 +1582,47 @@ impl Session {
             // Instances in sets of the stroke's size show the live stroke too
             let preview = preview.as_ref().filter(|_| Some(cache.size) == stroke_size);
 
+            let look_ahead = budget_ms.is_finite()
+                && preview.is_none()
+                && (!cache.dirty.is_empty() || !cache.settle.is_empty())
+                && texturecraft_compose::stack_reads_neighbours(solo_view.as_ref().unwrap_or(&self.doc.project), ts);
             // Reuse the last affordable chunk size for heavy stacks
             let mut chunk = if budget_ms.is_finite() && cache.chunk > 0 { cache.chunk } else { initial_chunk_size };
             loop {
+                let mut reserved = None;
+                let due = settle_due == Some(ts);
+                if due {
+                    settle_due = None;
+                }
                 if cache.dirty.is_empty() {
-                    if cache.settle.is_empty() || clock() - start >= budget_ms.min(SETTLE_BUDGET_MS) {
+                    if cache.settle.is_empty() {
                         break;
                     }
 
-                    // Small chunks: the settle slice of the budget is short
-                    cache.dirty.extend(next_chunk(&mut cache.settle, chunk.min(initial_chunk_size)));
+                    let now = clock();
+                    let frame_spent = now - start >= budget_ms;
+                    let settling_ms = now - *settle_start.get_or_insert(now);
+                    if !due && ((changed && frame_spent) || settling_ms >= SETTLE_BUDGET_MS) {
+                        break;
+                    }
+
+                    // A costly solo view can consume the frame before the first committed tile
+                    let count = if frame_spent { 1 } else { chunk.min(initial_chunk_size) };
+                    cache.dirty.extend(next_chunk(&mut cache.settle, count));
+                } else if due && let Some(tile) = cache.settle.pop_first() {
+                    // Keep the promised tile outside the priority queue so demand cannot displace it
+                    cache.dirty.remove(&tile);
+                    reserved = Some(tile);
                 }
                 let chunk_started = clock();
-                let mut tiles = if ts == active && budget_ms.is_finite() { demand.take(&mut cache.dirty, chunk) } else { Vec::new() };
+                let dirty_count = if out_of_time && reserved.is_some() { 0 } else { chunk.saturating_sub(usize::from(reserved.is_some())).max(1) };
+                let mut tiles = if dirty_count > 0 && ts == active && budget_ms.is_finite() { demand.take(&mut cache.dirty, dirty_count) } else { Vec::new() };
                 if tiles.is_empty() {
-                    tiles = next_chunk(&mut cache.dirty, chunk);
-                } else if tiles.len() < chunk {
-                    tiles.extend(next_chunk(&mut cache.dirty, chunk - tiles.len()));
+                    tiles = next_chunk(&mut cache.dirty, dirty_count);
+                } else if tiles.len() < dirty_count {
+                    tiles.extend(next_chunk(&mut cache.dirty, dirty_count - tiles.len()));
                 }
+                tiles.extend(reserved);
                 for tile in &tiles {
                     cache.settle.remove(tile);
                 }
@@ -1593,7 +1642,7 @@ impl Session {
                 };
 
                 // Look ahead so sliced updates filter a run of tiles once
-                cache.below.ahead = if budget_ms.is_finite() { tiles_ahead(&cache.dirty, &tiles) } else { Vec::new() };
+                cache.below.ahead = if look_ahead { tiles_ahead(&cache.dirty, &tiles) } else { Vec::new() };
                 texturecraft_compose::composite_tiles_with_projectors(
                     &inputs,
                     &self.mesh,
@@ -1610,24 +1659,42 @@ impl Session {
                 changed = true;
 
                 let now = clock();
-                let remaining_ms = budget_ms - (now - start);
+
+                // Leave the end of a finite slice for variation between tile batches and the upload queue
+                const SCHEDULING_FRACTION: f64 = 0.85;
+                let remaining_ms = budget_ms * SCHEDULING_FRACTION - (now - start);
 
                 // Estimate how many tiles fit in the remaining frame budget
-                let ms_per_tile = (now - chunk_started) / tiles.len().max(1) as f64;
+                let chunk_ms = now - chunk_started;
+                let ms_per_tile = chunk_ms / tiles.len().max(1) as f64;
                 if budget_ms.is_finite() && ms_per_tile > 0.0 {
                     // Never above one tile per thread: work can turn heavy from one frame to the next
                     cache.chunk = ((budget_ms / ms_per_tile) as usize).clamp(1, initial_chunk_size);
                 }
-                if remaining_ms <= 0.0 {
-                    return changed;
-                }
 
+                // A cached field can make the last chunk much cheaper than the next field rebuild
+                let reserve_ms = if look_ahead {
+                    const COST_RETENTION: f64 = 0.98;
+                    const REBUILD_HEADROOM: f64 = 1.4;
+                    cache.filter_chunk_ms = chunk_ms.max(cache.filter_chunk_ms * COST_RETENTION);
+                    cache.filter_chunk_ms * REBUILD_HEADROOM
+                } else {
+                    0.0
+                };
                 let fitting_tiles = if ms_per_tile > 0.0 { (remaining_ms / ms_per_tile) as usize } else { CHUNK };
-                if fitting_tiles == 0 {
-                    return changed;
+                if out_of_time || remaining_ms <= reserve_ms || fitting_tiles == 0 {
+                    if settle_due.is_none() {
+                        return changed;
+                    }
+
+                    out_of_time = true;
+                    break;
                 }
 
-                chunk = fitting_tiles.min(CHUNK);
+                // A cheap cache hit cannot predict the cost of the next filter field
+                const FILTER_TILES_PER_WORKER: usize = 2;
+                let maximum = if look_ahead { (initial_chunk_size * FILTER_TILES_PER_WORKER).min(CHUNK) } else { CHUNK };
+                chunk = fitting_tiles.min(maximum);
             }
         }
 
@@ -1716,28 +1783,35 @@ impl Session {
         Some(gray.iter().flat_map(|g| [*g, *g, *g, 255]).collect())
     }
 
-    /// The image resource of the "Other..." view as `size` x `size` RGBA8 pixels over the UV square (stretched, bilinear,
-    /// values as stored; HDR values clamp to 1). Returns None for a missing image, excessive
-    /// resolution or allocation failure.
-    pub fn image_view_rgba(&self, size: u32) -> Option<Vec<u8>> {
-        if size > texturecraft_core::MAX_RESOLUTION {
+    /// The image resource of the "Other..." view as RGBA8 pixels at `extent` (width, height) over
+    /// the UV square (stretched, bilinear, values as stored; HDR values clamp to 1). Returns None
+    /// for a missing image, excessive resolution or allocation failure. Where layers composite on
+    /// the GPU, the renderer draws this view itself (`AuxSource::Image`).
+    pub fn image_view_rgba(&self, extent: (u32, u32)) -> Option<Vec<u8>> {
+        // A legal UV atlas can be wider or taller than a single block
+        if extent.0.max(extent.1) > texturecraft_core::MAX_RESOLUTION
+            && !self.doc.project.texture_sets.iter().any(|set| {
+                let (width, height) = set.size();
+                extent.0 <= width && extent.1 <= height
+            })
+        {
             return None;
         }
 
         let image = self.images.get(self.view_image.as_deref()?)?;
         let (width, height) = (image.width.max(1) as usize, image.height.max(1) as usize);
         width.checked_mul(height)?;
-        let size = size.max(1) as usize;
+        let (columns, rows) = (extent.0.max(1) as usize, extent.1.max(1) as usize);
         let fallback = [0.0, 0.0, 0.0, 1.0];
         let texel = |x: usize, y: usize| image.rgba.get(y.min(height - 1) * width + x.min(width - 1)).copied().unwrap_or(fallback);
         let mut out = Vec::new();
-        out.try_reserve_exact(size * size * 4).ok()?;
+        out.try_reserve_exact(columns.checked_mul(rows)?.checked_mul(4)?).ok()?;
 
-        for y in 0..size {
-            let v = ((y as f32 + 0.5) / size as f32 * height as f32 - 0.5).max(0.0);
+        for y in 0..rows {
+            let v = ((y as f32 + 0.5) / rows as f32 * height as f32 - 0.5).max(0.0);
             let (y0, fy) = (v.floor() as usize, v.fract());
-            for x in 0..size {
-                let u = ((x as f32 + 0.5) / size as f32 * width as f32 - 0.5).max(0.0);
+            for x in 0..columns {
+                let u = ((x as f32 + 0.5) / columns as f32 * width as f32 - 0.5).max(0.0);
                 let (x0, fx) = (u.floor() as usize, u.fract());
                 let (a, b, c, d) = (texel(x0, y0), texel(x0 + 1, y0), texel(x0, y0 + 1), texel(x0 + 1, y0 + 1));
                 for k in 0..3 {
@@ -1853,11 +1927,24 @@ const FILTER_AHEAD: usize = 64;
 
 /// The dirty tiles composited after `chunk` in its 16 × 16 tile blocks, in the order [`next_chunk`] takes them, at most [`FILTER_AHEAD`].
 fn tiles_ahead(dirty: &BTreeSet<(u32, u32)>, chunk: &[(u32, u32)]) -> Vec<(u32, u32)> {
-    let block = |&(x, y): &(u32, u32)| (y / texturecraft_compose::BLOCK, x / texturecraft_compose::BLOCK);
-    let blocks: BTreeSet<(u32, u32)> = chunk.iter().map(block).collect();
-    let mut ahead: Vec<(u32, u32)> = dirty.iter().copied().filter(|tile| blocks.contains(&block(tile))).collect();
-    ahead.sort_by_key(|tile| (block(tile), tile.1, tile.0));
-    ahead.truncate(FILTER_AHEAD);
+    use texturecraft_compose::BLOCK;
+
+    // Warm at most four comparable chunks of neighbouring filter input
+    const LOOKAHEAD_CHUNKS: usize = 4;
+    let limit = chunk.len().saturating_mul(LOOKAHEAD_CHUNKS).min(FILTER_AHEAD);
+    let blocks: BTreeSet<_> = chunk.iter().map(|&(x, y)| (y / BLOCK, x / BLOCK)).collect();
+    let mut ahead = Vec::with_capacity(limit);
+    for (by, bx) in blocks {
+        let start = ahead.len();
+        for x in bx * BLOCK..(bx + 1) * BLOCK {
+            ahead.extend(dirty.range((x, by * BLOCK)..=(x, (by + 1) * BLOCK - 1)).copied());
+        }
+        ahead[start..].sort_unstable_by_key(|&(x, y)| (y, x));
+        if ahead.len() >= limit {
+            ahead.truncate(limit);
+            break;
+        }
+    }
     ahead
 }
 
@@ -1930,6 +2017,7 @@ fn tiled_mesh(source: &Arc<Mesh>, project: &Project) -> Arc<Mesh> {
     if tiled.is_empty() {
         return source.clone();
     }
+
     let mut mesh = (**source).clone();
     let mut done = BTreeSet::new();
     for (ts, grid) in tiled {

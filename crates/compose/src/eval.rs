@@ -259,6 +259,7 @@ impl Composite {
         if !img.is_allocated(x / TILE, y / TILE) {
             return c.default_value();
         }
+
         if c.components() == 3 { [decode(k, raw[0]), decode(k, raw[1]), decode(k, raw[2])] } else { [decode(k, raw[0]); 3] }
     }
 }
@@ -1348,11 +1349,11 @@ fn blur_with_wrap(data: &mut [f32], width: usize, height: usize, radius: usize, 
     let mut fixed: Vec<i64> = data.par_iter().with_min_len(MIN_PARALLEL_TEXELS).map(to_fixed).collect();
     blur_rows(&mut fixed, width, radius, wrap.0);
 
-    let mut columns = transpose(&fixed, width, height);
+    let mut columns = vec![0; fixed.len()];
+    transpose_into(&fixed, width, height, &mut columns, |value| value);
+    drop(fixed);
     blur_rows(&mut columns, height, radius, wrap.1);
-    transpose_into(&columns, height, width, &mut fixed);
-
-    data.par_iter_mut().with_min_len(MIN_PARALLEL_TEXELS).zip(fixed).for_each(|(target, blurred)| *target = (blurred as f64 / FIX) as f32);
+    transpose_into(&columns, height, width, data, |value| (value as f64 / FIX) as f32);
 }
 
 /// The box blurs `blur` runs along each axis
@@ -1364,17 +1365,21 @@ fn blur_rows(data: &mut [i64], w: usize, r: usize, wrap: bool) {
         return;
     }
 
-    data.par_chunks_mut(w).with_min_len(lines_per_task(w)).for_each(|row| {
-        let mut scratch = vec![0i64; row.len()];
-        for _ in 0..BLUR_BOX_PASSES {
-            if wrap {
-                box_line_wrapped(row, &mut scratch, r);
-            } else {
-                box_line(row, &mut scratch, r);
+    let pass = if wrap { box_line_wrapped } else { box_line };
+    data.par_chunks_mut(w).with_min_len(lines_per_task(w)).for_each_init(
+        || vec![0; w],
+        |scratch, row| {
+            let scratch = &mut scratch[..row.len()];
+            for _ in 0..BLUR_BOX_PASSES / 2 {
+                pass(row, scratch, r);
+                pass(scratch, row, r);
             }
-            row.copy_from_slice(&scratch);
-        }
-    });
+            if !BLUR_BOX_PASSES.is_multiple_of(2) {
+                pass(row, scratch, r);
+                row.copy_from_slice(scratch);
+            }
+        },
+    );
 }
 
 /// One box blur of radius `r` of a line (texels past the ends count as 0).
@@ -1416,18 +1421,12 @@ fn box_line_wrapped(source: &[i64], output: &mut [i64], radius: usize) {
     }
 }
 
-/// `src` (`w × h`, row-major) transposed to `h × w`.
-fn transpose(src: &[i64], w: usize, h: usize) -> Vec<i64> {
-    let mut out = vec![0i64; src.len()];
-    transpose_into(src, w, h, &mut out);
-    out
-}
-
-fn transpose_into(src: &[i64], w: usize, h: usize, out: &mut [i64]) {
+/// Transpose the fixed-point rows, converting directly into the output representation.
+fn transpose_into<T: Send>(src: &[i64], w: usize, h: usize, out: &mut [T], convert: impl Fn(i64) -> T + Sync) {
     if h > 0 {
         out.par_chunks_mut(h).with_min_len(lines_per_task(h)).enumerate().for_each(|(x, col)| {
             for (y, d) in col.iter_mut().enumerate() {
-                *d = src.get(y * w + x).copied().unwrap_or(0);
+                *d = convert(src.get(y * w + x).copied().unwrap_or(0));
             }
         });
     }
@@ -3202,6 +3201,7 @@ impl<'a, 'b> Texel<'a, 'b> {
         if let Tape::Replay(..) = self.tape {
             return self.tape.next();
         }
+
         let m = self.node_mask(n);
         if let Tape::Record(t) = &mut self.tape {
             t.push(m);
@@ -3217,9 +3217,11 @@ impl<'a, 'b> Texel<'a, 'b> {
             if cov <= 0.0 {
                 return None;
             }
+
             let v = if c.comps == 3 { [self.tape.next(), self.tape.next(), self.tape.next()] } else { [self.tape.next(); 3] };
             return Some((v, cov));
         }
+
         let r = self.content(content, c);
         if let Tape::Record(t) = &mut self.tape {
             match r {
@@ -4423,6 +4425,7 @@ impl<'a, 'b> Texel<'a, 'b> {
         if n.parts.as_ref().is_some_and(|p| !self.in_parts(p)) {
             return 0.0;
         }
+
         let m = match &n.mask {
             Some(mp) => self.mask(mp),
             None => 1.0,
@@ -4430,6 +4433,7 @@ impl<'a, 'b> Texel<'a, 'b> {
         if !n.height_mask.enabled || m <= 0.0 || m >= 1.0 {
             return m;
         }
+
         let height = Channel::Height.index();
         let h = n.chans.iter().find(|c| c.ch == height).and_then(|c| self.content(&n.content, c)).map_or(0.0, |(v, _)| v[0]);
         n.height_mask.apply(m, h)

@@ -387,6 +387,7 @@ fn stage_handoff_package_in(base: &std::path::Path, file_name: &str, package: &[
     if file_name.is_empty() || std::path::Path::new(file_name).file_name() != Some(std::ffi::OsStr::new(file_name)) {
         return Err(EngineError::Other(format!("`{file_name}` is not a plain file name")));
     }
+
     sweep_old_handoffs(base, HANDOFF_MAX_AGE);
     // Dropped (and removed) on any early return, so a failed write leaves no empty folder behind.
     let mut builder = tempfile::Builder::new();
@@ -416,6 +417,7 @@ fn sweep_old_handoffs(base: &std::path::Path, max_age: std::time::Duration) {
         if !entry.file_name().to_string_lossy().starts_with(HANDOFF_PREFIX) {
             continue;
         }
+
         let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
         let old = meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > max_age);
         if meta.is_dir() && old {

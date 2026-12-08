@@ -236,6 +236,7 @@ fn span(row: &mut [f32], x0: f32, x1: f32) {
     if x1 <= x0 {
         return;
     }
+
     for (i, c) in row.iter_mut().enumerate().take(x1.ceil() as usize).skip(x0.floor() as usize) {
         *c += (x1.min(i as f32 + 1.0) - x0.max(i as f32)).max(0.0);
     }

@@ -1,6 +1,7 @@
 use super::{
     BOX_PASSES, CurvatureInput, CurvatureLevels, DeviceExt, LINE_WORKGROUP, Params, TILE_WORKGROUP, entry, inside_weights, plan_atlas, storage, texture,
 };
+use crate::cached_pipelines::CachedPipelines as _;
 
 pub(crate) struct CurvatureGpu {
     pub(super) layout: wgpu::BindGroupLayout,
@@ -41,7 +42,7 @@ impl CurvatureGpu {
         });
         let module = device.create_shader_module(wgpu::include_wgsl!("../shaders/curvature_sizes.wgsl"));
         let pipeline = |name| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
                 label: Some(name),
                 layout: Some(&pipeline_layout),
                 module: &module,

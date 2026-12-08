@@ -139,6 +139,7 @@ pub fn respond(h: &Mutex<Headless>, line: &str) -> Value {
     let Some(method) = req.get("method").and_then(Value::as_str) else {
         return json!({"id": id, "ok": false, "error": "`method` is required"});
     };
+
     let params = req.get("params").cloned().unwrap_or(Value::Null);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| h.lock().unwrap_or_else(PoisonError::into_inner).handle(method, &params)))
         .unwrap_or_else(|_| Err(AutomationError::Other(format!("internal error in `{method}`"))));
@@ -193,7 +194,10 @@ fn serve_connection(headless: &Mutex<Headless>, stream: std::net::TcpStream, tok
             continue;
         }
 
-        let request: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+        let request: Value = serde_json::from_str(&line).unwrap_or_else(|error| {
+            log::debug!("unauthenticated request is not JSON: {error}");
+            Value::Null
+        });
         let supplied = request.get("params").and_then(|p| p.get("token")).and_then(Value::as_str).unwrap_or_default();
         authenticated = request.get("method").and_then(Value::as_str) == Some("auth") && token_matches(token, supplied);
         let id = request.get("id").cloned().unwrap_or(Value::Null);
@@ -226,13 +230,18 @@ pub fn serve_listener(listener: TcpListener, h: Arc<Mutex<Headless>>, token: Str
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         let Some(permit) = limiter.try_acquire(MAX_CONNECTIONS) else {
-            let _ = writeln!(stream, "{}", json!({"id": null, "ok": false, "error": "too many connections"}));
+            if let Err(error) = writeln!(stream, "{}", json!({"id": null, "ok": false, "error": "too many connections"})) {
+                log::debug!("could not tell a refused client why: {error}");
+            }
             continue;
         };
+
         let (h, token) = (h.clone(), token.clone());
         std::thread::spawn(move || {
             let _permit = permit;
-            let _ = serve_connection(&h, stream, &token);
+            if let Err(error) = serve_connection(&h, stream, &token) {
+                log::debug!("connection ended with an error: {error}");
+            }
         });
     }
     Ok(())

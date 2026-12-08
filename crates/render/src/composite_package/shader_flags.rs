@@ -2,7 +2,7 @@ use super::{CompositeProgram, brush, fill_projection, lighting, point, stack, ud
 
 /// Which package WGSL files a program compiles in full; the others compile as stubs so that
 /// Mesa does not inline unused code (gpu_composite_pipelines.rs).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(in super::super) struct ShaderFlags {
     pub(super) projection: bool,
     pub(super) projection_uv_images: bool,
@@ -24,6 +24,11 @@ impl ShaderFlags {
             brush: brush::uses_shader(program),
             udim: udim::uses_shader(program),
         }
+    }
+
+    /// These flags with the full brush package (a live clone or smudge stroke's variant)
+    pub(in super::super) fn with_brush(self) -> Self {
+        Self { brush: true, ..self }
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]

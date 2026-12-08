@@ -2,7 +2,7 @@ use super::curvature::Curvature;
 use super::sampling::{pack, splitmix64, tangent_normal};
 use super::{position_projection::PositionProjection, source::Source, traced::Traced, transfer::Transfer};
 use crate::cage::RayFrame;
-use crate::tracing::{ANY, Hemisphere, Query, Ray, RayKind, RayScene, TraceMesh};
+use crate::tracing::{ANY, Hemisphere, Query, Ray, RayKind, RayScene};
 use crate::{BakeError, BakeRequest, MeshExtent};
 use rayon::prelude::*;
 use texturecraft_core::{
@@ -18,8 +18,8 @@ const CURVATURE_RAYS_PER_CHUNK: usize = 1 << 20;
 const SHORTEST_RAY: f32 = 1e-20;
 
 pub(crate) struct BakeContext<'a> {
-    low: Source<'a>,
-    high: Option<Source<'a>>,
+    low: &'a Source<'a>,
+    high: Option<&'a Source<'a>>,
     ray_frame: &'a RayFrame<'a>,
     settings: &'a BakeSettings,
     frontal: f32,
@@ -33,9 +33,14 @@ pub(crate) struct BakeContext<'a> {
 }
 
 impl<'a> BakeContext<'a> {
-    pub(crate) fn with_frame(request: &BakeRequest<'a>, extent: MeshExtent, ray_frame: &'a RayFrame<'a>) -> Self {
+    pub(crate) fn with_frame(
+        request: &BakeRequest<'a>,
+        extent: MeshExtent,
+        ray_frame: &'a RayFrame<'a>,
+        sources: &'a (Source<'a>, Option<Source<'a>>),
+    ) -> Self {
         let settings = request.settings;
-        let (low, high) = Source::of_request(request);
+        let (low, high) = (&sources.0, sources.1.as_ref());
         let (mesh_scale, ray_epsilon) = (extent.scale, extent.ray_epsilon());
         let pass = |map: BakedMap, ray_settings: &RaySettings, kind: RayKind| {
             let half_angle_radians = (ray_settings.spread.clamp(0.0, 180.0) * 0.5).to_radians();
@@ -105,10 +110,6 @@ impl<'a> BakeContext<'a> {
         self.has_high() || self.curvature.is_enabled || self.ao.is_some() || self.bent.is_some() || self.thickness.is_some()
     }
 
-    pub(crate) fn trace_meshes(&self) -> Vec<TraceMesh<'_>> {
-        std::iter::once(&self.low).chain(&self.high).map(Source::trace).collect()
-    }
-
     pub(crate) fn transfer_ray(&self, surface: &Surface, barycentric: [f32; 2]) -> (Ray, f32) {
         let start = self.ray_frame.start(surface, barycentric);
         let origin = start.origin(surface.pos, self.frontal);
@@ -122,15 +123,15 @@ impl<'a> BakeContext<'a> {
 
     /// What the transfer ray that ran `front` to the low poly and `ray_length` in all brought back from the high poly
     pub(crate) fn transfer(&self, hit: Option<Hit>, front: f32, ray_length: f32) -> Option<Transfer> {
-        let (high, hit) = (self.high.as_ref()?, hit?);
+        let (high, hit) = (self.high?, hit?);
         let surface = surface_at(high.mesh, hit.tri, hit.u, hit.v)?;
         Some(Transfer { surface, bary: [hit.u, hit.v], t: hit.t, front, ray_length })
     }
 
     pub(crate) fn query(&self, transfer: Option<&Transfer>, low_surface: &Surface, seed: u64) -> Query {
-        let (source, surface, mesh) = match (&self.high, transfer) {
+        let (source, surface, mesh) = match (self.high, transfer) {
             (Some(high), Some(transfer_hit)) => (high, &transfer_hit.surface, 1),
-            _ => (&self.low, low_surface, 0),
+            _ => (self.low, low_surface, 0),
         };
         let seed_hash = splitmix64(seed);
         let rot = [(seed_hash >> 40) as f32 / (1u64 << 24) as f32, ((seed_hash >> 16) & 0xff_ffff) as f32 / (1u64 << 24) as f32];
@@ -146,7 +147,7 @@ impl<'a> BakeContext<'a> {
         let mut output = vec![0.5; samples.len()];
         let curvature = &self.curvature;
         for mesh in [0usize, 1] {
-            let Some(source) = (if mesh == 0 { Some(&self.low) } else { self.high.as_ref() }) else { continue };
+            let Some(source) = (if mesh == 0 { Some(self.low) } else { self.high }) else { continue };
             let tuning = if mesh == 0 { &curvature.low } else { &curvature.high };
             let chosen: Vec<(usize, &Surface, f32)> = samples
                 .par_iter()
@@ -220,9 +221,9 @@ impl<'a> BakeContext<'a> {
         traced: &Traced,
         outputs: &mut [[f32; 3]],
     ) {
-        let (source, surface, source_barycentric) = match (&self.high, transfer) {
+        let (source, surface, source_barycentric) = match (self.high, transfer) {
             (Some(high), Some(hit)) => (high, &hit.surface, hit.bary),
-            _ => (&self.low, low_surface, barycentric),
+            _ => (self.low, low_surface, barycentric),
         };
 
         let missed = self.high.is_some() && transfer.is_none();

@@ -20,6 +20,7 @@ pub fn json_text(v: &impl Serialize) -> Result<String, AutomationError> {
     if s.len() > MAX_RESPONSE_BYTES {
         return Err(bad(format!("reply is {} bytes, over the {MAX_RESPONSE_BYTES}-byte limit; the operation may have completed", s.len())));
     }
+
     Ok(s)
 }
 
@@ -27,6 +28,7 @@ pub fn check_png(bytes: usize) -> Result<(), AutomationError> {
     if bytes > MAX_PNG_BYTES {
         return Err(bad(format!("PNG is {bytes} bytes, over the {MAX_PNG_BYTES}-byte limit; render smaller")));
     }
+
     Ok(())
 }
 

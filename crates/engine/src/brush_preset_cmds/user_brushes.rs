@@ -103,8 +103,10 @@ impl UserBrushes {
         }
 
         if let Err(error) = texturecraft_formats::write_atomic(&path, &bytes) {
-            if let Some(old_path) = old_file.filter(|_| case_only) {
-                let _ = std::fs::rename(&path, old_path);
+            if let Some(old_path) = old_file.filter(|_| case_only)
+                && let Err(restore) = std::fs::rename(&path, old_path)
+            {
+                return Err(format!("cannot write {}: {error}; restoring {} failed: {restore}", path.display(), old_path.display()));
             }
 
             return Err(format!("cannot write {}: {error}", path.display()));
@@ -113,8 +115,10 @@ impl UserBrushes {
         if let Some(old_path) = old_file.filter(|_| !case_only)
             && let Err(error) = remove_file(old_path)
         {
-            let _ = remove_file(&path);
-            return Err(error);
+            return Err(match remove_file(&path) {
+                Ok(()) => error,
+                Err(cleanup) => format!("{error}; {cleanup}"),
+            });
         }
 
         Ok(Some(path))

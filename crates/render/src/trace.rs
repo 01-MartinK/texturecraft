@@ -174,6 +174,7 @@ impl TraceScene {
         if lens <= 0.0 || along <= 1e-6 {
             return ray;
         }
+
         // The point this pixel sees on the focus plane, viewed from a random point of the lens.
         let depth = if focus > 0.0 { focus } else { cam.distance };
         let focal = ray.origin + ray.dir * ((depth - (ray.origin - cam.eye()).dot(fwd)) / along);
@@ -515,6 +516,7 @@ impl Tracer {
                             let (Some(q), Some(&(sample_illumination, sample_variance))) = (guides.get(sample_index), current.get(sample_index)) else {
                                 continue;
                             };
+
                             if !q.hit {
                                 continue;
                             }
@@ -553,6 +555,7 @@ fn tonemap(hdr: Vec3, d: &TraceDisplay) -> Vec3 {
     if !d.aces {
         return x.min(Vec3::ONE);
     }
+
     let v = x * 0.6;
     ((v * (v * 2.51 + 0.03)) / (v * (v * 2.43 + 0.59) + 0.14)).clamp(Vec3::ZERO, Vec3::ONE)
 }
@@ -810,6 +813,7 @@ impl Ggx {
         if l.z <= 0.0 {
             return None;
         }
+
         let h = (l + self.v).normalize_or(Vec3::Z);
         let d = self.d(h);
         let g1v = smith_g1(self.v, self.at, self.ab);
@@ -972,6 +976,7 @@ fn fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
     if sin2_t >= 1.0 {
         return 1.0;
     }
+
     let cos_t = (1.0 - sin2_t).sqrt();
     let rs = (eta * cos_i - cos_t) / (eta * cos_i + cos_t);
     let rp = (cos_i - eta * cos_t) / (cos_i + eta * cos_t);
@@ -999,6 +1004,7 @@ fn dielectric(s: &Surface, v: Vec3, ior: f32, rng: &mut Rng) -> Option<(Vec3, Ve
         let ll = lobe.local(l);
         return (l.dot(s.geo) > 0.0 && ll.z > 0.0).then(|| (l, Vec3::splat(smith_g1(ll, a, a))));
     }
+
     let cos_t = (1.0 - eta * eta * (1.0 - cos_i * cos_i)).max(0.0).sqrt();
     let l = (h * (eta * cos_i - cos_t) - v * eta).normalize_or(-v);
     let ll = lobe.local(l);
@@ -1032,6 +1038,7 @@ fn random_walk(scene: &TraceScene, s: &Surface, rng: &mut Rng) -> Option<(Vec3, 
             let out = if n.dot(d) > 0.0 { n } else { -n };
             return w.is_finite().then_some((p + d * hit.t, out, w));
         }
+
         let tr = (-sigma * t).exp();
         w *= sigma * tr / mean(sigma * tr).max(1e-30);
         p += d * t;
@@ -1410,6 +1417,7 @@ mod tests {
             if x * x + y * y > 0.97 {
                 continue;
             }
+
             sum += trace(&s, Vec3::new(x, y, 4.0), Vec3::NEG_Z, &TraceSettings { bounces: 8 }, s.env_rotation.sin_cos(), &mut rng)
                 .map_or(Vec3::ZERO, |s| s.radiance);
             n += 1;
