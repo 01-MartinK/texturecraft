@@ -517,6 +517,9 @@ struct SetGpu {
     /// The maps are the previous size's material kept across a resize: even a one-texel map
     /// can hold a color other than the default texel
     retained_overview: bool,
+    /// The composite's seam occlusion output (`CompositeProgram::writes_seam_occlusion`) at the
+    /// display size, kept for partial updates like the maps
+    seam_occlusion: Option<wgpu::Texture>,
 }
 
 /// A full-size texture waiting for WebGPU's verdict on its allocation.
@@ -572,6 +575,7 @@ fn resize_overview(device: &wgpu::Device, queue: &wgpu::Queue, old: &SetGpu, tar
 fn install_display_seed(set: &mut SetGpu, textures: Vec<Tex>, device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler) {
     set.neutral_material = false;
     set.retained_overview = false;
+    set.seam_occlusion = None;
     for (i, texture) in textures.into_iter().enumerate() {
         set.mips_dirty[i] = if texture.mips > 1 { MipsDirty::All } else { MipsDirty::Clean };
         set.tex[i] = texture;
@@ -1846,6 +1850,7 @@ impl Renderer {
                 written: retained,
                 neutral_material: false,
                 retained_overview: retained,
+                seam_occlusion: None,
             };
             if i < self.sets.len() {
                 self.sets[i] = gpu;
@@ -1966,6 +1971,9 @@ impl Renderer {
     /// Drop the inputs a texture set no longer needs for GPU compositing.
     pub fn release_composite_inputs(&mut self, ts: usize) {
         self.cancel_pending_composites(ts);
+        if let Some(set) = self.sets.get_mut(ts) {
+            set.seam_occlusion = None;
+        }
         if let Some(compositor) = &mut self.compositor {
             compositor.release_inputs(ts);
         }
@@ -2364,6 +2372,7 @@ impl Renderer {
             set.pending_seed = None;
             set.written = true;
             set.neutral_material = true;
+            set.seam_occlusion = None;
             set.retained_overview = false;
 
             // A replaced slot's earlier allocation failure no longer holds: later tiles may grow it
@@ -2386,7 +2395,12 @@ impl Renderer {
         // Recompose the whole set when a placeholder or overview texture needs replacement
         let resized =
             DisplayKind::ALL.iter().zip(&set.tex).any(|(&kind, old)| program.writes_display(kind) && (old.texture.width(), old.texture.height()) != size);
-        let region = if resized && !set.neutral_material { None } else { program.region };
+
+        // The seam occlusion output keeps the last composite's texels outside a partial update, so a new one is drawn whole
+        let wants_occlusion = program.writes_seam_occlusion();
+        let mut occlusion = set.seam_occlusion.clone().filter(|texture| wants_occlusion && (texture.width(), texture.height()) == size);
+        let fresh_occlusion = wants_occlusion && occlusion.is_none();
+        let region = if (resized && !set.neutral_material) || fresh_occlusion { None } else { program.region };
         let strip = redraw.as_ref().map(|job| {
             // Bound the command encoding and queued GPU work between two UI frames
             let rows = material_strip_rows(size);
@@ -2431,6 +2445,20 @@ impl Renderer {
             compositor.make_room(ts);
             let result = crate::gpu_trace::scoped(device, "viewport GPU composite", || {
                 compositor.prewarm_surface(device, queue, ts, program)?;
+
+                // Allocated in the attempt, so running out of memory here is retried like the other allocations
+                if wants_occlusion && occlusion.is_none() {
+                    occlusion = Some(device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("tc_seam_occlusion"),
+                        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rg32Uint,
+                        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    }));
+                }
                 let staged = redraw.as_ref().filter(|job| !job.maps.is_empty());
                 let in_place_redraw = redraw.as_ref().is_some_and(|job| job.in_place);
                 let prior = staged.map_or(&set.tex, |job| &job.maps);
@@ -2456,13 +2484,9 @@ impl Renderer {
                     })
                     .collect();
                 let targets: &[Tex; DisplayKind::ALL.len()] = maps.as_slice().try_into().map_err(|_| "The GPU display textures are missing.")?;
-                compositor.compose(
-                    (device, queue),
-                    program,
-                    (ts, set.size, set.shift, region),
-                    &targets.each_ref().map(|target| &target.texture),
-                    &mut submitted,
-                )?;
+                let textures: Vec<&wgpu::Texture> = targets.iter().map(|target| &target.texture).chain(occlusion.as_ref()).collect();
+                compositor.compose((device, queue), program, (ts, set.size, set.shift, region), &textures, &mut submitted)?;
+                compositor.pad_across_seams((device, queue), (ts, set.shift), program, region, &textures, &mut submitted)?;
                 maps.extend(set.tex.last().cloned());
                 compositor.make_room(ts);
                 Ok::<_, String>(maps)
@@ -2495,6 +2519,11 @@ impl Renderer {
                 compositor.release_all_inputs();
                 self.compositor = Some(compositor);
 
+                // A texture this attempt allocated may be invalid or half drawn: the next one allocates it again
+                if fresh_occlusion {
+                    occlusion = None;
+                }
+
                 // Restart at the first strip so releasing the failed staging maps leaves no skipped rows
                 // Retry in the displayed maps when their size matches to avoid a second full set
                 if let Some(job) = redraw.as_deref_mut() {
@@ -2517,6 +2546,11 @@ impl Renderer {
                 Err(error) => {
                     let slots = in_place.into_iter().enumerate().filter_map(|(slot, reused)| reused.then_some(slot));
                     self.invalidate_gpu_writes(ts, std::mem::take(&mut submitted), slots);
+
+                    // A failed composite may have left the seam occlusion output partly written
+                    if let Some(set) = self.sets.get_mut(ts) {
+                        set.seam_occlusion = None;
+                    }
                     return Err(error);
                 }
             }
@@ -2551,6 +2585,7 @@ impl Renderer {
                 }
             }
             set.tex = textures;
+            set.seam_occlusion = occlusion;
             set.pending.iter_mut().take(DisplayKind::ALL.len()).for_each(|slot| *slot = None);
             set.failed.iter_mut().take(DisplayKind::ALL.len()).for_each(|failed| *failed = false);
             set.pending_seed = None;
@@ -3042,6 +3077,9 @@ impl Renderer {
         set.written = true;
         set.neutral_material = false;
         set.retained_overview = false;
+
+        // The seam occlusion output describes a GPU composite this tile replaces
+        set.seam_occlusion = None;
         if let Some(d) = set.mips_dirty.get_mut(kind_index) {
             d.include(CompositeRegion { min: [origin_x, origin_y], max: [origin_x + w, origin_y + h] });
         }

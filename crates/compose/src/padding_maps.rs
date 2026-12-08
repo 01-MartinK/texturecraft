@@ -1,6 +1,7 @@
 //! A texture set's UV padding: from island edges, and across seams for the texels past one
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use texturecraft_core::{Channel, ChannelKind, UvPaddingMode};
 use texturecraft_texel::TILE;
@@ -14,8 +15,8 @@ use crate::seam_padding::{cross_seams, seam_reach};
 pub struct PaddingMaps {
     /// Padding from island edges (2D), which tangent-space normals always take: a normal turns with its island, so it can't continue across a seam
     pub flat: DilationMap,
-    /// Across seams (3D): (texel, source texel) indices of the padding texels that continue from a seam's other side, sorted by texel
-    pub crossed: Vec<(u32, u32)>,
+    /// Across seams (3D): (texel, source texel) indices of the padding texels that continue from a seam's other side, sorted by texel; shared so a GPU display can upload it once
+    pub crossed: Arc<Vec<(u32, u32)>>,
     /// Where each row's texels start in `crossed`, one more than the rows (empty without any), so a lookup searches one row
     pub(crate) row_starts: Vec<u32>,
     /// For each tile holding a seam's far side, the tiles whose padding continues from it, so a change there repads them however far they are
@@ -25,7 +26,7 @@ pub struct PaddingMaps {
 impl PaddingMaps {
     /// A padding map without seam continuation.
     pub fn from_flat(flat: DilationMap) -> Self {
-        Self { flat, crossed: Vec::new(), row_starts: Vec::new(), crossed_into: BTreeMap::new() }
+        Self { flat, crossed: Arc::default(), row_starts: Vec::new(), crossed_into: BTreeMap::new() }
     }
 
     /// Bytes in the dense map, sparse seam arrays, and tile-index entries.
@@ -57,7 +58,7 @@ impl PaddingMaps {
         for &(texel, source) in &crossed {
             crossed_into.entry(tile_of(source)).or_default().insert(tile_of(texel));
         }
-        PaddingMaps { flat, crossed, row_starts, crossed_into }
+        PaddingMaps { flat, crossed: Arc::new(crossed), row_starts, crossed_into }
     }
 
     /// The tiles whose padding continues across a seam from texels in `tile`

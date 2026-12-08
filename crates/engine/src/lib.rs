@@ -93,6 +93,8 @@ pub mod preview;
 mod procedural_params;
 pub mod project_cmds;
 pub mod quick_mask;
+#[cfg(not(target_arch = "wasm32"))]
+mod worker_admission;
 // Reloading resource files reads paths on native targets only
 #[cfg(not(target_arch = "wasm32"))]
 mod reloaded_file;

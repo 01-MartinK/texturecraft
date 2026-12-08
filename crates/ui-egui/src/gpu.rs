@@ -508,6 +508,8 @@ pub struct GpuLink {
     gpu_composite_in_flight: Arc<AtomicUsize>,
     cpu_composite_started: Option<f64>,
     cpu_padding_pending: bool,
+    /// A set the GPU composites waits for its padding map to continue across UV seams
+    seam_padding_pending: bool,
     bake_scene: BakeSceneLink,
 }
 
@@ -696,6 +698,7 @@ pub(crate) fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context, activity: A
         gpu_composite_in_flight: Arc::default(),
         cpu_composite_started: None,
         cpu_padding_pending: false,
+        seam_padding_pending: false,
         bake_scene: BakeSceneLink::default(),
     })
 }
@@ -885,7 +888,7 @@ impl GpuLink {
     }
 
     pub(crate) fn cpu_padding_pending(&self) -> bool {
-        self.cpu_padding_pending
+        self.cpu_padding_pending || self.seam_padding_pending
     }
 
     pub(crate) fn compositor_status(&self) -> (&'static str, &'static str) {
@@ -982,10 +985,38 @@ impl GpuLink {
         let overview_device = self.composite_device().is_some();
         #[cfg(target_arch = "wasm32")]
         let overview_device = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut padding_building = texturecraft_engine::session::DisplayPadding::any_building();
         for (ts, state) in self.compositors.iter_mut().enumerate() {
             let release = state.stroke.is_some() && !session.stroke_active();
+
+            // Padding across seams waits for the dense map on a worker while the display pads from island edges
+            #[cfg(not(target_arch = "wasm32"))]
+            let waits_for_seams = availability.reason.is_empty()
+                && session.caches.get(ts).is_some_and(|cache| {
+                    cache.dilation.needs_seam_padding() && cache.dilation.seam_crossings().is_none() && cache.dilation.worker_error().is_none()
+                });
+
+            // A failed padding map leaves the set unpadded on the GPU as on the CPU: say why once
+            #[cfg(not(target_arch = "wasm32"))]
+            match session.caches.get(ts).and_then(|cache| cache.dilation.worker_error()).map(str::to_owned) {
+                Some(reason) if !std::mem::replace(&mut state.logged_padding_failure, true) => session.log.warn("viewport", reason),
+                Some(_) => {}
+
+                // A rebuilt map can fail again and is logged again
+                None => state.logged_padding_failure = false,
+            }
             let reason = match state.plan(session, ts, shift, availability, None, self.underlay_budget) {
                 Ok(program) => {
+                    // Only a set the GPU draws starts its map here, and one map builds at a time with the CPU loop below
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if waits_for_seams {
+                        self.seam_padding_pending = true;
+                        if !padding_building && let Some(cache) = session.caches.get_mut(ts) {
+                            cache.dilation.prepare_on_worker();
+                            padding_building = true;
+                        }
+                    }
                     if release && texturecraft_engine::log::gpu_diagnostics_enabled() {
                         session.log.performance(format!(
                             "GPU trace released display: set={ts} redraw={} bounds={:?}",
@@ -1283,6 +1314,7 @@ impl GpuLink {
         }
 
         self.cpu_padding_pending = false;
+        self.seam_padding_pending = false;
         if aux_map != Some(AuxView::QuickMask) && self.quick_mask_failed.load(Ordering::Acquire) {
             self.quick_mask_failed = Arc::default();
         }
@@ -1325,7 +1357,8 @@ impl GpuLink {
         let padding_pending = {
             let mut not_ready = padding_pending;
 
-            // Start at most one dense map at a time, with the active material first
+            // Start at most one dense map at a time, with the active material first; one the GPU planning started counts
+            let mut building = texturecraft_engine::session::DisplayPadding::any_building();
             let first = active.min(count);
             let (before, from_active) = session.caches.split_at_mut(first);
             let candidates = (first..count)
@@ -1334,8 +1367,9 @@ impl GpuLink {
                 .filter(|(ts, cache)| uses_cpu(*ts) && cache.size.0.max(cache.size.1) > 1024 && (!cache.dirty.is_empty() || !cache.settle.is_empty()));
             for (ts, cache) in candidates {
                 if !cache.dilation.is_ready() {
-                    if not_ready.is_empty() {
+                    if !building {
                         cache.dilation.prepare_on_worker();
+                        building = true;
                     }
                     not_ready.insert(ts);
                 }
@@ -2192,6 +2226,7 @@ pub(crate) mod tests {
             gpu_composite_in_flight: Arc::default(),
             cpu_composite_started: None,
             cpu_padding_pending: false,
+            seam_padding_pending: false,
             bake_scene: BakeSceneLink::default(),
         }
     }
@@ -2857,39 +2892,112 @@ pub(crate) mod tests {
         assert!(completed.upgrade().is_none(), "the planner retained a program whose frame did not defer it");
     }
 
-    #[test]
-    fn seam_padding_falls_back_per_set_and_switching_to_island_padding_retries_gpu() {
-        let mut session = Session::new_project("seams", primitives::material_ball(), "builtin:material_ball", None, 256).unwrap();
-        let mut state = SetCompositor::default();
-        execute(&mut session, "layer.add.fill", &json!({"ts":1,"color":[1.0,0.0,0.0]})).unwrap();
-
-        let initial = state.plan(&session, 1, 0, CompositeAvailability::default(), None, 0);
-
-        assert!(matches!(initial, Err(reason) if reason.contains("UV seams")));
-
-        execute(&mut session, "textureSet.settings", &json!({"ts":1,"uvPadding":"2d"})).unwrap();
-
-        assert!(state.plan(&session, 1, 0, CompositeAvailability::default(), None, 0).unwrap().is_some());
-    }
-
-    /// A set that falls back to the CPU for its seam padding no longer keeps preparing a material underlay for a paint layer.
+    /// A set padded across seams composites on the GPU, from island edges until its padding map
+    /// is ready and then across seams, also when the viewport halves its textures
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn a_set_rejected_for_seam_padding_drops_its_underlay() {
+    fn seam_padding_composites_on_the_gpu_once_its_map_is_ready() {
         let mut session = Session::new_project("seams", primitives::material_ball(), "builtin:material_ball", None, 256).unwrap();
-        execute(&mut session, "layer.add.fill", &json!({"ts":1,"color":[1.0,0.0,0.0]})).unwrap();
-        let layer = session.selected_layer().unwrap();
-        let cache = &session.caches[1];
-        let key = CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift: 0 };
         let mut state = SetCompositor::default();
-        underlay::Underlay::material(&mut state.underlay, &session, 1, (layer, &[]), key, 1 << 20);
+        execute(&mut session, "layer.add.fill", &json!({"ts":1,"color":[1.0,0.0,0.0]})).unwrap();
+        execute(&mut session, "textureSet.settings", &json!({"ts":1,"uvPadding":"3d"})).unwrap();
+        assert!(session.caches[1].dilation.needs_seam_padding() && session.caches[1].dilation.seam_crossings().is_none(), "the test needs the map unbuilt");
 
-        assert!(state.underlay.is_some(), "the test needs a prepared underlay");
+        let island_edges = state.plan(&session, 1, 0, CompositeAvailability::default(), None, 0).unwrap();
 
-        let rejected = state.plan(&session, 1, 0, CompositeAvailability::default(), None, 1 << 20);
+        assert!(island_edges.is_some(), "the GPU draws the set before the padding map is ready");
 
-        assert!(matches!(rejected, Err(reason) if reason.contains("UV seams")));
-        assert!(state.underlay.is_none());
+        session.caches[1].dilation.prepare_on_worker();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while session.caches[1].dilation.seam_crossings().is_none() {
+            assert!(std::time::Instant::now() < deadline, "the padding map never became ready");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let across = state.plan(&session, 1, 0, CompositeAvailability::default(), None, 0).unwrap();
+        let settled = state.plan(&session, 1, 0, CompositeAvailability::default(), None, 0).unwrap();
+
+        assert!(across.is_some(), "the ready map draws the set again across seams");
+        assert!(settled.is_none(), "then the display is current");
+        let halved = state.plan(&session, 1, 1, CompositeAvailability::default(), None, 0);
+        assert!(matches!(halved, Ok(Some(_))), "a halved display pads across seams on the GPU too");
+    }
+
+    /// The crate's first two material sets of 256² texels padded as `paddings` say, each with a fill, their padding maps
+    /// not built, and a single worker thread that runs nothing until the closure it installs returns
+    #[cfg(not(target_arch = "wasm32"))]
+    fn seam_padded_sets_and_one_worker(paddings: [&str; 2]) -> (Session, GpuLink, rayon::ThreadPool) {
+        let mut session = Session::new_project("seams", primitives::crate_scene(), "builtin:crate", None, 256).unwrap();
+        for (ts, padding) in paddings.into_iter().enumerate() {
+            execute(&mut session, "layer.add.fill", &json!({"ts":ts,"color":[1.0,0.0,0.0]})).unwrap();
+            execute(&mut session, "textureSet.settings", &json!({"ts":ts,"uvPadding":padding})).unwrap();
+            assert!(!session.caches[ts].dilation.is_ready(), "the test needs the padding map of set {ts} unbuilt");
+            assert_eq!(session.caches[ts].dilation.needs_seam_padding(), padding == "3d", "the test needs set {ts} padded as {padding}");
+        }
+
+        // The scene the link already knows, so the next frame resets nothing and the maps stay unbuilt
+        let mut link = link();
+        link.mesh_id = session.mesh_id;
+        link.sets = session.doc.project.texture_sets.iter().map(|texture_set| (texture_set.size(), texture_set.material)).collect();
+        link.compositors = link.sets.iter().map(|_| SetCompositor::default()).collect();
+        link.gpu_composite_enabled = true;
+        (session, link, rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap())
+    }
+
+    /// Sets the GPU refuses (here after a failed composite) do not each start a padding map: the CPU loop prepares one at a time
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn sets_the_gpu_refuses_do_not_start_their_padding_maps_together() {
+        let (mut session, mut link, worker) = seam_padded_sets_and_one_worker(["3d", "3d"]);
+
+        // A set whose last composite failed is refused until its material changes
+        for (ts, compositor) in link.compositors.iter_mut().enumerate() {
+            let cache = &session.caches[ts];
+            compositor.failed_key = Some(CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift: 0 });
+        }
+        // The frame's CPU compositing of the refused sets would build their maps at once, so only the planning runs
+        worker.install(|| {
+            link.plan_gpu_composites(&mut session, 0, false, false, &mut SceneSync::default(), 0.0);
+
+            let building = session.caches.iter().filter(|cache| cache.dilation.is_building()).count();
+            assert_eq!(building, 0, "the GPU planning started the padding maps of sets it refuses");
+        });
+    }
+
+    /// A set whose padding is replaced while its map builds (its UV padding mode changed and back) does not
+    /// start a second map beside the one still being built
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_replaced_padding_still_holds_back_the_next_map() {
+        let (mut session, mut link, worker) = seam_padded_sets_and_one_worker(["3d", "3d"]);
+
+        worker.install(|| {
+            session.caches[0].dilation.prepare_on_worker();
+            execute(&mut session, "textureSet.settings", &json!({"ts":0,"uvPadding":"2d"})).unwrap();
+            execute(&mut session, "textureSet.settings", &json!({"ts":0,"uvPadding":"3d"})).unwrap();
+            assert!(session.caches[0].dilation.needs_seam_padding() && !session.caches[0].dilation.is_building(), "the test needs the replacement unbuilt");
+
+            link.plan_gpu_composites(&mut session, 0, false, false, &mut SceneSync::default(), 0.0);
+
+            assert!(link.cpu_padding_pending(), "the GPU set still waits for its map");
+            let building = session.caches.iter().filter(|cache| cache.dilation.is_building()).count();
+            assert_eq!(building, 0, "a map started while the replaced padding's worker was still building");
+        });
+    }
+
+    /// A padding map already being built, as the CPU loop starts one, holds back the map of a set the GPU draws
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_padding_map_in_the_making_holds_back_the_next_one() {
+        let (mut session, mut link, worker) = seam_padded_sets_and_one_worker(["2d", "3d"]);
+
+        worker.install(|| {
+            session.caches[0].dilation.prepare_on_worker();
+            link.sync(&mut session, None, None, 0, 0.0);
+
+            assert!(session.caches[0].dilation.is_building(), "the test needs the first map in the making");
+            assert!(!session.caches[1].dilation.is_building(), "a second map started while the first was being built");
+            assert!(link.cpu_padding_pending(), "the GPU set still waits for its map");
+        });
     }
 
     #[cfg(not(target_arch = "wasm32"))]
