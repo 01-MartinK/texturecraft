@@ -696,6 +696,12 @@ impl GpuCompositor {
     /// keeping the compiled pipelines
     pub(crate) fn release_all_inputs(&mut self) {
         self.clear_baked_inputs();
+
+        // Built on first use, and the failure that freed the inputs may have hit its buffers: the
+        // next curvature build makes it anew (its pipelines come from the pipeline cache)
+        if let Some(curvature) = &mut self.curvature {
+            curvature.gpu = None;
+        }
         self.tile_images.clear();
         self.underlays.clear();
         self.below_cache = BelowCache::default();
