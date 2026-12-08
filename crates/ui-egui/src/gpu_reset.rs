@@ -77,13 +77,13 @@ pub(crate) fn poll(app: &mut TextureCraftApp, folder: &Path) -> bool {
 }
 
 fn recover(app: &mut TextureCraftApp, folder: &Path) -> GpuReset {
+    // A Save As still writing must land first, even when the project was closed since: the host
+    // exits right after, and it decides below from the project's path and its changes
+    app.finish_save_before_restart();
     if !app.session.project_open {
         return GpuReset { message: tr("The graphics driver reset the GPU. TextureCraft will restart.").to_owned(), reopen: None };
     }
 
-    // A Save As still writing must land first: the host exits right after, and it decides below
-    // from the project's path and its changes
-    app.finish_save_before_restart();
     let own_file = app.session.path.as_deref().map(PathBuf::from);
 
     // Nothing to lose: the user's own file is the project
@@ -165,8 +165,26 @@ mod tests {
 
     use super::*;
 
-    /// The RAM allowance is one per process: a test holding it as a cook must not meet a test's save
-    static ALLOWANCE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// The RAM allowance is one per process, and every save in a parallel test takes it: a test
+    /// that holds it as a cook runs in a private process, like the engine's MaterialCraft tests.
+    /// Whether this call is that private run
+    fn in_private_process() -> bool {
+        const CHILD_TEST: &str = "TC_GPU_RESET_CHILD_TEST";
+
+        let thread = std::thread::current();
+        let name = thread.name().unwrap();
+        if std::env::var(CHILD_TEST).as_deref() == Ok(name) {
+            return true;
+        }
+
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD_TEST, name)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{name} returned {status}");
+        false
+    }
 
     fn app(session: Session) -> TextureCraftApp {
         TextureCraftApp::new(&eframe::CreationContext::_new_kittest(egui::Context::default()), session)
@@ -179,7 +197,6 @@ mod tests {
 
     #[test]
     fn a_driver_reset_saves_the_changed_project_to_a_copy_and_asks_to_reopen_it() {
-        let _allowance = ALLOWANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let folder = tempfile::tempdir().unwrap();
         let own = folder.path().join("own.tcraft");
         let mut app = app(Session::new_project("hero", primitives::cube(1.0), "builtin:cube", None, 128).unwrap());
@@ -204,7 +221,6 @@ mod tests {
 
     #[test]
     fn a_driver_reset_waits_for_a_save_as_and_reopens_the_file_it_wrote() {
-        let _allowance = ALLOWANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let folder = tempfile::tempdir().unwrap();
         let (old, new) = (folder.path().join("old.tcraft"), folder.path().join("new.tcraft"));
         let mut app = app(Session::new_project("hero", primitives::cube(1.0), "builtin:cube", None, 128).unwrap());
@@ -222,10 +238,29 @@ mod tests {
     }
 
     #[test]
+    fn a_driver_reset_waits_for_a_save_as_started_before_the_project_was_closed() {
+        let folder = tempfile::tempdir().unwrap();
+        let new = folder.path().join("new.tcraft");
+        let mut app = app(Session::new_project("hero", primitives::cube(1.0), "builtin:cube", None, 128).unwrap());
+        app.session.modified = false;
+        assert!(app.start_save(&new.display().to_string(), true, false, false));
+        app.session.project_open = false;
+
+        lose_device(&app, texturecraft_render::wgpu::DeviceLostReason::Unknown);
+        assert!(poll(&mut app, &folder.path().join("autosave")));
+
+        assert!(app.save_job.is_none() && new.is_file(), "the restart does not leave the user's save behind");
+        assert_eq!(app.gpu_reset().and_then(|reset| reset.reopen.clone()), None);
+    }
+
+    #[test]
     fn a_recovery_save_drops_a_finished_cook_result_that_holds_the_allowance() {
         use texturecraft_engine::link_cmds::CookedMaterial;
 
-        let _allowance = ALLOWANCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !in_private_process() {
+            return;
+        }
+
         let folder = tempfile::tempdir().unwrap();
         let mut app = app(Session::new_project("hero", primitives::cube(1.0), "builtin:cube", None, 128).unwrap());
         let interface = serde_json::from_value(serde_json::json!({"name": "cooked", "graph": "", "parameters": [], "inputs": [], "presets": []})).unwrap();
@@ -241,13 +276,8 @@ mod tests {
             rx,
         });
 
-        // The result nobody applied yet owns the allowance (another test may be saving: wait for it)
-        let reservation = loop {
-            match RamReservation::for_cook() {
-                Ok(reservation) => break reservation,
-                Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
-            }
-        };
+        // The result nobody applied yet owns the allowance
+        let reservation = RamReservation::for_cook().unwrap();
         sender.send(Ok(CookedMaterial::new(interface, Vec::new(), 128).with_reservation(reservation))).unwrap();
         assert!(RamReservation::for_save().is_err(), "the finished cook holds the allowance");
 
