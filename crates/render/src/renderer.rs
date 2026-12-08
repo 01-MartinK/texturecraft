@@ -3120,6 +3120,12 @@ impl Renderer {
         self.brush.as_ref().is_some_and(crate::gpu_brush::BrushPipeline::has_covers)
     }
 
+    /// Tests: whether the GPU brush keeps its mesh (BVH) buffers
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn has_brush_rays(&self) -> bool {
+        self.brush.as_ref().is_some_and(crate::gpu_brush::BrushPipeline::has_rays)
+    }
+
     /// Tests: the side of the library alpha the GPU brush generated last
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn library_tip_side(&self) -> Option<u32> {

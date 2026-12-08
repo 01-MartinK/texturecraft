@@ -58,11 +58,18 @@ impl BrushPipeline {
         }
     }
 
-    /// Drop the generated library tip and the surface covers (a failed brush start may have
-    /// left them invalid, so the retry allocates them again)
+    /// Drop the generated library tip and every input the start cached: the surface covers, the
+    /// mesh (BVH) buffers, the depth and the projection image. A failed start may have left them
+    /// invalid, so the retry allocates them again
     pub(crate) fn forget_failed_start(&mut self) {
         self.library_tip = None;
-        self.covers = None;
+        self.clear_visibility();
+    }
+
+    /// Tests: whether the mesh (BVH) buffers are kept for the next stroke
+    #[cfg(test)]
+    pub(crate) fn has_rays(&self) -> bool {
+        self.rays.is_some()
     }
 
     /// Tests: whether surface covers are kept for a G-buffer

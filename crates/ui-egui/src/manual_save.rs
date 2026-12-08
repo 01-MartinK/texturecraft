@@ -48,6 +48,24 @@ impl TextureCraftApp {
         true
     }
 
+    /// Wait for the save running in the background and apply its result as `poll_save` does, but
+    /// without any close or prompt handling: for a restart that must not drop the file the user
+    /// asked for (a Save As still writing)
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn finish_save_before_restart(&mut self) {
+        let Some(job) = self.save_job.take() else { return };
+        match job.output.recv() {
+            Ok(Ok(output)) => {
+                output.apply(&mut self.session);
+                if job.remember {
+                    crate::windows::remember(self, &output.path);
+                }
+            }
+            Ok(Err(error)) => self.session.log.warn("Project", trf("Could not save project: {error}", &[("error", &error)])),
+            Err(_) => self.session.log.warn("Project", tr("The project save worker stopped")),
+        }
+    }
+
     pub(crate) fn hold_close_for_save(&mut self) -> bool {
         let Some(job) = &mut self.save_job else { return false };
 

@@ -766,9 +766,9 @@ mod tests {
         assert_eq!(brush_pipeline::library_tip_side(0.5, (8192, 4096), 4096), 4096, "the device's texture side bounds the tip");
     }
 
-    /// A failed start drops the surface covers it allocated: the retry allocates them again
+    /// A failed start drops the surface covers and the mesh buffers it allocated: the retry allocates them again
     #[test]
-    fn a_failed_start_keeps_no_surface_covers() {
+    fn a_failed_start_keeps_no_surface_covers_or_mesh_buffers() {
         let Some(mut gpu) = Headless::for_required_tests() else { return };
         let wall = |shift: f32| [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)].map(|(x, y)| Vec3::new(x + shift, y, 0.0));
         let uvs = [(0.1, 0.9), (0.9, 0.9), (0.1, 0.1), (0.9, 0.1)].map(|(u, v)| Vec2::new(u, v));
@@ -801,8 +801,10 @@ mod tests {
         gpu.renderer.fail_next_gpu_attempts(1);
         assert!(gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input()).is_err());
         assert!(!gpu.renderer.has_brush_covers(), "the failed start's covers are dropped");
+        assert!(!gpu.renderer.has_brush_rays(), "the failed start's mesh buffers are dropped");
         gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input()).unwrap();
         assert!(gpu.renderer.has_brush_covers(), "a started brush keeps its covers for the next stroke");
+        assert!(gpu.renderer.has_brush_rays(), "a started brush keeps its mesh buffers for the next stroke");
     }
 
     #[test]
