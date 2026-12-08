@@ -2,6 +2,8 @@
 use super::PRE_PASS_CHUNK_WINDOWS;
 use super::below_cache::{BelowCache, CacheLayout, MATERIAL_CACHE_BATCH, MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState, PageCodec, RestoreRegion};
 use super::{FIRST_GENERATOR, MaterialCacheUse, MaterialUnderlay, generator_p2, generator_p3a, p3b};
+use super::source_gather::{GatheredBand, SourceGather};
+use super::{SeamCrossingPass, SeamMap};
 use super::{paint_tile_cache::PaintTileCache, paint_tile_plan::PaintTilePlan};
 use crate::gpu_memory::StagingBudget;
 use crate::mips_dirty::MipsDirty;
@@ -29,6 +31,31 @@ use super::{
     uploaded_input::UploadedInput,
     warm_upload::{WarmSlot, WarmUpload},
 };
+
+/// Each display map's offset in words per texel and bytes per texel in the composite's working
+/// space, and the seam occlusion output's last, with the words per texel of them all
+fn display_copies(program: &CompositeProgram) -> (Vec<Option<(u64, u32)>>, u64) {
+    let mut words_per_pixel = 0;
+    let copies = DisplayKind::ALL.map(|kind| {
+        if !program.writes_display(kind) {
+            return None;
+        }
+
+        // A flatten capture writes four f32 per texel
+        let bytes_per_texel = if program.capture.is_some() { CAPTURE_BYTES_PER_TEXEL } else { kind.bytes_per_texel() as u32 };
+        let offset = words_per_pixel;
+        words_per_pixel += u64::from(bytes_per_texel / 4);
+        Some((offset, bytes_per_texel))
+    });
+
+    // The seam copy's occlusion inputs follow the display maps (`SEAM_OCCLUSION_OUTPUT`)
+    let occlusion = program.writes_seam_occlusion().then(|| {
+        let offset = words_per_pixel;
+        words_per_pixel += u64::from(super::SEAM_OCCLUSION_BYTES / 4);
+        (offset, super::SEAM_OCCLUSION_BYTES)
+    });
+    (copies.into_iter().chain([occlusion]).collect(), words_per_pixel)
+}
 
 fn is_warm_set(ts: usize) -> bool {
     (WARM_SET..=WARM_SET + generator_p2::MAX_CAPTURE_PROGRAMS).contains(&ts)
@@ -157,6 +184,9 @@ pub(crate) struct GpuCompositor {
     /// The working buffer of the last update, reused while the next one fits it
     pub(super) scratch: Option<wgpu::Buffer>,
     warm_scratch: Option<wgpu::Buffer>,
+    /// The working buffer and paint upload of a reduced display's seam sources, apart from the draw's own
+    gather_scratch: Option<wgpu::Buffer>,
+    gather_paint_upload: Option<wgpu::Buffer>,
     /// Working space of the micro anchor captures, apart from the draw's own retained stripes
     capture_scratch: Option<wgpu::Buffer>,
     warm_capture: Option<WarmCapture>,
@@ -333,6 +363,8 @@ impl GpuCompositor {
             scratch: None,
             capture_scratch: None,
             warm_scratch: None,
+            gather_scratch: None,
+            gather_paint_upload: None,
             warm_capture: None,
             active_capture_bytes: 0,
             #[cfg(not(target_arch = "wasm32"))]
@@ -722,6 +754,8 @@ impl GpuCompositor {
         self.warm_scratch = None;
         self.capture_scratch = None;
         self.warm_paint_upload = None;
+        self.gather_scratch = None;
+        self.gather_paint_upload = None;
         self.last_use.clear();
     }
 
@@ -1236,17 +1270,18 @@ impl GpuCompositor {
     ) -> Result<(), String> {
         self.cache_use = MaterialCacheUse::Ineligible;
         let outer_bytes = self.active_capture_bytes;
-        let result = self.compose_frame(gpu, program, target, (textures, None), submitted, None);
+        let result = self.compose_frame(gpu, program, target, (textures, None, None), submitted, None);
         self.active_capture_bytes = outer_bytes;
         result
     }
 
-    /// After [`Self::compose`] drew texture set `ts`'s display maps `textures` of `program` for
-    /// `region`, continue its padding across UV seams ([`CompositeProgram::set_seam_crossings`]) in them
+    /// After [`Self::compose`] drew texture set `ts`'s display maps `textures` of `program`, halved
+    /// `shift` times, for `region`, continue its padding across UV seams
+    /// ([`CompositeProgram::set_seam_crossings`]) in them
     pub(crate) fn pad_across_seams(
         &mut self,
         gpu: (&wgpu::Device, &wgpu::Queue),
-        ts: usize,
+        (ts, shift): (usize, u32),
         program: &CompositeProgram,
         region: Option<CompositeRegion>,
         textures: &[&wgpu::Texture],
@@ -1260,24 +1295,100 @@ impl GpuCompositor {
             (Some(_), Some(separate)) => separate.to_vec(),
             (Some(region), None) => vec![region],
         };
+        let (copies, _) = display_copies(program);
+        let first_word = |kind: usize| copies.get(kind).copied().flatten().map_or(0, |(offset, _)| offset as u32);
         let maps: Vec<_> = DisplayKind::ALL
             .into_iter()
             .zip(textures)
             .zip(crossings.components)
             .filter(|((kind, _), components)| program.writes_display(*kind) && !components.is_empty())
-            .map(|((kind, &texture), components)| (texture, components, crossings.occlusion && kind == DisplayKind::Orm))
+            .map(|((kind, &texture), components)| SeamMap {
+                texture,
+                components,
+                multiplies: crossings.occlusion && kind == DisplayKind::Orm,
+                first_word: first_word(kind as usize),
+            })
             .collect();
 
         // The seam occlusion output follows the display maps
         let occlusion = textures.get(DisplayKind::ALL.len()).copied().filter(|_| program.writes_seam_occlusion());
+        let occlusion_word = first_word(DisplayKind::ALL.len());
+
         // The set's list counts against the budget like its other inputs, so older sets give way for it
-        let shown = maps.first().is_some_and(|&(texture, _, _)| (texture.width(), texture.height()) == crossings.size);
-        let incoming = if shown { self.seam_crossing.get_or_insert_with(|| super::SeamCrossingPass::new(gpu.0)).missing_bytes(ts, crossings) } else { 0 };
+        let display = ((crossings.size.0 >> shift).max(1), (crossings.size.1 >> shift).max(1));
+        let shown = maps.first().is_some_and(|map| (map.texture.width(), map.texture.height()) == display);
+        let incoming = if shown {
+            self.seam_crossing.get_or_insert_with(|| SeamCrossingPass::new(gpu.0)).missing_bytes(ts, shift, crossings)
+        } else {
+            0
+        };
         if incoming != 0 {
             self.evict_for(ts, incoming);
         }
-        let pass = self.seam_crossing.get_or_insert_with(|| super::SeamCrossingPass::new(gpu.0));
-        pass.run(gpu, ts, crossings, &regions, (&maps, occlusion), submitted)
+
+        // The pass is out of the compositor while the sources composite, and back whatever happens
+        let mut pass = self.seam_crossing.take().unwrap_or_else(|| SeamCrossingPass::new(gpu.0));
+        let result = self.copy_across_seams(&mut pass, gpu, (ts, shift), (program, crossings, &regions), (&maps, occlusion, occlusion_word), submitted);
+        self.seam_crossing = Some(pass);
+        result
+    }
+
+    /// Copy the padding texels of `crossings` that a composite of `regions` changes
+    fn copy_across_seams(
+        &mut self,
+        pass: &mut SeamCrossingPass,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        (ts, shift): (usize, u32),
+        (program, crossings, regions): (&CompositeProgram, &super::SeamCrossings, &[CompositeRegion]),
+        (maps, occlusion, occlusion_word): (&[SeamMap<'_>], Option<&wgpu::Texture>, u32),
+        submitted: &mut MipsDirty,
+    ) -> Result<(), String> {
+        let (device, _) = gpu;
+        let Some(update) = pass.plan(device, (ts, shift), crossings, regions, (maps, occlusion))? else { return Ok(()) };
+        let Some(exact) = &update.exact else { return pass.draw(gpu, &update, (None, (0, 0)), (maps, occlusion), submitted) };
+
+        // The display holds the composite only at each block's first texel: the sources' tiles
+        // composite at full resolution and their words are gathered from each band's working space
+        let (_, words) = display_copies(program);
+        let words = u32::try_from(words).map_err(|_| "The seam sources' words exceed 32-bit addressing.")?;
+        let limits = device.limits();
+        let bytes = u64::from(exact.slot_count) * u64::from(words) * 4;
+        if bytes > limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) {
+            return Err("Padding across UV seams at a reduced display exceeds the adapter's storage-buffer limit.".into());
+        }
+
+        let slot_words = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("tc_seam_source_words"),
+            size: bytes.max(4),
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let pipeline = pass.source_gather_pipeline(device);
+        let gather = SourceGather {
+            regions: &exact.regions,
+            texels: &exact.texels,
+            entries: &exact.entries,
+            slot_words: &slot_words,
+            pipeline: &pipeline,
+            set_width: crossings.size.0,
+        };
+        let Some(bounds) = exact.regions.iter().copied().reduce(CompositeRegion::union) else { return Ok(()) };
+
+        // Their own working buffer and paint upload keep the display's retained ones from being replaced
+        std::mem::swap(&mut self.scratch, &mut self.gather_scratch);
+        std::mem::swap(&mut self.paint_upload, &mut self.gather_paint_upload);
+        let (outer_bytes, outer_words, outer_update) = (self.active_capture_bytes, self.largest_paint_words, self.update_bytes);
+        let target = (ts, crossings.size, 0, Some(bounds));
+        let composed = self.compose_frame(gpu, program, target, (&[], None, Some(&gather)), &mut MipsDirty::Clean, None);
+        std::mem::swap(&mut self.scratch, &mut self.gather_scratch);
+        std::mem::swap(&mut self.paint_upload, &mut self.gather_paint_upload);
+
+        // A retry after running out of memory halves the larger window of the two composites
+        self.largest_paint_words = self.largest_paint_words.max(outer_words);
+        self.active_capture_bytes = outer_bytes;
+        self.update_bytes = outer_update;
+        composed?;
+        pass.draw(gpu, &update, (Some(&slot_words), (words, occlusion_word)), (maps, occlusion), submitted)
     }
 
     pub(crate) fn material_cache_diagnostics(&self) -> (u64, MaterialCacheUse) {
@@ -1391,7 +1502,7 @@ impl GpuCompositor {
             gpu,
             program,
             (WARM_SET, size, shift, Some(job.region)),
-            (&[], Some((&capture.raw, view.min))),
+            (&[], Some((&capture.raw, view.min)), None),
             &mut MipsDirty::Clean,
             Some(&mut capture.window),
         );
@@ -1480,17 +1591,17 @@ impl GpuCompositor {
         gpu: (&wgpu::Device, &wgpu::Queue),
         program: &CompositeProgram,
         target: (usize, (u32, u32), u32, Option<CompositeRegion>),
-        (textures, cache_target): (&[&wgpu::Texture], Option<(&wgpu::Texture, [u32; 2])>),
+        (textures, cache_target, gather): (&[&wgpu::Texture], Option<(&wgpu::Texture, [u32; 2])>, Option<&SourceGather<'_>>),
         submitted: &mut MipsDirty,
         mut warm_window: Option<&mut WarmWindow>,
     ) -> Result<(), String> {
         let (device, queue) = gpu;
         let preview = self.preview;
         let (ts, source_size, shift, region) = target;
-        let skip_below = std::mem::take(&mut self.skip_below_once);
+        let skip_below = gather.is_none() && std::mem::take(&mut self.skip_below_once);
         self.largest_paint_words = 0;
 
-        let extent = if cache_target.is_some() {
+        let extent = if cache_target.is_some() || gather.is_some() {
             ((source_size.0 >> shift).max(1), (source_size.1 >> shift).max(1))
         } else if program.is_capture() {
             source_size
@@ -1498,7 +1609,8 @@ impl GpuCompositor {
             let base = textures.first().ok_or("The GPU output textures are missing.")?;
             (base.width(), base.height())
         };
-        let below = program.below_cache.as_ref().filter(|_| !skip_below || cache_target.is_some());
+        // A reduced display's seam sources are composited whole from the first layer, without the cached material below
+        let below = program.below_cache.as_ref().filter(|_| gather.is_none() && (!skip_below || cache_target.is_some()));
         if cache_target.is_none()
             && let Some(below) = below
         {
@@ -1521,7 +1633,7 @@ impl GpuCompositor {
                 // Keep the last frame visible while the mask or brush pipeline compiles
                 Ok(false) => return Err(GPU_PIPELINES_PENDING.into()),
                 Ok(true) if self.below_cache.covers_surface(region, suffix.coverage.is_some()) => {
-                    let result = self.compose_frame(gpu, suffix, target, (textures, None), submitted, None);
+                    let result = self.compose_frame(gpu, suffix, target, (textures, None, None), submitted, None);
                     self.cache_use = MaterialCacheUse::Suffix;
                     return result;
                 }
@@ -1669,26 +1781,7 @@ impl GpuCompositor {
         };
         let [id_width, id_height] = program.id_bake.as_ref().map_or([0; 2], |id| id.size);
         let bake_words = program.baked.as_ref().map_or([0; 2], BakedInputs::uniform_words);
-        let mut words_per_pixel = 0;
-        let copies = DisplayKind::ALL.map(|kind| {
-            if !program.writes_display(kind) {
-                return None;
-            }
-
-            // A flatten capture writes four f32 per texel
-            let bytes_per_texel = if program.capture.is_some() { CAPTURE_BYTES_PER_TEXEL } else { kind.bytes_per_texel() as u32 };
-            let offset = words_per_pixel;
-            words_per_pixel += u64::from(bytes_per_texel / 4);
-            Some((offset, bytes_per_texel))
-        });
-
-        // The seam copy's occlusion inputs follow the display maps (`SEAM_OCCLUSION_OUTPUT`)
-        let occlusion = program.writes_seam_occlusion().then(|| {
-            let offset = words_per_pixel;
-            words_per_pixel += u64::from(super::SEAM_OCCLUSION_BYTES / 4);
-            (offset, super::SEAM_OCCLUSION_BYTES)
-        });
-        let copies: Vec<_> = copies.into_iter().chain([occlusion]).collect();
+        let (copies, words_per_pixel) = display_copies(program);
 
         // A micro anchor consumes only Height but keeps the shader's ordinary scratch offsets
         let copies = if program.micro.is_capture() { std::slice::from_ref(&copies[DisplayKind::Height as usize]) } else { &copies[..] };
@@ -1716,7 +1809,9 @@ impl GpuCompositor {
         };
 
         // Reserve stripe scratch for the whole-set pre-pass before sizing the bands
-        let whole = whole.map(|whole| WholeSetPass::plan(whole, (region, shift), source_size, halo, wraps, texel_words, program.filters.stages.len()));
+        // A reduced display's sources are composited by bands of their own, but the pre-pass's results cover the whole set
+        let whole_region = if gather.is_some() { CompositeRegion { min: [0; 2], max: [source_size.0, source_size.1] } } else { region };
+        let whole = whole.map(|whole| WholeSetPass::plan(whole, (whole_region, shift), source_size, halo, wraps, texel_words, program.filters.stages.len()));
         let whole_bytes = whole.as_ref().map_or(0, WholeSetPass::result_bytes);
         if whole_bytes >= scratch_limit {
             return Err("The whole-set filter results exceed the adapter's working memory limit.".into());
@@ -1894,10 +1989,14 @@ impl GpuCompositor {
         // Allow padding beyond the filter halo and one neighbor row for interpolation or slopes
         let reach = halo.saturating_add(radius).saturating_add(1);
         let inputs_fit = |chunk| !banded.any() || banded.fit(&limits, program, source_size.1, input_rows(chunk, shift, reach, source_size.1));
-        let windows = match paint_windows(program, region, source_size, sampled, halo, max_words, &inputs_fit) {
+        let regions: Vec<CompositeRegion> = match gather {
+            Some(gather) => gather.regions.iter().map(|region| region.viewport(shift, extent)).collect(),
+            None => vec![region],
+        };
+        let windows = match paint_windows(program, &regions, source_size, sampled, halo, max_words, &inputs_fit) {
             Err(_) if max_words < device_words => {
                 max_words = device_words;
-                paint_windows(program, region, source_size, sampled, halo, max_words, &inputs_fit)?
+                paint_windows(program, &regions, source_size, sampled, halo, max_words, &inputs_fit)?
             }
             windows => windows?,
         };
@@ -2291,7 +2390,7 @@ impl GpuCompositor {
         let start_window = warm_window.as_deref().filter(|cursor| cursor.paint_words == max_words).map_or(0, |cursor| cursor.next);
 
         // A stroke retains tiles for later overlapping windows until a whole-set draw or retry
-        let keeps_tiles = self.paint_word_limit.is_none() && warm_window.is_none() && program.region.is_some();
+        let keeps_tiles = self.paint_word_limit.is_none() && warm_window.is_none() && program.region.is_some() && gather.is_none();
         for (index, (chunk, window, words)) in windows.into_iter().enumerate().skip(start_window) {
             // Within the device's paint limit and any set memory budget, after an earlier window freed the cache
             let tile_limit = keeps_tiles.then(|| {
@@ -2547,6 +2646,11 @@ impl GpuCompositor {
                             wgpu::Extent3d { width, height: rows, depth_or_array_layers: 1 },
                         );
                     }
+                }
+                if let Some(gather) = gather {
+                    let words = u32::try_from(words_per_pixel).map_err(|_| "The seam sources' words exceed 32-bit addressing.")?;
+                    let band = GatheredBand { origin: [left, top], size: [width, rows], pitch, area, words, kinds: copies };
+                    gather.encode(device, &mut encoder, &scratch, &band)?;
                 }
                 for (texture, &copy) in textures.iter().copied().zip(copies) {
                     let Some((offset, bytes_per_texel)) = copy else { continue };
@@ -3549,14 +3653,14 @@ mod tests {
         let mut compositor = GpuCompositor::new(&gpu.device);
         compositor.seam_crossing = Some(super::super::SeamCrossingPass::new(&gpu.device));
         compositor.make_room(0);
-        compositor.seam_crossing.as_mut().unwrap().resident_for(&gpu.device, 0, &lists[0]).unwrap();
+        compositor.seam_crossing.as_mut().unwrap().resident_for(&gpu.device, 0, 0, &lists[0]).unwrap();
         assert!(compositor.cached_bytes(0) > 0, "the list counts toward its set's cached bytes");
 
         // Room for one list and a half: the second set's list pushes the first set's out
         compositor.memory_budget = compositor.cached_bytes(0) * 3 / 2;
         compositor.make_room(1);
         assert!(compositor.seam_crossing.as_ref().unwrap().bytes(0) > 0, "the first list fits");
-        compositor.seam_crossing.as_mut().unwrap().resident_for(&gpu.device, 1, &lists[1]).unwrap();
+        compositor.seam_crossing.as_mut().unwrap().resident_for(&gpu.device, 1, 0, &lists[1]).unwrap();
         compositor.make_room(1);
 
         let seams = compositor.seam_crossing.as_ref().unwrap();
@@ -3573,7 +3677,7 @@ mod tests {
         let mut compositor = GpuCompositor::new(&gpu.device);
         compositor.seam_crossing = Some(super::super::SeamCrossingPass::new(&gpu.device));
         for (ts, crossings) in lists.iter().enumerate() {
-            compositor.seam_crossing.as_mut().unwrap().resident_for(&gpu.device, ts, crossings.as_ref().unwrap()).unwrap();
+            compositor.seam_crossing.as_mut().unwrap().resident_for(&gpu.device, ts, 0, crossings.as_ref().unwrap()).unwrap();
         }
         let held = |compositor: &GpuCompositor| [0, 1, 2].map(|ts| compositor.seam_crossing.as_ref().unwrap().bytes(ts) > 0);
         assert_eq!(held(&compositor), [true; 3]);

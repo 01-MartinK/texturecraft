@@ -2346,7 +2346,7 @@ impl Renderer {
                 let targets: &[Tex; DisplayKind::ALL.len()] = maps.as_slice().try_into().map_err(|_| "The GPU display textures are missing.")?;
                 let textures: Vec<&wgpu::Texture> = targets.iter().map(|target| &target.texture).chain(occlusion.as_ref()).collect();
                 compositor.compose((device, queue), program, (ts, set.size, set.shift, region), &textures, &mut submitted)?;
-                compositor.pad_across_seams((device, queue), ts, program, region, &textures, &mut submitted)?;
+                compositor.pad_across_seams((device, queue), (ts, set.shift), program, region, &textures, &mut submitted)?;
                 maps.extend(set.tex.last().cloned());
                 compositor.make_room(ts);
                 Ok::<_, String>(maps)

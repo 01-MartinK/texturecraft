@@ -230,14 +230,6 @@ impl SetCompositor {
         // Until the dense map is built the display pads from island edges, then draws again across seams
         let seams = mask.is_none() && cache.dilation.needs_seam_padding();
 
-        // A reduced display only holds the composite at each block's first texel, not at the sources the copy needs
-        if seams && shift > 0 {
-            let reason = n_("Padding across UV seams uses CPU compositing.");
-            self.rejected = Some((key, reason));
-            self.drop_underlay();
-            return Err(reason);
-        }
-
         let seam_crossings = seams.then(|| cache.dilation.seam_crossings()).flatten();
 
         let edits_view = !session.quick_mask.editing && mask.is_none_or(|id| session.stroke_mask_owner() == Some(session.doc.project.mask_owner(id)));

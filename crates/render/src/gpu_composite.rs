@@ -134,8 +134,14 @@ mod paint_tile_cache;
 mod paint_tile_plan;
 mod procedural_inputs;
 mod resident_crossings;
+mod resident_sources;
 mod seam_crossing_pass;
 mod seam_crossings;
+mod seam_map;
+mod seam_update;
+mod selected_pairs;
+mod source_gather;
+mod source_texels;
 mod surface_cache;
 #[cfg(not(target_arch = "wasm32"))]
 mod uploaded_input;
@@ -170,6 +176,9 @@ use paint_inputs::PaintInputs;
 use procedural_inputs::ProceduralInputs;
 use seam_crossing_pass::SeamCrossingPass;
 use seam_crossings::SeamCrossings;
+use seam_map::SeamMap;
+use selected_pairs::SelectedPairs;
+use source_gather::SourceGather;
 use surface_cache::SurfaceCache;
 use whole_pass::WholePass;
 use whole_set::WholeSet;
@@ -1237,7 +1246,7 @@ fn input_rows(chunk: CompositeRegion, shift: u32, reach: u32, height: u32) -> [u
 /// input rows ([`input_rows`]) fit the device; chunks whose inputs do not split by rows.
 fn paint_windows(
     program: &CompositeProgram,
-    region: CompositeRegion,
+    regions: &[CompositeRegion],
     size: (u32, u32),
     (shift, sampled): (u32, bool),
     radius: u32,
@@ -1250,7 +1259,7 @@ fn paint_windows(
     let histogram = (program.mask_preview || program.thumb[0] != 0) && program.thumb[3] == 0 && program.thumb[2] >= 3;
     let sample_offset = if histogram { [size.0, size.1].map(|side| side.min(step) / 2) } else { [0; 2] };
 
-    let mut work = vec![region];
+    let mut work: Vec<CompositeRegion> = regions.iter().rev().copied().collect();
     let mut windows = Vec::new();
     while let Some(chunk) = work.pop() {
         if !inputs(chunk) {
@@ -2753,32 +2762,39 @@ mod procedural_tests {
 
     /// Padding past a UV seam continues from the seam's other side as on the CPU, tangent-space
     /// normals from their own island, an occlusion channel times the padding texel's own bake,
-    /// also where a partial update draws that padding again
+    /// also where a partial update draws that padding or its source again and on a display halved
+    /// once and twice, whose sources are composited at full resolution
     #[test]
     fn padding_continues_across_uv_seams_as_on_the_cpu() {
         use super::oracle::{OracleCase, Tolerance, assert_matches_cpu};
 
         let Some(mut gpu) = Headless::for_required_tests() else { return };
         let (mesh, across, texel) = ball_padded_across_seams().expect("some padding continues from far across a seam");
+        let &(_, source) = across.crossed.iter().find(|&&(target, _)| target == texel).expect("the padding texel is listed");
         let (unbaked, occluded, images) = (BakedMaps::default(), baked_occlusion_for_seams(), ImageStore::default());
+
+        // Whether the partial update is of the padding texel's tile or of its source's, which the padding then copies from again
         let cases = [
-            (false, &unbaked, "padding across UV seams"),
-            (false, &occluded, "padding across UV seams over baked occlusion"),
-            (true, &occluded, "padding an occlusion channel across UV seams over baked occlusion"),
+            (false, &unbaked, 0, texel, "padding across UV seams"),
+            (false, &occluded, 0, texel, "padding across UV seams over baked occlusion"),
+            (true, &occluded, 0, texel, "padding an occlusion channel across UV seams over baked occlusion"),
+            (false, &unbaked, 1, source, "padding across UV seams on a halved display"),
+            (true, &occluded, 1, texel, "padding an occlusion channel across UV seams over baked occlusion on a halved display"),
+            (true, &occluded, 2, source, "padding an occlusion channel across UV seams over baked occlusion on a display halved twice"),
         ];
-        for (occlusion, baked, label) in cases {
+        for (occlusion, baked, shift, changed, label) in cases {
             let (project, pixels) = ball_painted_for_seams(occlusion).unwrap();
             let mut case = OracleCase::new(&project, &pixels, baked, &images, &mesh);
             case.padding = Some((&across, SEAM_PADDING));
-
-            // The tile holding the padding texel, which a partial update composites from island edges first
-            case.region = CompositeRegion::from_tiles([(texel % SEAM_SIZE / TILE, texel / SEAM_SIZE / TILE)]);
+            case.shift = shift;
+            case.region = CompositeRegion::from_tiles([(changed % SEAM_SIZE / TILE, changed / SEAM_SIZE / TILE)]);
 
             assert_matches_cpu(&mut gpu, &case, Tolerance::POINT, label);
         }
     }
 
-    /// A composite that runs out of GPU memory and is retried still pads across seams as on the CPU
+    /// A composite that runs out of GPU memory and is retried still pads across seams as on the
+    /// CPU, also on a halved display
     #[test]
     fn padding_continues_across_uv_seams_after_a_retried_composite() {
         use super::oracle::{OracleCase, Tolerance, assert_matches_cpu};
@@ -2787,30 +2803,14 @@ mod procedural_tests {
         let (mesh, across, _) = ball_padded_across_seams().expect("some padding continues from far across a seam");
         let (project, pixels) = ball_painted_for_seams(true).unwrap();
         let (occluded, images) = (baked_occlusion_for_seams(), ImageStore::default());
-        let mut case = OracleCase::new(&project, &pixels, &occluded, &images, &mesh);
-        case.padding = Some((&across, SEAM_PADDING));
+        for shift in [0, 1] {
+            let mut case = OracleCase::new(&project, &pixels, &occluded, &images, &mesh);
+            case.padding = Some((&across, SEAM_PADDING));
+            case.shift = shift;
 
-        gpu.renderer.fail_next_gpu_attempts(1);
-        assert_matches_cpu(&mut gpu, &case, Tolerance::POINT, "padding across UV seams after a retried composite");
-    }
-
-    /// A display halved for the viewport holds the composite only at each block's first texel, not
-    /// at the sources the copy reads, so the copy refuses it and the CPU pads that display
-    #[test]
-    fn padding_across_uv_seams_refuses_a_halved_display() {
-        let Some(mut gpu) = Headless::for_required_tests() else { return };
-        let (mesh, across, _) = ball_padded_across_seams().expect("some padding continues from far across a seam");
-        let (project, pixels) = ball_painted_for_seams(false).unwrap();
-        let gbuf = Arc::new(UvGBuffer::new(&mesh, SEAM_MATERIAL, SEAM_SIZE, SEAM_SIZE));
-        gpu.renderer.set_display_shift(1);
-        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((SEAM_SIZE, SEAM_SIZE), SEAM_MATERIAL)], SEAM_MATERIAL + 1);
-        let mut program = CompositeProgram::try_compile_region(&project, &pixels, 0, None).unwrap();
-        program.set_surface_inputs(&mesh, &gbuf, Some(&BakedMaps::default())).unwrap();
-        program.set_seam_crossings(across.crossed.clone(), (SEAM_SIZE, SEAM_SIZE));
-
-        let refused = gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program);
-
-        assert!(refused.is_err_and(|reason| reason.contains("full size")), "the copy must not read a halved display's block texels as its sources");
+            gpu.renderer.fail_next_gpu_attempts(1);
+            assert_matches_cpu(&mut gpu, &case, Tolerance::POINT, "padding across UV seams after a retried composite");
+        }
     }
 
     #[test]
@@ -3447,7 +3447,7 @@ mod paint_window_tests {
         let region = CompositeRegion { min: [0, 0], max: [4096, 4096] };
         let limits = wgpu::Limits { max_storage_buffer_binding_size: 1 << 30, max_buffer_size: 1 << 30, ..wgpu::Limits::default() };
 
-        let windows = paint_windows(&program, region, (4096, 4096), (0, false), 0, max_paint_words(&limits), &|_| true).unwrap();
+        let windows = paint_windows(&program, &[region], (4096, 4096), (0, false), 0, max_paint_words(&limits), &|_| true).unwrap();
 
         assert_eq!(windows.len(), 1, "the whole set's paint fits one upload");
         assert!(windows[0].2 * 4 > 64 << 20, "the window holds more than 64 MB");
@@ -3465,14 +3465,14 @@ mod paint_window_tests {
         }
         let program = program_of(paint);
         let region = CompositeRegion { min: [0, 0], max: [32, 32] };
-        let full = paint_windows(&program, region, (256, 256), (3, false), 0, usize::MAX, &|_| true).unwrap();
-        let sampled = paint_windows(&program, region, (256, 256), (3, true), 0, usize::MAX, &|_| true).unwrap();
+        let full = paint_windows(&program, &[region], (256, 256), (3, false), 0, usize::MAX, &|_| true).unwrap();
+        let sampled = paint_windows(&program, &[region], (256, 256), (3, true), 0, usize::MAX, &|_| true).unwrap();
         assert!(sampled[0].2 * 32 < full[0].2, "{} of {} words", sampled[0].2, full[0].2);
 
         // The shader's lookup (composite.wgsl stored_sample) of a sampled texel, as packed
         for (step, region) in [(8u32, region), (128, CompositeRegion { min: [0, 0], max: [2, 2] })] {
             let shift = step.ilog2();
-            let windows = paint_windows(&program, region, (256, 256), (shift, true), 0, usize::MAX, &|_| true).unwrap();
+            let windows = paint_windows(&program, &[region], (256, 256), (shift, true), 0, usize::MAX, &|_| true).unwrap();
             let (_, window, words) = &windows[0];
             let [origin_x, origin_y, columns, _] = window.params();
             assert_ne!(columns & (1 << 31), 0, "the window is flagged sampled");
@@ -3505,7 +3505,7 @@ mod paint_window_tests {
         program.set_histogram_output();
         let region = CompositeRegion { min: [1, 1], max: [2, 2] };
 
-        let windows = paint_windows(&program, region, (256, 256), (step.ilog2(), true), 0, usize::MAX, &|_| true).unwrap();
+        let windows = paint_windows(&program, &[region], (256, 256), (step.ilog2(), true), 0, usize::MAX, &|_| true).unwrap();
         let (_, window, words) = &windows[0];
         let [origin_x, origin_y, columns, _] = window.params();
         let columns = columns & !(1 << 31);
@@ -3531,7 +3531,7 @@ mod paint_window_tests {
         let program = program_of(paint);
         let region = CompositeRegion { min: [0, 0], max: [128, 128] };
         let limit = 6 * 64 * 64 * 2 + 32;
-        let windows = paint_windows(&program, region, (256, 256), (1, false), 8, limit, &|_| true).unwrap();
+        let windows = paint_windows(&program, &[region], (256, 256), (1, false), 8, limit, &|_| true).unwrap();
         assert!(windows.len() > 1);
         let mut coverage = vec![0; 128 * 128];
         for (chunk, window, words) in windows {

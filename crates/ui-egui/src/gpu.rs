@@ -2883,7 +2883,7 @@ pub(crate) mod tests {
     }
 
     /// A set padded across seams composites on the GPU, from island edges until its padding map
-    /// is ready and then across seams
+    /// is ready and then across seams, also when the viewport halves its textures
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn seam_padding_composites_on_the_gpu_once_its_map_is_ready() {
@@ -2908,6 +2908,8 @@ pub(crate) mod tests {
 
         assert!(across.is_some(), "the ready map draws the set again across seams");
         assert!(settled.is_none(), "then the display is current");
+        let halved = state.plan(&session, 1, 1, CompositeAvailability::default(), None, 0);
+        assert!(matches!(halved, Ok(Some(_))), "a halved display pads across seams on the GPU too");
     }
 
     /// The crate's first two material sets of 256² texels padded as `paddings` say, each with a fill, their padding maps
@@ -2921,20 +2923,28 @@ pub(crate) mod tests {
             assert!(!session.caches[ts].dilation.is_ready(), "the test needs the padding map of set {ts} unbuilt");
             assert_eq!(session.caches[ts].dilation.needs_seam_padding(), padding == "3d", "the test needs set {ts} padded as {padding}");
         }
+
+        // The first frame creates the sets' compositors while GPU compositing is off, which starts no map
         let mut link = link();
+        link.sync(&mut session, None, None, 0, 0.0);
+        assert!(session.caches.iter().all(|cache| !cache.dilation.is_building()), "the test needs no padding map in the making");
         link.gpu_composite_enabled = true;
         (session, link, rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap())
     }
 
-    /// Sets the GPU refuses do not each start a padding map: the CPU loop prepares one at a time
+    /// Sets the GPU refuses (here after a failed composite) do not each start a padding map: the CPU loop prepares one at a time
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn sets_the_gpu_refuses_do_not_start_their_padding_maps_together() {
         let (mut session, mut link, worker) = seam_padded_sets_and_one_worker(["3d", "3d"]);
 
-        // A halved display pads across seams on the CPU
+        // A set whose last composite failed is refused until its material changes
+        for (ts, compositor) in link.compositors.iter_mut().enumerate() {
+            let cache = &session.caches[ts];
+            compositor.failed_key = Some(CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift: 0 });
+        }
         worker.install(|| {
-            link.sync(&mut session, None, None, 1, 0.0);
+            link.sync(&mut session, None, None, 0, 0.0);
 
             let building = session.caches.iter().filter(|cache| cache.dilation.is_building()).count();
             assert_eq!(building, 0, "the GPU planning started the padding maps of sets it refuses");
@@ -2955,29 +2965,6 @@ pub(crate) mod tests {
             assert!(!session.caches[1].dilation.is_building(), "a second map started while the first was being built");
             assert!(link.cpu_padding_pending(), "the GPU set still waits for its map");
         });
-    }
-
-    /// A halved display holds the composite only at each block's first texel, so the CPU pads a set
-    /// across seams there, and the set's material underlay is dropped
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn a_halved_display_falls_back_to_the_cpu_for_seam_padding_and_drops_its_underlay() {
-        let mut session = Session::new_project("seams", primitives::material_ball(), "builtin:material_ball", None, 256).unwrap();
-        execute(&mut session, "layer.add.fill", &json!({"ts":1,"color":[1.0,0.0,0.0]})).unwrap();
-        execute(&mut session, "textureSet.settings", &json!({"ts":1,"uvPadding":"3d"})).unwrap();
-        let layer = session.selected_layer().unwrap();
-        let cache = &session.caches[1];
-        let key = CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift: 1 };
-        let mut state = SetCompositor::default();
-        underlay::Underlay::material(&mut state.underlay, &session, 1, (layer, &[]), key, 1 << 20);
-
-        assert!(state.underlay.is_some(), "the test needs a prepared underlay");
-
-        let halved = state.plan(&session, 1, 1, CompositeAvailability::default(), None, 1 << 20);
-
-        assert!(matches!(halved, Err(reason) if reason.contains("UV seams")));
-        assert!(state.underlay.is_none());
-        assert!(state.plan(&session, 1, 0, CompositeAvailability::default(), None, 0).is_ok(), "the full-size display pads on the GPU");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

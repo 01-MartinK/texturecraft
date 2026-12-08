@@ -48,6 +48,60 @@ fn gather_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     values[pair] = vec4(bitcast<f32>(textureLoad(occlusion_map, source, 0).y), orm.yzw);
 }
 
+// A reduced display's sources: the words the composite wrote at each source texel, at full resolution
+// Words per slot, the map's first word in them, its format (0 sRGB bytes, 1 bytes, 2 half floats) and the occlusion words' first
+struct Exact {
+    words: u32,
+    first_word: u32,
+    mode: u32,
+    occlusion_word: u32,
+}
+
+@group(0) @binding(6) var<storage, read> pair_slots: array<u32>;
+@group(0) @binding(7) var<storage, read> slot_words: array<u32>;
+@group(0) @binding(8) var<uniform> exact: Exact;
+
+fn decoded(word: u32) -> vec4<f32> {
+    if exact.mode == 2u {
+        return vec4(unpack2x16float(slot_words[word]), unpack2x16float(slot_words[word + 1u]));
+    }
+
+    let bytes = unpack4x8unorm(slot_words[word]);
+    if exact.mode == 1u {
+        return bytes;
+    }
+
+    // The render target encodes the linear value into the byte the composite wrote
+    let low = bytes.rgb / 12.92;
+    let high = pow((bytes.rgb + vec3(0.055)) / 1.055, vec3(2.4));
+    return vec4(select(high, low, bytes.rgb <= vec3(0.04045)), bytes.a);
+}
+
+@compute @workgroup_size(64)
+fn gather_exact(@builtin(global_invocation_id) id: vec3<u32>) {
+    let index = id.y * crossing.row + id.x;
+    if index >= crossing.count {
+        return;
+    }
+
+    let pair = selected[index];
+    values[pair] = decoded(pair_slots[pair] * exact.words + exact.first_word);
+}
+
+// The Orm map's source with its unmultiplied occlusion channel in red
+@compute @workgroup_size(64)
+fn gather_exact_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
+    let index = id.y * crossing.row + id.x;
+    if index >= crossing.count {
+        return;
+    }
+
+    let pair = selected[index];
+    let slot = pair_slots[pair] * exact.words;
+    let orm = decoded(slot + exact.first_word);
+    values[pair] = vec4(bitcast<f32>(slot_words[slot + exact.occlusion_word + 1u]), orm.yzw);
+}
+
 struct Placed {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) value: vec4<f32>,
