@@ -238,7 +238,7 @@ fn a_failed_brush_start_drops_the_micro_maps() {
     assert!(cached.strong_count() > 0, "the compositor caches the maps it built");
 
     // The curvature helper a pickup composite builds on first use, whose buffer the failure may have hit
-    compositor.curvature.as_mut().unwrap().gpu = Some(super::CurvatureGpu::new(&gpu.device));
+    compositor.curvature.as_mut().unwrap().gpu = Some(crate::gpu_curvature::CurvatureGpu::new(&gpu.device));
     *gpu.renderer.compositor_slot() = Some(compositor);
 
     let mesh = Arc::new(primitives::plane(1.0, 1));

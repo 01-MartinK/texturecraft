@@ -2087,12 +2087,8 @@ impl Renderer {
         }
     }
 
-    /// [`Self::take_compositor`] for the composite and mask preview loops, whose build can run out of memory in tests
-    fn take_retrying_compositor(
-        &mut self,
-        device: &wgpu::Device,
-        compile: (bool, bool, &Arc<crate::PipelineCompiles>, &Arc<std::sync::atomic::AtomicU64>),
-    ) -> Result<GpuCompositor, String> {
+    /// Tests: a compositor build that runs out of GPU memory (`fail_next_compositor_builds`)
+    fn refuse_build_in_tests(&mut self) -> Result<(), String> {
         #[cfg(any(test, feature = "test-support"))]
         if self.compositor.is_none()
             && let Some(left) = self.failing_compositor_builds.checked_sub(1)
@@ -2101,6 +2097,16 @@ impl Renderer {
             return Err(crate::gpu_memory::out_of_memory_error("a test compositor setup", "simulated"));
         }
 
+        Ok(())
+    }
+
+    /// [`Self::take_compositor`] for the composite and mask preview loops
+    fn take_retrying_compositor(
+        &mut self,
+        device: &wgpu::Device,
+        compile: (bool, bool, &Arc<crate::PipelineCompiles>, &Arc<std::sync::atomic::AtomicU64>),
+    ) -> Result<GpuCompositor, String> {
+        self.refuse_build_in_tests()?;
         Self::take_compositor(&mut self.compositor, device, compile, self.preview)
     }
 
@@ -2108,7 +2114,7 @@ impl Renderer {
     /// and only once. No compositor exists to release, so the renderer frees what it holds beside it.
     fn retry_compositor_build(&mut self, error: &str, program: &CompositeProgram, retry: &mut Option<PaintRetry>) -> bool {
         let failed = Err::<Result<(), String>, String>(error.to_string());
-        let Some(next) = PaintRetry::after_oom(&failed, program, 0).filter(|_| retry.is_none()) else { return false };
+        let Some(next) = PaintRetry::after_oom(&failed, program, 0).filter(|_| retry.is_none() && self.compositor.is_none()) else { return false };
 
         *retry = Some(next);
         self.capture_texture = None;
@@ -2223,6 +2229,7 @@ impl Renderer {
             return Ok(true);
         }
 
+        self.refuse_build_in_tests()?;
         let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles, &self.material_cache_bytes);
         Self::ensure_compositor(&mut self.compositor, device, compile, self.preview)?.pipelines_ready(device, program)
     }
@@ -2293,8 +2300,18 @@ impl Renderer {
         wake: impl FnOnce() + Send + 'static,
     ) -> Result<(), String> {
         // New pipelines compile on worker threads: the set keeps its textures meanwhile
-        if self.asynchronous_compile && !self.composite_pipelines_ready(device, program)? {
-            return Err(crate::gpu_composite::GPU_PIPELINES_PENDING.into());
+        if self.asynchronous_compile {
+            let mut ready = self.composite_pipelines_ready(device, program);
+
+            // The first check builds the compositor: a lack of memory there is retried once, like the composite's
+            if let Err(error) = &ready
+                && self.retry_compositor_build(error, program, retry)
+            {
+                ready = self.composite_pipelines_ready(device, program);
+            }
+            if !ready? {
+                return Err(crate::gpu_composite::GPU_PIPELINES_PENDING.into());
+            }
         }
 
         // A viewport program's variant is what a live clone or smudge stroke prewarms from
@@ -4511,6 +4528,30 @@ mod tests {
 
             assert!(crate::gpu_memory::is_out_of_memory(&error), "the {label}: {error}");
             assert!(h.renderer.compositor.is_none(), "the {label} keeps no compositor it could not build");
+
+            // The viewport checks its pipelines first, which builds the compositor
+            h.renderer.set_asynchronous_compile(true);
+            h.renderer.fail_next_compositor_builds(1);
+            let started = std::time::Instant::now();
+            let result = loop {
+                let result = h.renderer.composite_on_gpu(&h.device, &h.queue, 0, program);
+                if result.as_ref().err().map(String::as_str) != Some(crate::gpu_composite::GPU_PIPELINES_PENDING) {
+                    break result;
+                }
+
+                assert!(started.elapsed() < std::time::Duration::from_secs(30), "the {label} never finished compiling");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+
+            assert_eq!(result, Ok(()), "the {label} checks its pipelines with a compositor built again");
+            assert_eq!(h.renderer.failing_compositor_builds, 0, "the {label} met the refusal");
+
+            *h.renderer.compositor_slot() = None;
+            h.renderer.fail_next_compositor_builds(2);
+            let error = h.renderer.composite_on_gpu(&h.device, &h.queue, 0, program).unwrap_err();
+
+            assert!(crate::gpu_memory::is_out_of_memory(&error), "the {label}: {error}");
+            h.renderer.set_asynchronous_compile(false);
         }
     }
 
