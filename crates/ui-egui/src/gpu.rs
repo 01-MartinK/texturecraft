@@ -2924,10 +2924,11 @@ pub(crate) mod tests {
             assert_eq!(session.caches[ts].dilation.needs_seam_padding(), padding == "3d", "the test needs set {ts} padded as {padding}");
         }
 
-        // The first frame creates the sets' compositors while GPU compositing is off, which starts no map
+        // The scene the link already knows, so the next frame resets nothing and the maps stay unbuilt
         let mut link = link();
-        link.sync(&mut session, None, None, 0, 0.0);
-        assert!(session.caches.iter().all(|cache| !cache.dilation.is_building()), "the test needs no padding map in the making");
+        link.mesh_id = session.mesh_id;
+        link.sets = session.doc.project.texture_sets.iter().map(|texture_set| (texture_set.size(), texture_set.material)).collect();
+        link.compositors = link.sets.iter().map(|_| SetCompositor::default()).collect();
         link.gpu_composite_enabled = true;
         (session, link, rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap())
     }
