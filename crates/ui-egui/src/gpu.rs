@@ -968,7 +968,6 @@ impl GpuLink {
         let availability = CompositeAvailability {
             reason: self.gpu_composite_reason(interactive),
             temporarily_hidden: interactive && self.gpu_composite_enabled && self.prefer_gpu_layers,
-            max_texture_side: self.max_texture_side,
         };
         let mut submitted_stroke = false;
         let mut cpu_changed = false;
@@ -989,6 +988,16 @@ impl GpuLink {
                     }
                     waits
                 });
+
+            // A failed padding map leaves the set unpadded on the GPU as on the CPU: say why once
+            #[cfg(not(target_arch = "wasm32"))]
+            match session.caches.get(ts).and_then(|cache| cache.dilation.worker_error()).map(str::to_owned) {
+                Some(reason) if !std::mem::replace(&mut state.logged_padding_failure, true) => session.log.warn("viewport", reason),
+                Some(_) => {}
+
+                // A rebuilt map can fail again and is logged again
+                None => state.logged_padding_failure = false,
+            }
             let reason = match state.plan(session, ts, shift, availability, None, self.underlay_budget) {
                 Ok(program) => {
                     #[cfg(not(target_arch = "wasm32"))]
@@ -1080,7 +1089,7 @@ impl GpuLink {
         let global_reason = self.gpu_composite_reason(baking);
         let Some(preview) = self.mask_preview.as_mut() else { return false };
         let state = &mut preview.compositor;
-        let reason = match state.plan(session, ts, shift, CompositeAvailability { reason: global_reason, ..Default::default() }, Some(layer), 0) {
+        let reason = match state.plan(session, ts, shift, CompositeAvailability { reason: global_reason, temporarily_hidden: false }, Some(layer), 0) {
             Ok(program) => {
                 if let Some(program) = program {
                     out.composites.push(state.submission(ts, program));
@@ -2869,7 +2878,7 @@ pub(crate) mod tests {
     }
 
     /// A set padded across seams composites on the GPU, from island edges until its padding map
-    /// is ready and then across seams; a viewport that halves its textures leaves it to the CPU
+    /// is ready and then across seams, also when the viewport halves its textures
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn seam_padding_composites_on_the_gpu_once_its_map_is_ready() {
@@ -2895,33 +2904,7 @@ pub(crate) mod tests {
         assert!(across.is_some(), "the ready map draws the set again across seams");
         assert!(settled.is_none(), "then the display is current");
         let halved = state.plan(&session, 1, 1, CompositeAvailability::default(), None, 0);
-        assert!(matches!(halved, Err(reason) if reason.contains("UV seams")));
-
-        execute(&mut session, "textureSet.settings", &json!({"ts":1,"uvPadding":"2d"})).unwrap();
-
-        assert!(state.plan(&session, 1, 1, CompositeAvailability::default(), None, 0).unwrap().is_some(), "island padding retries the GPU");
-    }
-
-    /// A set that falls back to the CPU for its seam padding no longer keeps preparing a material underlay for a paint layer.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn a_set_rejected_for_seam_padding_drops_its_underlay() {
-        let mut session = Session::new_project("seams", primitives::material_ball(), "builtin:material_ball", None, 256).unwrap();
-        execute(&mut session, "layer.add.fill", &json!({"ts":1,"color":[1.0,0.0,0.0]})).unwrap();
-        execute(&mut session, "textureSet.settings", &json!({"ts":1,"uvPadding":"3d"})).unwrap();
-        let layer = session.selected_layer().unwrap();
-        let cache = &session.caches[1];
-        let key = CompositeKey { mesh: session.mesh_id, revision: cache.material_revision, size: cache.size, shift: 0 };
-        let mut state = SetCompositor::default();
-        underlay::Underlay::material(&mut state.underlay, &session, 1, (layer, &[]), key, 1 << 20);
-
-        assert!(state.underlay.is_some(), "the test needs a prepared underlay");
-
-        // Halved viewport textures leave seam padding to the CPU
-        let rejected = state.plan(&session, 1, 1, CompositeAvailability::default(), None, 1 << 20);
-
-        assert!(matches!(rejected, Err(reason) if reason.contains("UV seams")));
-        assert!(state.underlay.is_none());
+        assert!(matches!(halved, Ok(Some(_))), "a halved display pads across seams on the GPU too");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

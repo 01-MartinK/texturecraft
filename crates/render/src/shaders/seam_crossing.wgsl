@@ -15,6 +15,9 @@ struct Crossing {
 @group(0) @binding(2) var<storage, read> pairs: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read_write> values: array<vec4<f32>>;
 
+// Per texel the baked occlusion the Orm map multiplies in and the occlusion channel, as f32 bits (SEAM_OCCLUSION_OUTPUT)
+@group(0) @binding(4) var occlusion_map: texture_2d<u32>;
+
 // Read every source before any padding texel is written, as the CPU pads from the composite
 @compute @workgroup_size(64)
 fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -25,6 +28,19 @@ fn gather(@builtin(global_invocation_id) id: vec3<u32>) {
 
     let source = pairs[index].y;
     values[index] = textureLoad(source_map, vec2(source % crossing.width, source / crossing.width), 0);
+}
+
+// The Orm map's source texel with its unmultiplied occlusion channel in red
+@compute @workgroup_size(64)
+fn gather_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
+    let index = id.y * crossing.row + id.x;
+    if index >= crossing.count {
+        return;
+    }
+
+    let source = vec2(pairs[index].y % crossing.width, pairs[index].y / crossing.width);
+    let orm = textureLoad(source_map, source, 0);
+    values[index] = vec4(bitcast<f32>(textureLoad(occlusion_map, source, 0).y), orm.yzw);
 }
 
 struct Placed {
@@ -43,4 +59,12 @@ fn place(@location(0) texel: u32, @location(1) value: vec4<f32>) -> Placed {
 @fragment
 fn fill(placed: Placed) -> @location(0) vec4<f32> {
     return placed.value;
+}
+
+// The source's occlusion channel times the padding texel's own bake, as the composite packs the Orm map
+@fragment
+fn fill_occlusion(placed: Placed) -> @location(0) vec4<f32> {
+    let bake = bitcast<f32>(textureLoad(occlusion_map, vec2<u32>(placed.position.xy), 0).x);
+    let red = u32(clamp(bake * placed.value.x, 0.0, 1.0) * 255.0 + 0.5);
+    return vec4(f32(red) / 255.0, placed.value.yzw);
 }

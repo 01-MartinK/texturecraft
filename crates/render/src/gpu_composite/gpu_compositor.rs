@@ -1254,10 +1254,13 @@ impl GpuCompositor {
             .zip(textures)
             .zip(crossings.components)
             .filter(|((kind, _), components)| program.writes_display(*kind) && !components.is_empty())
-            .map(|((_, &texture), components)| (texture, components))
+            .map(|((kind, &texture), components)| (texture, components, crossings.occlusion && kind == DisplayKind::Orm))
             .collect();
+
+        // The seam occlusion output follows the display maps
+        let occlusion = textures.get(DisplayKind::ALL.len()).copied().filter(|_| program.writes_seam_occlusion());
         let pass = self.seam_crossing.get_or_insert_with(|| super::SeamCrossingPass::new(gpu.0));
-        pass.run(gpu, crossings, &regions, &maps, submitted)
+        pass.run(gpu, crossings, &regions, (&maps, occlusion), submitted)
     }
 
     pub(crate) fn material_cache_diagnostics(&self) -> (u64, MaterialCacheUse) {
@@ -1662,8 +1665,16 @@ impl GpuCompositor {
             Some((offset, bytes_per_texel))
         });
 
+        // The seam copy's occlusion inputs follow the display maps (`SEAM_OCCLUSION_OUTPUT`)
+        let occlusion = program.writes_seam_occlusion().then(|| {
+            let offset = words_per_pixel;
+            words_per_pixel += u64::from(super::SEAM_OCCLUSION_BYTES / 4);
+            (offset, super::SEAM_OCCLUSION_BYTES)
+        });
+        let copies: Vec<_> = copies.into_iter().chain([occlusion]).collect();
+
         // A micro anchor consumes only Height but keeps the shader's ordinary scratch offsets
-        let copies = if program.micro.is_capture() { std::slice::from_ref(&copies[DisplayKind::Height as usize]) } else { &copies };
+        let copies = if program.micro.is_capture() { std::slice::from_ref(&copies[DisplayKind::Height as usize]) } else { &copies[..] };
 
         // A wrapping stage's fields extend past the set's edges (FilterPlan::wraps)
         let wraps = !skip_all_fields && program.filters.wraps();

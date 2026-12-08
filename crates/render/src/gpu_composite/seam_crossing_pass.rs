@@ -19,10 +19,12 @@ type CrossedList = Vec<(u32, u32)>;
 pub(crate) struct SeamCrossingPass {
     module: wgpu::ShaderModule,
     gather: wgpu::ComputePipeline,
-    /// One per target format and written components
-    scatter: Vec<((wgpu::TextureFormat, wgpu::ColorWrites), wgpu::RenderPipeline)>,
-    /// Each padding map's whole list, uploaded once
-    pairs: Vec<(Weak<CrossedList>, wgpu::Buffer)>,
+    /// The Orm map's gather with the unmultiplied occlusion channel, made the first time a set needs it
+    gather_occlusion: Option<wgpu::ComputePipeline>,
+    /// One per target format, written components and whether it multiplies in the padding texel's bake
+    scatter: Vec<((wgpu::TextureFormat, wgpu::ColorWrites, bool), wgpu::RenderPipeline)>,
+    /// Each padding map's whole list, uploaded once per display shift
+    pairs: Vec<(Weak<CrossedList>, u32, wgpu::Buffer)>,
 }
 
 impl SeamCrossingPass {
@@ -31,15 +33,8 @@ impl SeamCrossingPass {
             label: Some("tc_seam_crossing"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/seam_crossing.wgsl").into()),
         });
-        let gather = device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
-            label: Some("tc_seam_crossing_gather"),
-            layout: None,
-            module: &module,
-            entry_point: Some("gather"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        Self { module, gather, scatter: Vec::new(), pairs: Vec::new() }
+        let gather = gather_pipeline(device, &module, "gather");
+        Self { module, gather, gather_occlusion: None, scatter: Vec::new(), pairs: Vec::new() }
     }
 
     /// Free the uploaded lists
@@ -47,26 +42,34 @@ impl SeamCrossingPass {
         self.pairs.clear();
     }
 
-    /// Copy the crossing padding texels a composite of `regions` (none: the whole set) touched in
-    /// each display map of `maps`, in its components that cross, adding them to `submitted`
+    /// Copy the crossing padding texels a composite of `regions` (set texels, none: the whole set)
+    /// touched in each display map of `maps`, in its components that cross, adding them to
+    /// `submitted`. `occlusion`: the composite's seam occlusion output when the Orm map needs it.
     pub(super) fn run(
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
         crossings: &SeamCrossings,
         regions: &[CompositeRegion],
-        maps: &[(&wgpu::Texture, wgpu::ColorWrites)],
+        (maps, occlusion): (&[(&wgpu::Texture, wgpu::ColorWrites, bool)], Option<&wgpu::Texture>),
         submitted: &mut MipsDirty,
     ) -> Result<(), String> {
-        if maps.is_empty() || crossings.pairs.is_empty() {
+        let Some(&(first, _, _)) = maps.first() else { return Ok(()) };
+        if crossings.pairs.is_empty() {
             return Ok(());
         }
 
-        // The pairs count the set's texels, which a display halved by its shift does not have
-        if maps.iter().any(|(texture, _)| (texture.width(), texture.height()) != crossings.size) {
-            return Err("Padding across UV seams needs the display at the texture set's full resolution.".into());
+        // The display halves the set `shift` times (`display_dims`)
+        let (width, height) = (first.width(), first.height());
+        let shift = (0..u32::BITS)
+            .find(|&shift| ((crossings.size.0 >> shift).max(1), (crossings.size.1 >> shift).max(1)) == (width, height))
+            .ok_or("The display maps do not match the texture set's padding across UV seams.")?;
+        if maps.iter().any(|(texture, _, _)| (texture.width(), texture.height()) != (width, height))
+            || occlusion.is_some_and(|texture| (texture.width(), texture.height()) != (width, height))
+        {
+            return Err("The display maps do not match the texture set's padding across UV seams.".into());
         }
 
-        let touched = crossings.touched_by(regions);
+        let touched = crossings.touched_by(regions, shift);
         if touched.is_empty() {
             return Ok(());
         }
@@ -78,7 +81,7 @@ impl SeamCrossingPass {
             return Err("Padding across UV seams exceeds the adapter's storage-buffer limit.".into());
         }
 
-        let pairs = if regions.is_empty() { self.whole_list(device, &crossings.pairs, &touched)? } else { upload_pairs(device, &touched)? };
+        let pairs = if regions.is_empty() { self.whole_list(device, (&crossings.pairs, shift), &touched)? } else { upload_pairs(device, &touched)? };
         let values = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("tc_seam_crossing_values"),
             size: u64::from(count) * VALUE_BYTES,
@@ -88,7 +91,6 @@ impl SeamCrossingPass {
         let groups = count.div_ceil(GATHER_GROUP);
         let columns = groups.min(limits.max_compute_workgroups_per_dimension);
         let rows = groups.div_ceil(columns);
-        let (width, height) = crossings.size;
         let uniform = upload_composite_buffer(
             device,
             "tc_seam_crossing_params",
@@ -97,30 +99,40 @@ impl SeamCrossingPass {
         )?;
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc_seam_crossing") });
-        for &(texture, components) in maps {
+        let occlusion_view = occlusion.map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        for &(texture, components, multiplies) in maps {
+            let occlusion_view = if multiplies { Some(occlusion_view.as_ref().ok_or("The seam occlusion output is missing.")?) } else { None };
             let source = texture.create_view(&wgpu::TextureViewDescriptor { base_mip_level: 0, mip_level_count: Some(1), ..Default::default() });
-            let gather = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let gather = match occlusion_view {
+                Some(_) => self.gather_occlusion.get_or_insert_with(|| gather_pipeline(device, &self.module, "gather_occlusion")).clone(),
+                None => self.gather.clone(),
+            };
+            let mut entries = vec![
+                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&source) },
+                wgpu::BindGroupEntry { binding: 2, resource: pairs.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: values.as_entire_binding() },
+            ];
+            entries.extend(occlusion_view.map(|view| wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(view) }));
+            let gathering = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("tc_seam_crossing_gather"),
-                layout: &self.gather.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&source) },
-                    wgpu::BindGroupEntry { binding: 2, resource: pairs.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: values.as_entire_binding() },
-                ],
+                layout: &gather.get_bind_group_layout(0),
+                entries: &entries,
             });
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("tc_seam_crossing_gather"), timestamp_writes: None });
-                pass.set_pipeline(&self.gather);
-                pass.set_bind_group(0, &gather, &[]);
+                pass.set_pipeline(&gather);
+                pass.set_bind_group(0, &gathering, &[]);
                 pass.dispatch_workgroups(columns, rows, 1);
             }
 
-            let scatter = self.scatter_pipeline(device, texture.format(), components);
+            let scatter = self.scatter_pipeline(device, texture.format(), components, multiplies);
+            let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }];
+            entries.extend(occlusion_view.map(|view| wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(view) }));
             let placement = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("tc_seam_crossing_place"),
                 layout: &scatter.get_bind_group_layout(0),
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
+                entries: &entries,
             });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("tc_seam_crossing_place"),
@@ -152,21 +164,27 @@ impl SeamCrossingPass {
         Ok(())
     }
 
-    /// The whole list's buffer, uploaded the first time `crossed` is drawn
-    fn whole_list(&mut self, device: &wgpu::Device, crossed: &Arc<CrossedList>, pairs: &[[u32; 2]]) -> Result<wgpu::Buffer, String> {
-        self.pairs.retain(|(list, _)| list.strong_count() != 0);
+    /// The whole list's buffer for a display halved `shift` times, uploaded the first time it is drawn
+    fn whole_list(&mut self, device: &wgpu::Device, (crossed, shift): (&Arc<CrossedList>, u32), pairs: &[[u32; 2]]) -> Result<wgpu::Buffer, String> {
+        self.pairs.retain(|(list, _, _)| list.strong_count() != 0);
         let key = Arc::downgrade(crossed);
-        if let Some((_, buffer)) = self.pairs.iter().find(|(list, _)| list.ptr_eq(&key)) {
+        if let Some((_, _, buffer)) = self.pairs.iter().find(|(list, listed, _)| list.ptr_eq(&key) && *listed == shift) {
             return Ok(buffer.clone());
         }
 
         let buffer = upload_pairs(device, pairs)?;
-        self.pairs.push((key, buffer.clone()));
+        self.pairs.push((key, shift, buffer.clone()));
         Ok(buffer)
     }
 
-    fn scatter_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat, components: wgpu::ColorWrites) -> wgpu::RenderPipeline {
-        if let Some((_, pipeline)) = self.scatter.iter().find(|(key, _)| *key == (format, components)) {
+    fn scatter_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        components: wgpu::ColorWrites,
+        multiplies: bool,
+    ) -> wgpu::RenderPipeline {
+        if let Some((_, pipeline)) = self.scatter.iter().find(|(key, _)| *key == (format, components, multiplies)) {
             return pipeline.clone();
         }
 
@@ -191,16 +209,27 @@ impl SeamCrossingPass {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &self.module,
-                entry_point: Some("fill"),
+                entry_point: Some(if multiplies { "fill_occlusion" } else { "fill" }),
                 targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: components })],
                 compilation_options: Default::default(),
             }),
             multiview_mask: None,
             cache: None,
         });
-        self.scatter.push(((format, components), pipeline.clone()));
+        self.scatter.push(((format, components, multiplies), pipeline.clone()));
         pipeline
     }
+}
+
+fn gather_pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule, entry_point: &'static str) -> wgpu::ComputePipeline {
+    device.cached_compute_pipeline(wgpu::ComputePipelineDescriptor {
+        label: Some(entry_point),
+        layout: None,
+        module,
+        entry_point: Some(entry_point),
+        compilation_options: Default::default(),
+        cache: None,
+    })
 }
 
 fn upload_pairs(device: &wgpu::Device, pairs: &[[u32; 2]]) -> Result<wgpu::Buffer, String> {
