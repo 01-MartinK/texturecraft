@@ -45,6 +45,12 @@ pub(crate) fn record_adapter(info: &wgpu::AdapterInfo) {
     update(|incident| incident.adapter = Some(adapter));
 }
 
+/// Whether a lost device was taken by the driver (a reset or a crash), not destroyed on purpose
+/// by the app, as it is when the app closes
+pub(crate) fn is_reset(reason: wgpu::DeviceLostReason) -> bool {
+    reason == wgpu::DeviceLostReason::Unknown
+}
+
 pub(crate) fn record_lost(reason: wgpu::DeviceLostReason, message: &str) {
     let lost = if message.is_empty() { format!("{reason:?}") } else { format!("{reason:?}: {message}") };
     update(|incident| incident.lost = Some(lost));
