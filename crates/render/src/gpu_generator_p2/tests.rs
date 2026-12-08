@@ -215,9 +215,9 @@ fn releasing_sets_drops_their_micro_maps() {
     assert!(handles.iter().all(|handle| handle.strong_count() == 0));
 }
 
-/// A GPU error while a brush stroke starts leaves no micro maps cached: an upload that failed would
-/// otherwise stay in the cache unfilled, and the next stroke would read it (every other cached input
-/// is freed the same way)
+/// A GPU error while a brush stroke starts leaves no micro maps or curvature helper behind: an upload
+/// that failed would otherwise stay cached unfilled, and the next stroke would read it (every other
+/// cached input is freed the same way)
 #[test]
 fn a_failed_brush_start_drops_the_micro_maps() {
     let Some(mut gpu) = headless() else { return };
@@ -236,6 +236,9 @@ fn a_failed_brush_start_drops_the_micro_maps() {
     let cached = Arc::downgrade(&maps);
     drop(maps);
     assert!(cached.strong_count() > 0, "the compositor caches the maps it built");
+
+    // The curvature helper a pickup composite builds on first use, whose buffer the failure may have hit
+    compositor.curvature.as_mut().unwrap().gpu = Some(super::CurvatureGpu::new(&gpu.device));
     *gpu.renderer.compositor_slot() = Some(compositor);
 
     let mesh = Arc::new(primitives::plane(1.0, 1));
@@ -256,6 +259,8 @@ fn a_failed_brush_start_drops_the_micro_maps() {
 
     assert!(gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).is_err());
     assert_eq!(cached.strong_count(), 0, "the failed start dropped the micro maps");
+    let compositor = gpu.renderer.compositor_slot().as_ref().unwrap();
+    assert!(compositor.curvature.as_ref().unwrap().gpu.is_none(), "the failed start dropped the curvature helper");
 }
 
 #[test]

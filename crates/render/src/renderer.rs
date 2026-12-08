@@ -777,6 +777,9 @@ pub struct Renderer {
     /// Tests: this many next composite, mask preview, aux view or brush start attempts run out of GPU memory
     #[cfg(any(test, feature = "test-support"))]
     failing_gpu_attempts: u32,
+    /// Tests: this many next compositor builds in a composite or mask preview run out of GPU memory
+    #[cfg(any(test, feature = "test-support"))]
+    failing_compositor_builds: u32,
     /// The compositor compiles new pipelines on worker threads (`set_asynchronous_compile`)
     asynchronous_compile: bool,
     /// A preview or thumbnail renderer (`set_preview`)
@@ -1537,6 +1540,8 @@ impl Renderer {
             memory_budget: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             failing_gpu_attempts: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            failing_compositor_builds: 0,
             asynchronous_compile: false,
             preview: false,
             shared_test_pipelines: false,
@@ -2082,6 +2087,34 @@ impl Renderer {
         }
     }
 
+    /// [`Self::take_compositor`] for the composite and mask preview loops, whose build can run out of memory in tests
+    fn take_retrying_compositor(
+        &mut self,
+        device: &wgpu::Device,
+        compile: (bool, bool, &Arc<crate::PipelineCompiles>, &Arc<std::sync::atomic::AtomicU64>),
+    ) -> Result<GpuCompositor, String> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.compositor.is_none()
+            && let Some(left) = self.failing_compositor_builds.checked_sub(1)
+        {
+            self.failing_compositor_builds = left;
+            return Err(crate::gpu_memory::out_of_memory_error("a test compositor setup", "simulated"));
+        }
+
+        Self::take_compositor(&mut self.compositor, device, compile, self.preview)
+    }
+
+    /// Whether a compositor that could not be built is tried once more: only a lack of memory is,
+    /// and only once. No compositor exists to release, so the renderer frees what it holds beside it.
+    fn retry_compositor_build(&mut self, error: &str, program: &CompositeProgram, retry: &mut Option<PaintRetry>) -> bool {
+        let failed = Err::<Result<(), String>, String>(error.to_string());
+        let Some(next) = PaintRetry::after_oom(&failed, program, 0).filter(|_| retry.is_none()) else { return false };
+
+        *retry = Some(next);
+        self.capture_texture = None;
+        true
+    }
+
     /// [`Self::take_compositor`], leaving the compositor in `slot`
     fn ensure_compositor<'a>(
         slot: &'a mut Option<GpuCompositor>,
@@ -2334,8 +2367,27 @@ impl Renderer {
         let compile = (self.asynchronous_compile, self.shared_test_pipelines, &compiles, &cache_bytes);
         let budget = self.memory_budget.bytes();
         let textures = loop {
+            let mut compositor = match self.take_retrying_compositor(device, compile) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    if !self.retry_compositor_build(&error, program, retry) {
+                        return Err(error);
+                    }
+
+                    // Nothing was submitted yet, so no written texture needs invalidating
+                    if let Some(job) = redraw.as_deref_mut() {
+                        job.maps.clear();
+                        job.next_row = 0;
+                        job.submission = None;
+                        job.in_place = !resized;
+                        wake();
+                        return Err(MATERIAL_REDRAW_PENDING.into());
+                    }
+
+                    continue;
+                }
+            };
             let set = self.sets.get(ts).ok_or("texture set does not exist")?;
-            let mut compositor = Self::take_compositor(&mut self.compositor, device, compile, self.preview)?;
             compositor.memory_budget = budget;
             compositor.paint_word_limit = retry.as_ref().and_then(|retry| retry.word_limit);
             compositor.largest_paint_words = 0;
@@ -2598,9 +2650,19 @@ impl Renderer {
 
         // Budget eviction spares the active set but an allocation retry releases all cached inputs
         let tex = loop {
+            let mut compositor = match self.take_retrying_compositor(device, compile) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    if !self.retry_compositor_build(&error, program, retry) {
+                        return Err(error);
+                    }
+
+                    reuse = false;
+                    continue;
+                }
+            };
             let set = self.sets.get(ts).ok_or("texture set does not exist")?;
             let old = set.tex.get(slot).ok_or("The GPU aux texture is missing.")?;
-            let mut compositor = Self::take_compositor(&mut self.compositor, device, compile, self.preview)?;
             compositor.memory_budget = budget;
             compositor.paint_word_limit = retry.as_ref().and_then(|retry| retry.word_limit);
 
@@ -3131,6 +3193,13 @@ impl Renderer {
     #[cfg(any(test, feature = "test-support"))]
     pub fn fail_next_gpu_attempts(&mut self, attempts: u32) {
         self.failing_gpu_attempts = attempts;
+    }
+
+    /// Tests: make the next `builds` compositor builds of a composite or mask preview run out of GPU
+    /// memory (two outlast the one retry)
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_next_compositor_builds(&mut self, builds: u32) {
+        self.failing_compositor_builds = builds;
     }
 
     /// Drop the view sources [`Renderer::draw_aux_view`] uploaded (the aux view is no longer shown).
@@ -4407,6 +4476,42 @@ mod tests {
         assert!(retried > 0 && retried <= whole / 2, "the retry's window {retried} is not half of {whole}");
         h.renderer.composite_on_gpu(&h.device, &h.queue, 0, &program).unwrap();
         assert_eq!(h.renderer.compositor.as_ref().unwrap().largest_paint_words, whole, "the next composite binds what the device binds again");
+    }
+
+    /// A compositor that runs out of memory while it is built is built once more, as a composite
+    /// that runs out of memory is composited once more; a second refusal is the error
+    #[test]
+    fn a_compositor_build_out_of_gpu_memory_is_retried_once() {
+        let Some(mut h) = Headless::for_required_tests() else { return };
+        let mut project = texturecraft_core::Project::new("Build retry", "builtin:plane");
+        project.texture_sets.push(texturecraft_core::TextureSet::new("Plane", 0, 64));
+        let id = project.alloc_id();
+        let color = texturecraft_core::Source::Uniform([0.6, 0.3, 0.2]);
+        let fill = texturecraft_core::Fill { sources: [(texturecraft_core::Channel::BaseColor, color)].into(), ..Default::default() };
+        let mut layer = texturecraft_core::Layer::new(id, "Fill", texturecraft_core::LayerKind::Fill(fill), &[texturecraft_core::Channel::BaseColor]);
+        layer.mask = Some(texturecraft_core::Mask::new(texturecraft_core::MaskBackground::White));
+        project.insert_layer(0, layer, None, false).unwrap();
+        let material = crate::gpu_composite::CompositeProgram::try_compile_region(&project, &Default::default(), 0, None).unwrap();
+        let mask = crate::gpu_composite::CompositeProgram::try_compile_mask_preview(&project, &Default::default(), 0, id, None, None).unwrap();
+        h.renderer.set_texture_sets(&h.device, &h.queue, &[((64, 64), 0)], 1);
+        for (label, program) in [("composite", &material), ("mask preview", &mask)] {
+            *h.renderer.compositor_slot() = None;
+            h.renderer.fail_next_compositor_builds(1);
+
+            let result = h.renderer.composite_on_gpu(&h.device, &h.queue, 0, program);
+
+            assert_eq!(result, Ok(()), "the {label} builds its compositor again");
+            assert_eq!(h.renderer.failing_compositor_builds, 0, "the {label} met the refusal");
+            assert!(h.renderer.compositor.is_some());
+
+            *h.renderer.compositor_slot() = None;
+            h.renderer.fail_next_compositor_builds(2);
+
+            let error = h.renderer.composite_on_gpu(&h.device, &h.queue, 0, program).unwrap_err();
+
+            assert!(crate::gpu_memory::is_out_of_memory(&error), "the {label}: {error}");
+            assert!(h.renderer.compositor.is_none(), "the {label} keeps no compositor it could not build");
+        }
     }
 
     /// A compositor whose buffers the device refuses is an error of its own, and none is kept
