@@ -112,6 +112,12 @@ impl DisplayPadding {
         self.mixed.is_none() || self.dense.get().is_some() || self.worker_failed.get().is_some()
     }
 
+    /// Whether the dense map is being built on a worker
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn is_building(&self) -> bool {
+        self.worker_started && !self.is_ready()
+    }
+
     /// Why the worker failed, for the session log, when it did
     #[cfg(not(target_arch = "wasm32"))]
     pub fn worker_error(&self) -> Option<&str> {

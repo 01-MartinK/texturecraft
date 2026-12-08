@@ -975,18 +975,16 @@ impl GpuLink {
         let overview_device = self.composite_device().is_some();
         #[cfg(target_arch = "wasm32")]
         let overview_device = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut padding_building = session.caches.iter().any(|cache| cache.dilation.is_building());
         for (ts, state) in self.compositors.iter_mut().enumerate() {
             let release = state.stroke.is_some() && !session.stroke_active();
 
-            // Padding across seams waits for the dense map on a worker while the display pads from island edges; one map builds at a time
+            // Padding across seams waits for the dense map on a worker while the display pads from island edges
             #[cfg(not(target_arch = "wasm32"))]
             let waits_for_seams = availability.reason.is_empty()
-                && session.caches.get_mut(ts).is_some_and(|cache| {
-                    let waits = cache.dilation.needs_seam_padding() && cache.dilation.seam_crossings().is_none() && cache.dilation.worker_error().is_none();
-                    if waits && !self.seam_padding_pending {
-                        cache.dilation.prepare_on_worker();
-                    }
-                    waits
+                && session.caches.get(ts).is_some_and(|cache| {
+                    cache.dilation.needs_seam_padding() && cache.dilation.seam_crossings().is_none() && cache.dilation.worker_error().is_none()
                 });
 
             // A failed padding map leaves the set unpadded on the GPU as on the CPU: say why once
@@ -1000,9 +998,14 @@ impl GpuLink {
             }
             let reason = match state.plan(session, ts, shift, availability, None, self.underlay_budget) {
                 Ok(program) => {
+                    // Only a set the GPU draws starts its map here, and one map builds at a time with the CPU loop below
                     #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        self.seam_padding_pending |= waits_for_seams;
+                    if waits_for_seams {
+                        self.seam_padding_pending = true;
+                        if !padding_building && let Some(cache) = session.caches.get_mut(ts) {
+                            cache.dilation.prepare_on_worker();
+                            padding_building = true;
+                        }
                     }
                     if release && texturecraft_engine::log::gpu_diagnostics_enabled() {
                         session.log.performance(format!(
@@ -1344,7 +1347,8 @@ impl GpuLink {
         let padding_pending = {
             let mut not_ready = padding_pending;
 
-            // Start at most one dense map at a time, with the active material first
+            // Start at most one dense map at a time, with the active material first; one the GPU planning started counts
+            let mut building = session.caches.iter().any(|cache| cache.dilation.is_building());
             let first = active.min(count);
             let (before, from_active) = session.caches.split_at_mut(first);
             let candidates = (first..count)
@@ -1353,8 +1357,9 @@ impl GpuLink {
                 .filter(|(ts, cache)| uses_cpu(*ts) && cache.size.0.max(cache.size.1) > 1024 && (!cache.dirty.is_empty() || !cache.settle.is_empty()));
             for (ts, cache) in candidates {
                 if !cache.dilation.is_ready() {
-                    if not_ready.is_empty() {
+                    if !building {
                         cache.dilation.prepare_on_worker();
+                        building = true;
                     }
                     not_ready.insert(ts);
                 }
@@ -2903,6 +2908,53 @@ pub(crate) mod tests {
 
         assert!(across.is_some(), "the ready map draws the set again across seams");
         assert!(settled.is_none(), "then the display is current");
+    }
+
+    /// Two material sets of 256² texels padded across seams, each with a fill, their padding maps
+    /// not built, and a single worker thread that runs nothing until the closure it installs returns
+    #[cfg(not(target_arch = "wasm32"))]
+    fn seam_padded_sets_and_one_worker(paddings: [&str; 2]) -> (Session, GpuLink, rayon::ThreadPool) {
+        let mut session = Session::new_project("seams", primitives::material_ball(), "builtin:material_ball", None, 256).unwrap();
+        for (ts, padding) in paddings.into_iter().enumerate() {
+            execute(&mut session, "layer.add.fill", &json!({"ts":ts,"color":[1.0,0.0,0.0]})).unwrap();
+            execute(&mut session, "textureSet.settings", &json!({"ts":ts,"uvPadding":padding})).unwrap();
+            assert!(!session.caches[ts].dilation.is_ready(), "the test needs the padding map of set {ts} unbuilt");
+            assert_eq!(session.caches[ts].dilation.needs_seam_padding(), padding == "3d", "the test needs set {ts} padded as {padding}");
+        }
+        let mut link = link();
+        link.gpu_composite_enabled = true;
+        (session, link, rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap())
+    }
+
+    /// Sets the GPU refuses do not each start a padding map: the CPU loop prepares one at a time
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn sets_the_gpu_refuses_do_not_start_their_padding_maps_together() {
+        let (mut session, mut link, worker) = seam_padded_sets_and_one_worker(["3d", "3d"]);
+
+        // A halved display pads across seams on the CPU
+        worker.install(|| {
+            link.sync(&mut session, None, None, 1, 0.0);
+        });
+
+        let building = session.caches.iter().filter(|cache| cache.dilation.is_building()).count();
+        assert_eq!(building, 0, "the GPU planning started the padding maps of sets it refuses");
+    }
+
+    /// A padding map already being built, as the CPU loop starts one, holds back the map of a set the GPU draws
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_padding_map_in_the_making_holds_back_the_next_one() {
+        let (mut session, mut link, worker) = seam_padded_sets_and_one_worker(["2d", "3d"]);
+
+        worker.install(|| {
+            session.caches[0].dilation.prepare_on_worker();
+            link.sync(&mut session, None, None, 0, 0.0);
+
+            assert!(session.caches[0].dilation.is_building(), "the test needs the first map in the making");
+            assert!(!session.caches[1].dilation.is_building(), "a second map started while the first was being built");
+            assert!(link.cpu_padding_pending(), "the GPU set still waits for its map");
+        });
     }
 
     /// A halved display holds the composite only at each block's first texel, so the CPU pads a set
