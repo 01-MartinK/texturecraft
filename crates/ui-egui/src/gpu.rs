@@ -583,6 +583,10 @@ pub(crate) fn init(
     activity: Arc<crate::user_activity::UserActivity>,
     device_lost: Arc<AtomicBool>,
 ) -> Result<GpuLink, String> {
+    // Named in a crash report whether or not the renderer below starts
+    let info = rs.adapter.get_info();
+    crate::gpu_incident::record_adapter(&info);
+
     // Only devices that can register a pipeline cache need the shared wgpu resource namespace
     #[cfg(not(target_arch = "wasm32"))]
     if rs.device.features().contains(wgpu::Features::PIPELINE_CACHE) && !texturecraft_render::headless::use_window_instance(&rs.instance) {
@@ -633,8 +637,6 @@ pub(crate) fn init(
         #[cfg(not(target_arch = "wasm32"))]
         diagnostics: diagnostics.clone(),
     });
-    let info = rs.adapter.get_info();
-    crate::gpu_incident::record_adapter(&info);
     let dx12_override = dx12_composite_allowed(std::env::var(DX12_OVERRIDE_ENV).ok().as_deref(), std::env::var(DX12_COMPILER_ENV).ok().as_deref());
     let composite_refusal = gpu_composite_refusal(info.backend, info.device_type, dx12_override);
     if let Some(reason) = composite_refusal {
