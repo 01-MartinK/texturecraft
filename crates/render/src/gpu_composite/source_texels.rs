@@ -68,10 +68,7 @@ impl SourceTexels {
         if let Some(finished) = run {
             close(finished, &mut rectangles);
         }
-        rectangles
-            .into_iter()
-            .map(|[first, end, top, bottom]| CompositeRegion::from_pixels([first * TILE, top * TILE], [end * TILE, bottom * TILE]))
-            .collect()
+        rectangles.into_iter().map(|[first, end, top, bottom]| CompositeRegion::from_pixels([first * TILE, top * TILE], [end * TILE, bottom * TILE])).collect()
     }
 }
 

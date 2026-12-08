@@ -1,5 +1,5 @@
-use super::exact_sources::ExactSources;
 use super::SelectedPairs;
+use super::exact_sources::ExactSources;
 
 /// What one seam copy needs: the pairs to copy and the buffers they read and write
 pub(super) struct SeamUpdate {

@@ -3,7 +3,8 @@ use std::sync::{Arc, Weak};
 
 use super::gpu_compositor::upload_composite_buffer;
 use super::resident_crossings::{CrossedList, ResidentCrossings, VALUE_BYTES};
-use super::seam_update::{ExactSources, SeamUpdate};
+use super::exact_sources::ExactSources;
+use super::seam_update::SeamUpdate;
 use super::source_texels::SourceTexels;
 use super::{CompositeRegion, SeamCrossings, SeamMap};
 use crate::cached_pipelines::CachedPipelines as _;

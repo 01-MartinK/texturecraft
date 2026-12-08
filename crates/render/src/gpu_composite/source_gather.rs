@@ -26,7 +26,13 @@ pub(super) struct SourceGather<'a> {
 
 impl SourceGather<'_> {
     /// Copy the words of the sources inside `band` out of `scratch` into their slots
-    pub(super) fn encode(&self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, scratch: &wgpu::Buffer, band: &GatheredBand<'_>) -> Result<(), String> {
+    pub(super) fn encode(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        scratch: &wgpu::Buffer,
+        band: &GatheredBand<'_>,
+    ) -> Result<(), String> {
         // The sources are ascending by texel, so a band's rows hold a run of them
         let first = self.texels.partition_point(|&texel| texel < band.origin[1].saturating_mul(self.set_width));
         let end = self.texels.partition_point(|&texel| texel < (band.origin[1] + band.size[1]).saturating_mul(self.set_width));

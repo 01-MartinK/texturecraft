@@ -45,7 +45,12 @@ pub(super) struct ResidentCrossings {
 
 impl ResidentCrossings {
     /// `size`: the set's texels across and down; `largest`: the device's largest storage binding
-    pub(super) fn new(device: &wgpu::Device, (list, shift): (&Arc<CrossedList>, u32), shown: Vec<[u32; 2]>, (size, largest): ((u32, u32), u64)) -> Result<Self, String> {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        (list, shift): (&Arc<CrossedList>, u32),
+        shown: Vec<[u32; 2]>,
+        (size, largest): ((u32, u32), u64),
+    ) -> Result<Self, String> {
         let count = u32::try_from(shown.len()).map_err(|_| "Too many texels pad across UV seams for the GPU.")?;
         if u64::from(count) * VALUE_BYTES > largest {
             return Err("Padding across UV seams exceeds the adapter's storage-buffer limit.".into());
@@ -83,7 +88,19 @@ impl ResidentCrossings {
 
         // A reduced display copies each source's composite at full resolution
         let sources = if shift > 0 { Some(ResidentSources::new(device, &shown, set_width)?) } else { None };
-        Ok(Self { list: Arc::downgrade(list), shift, pairs, values, all, count, targets, width, by_tile, bounds: CompositeRegion::from_pixels(min, max), sources })
+        Ok(Self {
+            list: Arc::downgrade(list),
+            shift,
+            pairs,
+            values,
+            all,
+            count,
+            targets,
+            width,
+            by_tile,
+            bounds: CompositeRegion::from_pixels(min, max),
+            sources,
+        })
     }
 
     /// Bytes `pairs` pairs hold on the device, at a display halved `shift` times

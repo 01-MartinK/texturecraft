@@ -1,8 +1,9 @@
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use super::PRE_PASS_CHUNK_WINDOWS;
 use super::below_cache::{BelowCache, CacheLayout, MATERIAL_CACHE_BATCH, MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState, PageCodec, RestoreRegion};
+use super::gathered_band::GatheredBand;
+use super::source_gather::SourceGather;
 use super::{FIRST_GENERATOR, MaterialCacheUse, MaterialUnderlay, generator_p2, generator_p3a, p3b};
-use super::source_gather::{GatheredBand, SourceGather};
 use super::{SeamCrossingPass, SeamMap};
 use super::{paint_tile_cache::PaintTileCache, paint_tile_plan::PaintTilePlan};
 use crate::gpu_memory::StagingBudget;
@@ -31,6 +32,9 @@ use super::{
     uploaded_input::UploadedInput,
     warm_upload::{WarmSlot, WarmUpload},
 };
+
+/// The material cache page a band is captured into, and the texel of its first column and row
+type CacheTarget<'a> = Option<(&'a wgpu::Texture, [u32; 2])>;
 
 /// Each display map's offset in words per texel and bytes per texel in the composite's working
 /// space, and the seam occlusion output's last, with the words per texel of them all
@@ -1317,11 +1321,7 @@ impl GpuCompositor {
         // The set's list counts against the budget like its other inputs, so older sets give way for it
         let display = ((crossings.size.0 >> shift).max(1), (crossings.size.1 >> shift).max(1));
         let shown = maps.first().is_some_and(|map| (map.texture.width(), map.texture.height()) == display);
-        let incoming = if shown {
-            self.seam_crossing.get_or_insert_with(|| SeamCrossingPass::new(gpu.0)).missing_bytes(ts, shift, crossings)
-        } else {
-            0
-        };
+        let incoming = if shown { self.seam_crossing.get_or_insert_with(|| SeamCrossingPass::new(gpu.0)).missing_bytes(ts, shift, crossings) } else { 0 };
         if incoming != 0 {
             self.evict_for(ts, incoming);
         }
@@ -1367,7 +1367,9 @@ impl GpuCompositor {
             pipeline: &pipeline,
             set_width: crossings.size.0,
         };
-        let Some(bounds) = exact.regions.iter().copied().reduce(CompositeRegion::union) else { return Err("A reduced display's seam copy has no source to composite.".into()) };
+        let Some(bounds) = exact.regions.iter().copied().reduce(CompositeRegion::union) else {
+            return Err("A reduced display's seam copy has no source to composite.".into());
+        };
 
         // Their own working buffer and paint upload keep the display's retained ones from being replaced
         std::mem::swap(&mut self.scratch, &mut self.gather_scratch);
@@ -1586,7 +1588,7 @@ impl GpuCompositor {
         gpu: (&wgpu::Device, &wgpu::Queue),
         program: &CompositeProgram,
         target: (usize, (u32, u32), u32, Option<CompositeRegion>),
-        (textures, cache_target, gather): (&[&wgpu::Texture], Option<(&wgpu::Texture, [u32; 2])>, Option<&SourceGather<'_>>),
+        (textures, cache_target, gather): (&[&wgpu::Texture], CacheTarget<'_>, Option<&SourceGather<'_>>),
         submitted: &mut MipsDirty,
         mut warm_window: Option<&mut WarmWindow>,
     ) -> Result<(), String> {
