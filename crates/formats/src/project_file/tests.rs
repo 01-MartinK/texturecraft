@@ -1,8 +1,11 @@
 use std::sync::Arc;
 
-use texturecraft_core::{BakedMap, Effect, EffectKind, Fill, Layer, LayerKind, Mask, MaskBackground, TextureSet};
+use texturecraft_core::{BakedMap, Channel, Effect, EffectKind, Fill, Layer, LayerKind, Mask, MaskBackground, TextureSet};
 
 use super::*;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod worker_read_probe;
 
 struct Sample {
     pf: ProjectFile,
@@ -369,7 +372,7 @@ fn big_sample() -> ProjectFile {
 
 /// Load `bytes` with a project open limit of `limit_bytes`.
 fn load_capped(bytes: &[u8], limit_bytes: u64) -> Result<ProjectFile> {
-    load_with_budget(Cursor::new(bytes), LoadBudget::new(limit_bytes), &|| open_archive(Cursor::new(bytes), MAX_ZIP_METADATA_BYTES))
+    load_with_budget(Cursor::new(bytes), LoadBudget::new(limit_bytes), &|| Ok(Cursor::new(bytes)))
 }
 
 fn serial_bytes(pf: &ProjectFile) -> Vec<u8> {
@@ -821,20 +824,31 @@ fn project_open_limit_is_shared_across_the_whole_archive() {
 #[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn several_threads_load_the_same_project_from_a_file_as_one() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let project = big_sample();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("project.tcraft");
     save_project(&path, &project).unwrap();
-    let file = load_threads::SharedFile::new(std::fs::File::open(&path).unwrap()).unwrap();
-    let load = |workers| {
+    let file = shared_file::SharedFile::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let load = |workers, pending_bytes| {
+        let worker_bytes = AtomicUsize::new(0);
+        let open_worker = || Ok(worker_read_probe::WorkerReadProbe::new(file.open_worker()?, &worker_bytes));
         let archive = open_archive(std::io::BufReader::new(file.clone()), MAX_ZIP_METADATA_BYTES).unwrap();
-        load_archive_on(archive, LoadBudget::new(u64::MAX), &|| file.open_worker_archive(), workers).unwrap()
+        let loaded = load_archive_on(archive, LoadBudget::new(u64::MAX), &open_worker, workers, pending_bytes).unwrap();
+
+        (loaded, worker_bytes.load(Ordering::Relaxed))
     };
 
-    let (one, four) = (load(1), load(4));
+    let (one, serial_worker_bytes) = load(1, load_threads::MAX_PENDING_BYTES);
+    let (four, parallel_worker_bytes) = load(4, load_threads::MAX_PENDING_BYTES);
+    let (four_across_windows, window_worker_bytes) = load(4, 1 << 20);
 
+    assert_eq!(serial_worker_bytes, 0);
+    assert!(parallel_worker_bytes > 0 && window_worker_bytes > 0);
     assert_same(&project, &one);
     assert_same(&one, &four);
+    assert_same(&one, &four_across_windows);
 }
 
 #[test]
@@ -850,12 +864,53 @@ fn several_threads_report_the_first_error_in_archive_order() {
         ("pixels/layer_x_baseColor.bin", Vec::new()),
     ]);
     let open = || open_archive(Cursor::new(&bytes[..]), MAX_ZIP_METADATA_BYTES);
-    let load = |workers| load_archive_on(open().unwrap(), LoadBudget::new(u64::MAX), &open, workers).unwrap_err().to_string();
+    let load = |workers| {
+        load_archive_on(open().unwrap(), LoadBudget::new(u64::MAX), &|| Ok(Cursor::new(&bytes[..])), workers, load_threads::MAX_PENDING_BYTES)
+            .unwrap_err()
+            .to_string()
+    };
 
     let one = load(1);
 
     assert!(one.contains("differ in size"), "{one}");
     assert_eq!(load(4), one);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_failed_window_does_not_start_workers_for_later_payloads() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let cage_bytes = 4096;
+    let bytes =
+        zip_with(&[("pixels/layer_bad_baseColor.bin", vec![0; cage_bytes]), ("cage/first.obj", vec![1; cage_bytes]), ("cage/second.obj", vec![2; cage_bytes])]);
+    let archive = open_archive(Cursor::new(&bytes[..]), MAX_ZIP_METADATA_BYTES).unwrap();
+    let opens = AtomicUsize::new(0);
+    let open_worker = || {
+        opens.fetch_add(1, Ordering::Relaxed);
+        Ok(Cursor::new(&bytes[..]))
+    };
+
+    let error = load_archive_on(archive, LoadBudget::new(u64::MAX), &open_worker, 4, cage_bytes as u64 - 1).unwrap_err();
+
+    assert!(error.to_string().contains("bad entry name"), "{error}");
+    assert_eq!(opens.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_project_growing_after_the_reader_samples_its_length_reports_the_change() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("project.tcraft");
+    let contents = serial_bytes(&sample().pf);
+    std::fs::write(&path, []).unwrap();
+    let file = shared_file::SharedFile::new(std::fs::File::open(&path).unwrap()).unwrap();
+    std::fs::write(&path, contents).unwrap();
+
+    let error = load_open_project(&path, &file).unwrap_err();
+
+    assert!(matches!(error, FormatError::Invalid(ref message) if message.contains("changed while it was read")), "{error}");
+    assert_same(&sample().pf, &load_project(&path).unwrap());
 }
 
 #[test]
@@ -871,12 +926,12 @@ fn worker_view_failures_fall_back_to_the_original_archive() {
         let attempts = AtomicUsize::new(0);
         let open_worker = || {
             if attempts.fetch_add(1, Ordering::Relaxed) < failed_opens {
-                return Err(std::io::Error::other("could not open a worker view").into());
+                return Err(std::io::Error::other("could not open a worker view"));
             }
 
-            open()
+            Ok(Cursor::new(&bytes[..]))
         };
-        let loaded = load_archive_on(open().unwrap(), LoadBudget::new(u64::MAX), &open_worker, 4).unwrap();
+        let loaded = load_archive_on(open().unwrap(), LoadBudget::new(u64::MAX), &open_worker, 4, load_threads::MAX_PENDING_BYTES).unwrap();
 
         assert!(attempts.load(Ordering::Relaxed) > 0);
         assert_same(&project, &loaded);
@@ -900,15 +955,18 @@ fn entry_reads_stop_at_the_smaller_of_the_entry_and_project_limits() {
 
 #[test]
 fn an_entry_over_its_cap_reports_the_same_limit_from_a_worker_budget_snapshot() {
-    // The live budget has less left than the entry cap; a worker reads with the larger snapshot taken earlier
-    let error = |snapshot: &LoadBudget| {
-        let read = read_all(&mut Cursor::new(vec![1; 1000]), 8, snapshot, "thumbnail.png");
-        charge(&mut LoadBudget::new(5), read).unwrap_err().to_string()
-    };
+    let entry_cap = 8;
+    for remaining_bytes in [entry_cap - 3, entry_cap] {
+        let error = |snapshot: &LoadBudget| {
+            let read = read_all(&mut Cursor::new(vec![1; 1000]), entry_cap, snapshot, "thumbnail.png");
+            charge(&mut LoadBudget::new(remaining_bytes), read).unwrap_err().to_string()
+        };
 
-    let one_pass = error(&LoadBudget::new(5));
-    assert_eq!(error(&LoadBudget::new(100)), one_pass);
-    assert!(one_pass.contains("Max project size on open"), "{one_pass}");
+        let one_pass = error(&LoadBudget::new(remaining_bytes));
+
+        assert_eq!(error(&LoadBudget::new(100)), one_pass);
+        assert!(one_pass.contains("Max project size on open"), "{one_pass}");
+    }
 }
 
 #[test]
