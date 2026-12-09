@@ -2044,7 +2044,7 @@ impl GpuCompositor {
             max_words = max_words.min((crate::gpu_memory::upload_budget::MAX_PENDING_BYTES / 4) as usize);
         }
 
-        // Without padding or filter stages, base_content reads only the display texels
+        // Without padding or filter stages, the layer_source reads take only the display texels
         let sampled = (shift, shift > 0 && halo == 0 && !filtered);
 
         // Allow padding beyond the filter halo and one neighbor row for interpolation or slopes
