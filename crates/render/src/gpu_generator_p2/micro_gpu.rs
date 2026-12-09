@@ -1,10 +1,10 @@
+use crate::buffer_init::BufferInit as _;
 use crate::cached_pipelines::CachedPipelines as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
 use bytemuck::Zeroable;
 use texturecraft_core::LayerId;
-use wgpu::util::DeviceExt;
 
 use super::super::CompositeProgram;
 use super::capture_layout::CaptureLayout;
@@ -120,8 +120,8 @@ impl MicroGpu {
         self.cache.retain(|&set, _| set < count);
     }
 
-    pub(crate) fn release(&mut self, set: usize) {
-        self.cache.remove(&set);
+    pub(crate) fn release(&mut self, set: usize) -> bool {
+        self.cache.remove(&set).is_some()
     }
 
     /// Bytes of texture set `set`'s cached maps
@@ -324,7 +324,7 @@ impl MicroGpu {
         for (((index, _), set), extent) in maps.bakes.iter().zip(sets).zip(&extents) {
             let header_row = row + extent.height;
             directory[*index] = header_row;
-            let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let params = device.buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tc_micro_levels_params"),
                 contents: bytemuck::bytes_of(&[row, header_row, 0, 0]),
                 usage: wgpu::BufferUsages::UNIFORM,
@@ -363,7 +363,7 @@ impl MicroGpu {
         fields: &dyn FieldBuffers,
         (maps_out, bake, maps_in, bake_out, capture): (&wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView, &wgpu::TextureView),
     ) -> wgpu::BindGroup {
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniform = device.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_micro_params"),
             contents: bytemuck::bytes_of(params),
             usage: wgpu::BufferUsages::UNIFORM,

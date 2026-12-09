@@ -1,8 +1,9 @@
-use std::sync::{Mutex, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 
 use bytemuck::Zeroable;
 
 use crate::cached_pipelines::CachedPipelines as _;
+use crate::gpu_composite::MaterialCacheAccounting;
 
 use super::{
     MATERIAL_CACHE_PAGE, PageLayout, PageParams, PendingPackedSize, RANGE_GROUPS, RestoreRegion, StoredPage, WORKGROUP, binding, dispatch, encoder, page_count,
@@ -58,7 +59,7 @@ impl PageCodec {
         raw: &wgpu::Texture,
         size: [u32; 2],
         channels: u32,
-        cache_bytes: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+        accounting: &Arc<MaterialCacheAccounting>,
     ) -> Result<(Vec<StoredPage>, PendingPackedSize), String> {
         let (planes, allow_8_bits) = plane_formats(channels);
         if planes == 0 || raw.width() != size[0] || raw.height() != size[1] || raw.depth_or_array_layers() != planes {
@@ -100,9 +101,9 @@ impl PageCodec {
 
         let (send, mapped) = mpsc::channel();
         readback.slice(..).map_async(wgpu::MapMode::Read, move |result| drop(send.send(result)));
-        let charge = super::super::CacheBufferCharge::new(cache_bytes, packed.size());
+        let charge = super::super::CacheBufferCharge::new(accounting, packed.size());
         let submission_charge = charge.clone();
-        queue.on_submitted_work_done(move || drop(submission_charge));
+        accounting.release_on_completion(queue, submission_charge);
 
         let pending = PendingPackedSize {
             charge,

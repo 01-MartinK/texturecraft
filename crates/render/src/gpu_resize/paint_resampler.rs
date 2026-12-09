@@ -1,4 +1,5 @@
-use super::{Arc, DeviceExt, INPUT_BYTES, MAX_INTEGER_RESIZE_SIDE, OUTPUT_BYTES, TILE, TILE_AREA, TileImage, TileWindow, buffer, source_footprint};
+use super::{Arc, INPUT_BYTES, MAX_INTEGER_RESIZE_SIDE, OUTPUT_BYTES, TILE, TILE_AREA, TileImage, TileWindow, buffer, source_footprint};
+use crate::buffer_init::BufferInit as _;
 use crate::cached_pipelines::CachedPipelines as _;
 
 pub struct PaintResampler {
@@ -126,7 +127,7 @@ impl PaintResampler {
                 cleared(2) | (cleared(3) << 16),
                 0,
             ];
-            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let uniform = device.buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tc_resize_params"),
                 contents: bytemuck::cast_slice(&params),
                 usage: wgpu::BufferUsages::UNIFORM,

@@ -215,6 +215,54 @@ fn releasing_sets_drops_their_micro_maps() {
     assert!(handles.iter().all(|handle| handle.strong_count() == 0));
 }
 
+/// A GPU error while a brush stroke starts leaves no micro maps or curvature helper behind: an upload
+/// that failed would otherwise stay cached unfilled, and the next stroke would read it (every other
+/// cached input is freed the same way)
+#[test]
+fn a_failed_brush_start_drops_the_micro_maps() {
+    let Some(mut gpu) = headless() else { return };
+    let mut project = Project::new("Micro maps after a failed start", "builtin:plane");
+    project.texture_sets.push(TextureSet::new("Plane", 0, TILE));
+    let mut program = super::CompositeProgram::try_compile_region(&project, &PixelStore::default(), 0, None).unwrap();
+    program.micro.requests.push(super::MicroRequest {
+        micro: MicroDetails::defaults(GeneratorKind::Curvature).unwrap(),
+        height: None,
+        normal: None,
+        curvature: true,
+        occlusion: false,
+    });
+    let mut compositor = super::GpuCompositor::new(&gpu.device);
+    let maps = super::MicroGpu::maps(&mut compositor.micro, (&gpu.device, &gpu.queue), (0, true), &program, (&compositor.default_baked, &[])).unwrap().unwrap();
+    let cached = Arc::downgrade(&maps);
+    drop(maps);
+    assert!(cached.strong_count() > 0, "the compositor caches the maps it built");
+
+    // The curvature helper a pickup composite builds on first use, whose buffer the failure may have hit
+    compositor.curvature.as_mut().unwrap().gpu = Some(crate::gpu_curvature::CurvatureGpu::new(&gpu.device));
+    *gpu.renderer.compositor_slot() = Some(compositor);
+
+    let mesh = Arc::new(primitives::plane(1.0, 1));
+    let input = crate::gpu_brush::BrushInput {
+        mesh: mesh.clone(),
+        bvh: Arc::new(texturecraft_geom::Bvh::new(&mesh)),
+        uv: Arc::new(texturecraft_geom::UvGBuffer::new(&mesh, 0, 64, 64)),
+        material: 0,
+        depth: None,
+        settings: texturecraft_paint::BrushSettings::default(),
+        alpha_image: None,
+        stencil: None,
+        limit: None,
+        clone: None,
+        smudge: None,
+    };
+    gpu.renderer.fail_next_gpu_attempts(1);
+
+    assert!(gpu.renderer.start_gpu_brush(&gpu.device, &gpu.queue, input).is_err());
+    assert_eq!(cached.strong_count(), 0, "the failed start dropped the micro maps");
+    let compositor = gpu.renderer.compositor_slot().as_ref().unwrap();
+    assert!(compositor.curvature.as_ref().unwrap().gpu.is_none(), "the failed start dropped the curvature helper");
+}
+
 #[test]
 fn micro_map_binding_limits_decline_before_creating_the_layout() {
     let mut project = Project::new("Micro binding limits", "builtin:plane");

@@ -62,10 +62,12 @@ pub(crate) const LIBRARY_STILL_ON_CPU: &[&str] = &[];
 pub(super) const WGSL: &str = concat!(include_str!("shaders/composite_projection_shared.wgsl"), include_str!("shaders/composite_projection.wgsl"));
 /// The same functions without P1's code, for programs that do not use it. The shared constants
 /// stay: material_image.wgsl and composite_patterns.wgsl read them; only P1 reads images at a
-/// projected point.
+/// projected point. Without P1, fill_value reads a flagged fill's value at the texel's UV through
+/// its own `value` call.
 pub(super) const WGSL_STUB: &str = concat!(
     include_str!("shaders/composite_projection_shared.wgsl"),
-    "fn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return vec4(value(layer, uv, surface), 1.0); }\n"
+    "const PROJECTION_FILLS: bool = false;\n",
+    "fn projection_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return vec4(0.0); }\n"
 );
 
 /// `procedural[3]` of a tri-planar projection

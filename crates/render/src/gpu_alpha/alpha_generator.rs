@@ -1,4 +1,5 @@
-use super::{AA, AlphaSpec, BAND_TEXELS, DeviceExt, alpha_levels, dispatch};
+use super::{AA, AlphaSpec, BAND_TEXELS, alpha_levels, dispatch};
+use crate::buffer_init::BufferInit as _;
 use crate::cached_pipelines::CachedPipelines as _;
 
 /// The generator's compiled passes, created on first use
@@ -49,7 +50,7 @@ impl AlphaGenerator {
 
         // A storage binding is never empty
         let items: &[[f32; 4]] = if spec.items.is_empty() { &[[0.0; 4]] } else { &spec.items };
-        let items = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let items = device.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_library_alpha_items"),
             contents: bytemuck::cast_slice(items),
             usage: wgpu::BufferUsages::STORAGE,
@@ -60,7 +61,7 @@ impl AlphaGenerator {
         let band_rows = ((BAND_TEXELS / side).max(8) & !7).min(side);
         for top in (0..side).step_by(band_rows as usize) {
             words[13] = top;
-            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let uniform = device.buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tc_library_alpha_spec"),
                 contents: bytemuck::cast_slice(&words),
                 usage: wgpu::BufferUsages::UNIFORM,

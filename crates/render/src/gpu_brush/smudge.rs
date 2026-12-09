@@ -1,12 +1,12 @@
 //! Smudge on the GPU brush: one measure, resolve and deposit per stamp (smudge.wgsl), the source
 //! and the carried values in 16-bit textures, a lane per symmetry copy.
 
+use crate::buffer_init::BufferInit as _;
 use std::collections::BTreeMap;
 
 use texturecraft_core::Channel;
 use texturecraft_paint::{SmudgeLane, SmudgeSource, StampSource};
 use texturecraft_texel::{TILE, TILE_AREA, TileImage};
-use wgpu::util::DeviceExt;
 
 use super::{CHUNK, Dab, GpuBrushStroke, ROW_BYTES, TILE_BYTES, Tiles, buffer, extent, storage, tile_copy};
 use crate::gpu_composite::{CarriedSlot, LiveCarried};
@@ -294,7 +294,7 @@ impl GpuBrushStroke {
 
         let mut params = self.params;
         params.flags[0] = self.dab_mode(uv);
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniform = device.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_brush_parameters"),
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM,
@@ -319,7 +319,7 @@ impl GpuBrushStroke {
             state[9] = lane;
             state[10] = dab.center[0].to_bits();
             state[11] = dab.center[1].to_bits();
-            let state = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let state = device.buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tc_smudge_stamp"),
                 contents: bytemuck::cast_slice(&state),
                 usage: wgpu::BufferUsages::STORAGE,

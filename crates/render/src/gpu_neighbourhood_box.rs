@@ -36,7 +36,6 @@
 //! oracle test (`crate::gpu_composite::oracle`, `Tolerance::NEIGHBOURHOOD`) on paint and in a
 //! mask, chained, and with a partial region (the halo); distance filters also compare the raw
 //! distance field exactly.
-
 use texturecraft_core::{
     Bevel, BevelBlur, BevelCorner, BevelDirection, BevelSmooth, ChannelKind, DirectionalDistance, Filter, GrayscaleMode, HighpassSpace, MaskOutline,
 };
@@ -502,6 +501,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
+    use crate::buffer_init::BufferInit as _;
     use texturecraft_compose::distance_test_hooks;
     use texturecraft_compose::{BakedMaps, ImageRes, ImageStore, PixelStore};
     use texturecraft_core::{
@@ -512,7 +512,6 @@ mod tests {
     use texturecraft_geom::glam::Vec2;
     use texturecraft_geom::primitives;
     use texturecraft_texel::{TileImage, to_u16, to_u16_signed};
-    use wgpu::util::DeviceExt;
 
     use super::super::{FIELD_WORDS, NeighbourhoodFilter, NeighbourhoodGpu, NeighbourhoodRegion, Params, StageInputs};
     use crate::gpu_composite::CompositeRegion;
@@ -791,7 +790,7 @@ mod tests {
             texel[..4].copy_from_slice(&value.map(f32::to_bits));
             texel[4] = coverage.to_bits();
         }
-        let scratch = gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let scratch = gpu.device.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_box_family_test_fields"),
             contents: bytemuck::cast_slice(&words),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,

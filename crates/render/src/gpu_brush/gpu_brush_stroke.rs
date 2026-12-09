@@ -1,9 +1,10 @@
 use super::dab_batch::DabBatch;
 use super::{
-    Arc, BTreeMap, BrushInput, CHUNK, Dab, DeviceExt, GpuStencil, PROJECTION_READBACK_TILES, PROJECTION_TILE_BYTES, Parameters, ProjectedTiles, ROW_BYTES,
-    SpareAlpha, Stamp, SurfaceCovers, TILE, TILE_BYTES, TileDabs, TileImage, Tiles, UvStamp, Vec2, Visibility, buffer, buffer_copy, covered_tiles, extent,
-    footprint, storage, tile_copy,
+    Arc, BTreeMap, BrushInput, CHUNK, Dab, GpuStencil, PROJECTION_READBACK_TILES, PROJECTION_TILE_BYTES, Parameters, ProjectedTiles, ROW_BYTES, SpareAlpha,
+    Stamp, SurfaceCovers, TILE, TILE_BYTES, TileDabs, TileImage, Tiles, UvStamp, Vec2, Visibility, buffer, buffer_copy, covered_tiles, extent, footprint,
+    storage, tile_copy,
 };
+use crate::buffer_init::BufferInit as _;
 
 pub struct GpuBrushStroke {
     pub(super) input: BrushInput,
@@ -183,7 +184,7 @@ impl GpuBrushStroke {
         let coordinates: Vec<_> = tiles.iter().collect();
         let (device, queue) = (&self.device.clone(), &self.queue.clone());
         crate::gpu_trace::scoped(device, "GPU brush dispatch", || {
-            let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let uniform = device.buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("tc_brush_parameters"),
                 contents: bytemuck::bytes_of(&params),
                 usage: wgpu::BufferUsages::UNIFORM,

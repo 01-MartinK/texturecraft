@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use super::{create, file_name};
@@ -20,6 +20,8 @@ pub(crate) struct DiskPipelineCache {
     save_lock: Mutex<()>,
     /// Only the holder may replace the aggregate snapshot
     writer: Option<std::fs::File>,
+    /// Size of the aggregate file as last loaded or written
+    persisted_bytes: AtomicU64,
 }
 
 impl DiskPipelineCache {
@@ -34,16 +36,28 @@ impl DiskPipelineCache {
         let path = folder.join(file_name(&device.adapter_info(), app_version)?);
         let writer = std::fs::create_dir_all(folder).ok().and_then(|()| Self::lock_file(&path).ok()).filter(|file| file.try_lock().is_ok());
         let file = std::fs::read(&path).ok();
-        let snapshot = file.as_deref().and_then(Self::snapshot);
         let mut aggregate_keys = BTreeSet::new();
-        let cache = snapshot
-            .and_then(|(keys, data)| {
+        let mut loaded_bytes = 0;
+        let cache = file
+            .as_deref()
+            .and_then(|file| {
+                let (keys, data) = Self::snapshot(file)?;
                 let cache = Self::load(device, &path, data)?;
                 aggregate_keys.extend(keys.as_chunks::<8>().0.iter().copied().map(u64::from_le_bytes));
+                loaded_bytes = file.len() as u64;
                 Some(cache)
             })
             .unwrap_or_else(|| create(device, None));
-        Some(Self { cache, path, aggregate_keys: Mutex::new(aggregate_keys), unsaved: AtomicBool::new(false), save_lock: Mutex::new(()), writer })
+
+        Some(Self {
+            cache,
+            path,
+            aggregate_keys: Mutex::new(aggregate_keys),
+            unsaved: AtomicBool::new(false),
+            save_lock: Mutex::new(()),
+            writer,
+            persisted_bytes: AtomicU64::new(loaded_bytes),
+        })
     }
 
     fn lock_file(path: &Path) -> io::Result<std::fs::File> {
@@ -115,6 +129,12 @@ impl DiskPipelineCache {
         }
     }
 
+    /// The last file size read or successfully written, including the snapshot header.
+    pub(crate) fn persisted_bytes(&self) -> Option<u64> {
+        let size = self.persisted_bytes.load(Ordering::Relaxed);
+        (size != 0).then_some(size)
+    }
+
     /// A pipeline compiled with the cache: the next save writes the file
     pub(crate) fn mark_changed(&self) {
         self.unsaved.store(true, Ordering::Release);
@@ -126,27 +146,30 @@ impl DiskPipelineCache {
     }
 
     /// Write what the driver holds now, when pipelines compiled since the last write. The file is
-    /// replaced in one step (a new file renamed over it), so a reader never sees half of it.
-    pub(crate) fn save(&self) -> io::Result<()> {
+    /// replaced in one step. Returns whether the persisted file size changed.
+    pub(crate) fn save(&self) -> io::Result<bool> {
         // Keep publication ordered with snapshots when workers and shutdown save concurrently
         let _saving = self.save_lock.lock().unwrap_or_else(PoisonError::into_inner);
         if self.writer.is_none() || !self.unsaved.swap(false, Ordering::AcqRel) {
-            return Ok(());
+            return Ok(false);
         }
 
         // Capture the keys before the driver data so each advertised pipeline has already compiled
         let keys = self.aggregate_keys.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let Some(data) = self.cache.get_data() else {
             self.mark_changed();
-            return Ok(());
+            return Ok(false);
         };
 
-        let written = Self::write_snapshot(&self.path, &keys, &data);
-        if written.is_err() {
-            self.mark_changed();
-        }
+        let bytes = match Self::write_snapshot(&self.path, &keys, &data) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.mark_changed();
+                return Err(error);
+            }
+        };
 
-        written
+        Ok(self.persisted_bytes.swap(bytes, Ordering::Relaxed) != bytes)
     }
 
     fn snapshot_checksum(key_bytes_len: &[u8; 8], keys: &[u8], payload: &[u8]) -> [u8; 8] {
@@ -178,7 +201,8 @@ impl DiskPipelineCache {
         std::fs::read(path).is_ok_and(|file| Self::snapshot(&file).is_some_and(|(_, payload)| payload == expected))
     }
 
-    fn write_snapshot(path: &Path, keys: &BTreeSet<u64>, snapshot: &[u8]) -> io::Result<()> {
+    /// Writes the file and returns its size
+    fn write_snapshot(path: &Path, keys: &BTreeSet<u64>, snapshot: &[u8]) -> io::Result<u64> {
         let folder = path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pipeline cache path has no directory"))?;
         std::fs::create_dir_all(folder)?;
 
@@ -191,7 +215,8 @@ impl DiskPipelineCache {
         temporary.write_all(&keys)?;
         temporary.write_all(snapshot)?;
         temporary.persist(path)?;
-        Ok(())
+
+        Ok((SNAPSHOT_MAGIC.len() + 2 * size_of::<u64>() + keys.len() + snapshot.len()) as u64)
     }
 }
 
@@ -526,5 +551,22 @@ mod tests {
         std::fs::remove_dir(&cache.path).unwrap();
         cache.save().unwrap();
         assert!(cache.path.is_file(), "the dirty cache is retried without compiling again");
+    }
+
+    /// The status bar's shader cache size follows what a save wrote, and a restart reads it back
+    #[test]
+    fn the_persisted_size_follows_a_save_and_survives_a_reopen() {
+        let Some(gpu) = device() else { return };
+        let folder = tempfile::tempdir().unwrap();
+        let cache = DiskPipelineCache::open(&gpu.device, folder.path(), "test").unwrap();
+        assert_eq!(cache.persisted_bytes(), None, "no file yet");
+
+        cache.build(&gpu.device, 3, || cache.record_key(3), |driver| compile(&gpu.device, driver, 3.0));
+        assert!(cache.save().unwrap(), "creating the file changes its reported size");
+        assert!(!cache.save().unwrap(), "saving without new pipelines does not change the report");
+        assert_eq!(cache.persisted_bytes(), Some(std::fs::metadata(&cache.path).unwrap().len()), "the size includes the snapshot header and keys");
+
+        let reopened = DiskPipelineCache::open(&gpu.device, folder.path(), "test").unwrap();
+        assert_eq!(reopened.persisted_bytes(), cache.persisted_bytes());
     }
 }

@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 
 use super::ledger_slot::LedgerSlot;
 use super::ledger_state::LedgerState;
@@ -45,6 +45,18 @@ impl CacheLedger {
     /// The bytes the caches hold together
     pub fn held_bytes(&self) -> usize {
         self.lock().held
+    }
+
+    /// Read held bytes and the configured cap (None for Auto).
+    /// Returns no snapshot while the ledger is busy.
+    pub fn try_held_and_cap_bytes(&self) -> Option<(usize, Option<usize>)> {
+        let state = match self.state.try_lock() {
+            Ok(state) => state,
+            Err(TryLockError::Poisoned(state)) => state.into_inner(),
+            Err(TryLockError::WouldBlock) => return None,
+        };
+
+        Some((state.held, state.cap))
     }
 
     /// Count a new entry of `bytes` held by `owner` as the most recently used, then evict the

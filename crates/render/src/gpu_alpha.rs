@@ -3,7 +3,6 @@
 //! `texturecraft_paint::alphas` stay the GPU-off path and the oracle.
 
 use texturecraft_paint::alphas::{AA, AlphaSpec, MIN_LEVEL};
-use wgpu::util::DeviceExt;
 
 /// Texels one submission of the generator draws: larger tips split into bands of rows (the tests
 /// split their tips too)
