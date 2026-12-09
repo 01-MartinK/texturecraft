@@ -188,7 +188,7 @@ impl PipelineFeatures {
             include(
                 self.mask_effects,
                 include_str!("../shaders/composite_mask_effects.wgsl"),
-                "fn mask_begin(layer: Operation, texel: LayerTexel, count: u32) { stack_value = vec4(layer.balance.y); }\n                 fn mask_read(layer: Operation, texel: LayerTexel, count: u32) -> StackRead { return StackRead(READ_DONE, layer); }\n                 fn mask_apply(layer: Operation, texel: LayerTexel, count: u32, sampled: vec4<f32>) {}\n                 fn mask_base(layer: Operation) -> u32 { return layer.spatial.z; }",
+                "fn mask_begin(layer: Operation, texel: LayerTexel, count: u32) { stack_value = vec4(layer.balance.y); }\n                 fn mask_read(layer: Operation, texel: LayerTexel, count: u32) -> StackRead { return StackRead(READ_DONE, layer); }\n                 fn mask_apply(layer: Operation, texel: LayerTexel, count: u32, sampled: vec4<f32>, generated: f32) {}\n                 fn mask_generator_step(count: u32) -> bool { return false; }\n                 fn mask_base(layer: Operation) -> u32 { return layer.spatial.z; }",
             ),
             include(
                 self.content_effects,

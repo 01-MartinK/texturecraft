@@ -73,7 +73,7 @@ fn filter_value(slot: u32, pixel: vec2<u32>) -> vec4<f32> {
     return bitcast<vec4<f32>>(vec4(output[start], output[start + 1u], output[start + 2u], output[start + 3u]));
 }
 
-// The field the layer_content or layer_mask loop resumed from (its preceding stage), or none
+// The field the layer_stack content or mask steps resumed from (its preceding stage), or none
 var<private> preceding_field: u32 = 0xffffffffu;
 
 // A stage may reuse its unused output coverage word for pre-blur gray

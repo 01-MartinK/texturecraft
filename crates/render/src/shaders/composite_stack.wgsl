@@ -21,7 +21,7 @@ fn stack_content_effect(effect: Operation, content: vec4<f32>, channel: u32, tex
     return vec4(content.rgb + (filtered - content.rgb) * effect.low.w, content.a);
 }
 
-// A stack opcode in the layer_mask loop: the result the loop mixes in by the opacity
+// A stack opcode in the layer_stack mask steps: the result the loop mixes in by the opacity
 fn stack_mask_effect(effect: Operation, mask: f32, texel: LayerTexel) -> f32 {
     if effect.ids.y == STACK_LAYER_COMPARE {
         // A comparison blends its pass or fail into the mask like a fill

@@ -902,16 +902,26 @@ fn stack_read(layer: Operation, texel: LayerTexel, count: u32, kind: u32) -> Sta
 }
 
 fn stack_apply(layer: Operation, texel: LayerTexel, count: u32, kind: u32, sampled: vec4<f32>) {
+    // A generator's source reads first, then its ramp, for a generator stage or a mask's generator through one generator_ramp call
+    var ramp = 0.0;
+    if kind == STACK_GENERATOR || (kind == STACK_MASK && mask_generator_step(count)) {
+        var generator = layer;
+        if kind == STACK_MASK {
+            generator = layers[stack_start + stack_step];
+        }
+        if generator_store_read(generator, sampled) {
+            return;
+        }
+
+        ramp = generator_ramp(generator, texel);
+    }
     if kind == STACK_MASK {
-        mask_apply(layer, texel, count, sampled);
+        mask_apply(layer, texel, count, sampled, ramp);
     } else if kind == STACK_CONTENT {
         content_apply(layer, texel, count, sampled);
     } else if kind == STACK_GENERATOR {
-        // The generator's source reads first, then its ramp
-        if !generator_store_read(layer, sampled) {
-            stack_value = vec4(generator_ramp(layer, texel), 0.0, 0.0, 1.0);
-            stack_done = true;
-        }
+        stack_value = vec4(ramp, 0.0, 0.0, 1.0);
+        stack_done = true;
     } else {
         stack_value = sampled;
         stack_done = true;
@@ -1276,7 +1286,6 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
     var thumb_value = vec3(0.0);
     var thumb_cover = 0.0;
 
-    // Share the mask call site to avoid inlining a separate copy for each mask
     var first = 0u;
     var end = params.program.x;
     let below_cut = params.below_cache.y;

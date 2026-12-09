@@ -143,7 +143,7 @@ mod tests {
     /// Drivers inline every call, so each call path from an entry point to the pattern library
     /// is a copy of it: the masks, height masks, content and generator sources of both entry
     /// points share one fill and one `value` call (two with the full projection package, whose
-    /// symmetry copies sample their own). AMD's Vulkan driver never finished the shader that held
+    /// symmetry copies sample their own), and one generator ramp. AMD's Vulkan driver never finished the shader that held
     /// about a dozen.
     #[test]
     #[allow(clippy::panic)] // A test: a variant that does not parse fails it
@@ -172,7 +172,9 @@ mod tests {
                 let fills = inlined_copies(&module, &point.function.body, "fill_value", &mut memo);
                 let mut memo = HashMap::new();
                 let values = inlined_copies(&module, &point.function.body, "value", &mut memo);
-                assert_eq!((fills, values), (1, 1 + usize::from(projection)), "{features:?} {entry}");
+                let mut memo = HashMap::new();
+                let ramps = inlined_copies(&module, &point.function.body, "generator_ramp", &mut memo);
+                assert_eq!((fills, values, ramps), (1, 1 + usize::from(projection), 1), "{features:?} {entry}");
             }
         }
     }

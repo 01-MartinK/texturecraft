@@ -63,8 +63,18 @@ fn mask_read(layer: Operation, texel: LayerTexel, count: u32) -> StackRead {
     return StackRead(READ_NONE, e);
 }
 
-// The mask's next effect with what mask_read asked for
-fn mask_apply(layer: Operation, texel: LayerTexel, count: u32, sampled: vec4<f32>) {
+// Whether the mask's current effect is a generator whose ramp stack_apply computes
+fn mask_generator_step(count: u32) -> bool {
+    if stack_step >= count {
+        return false;
+    }
+
+    let e = layers[stack_start + stack_step];
+    return enable_generators && e.ids.y >= 40u && e.ids.y < 48u && (!enable_spatial_fields || e.spatial.y == 0u);
+}
+
+// The mask's next effect with what mask_read asked for; a generator's ramp from stack_apply
+fn mask_apply(layer: Operation, texel: LayerTexel, count: u32, sampled: vec4<f32>, generated: f32) {
     let e = layers[stack_start + stack_step];
     var mask = stack_value.x;
     let fetch = !stack_fetched && is_extended_effect(e.ids.y) && e.effects.w != 0u;
@@ -88,12 +98,8 @@ fn mask_apply(layer: Operation, texel: LayerTexel, count: u32, sampled: vec4<f32
     } else if enable_generators && e.ids.y >= 40u && e.ids.y < 48u {
         var ramp: f32;
         if !enable_spatial_fields || e.spatial.y == 0u {
-            // Each source the generator reads is a step of its own before its ramp
-            if generator_store_read(e, sampled) {
-                return;
-            }
-
-            ramp = generator_ramp(e, texel);
+            // Each source the generator reads was a step of its own before its ramp
+            ramp = generated;
         } else {
             ramp = filter_value(mask_field_base - 1u + e.spatial.y - 1u, texel.pixel).x;
         }
