@@ -101,7 +101,7 @@ craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "1f6c3a
 # Pen tablet input on every desktop, as `egui::Event::Touch` force (apps/texturecraft): XInput2 on X11 and Xwayland,
 # tablet v2 on native Wayland, AppKit on macOS, Windows Ink on Windows. DRAFT: pinned to storytold/craft-libs#6999
 # (stacked on #6783 and #6780) until they merge; then it moves to the one merged main rev.
-craft-tablet = { git = "https://github.com/storytold/craft-libs", rev = "22145698bd491aa5a5af75d373e064313cdae030", features = ["egui", "wayland"] }
+craft-tablet = { git = "https://github.com/storytold/craft-libs", rev = "ee27755c611b25c4ff7087a386780a3e27d31989", features = ["egui", "wayland"] }
 
 # egui 0.37 and winit: the suite's forks (storytold/egui, storytold/winit), as craft-libs pins them.
 [patch.crates-io]

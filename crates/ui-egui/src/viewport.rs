@@ -2245,9 +2245,10 @@ pub(crate) fn brush_cursor(app: &TextureCraftApp, ui: &Ui, rect: Rect, position:
     }
 }
 
-/// This frame's pen pressure (0..1), or 1 without a pen. Pressure arrives as touch force: the
+/// This frame's pen pressure (0..1), or 1 without a pen. Pressure arrives as touch force (the
 /// windowing layer reports it for Windows Ink pens, and in the browser for pens that send touch
-/// events (tablets and phones); other pens come through as a mouse.
+/// events) or, on the desktop, as the pen force craft-tablet's adapter reads; other pens come
+/// through as a mouse.
 /// shortcut: the windowing layer reports no pen tilt, so tilt can't drive the brush angle yet.
 pub fn pen_pressure(ui: &Ui) -> f32 {
     let pressure_id = egui::Id::unique("pen_pressure");
@@ -2304,6 +2305,12 @@ pub fn pen_pressure(ui: &Ui) -> f32 {
             1.0
         }
         _ => {
+            // The desktop pen craft-tablet reads (X11, Wayland, macOS) comes as the frame's pen force, not a touch
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(pressure) = craft_tablet::egui::pen_force(ui.ctx()) {
+                ui.data_mut(|data| *data.get_temp_mut_or(pressure_id, pressure) = pressure);
+                return pressure;
+            }
             let (primary_pressed, primary_active) =
                 ui.input(|input| (input.pointer.primary_pressed(), input.pointer.primary_down() || input.pointer.primary_released()));
 

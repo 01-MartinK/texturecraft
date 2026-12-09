@@ -91,8 +91,8 @@ fn a_light_pen_tap_paints_a_small_dab() {
     assert!(light > 0.0 && light < mouse * 0.25, "the tap keeps its contact pressure: {light} vs {mouse}");
 }
 
-/// The desktop app's pen adapter (craft-tablet's `egui::Tablet`, on X11, Wayland and macOS) sends each frame's pressure
-/// as a move of a touch that never starts or ends, and nothing once the pen lifts.
+/// The desktop app's pen adapter (craft-tablet's `egui::Tablet`, on X11, Wayland and macOS) hands each frame the pen's
+/// pressure as the frame's pen force, and none once the pen lifts.
 #[test]
 fn a_light_pen_through_the_tablet_adapter_thins_strokes() {
     let stroke_end = pos2(800.0, 500.0);
@@ -102,8 +102,7 @@ fn a_light_pen_through_the_tablet_adapter_thins_strokes() {
         if let Some(pressed) = button {
             events.push(Event::PointerButton { pos: position, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
         }
-        // After the window's own events, as the adapter appends it
-        events.push(Event::Touch { device_id: TouchDeviceId(0x7065_6e5f_7461_626c), id: TouchId(0), phase: TouchPhase::Move, pos: position, force: Some(0.2) });
+        craft_tablet::egui::set_pen_force(&harness.ctx, Some(0.2));
         harness.step();
     };
     let light = paint_2d(|harness| {
@@ -111,11 +110,12 @@ fn a_light_pen_through_the_tablet_adapter_thins_strokes() {
         for sample_index in 1..=8 {
             pen(harness, STROKE_START + (stroke_end - STROKE_START) * (sample_index as f32 / 8.0), None);
         }
+        craft_tablet::egui::set_pen_force(&harness.ctx, None);
         frame(harness, None, stroke_end, Some(false));
     });
     let mouse = stroke(None);
 
-    assert!(light > 0.0 && light < mouse * 0.5, "the adapter's touch force thins the stroke: {light} vs {mouse}");
+    assert!(light > 0.0 && light < mouse * 0.5, "the adapter's pen force thins the stroke: {light} vs {mouse}");
 }
 
 #[test]

@@ -33,6 +33,8 @@ craft-image-codecs = { workspace = true }
 
 # The OS UI language for the first run (MIT OR Apache-2.0; the browser asks `navigator.language`).
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The pen force craft-tablet's adapter hands each frame (`viewport.rs`); the desktop app starts the adapter.
+craft-tablet = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts"] }
 sys-locale = "0.3"
 # Help > Check for Updates and the check at start (updates_ui.rs).
