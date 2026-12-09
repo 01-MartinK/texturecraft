@@ -906,6 +906,12 @@ impl GpuLink {
         self.cpu_padding_pending || self.seam_padding_pending
     }
 
+    /// Whether a set the GPU composites waits for its padding map across UV seams: the worker
+    /// does not wake the window when it finishes, so the viewport polls meanwhile
+    pub(crate) fn seam_padding_pending(&self) -> bool {
+        self.seam_padding_pending
+    }
+
     pub(crate) fn compositor_status(&self) -> (&'static str, &'static str) {
         if let Some(preview) = &self.mask_preview {
             let compositor = &preview.compositor;

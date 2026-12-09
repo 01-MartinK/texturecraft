@@ -55,11 +55,14 @@ impl SeamCrossings {
     fn shown_pairs(&self, shift: u32) -> impl Iterator<Item = [u32; 2]> {
         let width = self.size.0.max(1);
         let display_width = (self.size.0 >> shift).max(1);
+        let display_height = (self.size.1 >> shift).max(1);
         let skipped = (1 << shift) - 1;
+
+        // An odd set size leaves a last texel column or row the halved display has no texel for
         self.pairs
             .iter()
             .map(move |&(texel, source)| ((texel % width, texel / width), source))
-            .filter(move |&((x, y), _)| x & skipped == 0 && y & skipped == 0)
+            .filter(move |&((x, y), _)| x & skipped == 0 && y & skipped == 0 && x >> shift < display_width && y >> shift < display_height)
             .map(move |((x, y), source)| [(y >> shift) * display_width + (x >> shift), source])
     }
 }
@@ -77,5 +80,22 @@ fn shown_channels(kind: DisplayKind, glossiness: bool) -> [Option<Channel>; 4] {
         DisplayKind::Lobes => [Some(CoatWeight), Some(CoatRoughness), Some(AnisotropyLevel), Some(AnisotropyAngle)],
         DisplayKind::Sheen => [Some(SheenColor), Some(SheenColor), Some(SheenColor), Some(SheenWeight)],
         DisplayKind::Extra => [Some(CoatNormal), Some(CoatNormal), Some(Transmission), None],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A set of odd width has no display texel for its last column or row once the display is halved
+    #[test]
+    fn a_halved_display_skips_the_texels_past_its_edge() {
+        // Texels (0, 0), (128, 0) and (0, 128) of a 129 x 129 set
+        let pairs = Arc::new(vec![(0, 5), (128, 6), (128 * 129, 7)]);
+        let crossings = SeamCrossings::new(pairs, (129, 129), (false, false, false));
+
+        assert_eq!(crossings.shown(1), vec![[0, 5]], "the display is 64 texels across and down");
+        assert_eq!(crossings.shown_count(1), 1);
+        assert_eq!(crossings.shown(0).len(), 3, "the full display shows every pair");
     }
 }

@@ -748,6 +748,9 @@ impl GpuCompositor {
         self.skip_below_once = true;
         if let Some(fields) = &mut self.generator_fields {
             fields.retain_texture_sets(0);
+
+            // The kernels' small buffers may be the ones that failed (their pipelines come from the pipeline cache)
+            fields.forget_kernels();
         }
 
         self.surfaces.clear();

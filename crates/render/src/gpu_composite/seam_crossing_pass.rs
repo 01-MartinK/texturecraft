@@ -95,10 +95,10 @@ impl SeamCrossingPass {
             return 0;
         }
 
-        // The set's earlier list is replaced, not added to
+        // The set's earlier list is replaced, not added to (its source words stay, `missing_words` counts them)
         // Only the pairs the display shows are uploaded
         let pairs = u64::try_from(crossings.shown_count(shift)).unwrap_or(u64::MAX);
-        ResidentCrossings::bytes_for(pairs, shift).saturating_sub(self.bytes(ts))
+        ResidentCrossings::bytes_for(pairs, shift).saturating_sub(self.resident.get(&ts).map_or(0, ResidentCrossings::bytes))
     }
 
     fn refused_reason(&self, crossings: &SeamCrossings, shift: u32) -> Option<&str> {

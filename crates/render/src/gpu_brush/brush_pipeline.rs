@@ -59,10 +59,15 @@ impl BrushPipeline {
     }
 
     /// Drop the generated library tip and every input the start cached: the surface covers, the
-    /// mesh (BVH) buffers, the depth and the projection image. A failed start may have left them
-    /// invalid, so the retry allocates them again
+    /// mesh (BVH) buffers, the depth, the projection image, the uploaded image tip and the spare
+    /// alpha the failed stroke left behind. A failed start may have left them invalid, so the
+    /// retry allocates them again
     pub(crate) fn forget_failed_start(&mut self) {
         self.library_tip = None;
+        self.image_tip = None;
+        if let Ok(mut spare) = self.spare_alpha.lock() {
+            *spare = None;
+        }
         self.clear_visibility();
     }
 
