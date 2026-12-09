@@ -9,6 +9,8 @@ pub(crate) use device_variants::DeviceVariants;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    use std::collections::HashMap;
+
     use super::super::packages::ShaderFlags;
     use super::pipeline_features::PipelineFeatures;
     use crate::gpu_composite::{GpuCompositor, oracle};
@@ -112,6 +114,67 @@ mod tests {
             }
         }
         naga_check("neighbourhood", &NeighbourhoodGpu::source(), &NeighbourhoodGpu::ENTRY_POINTS, &[Vec::new()]);
+    }
+
+    /// How many copies of function `target` `body` holds once a driver inlines every call
+    fn inlined_copies(module: &naga::Module, body: &naga::Block, target: &str, memo: &mut HashMap<naga::Handle<naga::Function>, usize>) -> usize {
+        let mut copies = 0;
+        for statement in body.iter() {
+            copies += match statement {
+                naga::Statement::Block(block) => inlined_copies(module, block, target, memo),
+                naga::Statement::If { accept, reject, .. } => inlined_copies(module, accept, target, memo) + inlined_copies(module, reject, target, memo),
+                naga::Statement::Switch { cases, .. } => cases.iter().map(|case| inlined_copies(module, &case.body, target, memo)).sum(),
+                naga::Statement::Loop { body, continuing, .. } => inlined_copies(module, body, target, memo) + inlined_copies(module, continuing, target, memo),
+                naga::Statement::Call { function, .. } if module.functions[*function].name.as_deref() == Some(target) => 1,
+                naga::Statement::Call { function, .. } => match memo.get(function) {
+                    Some(&copies) => copies,
+                    None => {
+                        let copies = inlined_copies(module, &module.functions[*function].body, target, memo);
+                        memo.insert(*function, copies);
+                        copies
+                    }
+                },
+                _ => 0,
+            };
+        }
+        copies
+    }
+
+    /// Drivers inline every call, so each call path from an entry point to the pattern library
+    /// is a copy of it: the masks, height masks, content and generator sources of both entry
+    /// points share one fill and one `value` call (two with the full projection package, whose
+    /// symmetry copies sample their own). AMD's Vulkan driver never finished the shader that held
+    /// about a dozen.
+    #[test]
+    #[allow(clippy::panic)] // A test: a variant that does not parse fails it
+    fn layer_shaders_hold_one_copy_of_the_fill_and_pattern_library() {
+        let typical = PipelineFeatures {
+            patterns: true,
+            authored_images: true,
+            built_in_image_fills: true,
+            generators: true,
+            curvature: true,
+            sampled_generator_inputs: true,
+            spatial: true,
+            mask_effects: true,
+            content_effects: true,
+            height_mask: true,
+            anchors: true,
+            ..PipelineFeatures::default()
+        };
+        for features in variants().into_iter().chain([typical]) {
+            let source = features.source(true, true, true);
+            let Ok(module) = naga::front::wgsl::parse_str(&source) else { panic!("{features:?} does not parse") };
+            let projection = features.packages.projection && !features.packages.projection_uv_images;
+            for entry in entry_points(features) {
+                let Some(point) = module.entry_points.iter().find(|point| point.name == entry) else { panic!("{features:?} has no {entry}") };
+                let mut memo = HashMap::new();
+                let fills = inlined_copies(&module, &point.function.body, "fill_value", &mut memo);
+                let mut memo = HashMap::new();
+                let values = inlined_copies(&module, &point.function.body, "value", &mut memo);
+                assert_eq!((fills, values), (1, 1 + usize::from(projection)), "{features:?} {entry}");
+            }
+        }
     }
 
     /// With asynchronous compiles a new program first answers GPU_PIPELINES_PENDING, leaving the
