@@ -8,6 +8,7 @@
 //! pixel to float accumulation buffers; [`GpuTracer::resolve`] runs the à-trous denoiser and tone
 //! maps into an RGBA8 texture, so the app shows renders without reading them back.
 
+use crate::buffer_init::BufferInit as _;
 use crate::cached_pipelines::CachedPipelines as _;
 
 use std::future::Future;
@@ -290,7 +291,7 @@ fn texture(binding: u32, view_dimension: wgpu::TextureViewDimension) -> wgpu::Bi
 }
 
 pub(crate) fn buffer(device: &wgpu::Device, label: &str, contents: &[u8]) -> wgpu::Buffer {
-    device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::STORAGE })
+    device.buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::STORAGE })
 }
 
 fn bits(v: Vec3, w: u32) -> [u32; 4] {

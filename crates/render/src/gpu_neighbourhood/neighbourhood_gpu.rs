@@ -1,7 +1,7 @@
 use super::{
-    APPLY_WORKGROUP, BOX_PASSES, BUDGET, Budget, BudgetGuard, DeviceExt, LINE_WORKGROUP, NeighbourhoodFilter, NeighbourhoodRegion, Params, Zeroable,
-    box_family, gather,
+    APPLY_WORKGROUP, BOX_PASSES, BUDGET, Budget, BudgetGuard, LINE_WORKGROUP, NeighbourhoodFilter, NeighbourhoodRegion, Params, Zeroable, box_family, gather,
 };
+use crate::buffer_init::BufferInit as _;
 use crate::cached_pipelines::CachedPipelines as _;
 
 #[derive(Clone)]
@@ -187,7 +187,7 @@ impl NeighbourhoodGpu {
         params: &Params,
         groups: [u32; 2],
     ) {
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniform = device.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_neighbourhood_params"),
             contents: bytemuck::bytes_of(params),
             usage: wgpu::BufferUsages::UNIFORM,

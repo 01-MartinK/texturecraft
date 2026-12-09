@@ -9,7 +9,6 @@ use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use texturecraft_core::{ChannelKind, Filter, HighpassSpace};
-use wgpu::util::DeviceExt;
 
 #[path = "gpu_neighbourhood_box.rs"]
 pub(crate) mod box_family;

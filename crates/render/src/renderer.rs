@@ -517,6 +517,9 @@ struct SetGpu {
     /// The maps are the previous size's material kept across a resize: even a one-texel map
     /// can hold a color other than the default texel
     retained_overview: bool,
+    /// The composite's seam occlusion output (`CompositeProgram::writes_seam_occlusion`) at the
+    /// display size, kept for partial updates like the maps
+    seam_occlusion: Option<wgpu::Texture>,
 }
 
 /// A full-size texture waiting for WebGPU's verdict on its allocation.
@@ -572,6 +575,7 @@ fn resize_overview(device: &wgpu::Device, queue: &wgpu::Queue, old: &SetGpu, tar
 fn install_display_seed(set: &mut SetGpu, textures: Vec<Tex>, device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler) {
     set.neutral_material = false;
     set.retained_overview = false;
+    set.seam_occlusion = None;
     for (i, texture) in textures.into_iter().enumerate() {
         set.mips_dirty[i] = if texture.mips > 1 { MipsDirty::All } else { MipsDirty::Clean };
         set.tex[i] = texture;
@@ -781,6 +785,9 @@ pub struct Renderer {
     /// Tests: this many next composite, mask preview, aux view or brush start attempts run out of GPU memory
     #[cfg(any(test, feature = "test-support"))]
     failing_gpu_attempts: u32,
+    /// Tests: this many next compositor builds in a composite or mask preview run out of GPU memory
+    #[cfg(any(test, feature = "test-support"))]
+    failing_compositor_builds: u32,
     /// The compositor compiles new pipelines on worker threads (`set_asynchronous_compile`)
     asynchronous_compile: bool,
     /// A preview or thumbnail renderer (`set_preview`)
@@ -1543,6 +1550,8 @@ impl Renderer {
             memory_budget: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             failing_gpu_attempts: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            failing_compositor_builds: 0,
             asynchronous_compile: false,
             preview: false,
             shared_test_pipelines: false,
@@ -1849,6 +1858,7 @@ impl Renderer {
                 written: retained,
                 neutral_material: false,
                 retained_overview: retained,
+                seam_occlusion: None,
             };
             if i < self.sets.len() {
                 self.sets[i] = gpu;
@@ -1916,10 +1926,17 @@ impl Renderer {
         let key = crate::gpu_brush::BrushPipelineKey::from_settings(&input.settings, input.alpha_image.is_some(), shared_surfaces, input.smudge.is_some());
         let pipelines = self.brush_compiles.get(device, &self.compiles, key, None)?.ok_or("The GPU brush pipelines are unavailable.")?;
         let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles, &self.material_cache_accounting);
-        let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile, self.preview));
+        let mut compositor = Self::take_compositor(&mut self.compositor, device, compile, self.preview)?;
         self.composite_inputs_changed = true;
         compositor.memory_budget = self.memory_budget.bytes();
-        let mut brush = self.brush.take().unwrap_or_else(|| crate::gpu_brush::BrushPipeline::new(device));
+        let mut brush = match Self::take_brush(&mut self.brush, device) {
+            Ok(brush) => brush,
+            Err(error) => {
+                // The compositor is fine: keep it for the retry
+                self.compositor = Some(compositor);
+                return Err(error);
+            }
+        };
         let stroke = crate::gpu_trace::scoped(device, "GPU brush startup", || {
             let (surface, coverage) = if uv_coverage_only {
                 (compositor.empty_surface_inputs(), Some(compositor.coverage_buffer(device, Some(&input.uv))?))
@@ -1944,6 +1961,11 @@ impl Renderer {
         if !matches!(stroke, Ok(Ok(_))) {
             brush.forget_failed_start();
         }
+
+        // The failed pickup may have left its micro atlas or field arrays uninitialized
+        if stroke.is_err() {
+            compositor.release_all_inputs();
+        }
         self.compositor = Some(compositor);
         self.brush = Some(brush);
         stroke?
@@ -1966,6 +1988,9 @@ impl Renderer {
     /// Drop the inputs a texture set no longer needs for GPU compositing.
     pub fn release_composite_inputs(&mut self, ts: usize) {
         self.cancel_pending_composites(ts);
+        if let Some(set) = self.sets.get_mut(ts) {
+            set.seam_occlusion = None;
+        }
         if let Some(compositor) = &mut self.compositor {
             compositor.release_inputs(ts);
             self.composite_inputs_changed = true;
@@ -2056,7 +2081,14 @@ impl Renderer {
         }
 
         let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles, &self.material_cache_accounting);
-        let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile, self.preview));
+        let mut compositor = match Self::take_compositor(&mut self.compositor, device, compile, self.preview) {
+            Ok(compositor) => compositor,
+            Err(error) => {
+                log::warn!("Texture set {ts}: {error}");
+                job.set(if crate::gpu_memory::is_out_of_memory(&error) { MaterialCacheState::Retry } else { MaterialCacheState::Refused });
+                return;
+            }
+        };
         self.composite_inputs_changed = true;
         compositor.memory_budget = self.memory_budget.bytes();
         compositor.make_room(ts);
@@ -2087,10 +2119,89 @@ impl Renderer {
         }
     }
 
+    /// Tests: the compositor the next GPU work takes, with its caches
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn compositor_slot(&mut self) -> &mut Option<GpuCompositor> {
+        &mut self.compositor
+    }
+
     /// Bytes of the GPU compositor's last update: its working buffer and its paint upload buffer.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn composite_update_bytes(&self) -> [u64; 2] {
         self.compositor.as_ref().map_or([0; 2], |compositor| compositor.update_bytes())
+    }
+
+    /// The cached compositor, or a new one built inside an error scope: its buffers are created
+    /// without a panic on failure ([`crate::buffer_init`]), so a lack of memory or a refusal
+    /// while building it comes back here and no compositor holding an invalid buffer is kept.
+    fn take_compositor(
+        slot: &mut Option<GpuCompositor>,
+        device: &wgpu::Device,
+        compile: (bool, bool, &Arc<crate::PipelineCompiles>, &Arc<crate::gpu_composite::MaterialCacheAccounting>),
+        preview: bool,
+    ) -> Result<GpuCompositor, String> {
+        match slot.take() {
+            Some(compositor) => Ok(compositor),
+            None => crate::gpu_trace::scoped(device, "GPU compositor setup", || Self::new_compositor(device, compile, preview)),
+        }
+    }
+
+    /// The GPU brush pipeline in `slot`, or a new one built inside an error scope: one whose
+    /// allocation failed is dropped with the error, so the brush's memory retry builds it again
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_brush(slot: &mut Option<crate::gpu_brush::BrushPipeline>, device: &wgpu::Device) -> Result<crate::gpu_brush::BrushPipeline, String> {
+        match slot.take() {
+            Some(brush) => Ok(brush),
+            None => crate::gpu_trace::scoped(device, "GPU brush setup", || crate::gpu_brush::BrushPipeline::new(device)),
+        }
+    }
+
+    /// Tests: a compositor build that runs out of GPU memory (`fail_next_compositor_builds`)
+    fn refuse_build_in_tests(&mut self) -> Result<(), String> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.compositor.is_none()
+            && let Some(left) = self.failing_compositor_builds.checked_sub(1)
+        {
+            self.failing_compositor_builds = left;
+            return Err(crate::gpu_memory::out_of_memory_error("a test compositor setup", "simulated"));
+        }
+
+        Ok(())
+    }
+
+    /// [`Self::take_compositor`] for the composite and mask preview loops
+    fn take_retrying_compositor(
+        &mut self,
+        device: &wgpu::Device,
+        compile: (bool, bool, &Arc<crate::PipelineCompiles>, &Arc<crate::gpu_composite::MaterialCacheAccounting>),
+    ) -> Result<GpuCompositor, String> {
+        self.refuse_build_in_tests()?;
+        Self::take_compositor(&mut self.compositor, device, compile, self.preview)
+    }
+
+    /// Whether a compositor that could not be built is tried once more: only a lack of memory is,
+    /// and only once. No compositor exists to release, so the renderer frees what it holds beside it.
+    fn retry_compositor_build(&mut self, error: &str, program: &CompositeProgram, retry: &mut Option<PaintRetry>) -> bool {
+        let failed = Err::<Result<(), String>, String>(error.to_string());
+        let Some(next) = PaintRetry::after_oom(&failed, program, 0).filter(|_| retry.is_none() && self.compositor.is_none()) else { return false };
+
+        *retry = Some(next);
+        self.capture_texture = None;
+        true
+    }
+
+    /// [`Self::take_compositor`], leaving the compositor in `slot`
+    fn ensure_compositor<'a>(
+        slot: &'a mut Option<GpuCompositor>,
+        device: &wgpu::Device,
+        compile: (bool, bool, &Arc<crate::PipelineCompiles>, &Arc<crate::gpu_composite::MaterialCacheAccounting>),
+        preview: bool,
+    ) -> Result<&'a mut GpuCompositor, String> {
+        if slot.is_none() {
+            *slot = Some(Self::take_compositor(slot, device, compile, preview)?);
+        }
+
+        slot.as_mut().ok_or_else(|| "The GPU compositor is missing.".to_string())
     }
 
     /// A compositor compiling on worker threads when `asynchronous`, and taking the tests' shared
@@ -2164,7 +2275,10 @@ impl Renderer {
         }
 
         let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles, &self.material_cache_accounting);
-        self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile, self.preview)).prewarm(device, program, priority);
+        match Self::ensure_compositor(&mut self.compositor, device, compile, self.preview) {
+            Ok(compositor) => compositor.prewarm(device, program, priority),
+            Err(error) => log::warn!("The composite pipelines are not prewarmed: {error}"),
+        }
     }
 
     /// Start compiling, on worker threads, the pipelines a live clone or smudge stroke on texture
@@ -2184,9 +2298,9 @@ impl Renderer {
             return Ok(true);
         }
 
+        self.refuse_build_in_tests()?;
         let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles, &self.material_cache_accounting);
-        let (ready, released_inputs) =
-            self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile, self.preview)).pipelines_ready(device, program);
+        let (ready, released_inputs) = Self::ensure_compositor(&mut self.compositor, device, compile, self.preview)?.pipelines_ready(device, program);
         self.composite_inputs_changed |= released_inputs;
         ready
     }
@@ -2247,6 +2361,14 @@ impl Renderer {
         result
     }
 
+    /// Whether `program` writes a display map whose texture is not the set's display size
+    fn redraw_resized(&self, ts: usize, program: &CompositeProgram) -> bool {
+        let Some(set) = self.sets.get(ts) else { return false };
+
+        let size = display_dims(set.size, set.shift);
+        DisplayKind::ALL.iter().zip(&set.tex).any(|(&kind, old)| program.writes_display(kind) && (old.texture.width(), old.texture.height()) != size)
+    }
+
     fn composite_with_retry(
         &mut self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
@@ -2257,8 +2379,29 @@ impl Renderer {
         wake: impl FnOnce() + Send + 'static,
     ) -> Result<(), String> {
         // New pipelines compile on worker threads: the set keeps its textures meanwhile
-        if self.asynchronous_compile && !self.composite_pipelines_ready(device, program)? {
-            return Err(crate::gpu_composite::GPU_PIPELINES_PENDING.into());
+        if self.asynchronous_compile {
+            let mut ready = self.composite_pipelines_ready(device, program);
+
+            // The first check builds the compositor: a lack of memory there is retried once, like the composite's
+            if let Err(error) = &ready
+                && self.retry_compositor_build(error, program, retry)
+            {
+                // Release staged maps before retrying their rows in the next frame
+                if let Some(job) = redraw.as_deref_mut() {
+                    let resized = self.redraw_resized(ts, program);
+                    job.maps.clear();
+                    job.next_row = 0;
+                    job.submission = None;
+                    job.in_place = !resized;
+                    wake();
+                    return Err(MATERIAL_REDRAW_PENDING.into());
+                }
+
+                ready = self.composite_pipelines_ready(device, program);
+            }
+            if !ready? {
+                return Err(crate::gpu_composite::GPU_PIPELINES_PENDING.into());
+            }
         }
 
         self.composite_inputs_changed = true;
@@ -2293,6 +2436,7 @@ impl Renderer {
             set.pending_seed = None;
             set.written = true;
             set.neutral_material = true;
+            set.seam_occlusion = None;
             set.retained_overview = false;
 
             // A replaced slot's earlier allocation failure no longer holds: later tiles may grow it
@@ -2315,7 +2459,12 @@ impl Renderer {
         // Recompose the whole set when a placeholder or overview texture needs replacement
         let resized =
             DisplayKind::ALL.iter().zip(&set.tex).any(|(&kind, old)| program.writes_display(kind) && (old.texture.width(), old.texture.height()) != size);
-        let region = if resized && !set.neutral_material { None } else { program.region };
+
+        // The seam occlusion output keeps the last composite's texels outside a partial update, so a new one is drawn whole
+        let wants_occlusion = program.writes_seam_occlusion();
+        let mut occlusion = set.seam_occlusion.clone().filter(|texture| wants_occlusion && (texture.width(), texture.height()) == size);
+        let fresh_occlusion = wants_occlusion && occlusion.is_none();
+        let region = if (resized && !set.neutral_material) || fresh_occlusion { None } else { program.region };
         let strip = redraw.as_ref().map(|job| {
             // Bound the command encoding and queued GPU work between two UI frames
             let rows = material_strip_rows(size);
@@ -2333,14 +2482,47 @@ impl Renderer {
         let compile = (self.asynchronous_compile, self.shared_test_pipelines, &compiles, &accounting);
         let budget = self.memory_budget.bytes();
         let textures = loop {
+            let mut compositor = match self.take_retrying_compositor(device, compile) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    if !self.retry_compositor_build(&error, program, retry) {
+                        return Err(error);
+                    }
+
+                    // Nothing was submitted yet, so no written texture needs invalidating
+                    if let Some(job) = redraw.as_deref_mut() {
+                        job.maps.clear();
+                        job.next_row = 0;
+                        job.submission = None;
+                        job.in_place = !resized;
+                        wake();
+                        return Err(MATERIAL_REDRAW_PENDING.into());
+                    }
+
+                    continue;
+                }
+            };
             let set = self.sets.get(ts).ok_or("texture set does not exist")?;
-            let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile, self.preview));
             compositor.memory_budget = budget;
             compositor.paint_word_limit = retry.as_ref().and_then(|retry| retry.word_limit);
             compositor.largest_paint_words = 0;
             compositor.make_room(ts);
             let result = crate::gpu_trace::scoped(device, "viewport GPU composite", || {
                 compositor.prewarm_surface(device, queue, ts, program)?;
+
+                // Allocated in the attempt, so running out of memory here is retried like the other allocations
+                if wants_occlusion && occlusion.is_none() {
+                    occlusion = Some(device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("tc_seam_occlusion"),
+                        size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rg32Uint,
+                        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    }));
+                }
                 let staged = redraw.as_ref().filter(|job| !job.maps.is_empty());
                 let in_place_redraw = redraw.as_ref().is_some_and(|job| job.in_place);
                 let prior = staged.map_or(&set.tex, |job| &job.maps);
@@ -2366,13 +2548,9 @@ impl Renderer {
                     })
                     .collect();
                 let targets: &[Tex; DisplayKind::ALL.len()] = maps.as_slice().try_into().map_err(|_| "The GPU display textures are missing.")?;
-                compositor.compose(
-                    (device, queue),
-                    program,
-                    (ts, set.size, set.shift, region),
-                    &targets.each_ref().map(|target| &target.texture),
-                    &mut submitted,
-                )?;
+                let textures: Vec<&wgpu::Texture> = targets.iter().map(|target| &target.texture).chain(occlusion.as_ref()).collect();
+                compositor.compose((device, queue), program, (ts, set.size, set.shift, region), &textures, &mut submitted)?;
+                compositor.pad_across_seams((device, queue), (ts, set.shift), program, region, &textures, &mut submitted)?;
                 maps.extend(set.tex.last().cloned());
                 compositor.make_room(ts);
                 Ok::<_, String>(maps)
@@ -2405,6 +2583,11 @@ impl Renderer {
                 compositor.release_all_inputs();
                 self.compositor = Some(compositor);
 
+                // A texture this attempt allocated may be invalid or half drawn: the next one allocates it again
+                if fresh_occlusion {
+                    occlusion = None;
+                }
+
                 // Restart at the first strip so releasing the failed staging maps leaves no skipped rows
                 // Retry in the displayed maps when their size matches to avoid a second full set
                 if let Some(job) = redraw.as_deref_mut() {
@@ -2427,6 +2610,11 @@ impl Renderer {
                 Err(error) => {
                     let slots = in_place.into_iter().enumerate().filter_map(|(slot, reused)| reused.then_some(slot));
                     self.invalidate_gpu_writes(ts, std::mem::take(&mut submitted), slots);
+
+                    // A failed composite may have left the seam occlusion output partly written
+                    if let Some(set) = self.sets.get_mut(ts) {
+                        set.seam_occlusion = None;
+                    }
                     return Err(error);
                 }
             }
@@ -2461,6 +2649,7 @@ impl Renderer {
                 }
             }
             set.tex = textures;
+            set.seam_occlusion = occlusion;
             set.pending.iter_mut().take(DisplayKind::ALL.len()).for_each(|slot| *slot = None);
             set.failed.iter_mut().take(DisplayKind::ALL.len()).for_each(|failed| *failed = false);
             set.pending_seed = None;
@@ -2521,7 +2710,10 @@ impl Renderer {
         program: &CompositeProgram,
     ) -> Result<Vec<f32>, (String, bool)> {
         let compile = (false, self.shared_test_pipelines, &self.compiles, &self.material_cache_accounting);
-        let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile, self.preview));
+        let mut compositor = Self::take_compositor(&mut self.compositor, device, compile, self.preview).map_err(|error| {
+            let out_of_memory = crate::gpu_memory::is_out_of_memory(&error);
+            (error, out_of_memory)
+        })?;
         self.composite_inputs_changed = true;
         compositor.set_asynchronous_compile(false);
         let band_height = rows.end - rows.start;
@@ -2595,9 +2787,19 @@ impl Renderer {
 
         // Budget eviction spares the active set but an allocation retry releases all cached inputs
         let tex = loop {
+            let mut compositor = match self.take_retrying_compositor(device, compile) {
+                Ok(compositor) => compositor,
+                Err(error) => {
+                    if !self.retry_compositor_build(&error, program, retry) {
+                        return Err(error);
+                    }
+
+                    reuse = false;
+                    continue;
+                }
+            };
             let set = self.sets.get(ts).ok_or("texture set does not exist")?;
             let old = set.tex.get(slot).ok_or("The GPU aux texture is missing.")?;
-            let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile, self.preview));
             self.composite_inputs_changed = true;
             compositor.memory_budget = budget;
             compositor.paint_word_limit = retry.as_ref().and_then(|retry| retry.word_limit);
@@ -2941,6 +3143,9 @@ impl Renderer {
         set.written = true;
         set.neutral_material = false;
         set.retained_overview = false;
+
+        // The seam occlusion output describes a GPU composite this tile replaces
+        set.seam_occlusion = None;
         if let Some(d) = set.mips_dirty.get_mut(kind_index) {
             d.include(CompositeRegion { min: [origin_x, origin_y], max: [origin_x + w, origin_y + h] });
         }
@@ -3118,6 +3323,12 @@ impl Renderer {
         self.brush.as_ref().is_some_and(crate::gpu_brush::BrushPipeline::has_covers)
     }
 
+    /// Tests: whether the GPU brush keeps its mesh (BVH) buffers
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn has_brush_rays(&self) -> bool {
+        self.brush.as_ref().is_some_and(crate::gpu_brush::BrushPipeline::has_rays)
+    }
+
     /// Tests: the side of the library alpha the GPU brush generated last
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn library_tip_side(&self) -> Option<u32> {
@@ -3129,6 +3340,13 @@ impl Renderer {
     #[cfg(any(test, feature = "test-support"))]
     pub fn fail_next_gpu_attempts(&mut self, attempts: u32) {
         self.failing_gpu_attempts = attempts;
+    }
+
+    /// Tests: make the next `builds` compositor builds of a composite or mask preview run out of GPU
+    /// memory (two outlast the one retry)
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_next_compositor_builds(&mut self, builds: u32) {
+        self.failing_compositor_builds = builds;
     }
 
     /// Drop the view sources [`Renderer::draw_aux_view`] uploaded (the aux view is no longer shown).
@@ -4432,6 +4650,137 @@ mod tests {
         assert!(retried > 0 && retried <= whole / 2, "the retry's window {retried} is not half of {whole}");
         h.renderer.composite_on_gpu(&h.device, &h.queue, 0, &program).unwrap();
         assert_eq!(h.renderer.compositor.as_ref().unwrap().largest_paint_words, whole, "the next composite binds what the device binds again");
+    }
+
+    /// A compositor that runs out of memory while it is built is built once more, as a composite
+    /// that runs out of memory is composited once more; a second refusal is the error
+    #[test]
+    fn a_compositor_build_out_of_gpu_memory_is_retried_once() {
+        let Some(mut h) = Headless::for_required_tests() else { return };
+        let mut project = texturecraft_core::Project::new("Build retry", "builtin:plane");
+        project.texture_sets.push(texturecraft_core::TextureSet::new("Plane", 0, 64));
+        let id = project.alloc_id();
+        let color = texturecraft_core::Source::Uniform([0.6, 0.3, 0.2]);
+        let fill = texturecraft_core::Fill { sources: [(texturecraft_core::Channel::BaseColor, color)].into(), ..Default::default() };
+        let mut layer = texturecraft_core::Layer::new(id, "Fill", texturecraft_core::LayerKind::Fill(fill), &[texturecraft_core::Channel::BaseColor]);
+        layer.mask = Some(texturecraft_core::Mask::new(texturecraft_core::MaskBackground::White));
+        project.insert_layer(0, layer, None, false).unwrap();
+        let material = crate::gpu_composite::CompositeProgram::try_compile_region(&project, &Default::default(), 0, None).unwrap();
+        let mask = crate::gpu_composite::CompositeProgram::try_compile_mask_preview(&project, &Default::default(), 0, id, None, None).unwrap();
+        h.renderer.set_texture_sets(&h.device, &h.queue, &[((64, 64), 0)], 1);
+        for (label, program) in [("composite", &material), ("mask preview", &mask)] {
+            *h.renderer.compositor_slot() = None;
+            h.renderer.fail_next_compositor_builds(1);
+
+            let result = h.renderer.composite_on_gpu(&h.device, &h.queue, 0, program);
+
+            assert_eq!(result, Ok(()), "the {label} builds its compositor again");
+            assert_eq!(h.renderer.failing_compositor_builds, 0, "the {label} met the refusal");
+            assert!(h.renderer.compositor.is_some());
+
+            *h.renderer.compositor_slot() = None;
+            h.renderer.fail_next_compositor_builds(2);
+
+            let error = h.renderer.composite_on_gpu(&h.device, &h.queue, 0, program).unwrap_err();
+
+            assert!(crate::gpu_memory::is_out_of_memory(&error), "the {label}: {error}");
+            assert!(h.renderer.compositor.is_none(), "the {label} keeps no compositor it could not build");
+
+            // The viewport checks its pipelines first, which builds the compositor
+            h.renderer.set_asynchronous_compile(true);
+            h.renderer.fail_next_compositor_builds(1);
+            let started = std::time::Instant::now();
+            let result = loop {
+                let result = h.renderer.composite_on_gpu(&h.device, &h.queue, 0, program);
+                if result.as_ref().err().map(String::as_str) != Some(crate::gpu_composite::GPU_PIPELINES_PENDING) {
+                    break result;
+                }
+
+                assert!(started.elapsed() < std::time::Duration::from_secs(30), "the {label} never finished compiling");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            };
+
+            assert_eq!(result, Ok(()), "the {label} checks its pipelines with a compositor built again");
+            assert_eq!(h.renderer.failing_compositor_builds, 0, "the {label} met the refusal");
+
+            *h.renderer.compositor_slot() = None;
+            h.renderer.fail_next_compositor_builds(2);
+            let error = h.renderer.composite_on_gpu(&h.device, &h.queue, 0, program).unwrap_err();
+
+            assert!(crate::gpu_memory::is_out_of_memory(&error), "the {label}: {error}");
+            h.renderer.set_asynchronous_compile(false);
+        }
+    }
+
+    /// A staged redraw that resumes without a compositor frees its staged maps before the build is
+    /// retried, and draws its rows again on the next frame
+    #[test]
+    fn a_compositor_build_retry_releases_the_staged_redraw() {
+        let Some(mut h) = Headless::for_required_tests() else { return };
+        let mut project = texturecraft_core::Project::new("Staged build retry", "builtin:plane");
+        project.texture_sets.push(texturecraft_core::TextureSet::new("Plane", 0, 64));
+        let id = project.alloc_id();
+        let color = texturecraft_core::Source::Uniform([0.6, 0.3, 0.2]);
+        let fill = texturecraft_core::Fill { sources: [(texturecraft_core::Channel::BaseColor, color)].into(), ..Default::default() };
+        let layer = texturecraft_core::Layer::new(id, "Fill", texturecraft_core::LayerKind::Fill(fill), &[texturecraft_core::Channel::BaseColor]);
+        project.insert_layer(0, layer, None, false).unwrap();
+        let program = crate::gpu_composite::CompositeProgram::try_compile_region(&project, &Default::default(), 0, None).unwrap();
+        h.renderer.set_texture_sets(&h.device, &h.queue, &[((64, 64), 0)], 1);
+        h.renderer.set_asynchronous_compile(true);
+        let mut job = MaterialRedraw::default();
+        job.maps = vec![Tex::new(&h.device, "tc_staged_test", 64, 64, display_format(DisplayKind::BaseColor), 1)];
+        job.next_row = 32;
+        *h.renderer.compositor_slot() = None;
+        h.renderer.fail_next_compositor_builds(1);
+        let woken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wake = woken.clone();
+
+        let result =
+            h.renderer.composite_step(&h.device, &h.queue, 0, &program, Some(&mut job), move || wake.store(true, std::sync::atomic::Ordering::Relaxed));
+
+        assert_eq!(result, Err(MATERIAL_REDRAW_PENDING.to_string()));
+        assert!(job.maps.is_empty(), "the staged maps are released before the build is retried");
+        assert_eq!(job.next_row, 0, "the redraw starts again at its first row");
+        assert!(woken.load(std::sync::atomic::Ordering::Relaxed), "the next frame is requested");
+        h.renderer.set_asynchronous_compile(false);
+    }
+
+    /// A compositor whose buffers the device refuses is an error of its own, and none is kept
+    #[test]
+    fn a_compositor_whose_allocations_fail_is_reported_and_not_kept() {
+        let Some(_gpu) = Headless::for_required_tests() else { return };
+
+        // Drop the private device before releasing the shared GPU test turn
+        // Its buffer limit prevents allocation of the compositor's 16 KiB sRGB lookup
+        let adapter = crate::headless::adapter().unwrap();
+        let limits = wgpu::Limits { max_buffer_size: 4096, max_storage_buffer_binding_size: 4096, ..adapter.limits() };
+        let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() })).unwrap();
+        let (compiles, cache_bytes) = (Arc::new(crate::PipelineCompiles::default()), Arc::default());
+        let mut slot = None;
+
+        let error = Renderer::take_compositor(&mut slot, &device, (false, false, &compiles, &cache_bytes), false).err().unwrap();
+
+        assert!(crate::gpu_memory::is_device_error(&error), "{error}");
+        assert!(slot.is_none());
+    }
+
+    /// A brush pipeline whose buffers the device refuses is an error of its own, and none is kept
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_brush_pipeline_whose_allocations_fail_is_reported_and_not_kept() {
+        let Some(_gpu) = Headless::for_required_tests() else { return };
+
+        // Drop the private device before releasing the shared GPU test turn
+        // Its buffer limit prevents allocation of the pipeline's 12-byte empty cover list
+        let adapter = crate::headless::adapter().unwrap();
+        let limits = wgpu::Limits { max_buffer_size: 8, max_storage_buffer_binding_size: 8, ..adapter.limits() };
+        let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() })).unwrap();
+        let mut slot = None;
+
+        let error = Renderer::take_brush(&mut slot, &device).err().unwrap();
+
+        assert!(crate::gpu_memory::is_device_error(&error), "{error}");
+        assert!(slot.is_none());
     }
 
     /// The mask view shows a large set at its display size, halved only by the display shift or

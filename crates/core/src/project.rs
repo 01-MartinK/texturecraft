@@ -224,7 +224,7 @@ impl TextureSet {
             normal_mixing: NormalMixing::Combine,
             ao_mixing: AoMixing::Multiply,
             height_to_normal: HeightToNormalMethod::Smooth,
-            uv_padding: UvPaddingMode::Space3d,
+            uv_padding: UvPaddingMode::Space2d,
             height_strength: 1.0,
             bake: BakeSettings::default(),
             baked: BTreeSet::new(),

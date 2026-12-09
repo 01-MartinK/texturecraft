@@ -1665,6 +1665,7 @@ fn dithering_is_ordered_and_keeps_the_average() {
 fn padding_past_a_seam_takes_the_far_island_except_for_normals() {
     // Two islands of one 3D edge: the left one's right side (x = 12) is the right one's left side (x = 20)
     let mut fx = Fx::new(&default_channels());
+    fx.project.texture_sets[0].uv_padding = UvPaddingMode::Space3d;
     fx.coverage = (0..RES * RES).map(|i| matches!(i % RES, 4..=11 | 20..=27)).collect();
     fx.set_all(Channel::Roughness, |x, _| [if x < 16 { 0.2 } else { 0.8 }; 3]);
     fx.set_all(Channel::Normal, |x, _| if x < 16 { [0.3, 0.5, 0.9] } else { [0.7, 0.5, 0.9] });

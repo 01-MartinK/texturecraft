@@ -84,9 +84,16 @@ impl DisplayPadding {
             .min_by_key(|&(sx, sy)| (sx.abs_diff(x).max(sy.abs_diff(y)), sy, sx))
     }
 
-    /// Seam continuation needs the CPU when the atlas has uncovered texels.
+    /// Whether the set pads across UV seams: its atlas has uncovered texels and its padding is 3D.
     pub fn needs_seam_padding(&self) -> bool {
         self.seam_geometry.is_some()
+    }
+
+    /// The padding texels that continue across a seam, with their sources (`PaddingMaps::crossed`),
+    /// once the dense map exists; None before then, without waiting for it, or without seam padding
+    pub fn seam_crossings(&self) -> Option<Arc<Vec<(u32, u32)>>> {
+        self.seam_geometry.as_ref()?;
+        self.dense.get().map(|maps| Arc::clone(&maps.crossed))
     }
 
     /// Whether every texel has a surface sample and the display needs no padding.
@@ -103,6 +110,19 @@ impl DisplayPadding {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn is_ready(&self) -> bool {
         self.mixed.is_none() || self.dense.get().is_some() || self.worker_failed.get().is_some()
+    }
+
+    /// Whether the dense map is being built on a worker
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn is_building(&self) -> bool {
+        self.worker_started && !self.is_ready()
+    }
+
+    /// Whether any padding map is being built on a worker, also one of a padding that was replaced
+    /// meanwhile and keeps its memory until the worker ends: one map builds at a time
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn any_building() -> bool {
+        crate::worker_admission::WorkerAdmission::any_running()
     }
 
     /// Why the worker failed, for the session log, when it did
@@ -130,7 +150,9 @@ impl DisplayPadding {
         let seam_geometry = self.seam_geometry.as_ref().map(Arc::downgrade);
         let failed = Arc::clone(&self.worker_failed);
         self.worker_started = true;
+        let admission = crate::worker_admission::WorkerAdmission::admit();
         rayon::spawn(move || {
+            let _admission = admission;
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let (Some(dense), Some(gbuf)) = (dense.upgrade(), gbuf.upgrade()) else { return };
                 let seam_geometry = seam_geometry.and_then(|geometry| geometry.upgrade());
@@ -194,6 +216,7 @@ mod tests {
         let mesh = Arc::new(texturecraft_geom::primitives::sphere(1.0, 8, 4));
         let set = TextureSet::new("t", 0, 64);
         let mut gbuf = UvGBuffer::new(&mesh, 0, 64, 64);
+
         // Uncover the first texel so the coverage is mixed whatever the sphere's UVs cover
         gbuf.tri[0] = NO_TRI;
         let gbuf = Arc::new(gbuf);
@@ -204,6 +227,22 @@ mod tests {
     /// A map builder that panics, as hostile coverage data might make the real one do
     fn panicking_build(_: &UvGBuffer, _: (u32, u32), _: Option<&DisplaySeamGeometry>) -> PaddingMaps {
         panic!("injected failure")
+    }
+
+    /// A padding replaced while its map builds (another UV padding mode, a resized set) leaves
+    /// the worker running: it still counts, so no second map starts beside it
+    #[test]
+    fn a_replaced_padding_keeps_its_worker_counted() {
+        let worker = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+
+        // The worker runs nothing until the closure returns
+        worker.install(|| {
+            let mut padding = mixed_padding();
+            padding.prepare_on_worker();
+            drop(padding);
+
+            assert!(DisplayPadding::any_building());
+        });
     }
 
     /// A panic on the worker must not abort the process or leave the set waiting forever: the

@@ -48,6 +48,10 @@ pub struct CompositeProgram {
     pub(super) display_outputs: u32,
     pub(super) glossiness: bool,
     pub(super) mix_baked_ao: bool,
+    /// The set has an Ambient Occlusion channel, which the Orm map shows times the baked occlusion
+    pub(super) ambient_occlusion: bool,
+    /// The padding texels the display continues across UV seams after the composite
+    pub(super) seam_crossings: Option<super::SeamCrossings>,
     pub(super) mask_preview: bool,
     pub(super) mask_layer: u32,
     /// The first operation of each draw of a layer with a mask, with the draw's placement
@@ -86,6 +90,9 @@ impl CompositeProgram {
             && (!self.filters.stages.is_empty() || self.needs_surface)
             && self.filters.stages.iter().all(|stage| !stage.whole)
             && !self.micro.captures_anchors()
+
+            // Strips would each start a new seam occlusion output, which a copy reads across them
+            && !self.writes_seam_occlusion()
     }
 
     pub(crate) fn output(&self) -> super::CompositeOutput {
@@ -381,6 +388,28 @@ impl CompositeProgram {
     pub fn set_coverage(&mut self, coverage: Arc<UvGBuffer>, radius: u32) {
         self.retry_identity.take();
         self.coverage = Some((coverage, if self.mask_preview || self.is_thumbnail() { 0 } else { radius.min(MAX_PADDING_SEARCH_RADIUS) }));
+    }
+
+    /// Continue the display's island padding across UV seams as the CPU display does
+    /// (`compose::pad_tiles`): after the composite, each `crossed` padding texel of the `size` set
+    /// (`PaddingMaps::crossed`, texel and source indices) takes its source's value in every channel
+    /// that pads across seams. Call after `set_surface_inputs`, which says whether the Orm map mixes
+    /// in a baked occlusion.
+    pub fn set_seam_crossings(&mut self, crossed: Arc<Vec<(u32, u32)>>, size: (u32, u32)) {
+        self.retry_identity.take();
+        let mixes_baked_ao = self.mix_baked_ao && self.baked.as_ref().is_some_and(|baked| baked.maps[0].is_some());
+        let crossings = super::SeamCrossings::new(crossed, size, (self.glossiness, mixes_baked_ao, self.ambient_occlusion));
+
+        // The padding texel's bake and each source's occlusion, kept apart for the copy
+        if crossings.occlusion {
+            self.display_outputs |= super::SEAM_OCCLUSION_OUTPUT;
+        }
+        self.seam_crossings = Some(crossings);
+    }
+
+    /// Whether the composite also writes the seam copy's occlusion inputs ([`Self::set_seam_crossings`])
+    pub(crate) fn writes_seam_occlusion(&self) -> bool {
+        self.display_outputs & super::SEAM_OCCLUSION_OUTPUT != 0
     }
 
     /// Resolve named images used by authored fills, decals and Tile Generators, and the
@@ -965,6 +994,8 @@ impl CompositeProgram {
             display_outputs,
             glossiness: set.has_channel(Channel::Glossiness),
             mix_baked_ao: set.ao_mixing == texturecraft_core::AoMixing::Multiply,
+            ambient_occlusion: set.has_channel(Channel::AmbientOcclusion),
+            seam_crossings: None,
             mask_preview: false,
             mask_layer: 0,
             mask_layers,
@@ -1071,6 +1102,8 @@ impl CompositeProgram {
             display_outputs: display_bit(DisplayKind::BaseColor),
             glossiness: false,
             mix_baked_ao: false,
+            ambient_occlusion: false,
+            seam_crossings: None,
             mask_preview: true,
             mask_layer: 0,
             mask_layers: Vec::new(),

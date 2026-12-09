@@ -16,6 +16,7 @@
 
 pub mod bake_overlay;
 pub mod bake_visualization;
+pub mod buffer_init;
 mod cached_pipelines;
 pub mod cage_geometry;
 mod cage_gpu;
@@ -67,6 +68,7 @@ pub mod trace;
 
 pub use bake_overlay::BakeOverlay;
 pub use bake_visualization::BakeVisualization;
+pub use buffer_init::BufferInit;
 pub use cage_geometry::CageGeometry;
 pub use neutral_material::NeutralMaterial;
 pub use overlay_quad::OverlayQuad;

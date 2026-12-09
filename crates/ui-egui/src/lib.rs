@@ -70,8 +70,11 @@ mod generator_section_rows;
 mod generator_slot;
 mod generator_wear_rows;
 pub mod gpu;
+pub mod gpu_incident;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod gpu_port_gate;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod gpu_reset;
 mod gray_slider;
 mod grid_tile;
 #[cfg(not(target_arch = "wasm32"))]
@@ -443,6 +446,12 @@ pub struct TextureCraftApp {
     project_name_editor_opening: Option<u64>,
     #[cfg(not(target_arch = "wasm32"))]
     autosave_notice: autosave_notice::AutosaveNotice,
+    /// Raised by the viewport device's lost callback when the driver reset the GPU (`gpu_reset`)
+    #[cfg(not(target_arch = "wasm32"))]
+    device_lost: Arc<std::sync::atomic::AtomicBool>,
+    /// What to tell the user and reopen after a driver reset, for the host to act on
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_reset: Option<gpu_reset::GpuReset>,
     /// The brightness and accent the style was last built for.
     styled: Option<(theme::Brightness, theme::Accent)>,
     /// Whether the window had focus last frame.
@@ -520,7 +529,8 @@ impl TextureCraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         texturecraft_engine::bake::install_gpu_tracer(Arc::new(texturecraft_render::gpu_bake::GpuBaker::new()));
         let activity = Arc::<user_activity::UserActivity>::default();
-        let (gpu, gpu_error) = match cc.wgpu_render_state.as_ref().map(|rs| gpu::init(rs, &cc.egui_ctx, activity.clone())).transpose() {
+        let device_lost = Arc::<std::sync::atomic::AtomicBool>::default();
+        let (gpu, gpu_error) = match cc.wgpu_render_state.as_ref().map(|rs| gpu::init(rs, &cc.egui_ctx, activity.clone(), device_lost.clone())).transpose() {
             Ok(gpu) => (gpu, None),
             Err(error) => {
                 session.log.error("GPU", error.clone());
@@ -626,6 +636,10 @@ impl TextureCraftApp {
             project_name_editor_opening: None,
             #[cfg(not(target_arch = "wasm32"))]
             autosave_notice: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            device_lost,
+            #[cfg(not(target_arch = "wasm32"))]
+            gpu_reset: None,
             styled: None,
             focused: true,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1424,6 +1438,12 @@ impl TextureCraftApp {
 impl eframe::App for TextureCraftApp {
     /// A drag that holds the pointer reads the pointer's moves as moves of a pointer no screen edge stops
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // First, before anything uses the GPU: a driver reset saves the project for the host to restart with
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.gpu_was_reset() {
+            return;
+        }
+
         self.poll_paint_release(ctx);
         self.paint_release.order_input(raw_input, ctx, self.session.project_id);
         self.before_input(ctx);
@@ -1443,6 +1463,11 @@ impl eframe::App for TextureCraftApp {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.gpu_was_reset() {
+            return;
+        }
+
         let logic_start_ms = now_ms();
         let now = ctx.input(|input| input.time);
         let frame_seconds = (now - self.last_time) as f32;
@@ -1599,6 +1624,11 @@ impl eframe::App for TextureCraftApp {
 
     #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.gpu_was_reset() {
+            return;
+        }
+
         let ctx = ui.ctx().clone();
         self.histograms.shown = false;
         let ui_start_ms = now_ms();
@@ -1682,6 +1712,10 @@ impl eframe::App for TextureCraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             self.run_file_dialog_answers();
         }
+
+        // A device lost while this frame ran: the host restarts before the frame is painted
+        #[cfg(not(target_arch = "wasm32"))]
+        self.gpu_was_reset();
     }
 }
 

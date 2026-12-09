@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use texturecraft_texel::{TILE, TileImage};
-use wgpu::util::DeviceExt;
 
 mod quick_mask_alpha;
 mod quick_mask_gpu;

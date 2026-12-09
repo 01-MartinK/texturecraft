@@ -122,6 +122,12 @@ impl GeneratorFieldsGpu {
         Self { kernels: None, empty, built: BTreeMap::new() }
     }
 
+    /// Drop the kernels so the next build makes them anew: an allocation that failed while they
+    /// were made left an invalid buffer in them
+    pub(crate) fn forget_kernels(&mut self) {
+        self.kernels = None;
+    }
+
     /// Drop the fields of texture sets from `count` on
     pub(crate) fn retain_texture_sets(&mut self, count: usize) {
         self.built.retain(|&(ts, _), _| ts < count);

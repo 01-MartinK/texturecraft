@@ -270,8 +270,8 @@ width and preserve the texture set's aspect ratio.
 `textureSet.settings {ts: 0, normalMixing: "replace", aoMixing: "none",
 heightToNormal: "sharp", uvPadding: "3d"}` changes those four settings in one
 undo step. `textureSet.inspect {ts: 0}` reports the size, settings and channels.
-Across-seam padding is the default for new sets. Older sets without a padding
-mode keep island-edge padding.
+Island-edge padding is the default for new sets and for older sets without a
+padding mode; sets saved with across-seam padding keep it.
 
 `textureSet.channels {ts: 0, add: ["user0"]}` adds a stored, exportable channel.
 Use `remove` to remove channels and `allSets: true` to apply the same edits to

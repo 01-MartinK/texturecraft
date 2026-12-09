@@ -874,11 +874,14 @@ fn write_capture(index: u32, value: vec4<f32>) {
     output[at + 3u] = bitcast<u32>(value.w);
 }
 
+// The output after the display maps for padding copied across UV seams (SEAM_OCCLUSION_OUTPUT in Rust): two words
+const SEAM_OCCLUSION_KIND: u32 = 8u;
+
 fn display_index(kind: u32, index: u32) -> u32 {
     // Normal and Height need two words per texel while other active outputs need one
     let earlier = params.program.z & ((1u << kind) - 1u);
     let offset = countOneBits(earlier) + countOneBits(earlier & 12u);
-    return offset * params.band.w + select(index, 2u * index, kind == 2u || kind == 3u);
+    return offset * params.band.w + select(index, 2u * index, kind == 2u || kind == 3u || kind == SEAM_OCCLUSION_KIND);
 }
 
 // Resolve equal padding distances in the CPU search's row-major order
@@ -1432,5 +1435,11 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         let signed_xy = quantized_color(lobe_colors[3]).xy * 2.0 - 1.0;
         let packed = vec2<u32>(clamp(128.0 + 127.0 * signed_xy, vec2(0.0), vec2(255.0)) + 0.5);
         output[display_index(7u, index)] = packed.x | (packed.y << 8u) | ((to_u16(lobe_values[7]) >> 8u) << 16u) | (udim_extra_scale(sample_pixel) << 24u);
+    }
+    if writes_display(SEAM_OCCLUSION_KIND) {
+        // A copy across a seam multiplies its source's occlusion channel by this texel's own bake
+        let occlusion = display_index(SEAM_OCCLUSION_KIND, index);
+        output[occlusion] = bitcast<u32>(display_ao);
+        output[occlusion + 1u] = bitcast<u32>(f32(to_u16(scalars[1])) / 65535.0);
     }
 }

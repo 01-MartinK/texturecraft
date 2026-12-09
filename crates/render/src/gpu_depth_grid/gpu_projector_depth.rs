@@ -2,9 +2,9 @@
 //! raster's own setup (`GridSetup`) and to its rules, on every cell of the grid: no coarser grid
 //! for a mesh whose triangles cover many cells.
 
+use crate::buffer_init::BufferInit as _;
 use crate::cached_pipelines::CachedPipelines as _;
 use texturecraft_compose::projector_depth::{EDGE_TOLERANCE, MAX_SLOPE, MIN_SCREEN_AREA};
-use wgpu::util::DeviceExt;
 
 use super::GridJob;
 
@@ -131,7 +131,7 @@ impl GpuProjectorDepth {
         let init = |label: &str, contents: &[u8]| {
             // A binding needs at least one element
             let contents = if contents.is_empty() { &[0; 16][..] } else { contents };
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::STORAGE })
+            device.buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage: wgpu::BufferUsages::STORAGE })
         };
         let scratch = |label: &str, size: u64| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -141,7 +141,7 @@ impl GpuProjectorDepth {
                 mapped_at_creation: false,
             })
         };
-        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let uniform = device.buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("tc_projector_depth_params"),
             contents: bytemuck::cast_slice(&params),
             usage: wgpu::BufferUsages::UNIFORM,
