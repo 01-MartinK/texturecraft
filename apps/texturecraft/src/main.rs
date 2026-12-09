@@ -620,7 +620,14 @@ fn main() {
                 notice_shown_in_window.store(previous_nightly_unclean, std::sync::atomic::Ordering::Relaxed);
             }
             let tablet = craft_tablet::egui::Tablet::start(&cc.egui_ctx, cc.winit_window().cloned(), craft_tablet::egui::Options::new("texturecraft"));
-            Ok(Box::new(Shell { app, window_frame: frame_guard, exit_hook: Some(Box::new(finish_at_exit)), tablet: Some(tablet), restart_options, restart_host }))
+            Ok(Box::new(Shell {
+                app,
+                window_frame: frame_guard,
+                exit_hook: Some(Box::new(finish_at_exit)),
+                tablet: Some(tablet),
+                restart_options,
+                restart_host,
+            }))
         }),
     );
 
