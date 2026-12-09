@@ -36,6 +36,9 @@ Windows export directory handles use winx (Apache-2.0 WITH LLVM-exception).
 Native shader caching uses dirs (MIT OR Apache-2.0).
 Copyright (c) 2018-2019 dirs-rs contributors.
 
+Windows project loading uses cap-primitives (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT).
+Source: https://github.com/bytecodealliance/cap-std
+
 Native eyedropper components:
 - raw-window-handle — MIT OR Apache-2.0 OR Zlib. Copyright (c) 2019, 2020 Osspial.
 - winsafe — MIT. Copyright (c) 2019-present, Rodrigo Cesar de Freitas Dias.
