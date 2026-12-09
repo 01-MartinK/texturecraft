@@ -12,7 +12,7 @@ fn stack_effect_color(op: Operation, c: vec3<f32>, channel: u32, surface: Surfac
 
 // The prepare pass writes the optional input value in the sixth field word
 fn stage_input_value(op: Operation, texel: LayerTexel) -> f32 {
-    return base_content(op, texel).x;
+    return layer_source(op, texel, READ_CONTENT).x;
 }
 
 // Handle coverage changes before applying the content effect's opacity

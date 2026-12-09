@@ -28,7 +28,7 @@
 //!   `stack_mask_effect` (or directly in composite_mask_effects.wgsl);
 //!   flags go in `op.ext[2] & STACK_OP_BITS`, numbers in the side table (`pack_params`).
 //! - Inputs: set `FilterStage::input` to the source operation's index plus one; the prepare pass
-//!   then writes the source's base content (`base_content(op, texel).x`, what `stage_input_value`
+//!   then writes the source's base content (`layer_source(op, texel, READ_CONTENT).x`, what `stage_input_value`
 //!   in this WGSL file gives point operations; one call site keeps the prepare pass small) into the field's sixth word and
 //!   every field of the program grows to six words (`FilterPlan::field_words`). Images go through
 //!   `MaterialImages::register_image(name, ImageUse::Material)`.
@@ -59,7 +59,7 @@ fn stack_content_effect(effect: Operation, content: vec4<f32>, channel: u32, tex
 }
 
 fn stack_mask_effect(effect: Operation, mask: f32, texel: LayerTexel) -> f32 { return stack_scalar_filter(effect, mask); }
-fn stage_input_value(op: Operation, texel: LayerTexel) -> f32 { return base_content(op, texel).x; }
+fn stage_input_value(op: Operation, texel: LayerTexel) -> f32 { return layer_source(op, texel, READ_CONTENT).x; }
 fn stack_soft_compare(op: Operation, mask: f32) -> f32 { return mask; }
 fn stack_color_selection(effect: Operation, texel: LayerTexel) -> vec2<f32> { return vec2(0.0, 1.0); }";
 

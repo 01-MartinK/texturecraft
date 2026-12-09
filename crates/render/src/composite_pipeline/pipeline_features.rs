@@ -156,8 +156,8 @@ impl PipelineFeatures {
             ),
             include(
                 self.sampled_generator_inputs,
-                "fn generator_source_value(index: u32, texel: LayerTexel) -> vec3<f32> {\n                     return fill_value(layers[index], texel.uv, texel.surface, false).xyz;\n                 }",
-                "fn generator_source_value(index: u32, texel: LayerTexel) -> vec3<f32> { return layers[index].low.xyz; }",
+                "const GENERATOR_SAMPLED_INPUTS: bool = true;",
+                "const GENERATOR_SAMPLED_INPUTS: bool = false;",
             ),
             include(
                 self.generator_controls,
@@ -172,7 +172,7 @@ impl PipelineFeatures {
             include(
                 self.generators,
                 include_str!("../shaders/composite_generators.wgsl"),
-                "fn generator_ramp(effect: Operation, texel: LayerTexel) -> f32 { return 0.0; }\n                 fn finish_generator(effect: Operation, ramp: f32) -> f32 { return ramp; }",
+                "fn generator_ramp(effect: Operation, texel: LayerTexel) -> f32 { return 0.0; }\n                 fn finish_generator(effect: Operation, ramp: f32) -> f32 { return ramp; }\n                 fn generator_next_read(effect: Operation) -> StackRead { return StackRead(READ_NONE, effect); }\n                 fn generator_store_read(effect: Operation, sampled: vec4<f32>) -> bool { return false; }",
             ),
             include(self.generators, include_str!("../shaders/generator_p3a.wgsl"), ""),
             include(
@@ -188,20 +188,24 @@ impl PipelineFeatures {
             include(
                 self.mask_effects,
                 include_str!("../shaders/composite_mask_effects.wgsl"),
-                "fn layer_mask(layer: Operation, texel: LayerTexel, count: u32) -> f32 { return layer.balance.y; }\n                 fn mask_base(layer: Operation) -> u32 { return layer.spatial.z; }",
+                "fn mask_begin(layer: Operation, texel: LayerTexel, count: u32) { stack_value = vec4(layer.balance.y); }\n                 fn mask_read(layer: Operation, texel: LayerTexel, count: u32) -> StackRead { return StackRead(READ_DONE, layer); }\n                 fn mask_apply(layer: Operation, texel: LayerTexel, count: u32, sampled: vec4<f32>) {}\n                 fn mask_base(layer: Operation) -> u32 { return layer.spatial.z; }",
             ),
             include(
                 self.content_effects,
                 include_str!("../shaders/composite_content_effects.wgsl"),
-                "fn layer_content(layer: Operation, texel: LayerTexel, count: u32) -> vec4<f32> {
-                    let content = base_content(layer, texel);
-                    return select(vec4(0.0), content, content.a > 0.0);
-                }",
+                "fn content_begin(layer: Operation, texel: LayerTexel, count: u32) { stack_step = 0u; }
+                 fn content_read(layer: Operation, texel: LayerTexel, count: u32) -> StackRead {
+                     return StackRead(select(READ_DONE, READ_CONTENT, stack_step == 0u), layer);
+                 }
+                 fn content_apply(layer: Operation, texel: LayerTexel, count: u32, sampled: vec4<f32>) {
+                     stack_value = select(vec4(0.0), sampled, sampled.a > 0.0);
+                     stack_step = 1u;
+                 }",
             ),
             include(
                 self.height_mask,
                 include_str!("../shaders/composite_height_mask.wgsl"),
-                "fn mask_with_height(layer: Operation, texel: LayerTexel, mask: f32) -> f32 { return mask; }",
+                "fn mask_height_op(layer: Operation, mask: f32) -> u32 { return 0u; }\n                 fn mask_with_height(layer: Operation, mask: f32, height: f32) -> f32 { return mask; }",
             ),
             include_str!("../shaders/composite_groups.wgsl"),
             include(

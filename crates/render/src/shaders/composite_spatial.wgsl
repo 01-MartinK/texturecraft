@@ -114,6 +114,11 @@ const OWN_VIEW: u32 = 8u;
 const NO_FIELDS: u32 = 32u;
 const INPUT2: u32 = 16u;
 
+// What prepare_filter's passes work on: the generator stage's ramp, the layers, then the input sources
+const PREPARE_GENERATOR: u32 = 0u;
+const PREPARE_LAYERS: u32 = 1u;
+const PREPARE_INPUTS: u32 = 2u;
+
 @compute @workgroup_size(8, 8)
 fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.filter_chunk.zw) {
@@ -163,12 +168,6 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
         if (capture || anchor_mask) && (params.coverage.w & GEOMETRY_MASKS) != 0u {
             triangle = textureLoad(surface_uv, surface_texel(pixel), 0).x;
         }
-        if generator {
-            generator_second_stage = (flags & SECOND_GENERATOR_STAGE) != 0u;
-            let source = layers[params.program.x + layer.effects.x + count];
-            prepared = vec4(generator_ramp(source, texel), 0.0, 0.0, 1.0);
-        }
-
         // Use the same stack traversal for lower layers, capture and input reads
         let input_layer = params.field_layout.z != 0u && (params.field_layout.w & INPUT_LAYER) != 0u;
         var first = params.filter_stage.z;
@@ -193,37 +192,126 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
         var parents: array<vec3<f32>, FOLDER_LEVELS>;
         var group_masks: array<f32, FOLDER_LEVELS>;
         var depth = 0u;
-        for (var i = first; i < end; i++) {
-            if flatten_start.z >= 2u && i + 2u == flatten_start.z {
+
+        // Read both input sources through the same call site
+        let second = (params.field_layout.w & INPUT2) != 0u;
+        let sources = select(1u, 2u, second);
+
+        // One layer_stack call site for the generator, masks, height masks, content and inputs: a pass that needs one asks for it and runs again
+        var phase = select(PREPARE_LAYERS, PREPARE_GENERATOR, generator);
+        var request = EVALUATE_NONE;
+        var request_op: Operation;
+        var request_count = 0u;
+        var request_kind = STACK_CONTENT;
+        var value = 1.0;
+        var i = first;
+        var k = select(0u, 1u, params.field_layout.z == 0u || input_layer);
+        loop {
+            let evaluating = request;
+            request = EVALUATE_NONE;
+            var evaluated = vec4(0.0);
+            if evaluating != EVALUATE_NONE {
+                evaluated = layer_stack(request_op, texel, request_count, request_kind);
+            }
+
+            if phase == PREPARE_GENERATOR {
+                if evaluating == EVALUATE_NONE {
+                    generator_second_stage = (flags & SECOND_GENERATOR_STAGE) != 0u;
+                    request = EVALUATE_CONTENT;
+                    request_op = layers[params.program.x + layer.effects.x + count];
+                    request_kind = STACK_GENERATOR;
+                    continue;
+                }
+
+                prepared = evaluated;
+                phase = PREPARE_LAYERS;
+                continue;
+            }
+
+            if phase == PREPARE_INPUTS {
+                if k >= sources {
+                    break;
+                }
+
+                if evaluating == EVALUATE_NONE {
+                    request = EVALUATE_CONTENT;
+                    request_op = layers[select(params.field_layout.z, params.anchor.z, k == 1u) - 1u];
+                    request_kind = STACK_SOURCE;
+                    continue;
+                }
+
+                let source = evaluated;
+                if k == 1u {
+                    stage_input2 = source.rgb;
+                } else {
+                    stage_input = select(vec3(source.x), source.rgb, (params.field_layout.w & INPUT_COLOR) != 0u);
+                }
+                k++;
+                continue;
+            }
+
+            if i >= end {
+                if capture {
+                    prepared = vec4(result, 1.0);
+                }
+                phase = PREPARE_INPUTS;
+                continue;
+            }
+
+            if evaluating == EVALUATE_NONE && flatten_start.z >= 2u && i + 2u == flatten_start.z {
                 result = vec3(bitcast<f32>(flatten_start.w));
             }
             let input = i == input_step;
             var source = layers[select(i, params.field_layout.z - 1u, input)];
-            if capture && !input {
+            if evaluating == EVALUATE_NONE && capture && !input {
                 if composite_groups && source.ids.y == END_GROUP {
                     depth -= 1u;
                     let weight = group_masks[depth] * bitcast<f32>(srgb[source.ids.z + channel]);
                     result = mix(parents[depth], result, weight);
+                    i++;
                     continue;
                 }
 
                 if !(composite_groups && source.ids.y == BEGIN_GROUP) && source.ids.x != channel {
+                    i++;
                     continue;
                 }
             }
 
             // The mask: a capture's folders and layers (with their height masks), or the stage's
-            var value = 1.0;
-            if !input && (capture || mask) {
-                value = 0.0;
-                if !(capture || anchor_mask) || geometry_allows(source.constraints.x, triangle) {
-                    value = layer_mask(source, texel, select(count, source.effects.y, capture));
-                    if capture {
-                        value = mask_with_height(source, texel, value);
+            if evaluating == EVALUATE_NONE {
+                value = 1.0;
+            }
+            if evaluating != EVALUATE_CONTENT && !input && (capture || mask) {
+                if evaluating == EVALUATE_NONE {
+                    value = 0.0;
+                    if !(capture || anchor_mask) || geometry_allows(source.constraints.x, triangle) {
+                        request = EVALUATE_MASK;
+                        request_op = source;
+                        request_count = select(count, source.effects.y, capture);
+                        request_kind = STACK_MASK;
+                        continue;
                     }
+                } else if evaluating == EVALUATE_MASK {
+                    value = evaluated.x;
+                    if capture {
+                        let height_op = mask_height_op(source, value);
+                        if height_op != 0u {
+                            request = EVALUATE_HEIGHT;
+                            request_op = layers[height_op - 1u];
+                            request_count = request_op.effects.w;
+                            request_kind = STACK_CONTENT;
+                            continue;
+                        }
+
+                        value = mask_with_height(source, value, 0.0);
+                    }
+                } else {
+                    value = mask_with_height(source, value, evaluated.x);
                 }
                 if mask {
                     prepared = select(vec4(value, 0.0, 0.0, 1.0), vec4(vec3(value), 1.0), anchor_mask);
+                    i++;
                     continue;
                 }
 
@@ -231,28 +319,38 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
                     parents[depth] = result;
                     group_masks[depth] = select(value, 1.0, (source.ids.w & OPEN_GROUP) != 0u);
                     depth += 1u;
+                    i++;
                     continue;
                 }
 
                 if value <= 0.0 {
+                    i++;
                     continue;
                 }
             }
 
             // The content
-            var source_count = count;
-            if input {
-                source_count = source.effects.w;
-            } else if capture {
-                source_count = select(source.effects.w, min(source.effects.w, params.anchor.z), i >= params.anchor.y);
-            } else {
-                // A mask's own-layer view reads default material with identity stages
-                reading_own_layer = (params.field_layout.w & OWN_VIEW) != 0u;
-                if (params.field_layout.w & NO_FIELDS) != 0u {
-                    source.spatial.y = 0u;
+            if evaluating != EVALUATE_CONTENT {
+                var source_count = count;
+                if input {
+                    source_count = source.effects.w;
+                } else if capture {
+                    source_count = select(source.effects.w, min(source.effects.w, params.anchor.z), i >= params.anchor.y);
+                } else {
+                    // A mask's own-layer view reads default material with identity stages
+                    reading_own_layer = (params.field_layout.w & OWN_VIEW) != 0u;
+                    if (params.field_layout.w & NO_FIELDS) != 0u {
+                        source.spatial.y = 0u;
+                    }
                 }
+                request = EVALUATE_CONTENT;
+                request_op = source;
+                request_count = source_count;
+                request_kind = STACK_CONTENT;
+                continue;
             }
-            let content = layer_content(source, texel, source_count);
+
+            let content = evaluated;
             reading_own_layer = false;
             if input {
                 // A layer operation's content times its coverage
@@ -270,21 +368,7 @@ fn prepare_filter(@builtin(global_invocation_id) id: vec3<u32>) {
             } else {
                 prepared = vec4(content.rgb * content.a, content.a);
             }
-        }
-        if capture {
-            prepared = vec4(result, 1.0);
-        }
-
-        // Read both input sources through one base-content call site
-        let second = (params.field_layout.w & INPUT2) != 0u;
-        let sources = select(1u, 2u, second);
-        for (var k = select(0u, 1u, params.field_layout.z == 0u || input_layer); k < sources; k++) {
-            let source = base_content(layers[select(params.field_layout.z, params.anchor.z, k == 1u) - 1u], texel);
-            if k == 1u {
-                stage_input2 = source.rgb;
-            } else {
-                stage_input = select(vec3(source.x), source.rgb, (params.field_layout.w & INPUT_COLOR) != 0u);
-            }
+            i++;
         }
         geometric_weight = 1.0;
     }

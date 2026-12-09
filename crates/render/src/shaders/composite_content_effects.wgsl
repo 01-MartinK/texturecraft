@@ -15,7 +15,11 @@ fn content_over(content: vec4<f32>, source: vec4<f32>, effect: Operation, channe
     return vec4(content.rgb + (blended - content.rgb) * amount, coverage);
 }
 
-fn layer_content(layer: Operation, texel: LayerTexel, count: u32) -> vec4<f32> {
+// Whether layer_stack's next content step reads the layer's own base content
+var<private> content_base: bool = false;
+
+// The content before its effects: nothing yet, or the latest prepared field and the effects after it
+fn content_begin(layer: Operation, texel: LayerTexel, count: u32) {
     let start = params.program.x + layer.effects.z;
     var skip = 0u;
     preceding_field = 0xffffffffu;
@@ -23,8 +27,6 @@ fn layer_content(layer: Operation, texel: LayerTexel, count: u32) -> vec4<f32> {
         skip = previous_field(start, count);
     }
     var content = vec4(0.0);
-
-    // Share the base-content call site to avoid duplicating the inlined fill
     var base = true;
     if skip != 0u {
         let field = layer.spatial.x + layers[start + skip - 1u].spatial.x;
@@ -38,54 +40,80 @@ fn layer_content(layer: Operation, texel: LayerTexel, count: u32) -> vec4<f32> {
         content = vec4(color, coverage);
         base = false;
         if content.a <= 0.0 && layer.spatial.w == 0u {
-            return vec4(0.0);
+            content = vec4(0.0);
+            stack_done = true;
         }
     }
-    var i = skip;
-    var fetched = false;
-    loop {
-        if !base && i >= count {
-            break;
-        }
+    content_base = base;
+    stack_start = start;
+    stack_step = skip;
+    stack_fetched = false;
+    stack_value = content;
+}
 
-        var effect = layer;
-        if !base {
-            effect = layers[start + i];
-        }
-
-        // A package effect's image input through the same base_content call, before the effect
-        let fetch = !base && !fetched && is_extended_effect(effect.ids.y) && effect.effects.w != 0u;
-        if base || fetch || is_fill_opcode(effect.ids.y) {
-            var read = effect;
-            if fetch {
-                read = layers[effect.effects.w - 1u];
-            }
-            let source = base_content(read, texel);
-            if fetch {
-                effect_input_cache = source;
-                fetched = true;
-                continue;
-            }
-
-            if base {
-                base = false;
-                content = source;
-                if content.a <= 0.0 && layer.spatial.w == 0u {
-                    return vec4(0.0);
-                }
-
-                continue;
-            }
-
-            content = content_over(content, source, effect, layer.ids.x);
-        } else if is_extended_effect(effect.ids.y) {
-            content = extended_content_effect(effect, content, layer.ids.x, texel);
-        } else if effect.ids.y != 39u {
-            let filtered = effect_color(effect, content.rgb, layer.ids.x, texel.surface, texel.baked.x);
-            content = vec4(content.rgb + (filtered - content.rgb) * effect.low.w, content.a);
-        }
-        fetched = false;
-        i++;
+// The effect at the content's current step: the layer itself for its base content
+fn content_effect(layer: Operation) -> Operation {
+    if content_base {
+        return layer;
     }
-    return vec4(content.rgb, min(content.a, 1.0));
+
+    return layers[stack_start + stack_step];
+}
+
+// What the content's next step reads through layer_stack's one layer_source call: the driver inlines each call site
+fn content_read(layer: Operation, texel: LayerTexel, count: u32) -> StackRead {
+    if stack_done {
+        return StackRead(READ_DONE, layer);
+    }
+    if !content_base && stack_step >= count {
+        stack_value = vec4(stack_value.rgb, min(stack_value.a, 1.0));
+        return StackRead(READ_DONE, layer);
+    }
+
+    // A package effect's image input, before the effect
+    let effect = content_effect(layer);
+    if !content_base && !stack_fetched && is_extended_effect(effect.ids.y) && effect.effects.w != 0u {
+        return StackRead(READ_CONTENT, layers[effect.effects.w - 1u]);
+    }
+    if content_base || is_fill_opcode(effect.ids.y) {
+        return StackRead(READ_CONTENT, effect);
+    }
+
+    return StackRead(READ_NONE, effect);
+}
+
+// The content's next step with what content_read asked for
+fn content_apply(layer: Operation, texel: LayerTexel, count: u32, sampled: vec4<f32>) {
+    let effect = content_effect(layer);
+    var content = stack_value;
+    let fetch = !content_base && !stack_fetched && is_extended_effect(effect.ids.y) && effect.effects.w != 0u;
+    if content_base || fetch || is_fill_opcode(effect.ids.y) {
+        let source = sampled;
+        if fetch {
+            effect_input_cache = source;
+            stack_fetched = true;
+            return;
+        }
+
+        if content_base {
+            content_base = false;
+            stack_value = source;
+            if source.a <= 0.0 && layer.spatial.w == 0u {
+                stack_value = vec4(0.0);
+                stack_done = true;
+            }
+
+            return;
+        }
+
+        content = content_over(content, source, effect, layer.ids.x);
+    } else if is_extended_effect(effect.ids.y) {
+        content = extended_content_effect(effect, content, layer.ids.x, texel);
+    } else if effect.ids.y != 39u {
+        let filtered = effect_color(effect, content.rgb, layer.ids.x, texel.surface, texel.baked.x);
+        content = vec4(content.rgb + (filtered - content.rgb) * effect.low.w, content.a);
+    }
+    stack_value = content;
+    stack_fetched = false;
+    stack_step++;
 }
