@@ -3,11 +3,16 @@
 
 mod device_pipelines;
 pub(crate) use device_pipelines::DevicePipelines;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Weak;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::PipelineCompileProgress;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::pipeline_cache::DiskPipelineCache;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type CacheSizeChanged = dyn Fn() + Send + Sync;
 
 /// Shared by the renderer, its compositor's workers and the UI (`Renderer::pipeline_compiles`).
 #[derive(Default)]
@@ -80,10 +85,15 @@ impl PipelineCompiles {
         self.device.save_disk();
     }
 
-    /// Register the wakeup for a changed pipeline-cache file size. Only the first registration is used.
+    /// Register the wakeup for background changes to cache usage. Only the first registration is used.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn on_cache_size_changed(&self, notify: impl Fn() + Send + Sync + 'static) {
-        let _ = self.device.cache_size_changed.set(Box::new(notify));
+        let _ = self.device.cache_size_changed.set(Arc::new(notify));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn cache_size_observer(&self) -> Option<Weak<CacheSizeChanged>> {
+        self.device.cache_size_changed.get().map(Arc::downgrade)
     }
 
     /// Last known size of this adapter's pipeline cache file, without reading the file or driver.

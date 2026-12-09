@@ -17,9 +17,9 @@ pub(crate) struct DevicePipelines {
     pub(crate) filters: crate::gpu_neighbourhood::FilterPipelines,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) disk: OnceLock<DiskPipelineCache>,
-    /// Told when a save changes the cache file's size
+    /// Wakes the viewport after a background cache size change
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) cache_size_changed: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    pub(crate) cache_size_changed: OnceLock<Arc<super::CacheSizeChanged>>,
     /// A background save of the disk cache is queued
     #[cfg(not(target_arch = "wasm32"))]
     save_queued: Arc<AtomicBool>,
@@ -49,6 +49,7 @@ impl DevicePipelines {
     /// The size wakeup runs when the file's size changed.
     pub(crate) fn save_disk(&self) {
         let Some(cache) = self.disk.get() else { return };
+
         match cache.save() {
             Ok(true) => {
                 if let Some(notify) = self.cache_size_changed.get() {

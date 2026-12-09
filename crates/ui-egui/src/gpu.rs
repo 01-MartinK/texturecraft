@@ -374,7 +374,7 @@ pub struct GpuState {
     pub recreated: Arc<Mutex<BTreeMap<usize, BTreeSet<DisplayKind>>>>,
     pub reports: Arc<Mutex<GpuReports>>,
     viewport_cache_bytes: Arc<AtomicU64>,
-    next_cache_sample: f64,
+    next_cache_sample_seconds: f64,
     /// Wakes the UI when the GPU side has something to report.
     pub ctx: egui::Context,
     #[cfg(not(target_arch = "wasm32"))]
@@ -608,7 +608,7 @@ pub(crate) fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context, activity: A
     #[cfg(not(target_arch = "wasm32"))]
     compiles.on_cache_size_changed({
         let ctx = ctx.clone();
-        move || ctx.request_repaint()
+        move || ctx.request_repaint_of(egui::ViewportId::ROOT)
     });
     #[cfg(not(target_arch = "wasm32"))]
     let previews = texturecraft_render::gpu_preview::PreviewCompositor::for_viewport(&renderer);
@@ -621,7 +621,7 @@ pub(crate) fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context, activity: A
         recreated: recreated.clone(),
         reports: reports.clone(),
         viewport_cache_bytes: viewport_cache_bytes.clone(),
-        next_cache_sample: 0.0,
+        next_cache_sample_seconds: 0.0,
         ctx: ctx.clone(),
         #[cfg(not(target_arch = "wasm32"))]
         diagnostics: diagnostics.clone(),
@@ -1823,21 +1823,32 @@ impl Drop for ViewCallback {
 
 impl GpuState {
     pub(crate) fn report_cache_usage(&mut self) {
-        if !self.renderer.composite_inputs_changed() {
+        let queue_work_pending = self.renderer.has_pending_material_cache_work();
+        let inputs_changed = self.renderer.composite_inputs_changed();
+        if !queue_work_pending && !inputs_changed {
             return;
         }
 
         let now = self.ctx.input(|input| input.time);
-        if now < self.next_cache_sample {
+        if now < self.next_cache_sample_seconds {
             // Catch up after the final paint without polling an idle renderer
-            self.ctx.request_repaint_after(std::time::Duration::from_secs_f64(self.next_cache_sample - now));
+            self.ctx.request_repaint_after(std::time::Duration::from_secs_f64(self.next_cache_sample_seconds - now));
             return;
         }
 
-        self.next_cache_sample = now + CACHE_SAMPLE_INTERVAL_SECONDS;
+        self.next_cache_sample_seconds = now + CACHE_SAMPLE_INTERVAL_SECONDS;
+        if queue_work_pending {
+            // A paint submits to the queue and dispatches finished material cache callbacks
+            self.ctx.request_repaint_after(std::time::Duration::from_secs_f64(CACHE_SAMPLE_INTERVAL_SECONDS));
+        }
+
+        if !inputs_changed {
+            return;
+        }
+
         let bytes = self.renderer.sample_composite_input_bytes();
         if self.viewport_cache_bytes.swap(bytes, Ordering::Relaxed) != bytes {
-            self.ctx.request_repaint();
+            self.ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
     }
 }
@@ -2171,6 +2182,48 @@ pub(crate) mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn retaining_an_empty_composite_queue_keeps_a_settled_sample_current() {
+        use texturecraft_engine::core::{Channel, Fill, Layer, LayerKind, Project, Source, TextureSet};
+
+        const SET_COUNT: usize = 3;
+        const SIDE: u32 = 64;
+        const IDLE_FRAMES: usize = 8;
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let mesh = texturecraft_engine::geom::primitives::plane(2.0, 1);
+        let mut project = Project::new("Cache status", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, SIDE));
+        let fill = Fill { sources: [(Channel::BaseColor, Source::Uniform([0.6, 0.3, 0.2]))].into(), ..Default::default() };
+        let layer = Layer::new(project.alloc_id(), "Fill", LayerKind::Fill(fill), &[Channel::BaseColor]);
+        project.insert_layer(0, layer, None, false).unwrap();
+        let mut program = CompositeProgram::try_compile_region(&project, &Default::default(), 0, None).unwrap();
+        program.set_coverage(Arc::new(texturecraft_engine::geom::UvGBuffer::new(&mesh, 0, SIDE, SIDE)), 0);
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((SIDE, SIDE), 0); SET_COUNT], 1);
+        for set in 0..SET_COUNT {
+            gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, set, &program).unwrap();
+        }
+
+        let idle = SceneSync { release_paint_tiles: true, cpu_texture_sets: vec![SET_COUNT - 1], ..Default::default() };
+        idle.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
+        let settled_bytes = gpu.renderer.sample_composite_input_bytes();
+        assert!(settled_bytes > 0);
+
+        let mut idle_samples = 0;
+        for _ in 0..IDLE_FRAMES {
+            idle.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
+            gpu.renderer.reclaim_material_cache_capacity(&gpu.device, &gpu.queue);
+            if gpu.renderer.composite_inputs_changed() {
+                assert_eq!(gpu.renderer.sample_composite_input_bytes(), settled_bytes);
+                idle_samples += 1;
+            }
+        }
+
+        eprintln!("{SET_COUNT} resident sets, {IDLE_FRAMES} settled reporting opportunities, {idle_samples} cache walks, {settled_bytes} cached bytes");
+        assert_eq!(idle_samples, 0, "an idle viewport should not recount cached inputs");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn project_close_completes_a_deferred_viewport_cache_sample() {
         const SIZE: u32 = 128;
         let Some(mut gpu) = Headless::for_required_tests() else { return };
@@ -2194,14 +2247,14 @@ pub(crate) mod tests {
             recreated: link.recreated.clone(),
             reports: link.reports.clone(),
             viewport_cache_bytes: link.viewport_cache_bytes.clone(),
-            next_cache_sample: 0.0,
+            next_cache_sample_seconds: 0.0,
             ctx: harness.ctx.clone(),
             diagnostics: None,
         };
         state.report_cache_usage();
         let bytes = link.viewport_cache_bytes().unwrap();
         assert!(bytes > 0);
-        let deadline = state.next_cache_sample;
+        let deadline = state.next_cache_sample_seconds;
         state.renderer.release_all_composite_inputs();
 
         let mut renderer = egui_wgpu::Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm, Default::default());

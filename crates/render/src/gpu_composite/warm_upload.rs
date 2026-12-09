@@ -22,6 +22,7 @@ impl WarmUpload {
         available: u64,
         resident_headroom: u64,
         upload: impl FnOnce(&wgpu::Device, &wgpu::Queue, &UploadBudget) -> Result<UploadedInput, String> + Send + 'static,
+        wake: impl FnOnce() + Send + 'static,
     ) -> Result<Self, String> {
         let (control, lease) = slot.reserve(available, resident_headroom)?;
         let budget = Arc::downgrade(&control);
@@ -41,6 +42,7 @@ impl WarmUpload {
                 .and_then(|input| input);
                 let _ = sender.send(result.map(|input| (input, control)));
                 drop(lease);
+                wake();
             })
             .map_err(|error| error.to_string())?;
 
@@ -112,10 +114,17 @@ mod tests {
         let Some(gpu) = oracle::headless() else { return };
         let slot = WarmSlot::for_device(&gpu.device);
         let upload = |budget_bytes| {
-            WarmUpload::start(&slot, &gpu.queue, budget_bytes, budget_bytes, |device, queue, budget| {
-                let input = IdBake { size: [2, 1], data: Arc::new(vec![1.0; 6]) };
-                Ok(UploadedInput::IdBake(0, IdBakeCache::upload(device, queue, &input, Some(budget), false)?))
-            })
+            WarmUpload::start(
+                &slot,
+                &gpu.queue,
+                budget_bytes,
+                budget_bytes,
+                |device, queue, budget| {
+                    let input = IdBake { size: [2, 1], data: Arc::new(vec![1.0; 6]) };
+                    Ok(UploadedInput::IdBake(0, IdBakeCache::upload(device, queue, &input, Some(budget), false)?))
+                },
+                || {},
+            )
             .unwrap()
         };
         let wait = |upload: &WarmUpload| {
@@ -148,18 +157,69 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_compositor_reports_retiring_uploads_until_their_release() {
+        use texturecraft_core::{Channel, Fill, Layer, LayerKind, Project, Source, TextureSet};
+
+        let Some(mut gpu) = oracle::headless() else { return };
+        let mut project = Project::new("Cache recovery", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, 64));
+        let fill = Fill { sources: [(Channel::BaseColor, Source::Uniform([0.6, 0.3, 0.2]))].into(), ..Default::default() };
+        let layer = Layer::new(project.alloc_id(), "Fill", LayerKind::Fill(fill), &[Channel::BaseColor]);
+        project.insert_layer(0, layer, None, false).unwrap();
+        let program = crate::gpu_composite::CompositeProgram::try_compile_region(&project, &Default::default(), 0, None).unwrap();
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((64, 64), 0)], 1);
+        gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+        let resident = gpu.renderer.sample_composite_input_bytes();
+        let slot = WarmSlot::for_device(&gpu.device);
+        let observed_slot = Arc::downgrade(&slot);
+        let (completed, lease) = slot.reserve(64, 64).unwrap();
+        completed.reserve(16).unwrap();
+        assert_eq!(gpu.renderer.sample_composite_input_bytes(), resident + completed.bytes());
+
+        drop((completed, lease));
+
+        assert!(gpu.renderer.composite_inputs_changed(), "a released reservation invalidates the live compositor's sample");
+        assert_eq!(gpu.renderer.sample_composite_input_bytes(), resident);
+
+        let (budget, lease) = slot.reserve(64, 64).unwrap();
+        budget.reserve(32).unwrap();
+        budget.cancel();
+
+        gpu.renderer.fail_next_gpu_attempts(2);
+        let result = gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program);
+
+        assert!(result.is_err_and(|reason| crate::gpu_memory::is_out_of_memory(&reason)));
+        let reported = gpu.renderer.sample_composite_input_bytes();
+        assert_eq!(reported, budget.bytes(), "a cancelled upload still holds its allocation");
+
+        drop((budget, lease, slot));
+
+        assert!(observed_slot.upgrade().is_none(), "reporting cannot hold the upload slot or its device");
+        assert!(gpu.renderer.composite_inputs_changed());
+        assert_eq!(gpu.renderer.sample_composite_input_bytes(), 0);
+    }
+
+    #[test]
     fn cancelled_upload_keeps_its_slot_and_never_publishes_the_old_texture() {
         let Some(gpu) = oracle::headless() else { return };
         let (ready, started) = mpsc::channel();
         let (resume, next) = mpsc::channel();
+        let (wake, reported) = mpsc::channel();
         let slot = WarmSlot::for_device(&gpu.device);
-        let mut upload = WarmUpload::start(&slot, &gpu.queue, 64, 64, move |device, queue, budget| {
-            let input = IdBake { size: [2, 1], data: Arc::new(vec![1.0; 6]) };
-            let cache = IdBakeCache::upload(device, queue, &input, Some(budget), false)?;
-            ready.send(()).unwrap();
-            next.recv().unwrap();
-            Ok(UploadedInput::IdBake(0, cache))
-        })
+        let mut upload = WarmUpload::start(
+            &slot,
+            &gpu.queue,
+            64,
+            64,
+            move |device, queue, budget| {
+                let input = IdBake { size: [2, 1], data: Arc::new(vec![1.0; 6]) };
+                let cache = IdBakeCache::upload(device, queue, &input, Some(budget), false)?;
+                ready.send(()).unwrap();
+                next.recv().unwrap();
+                Ok(UploadedInput::IdBake(0, cache))
+            },
+            move || wake.send(()).unwrap(),
+        )
         .unwrap();
         started.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
 
@@ -176,13 +236,12 @@ mod tests {
         assert!(replacement.busy());
         assert_eq!(replacement.bytes(), 32);
         assert!(matches!(replacement.reserve(64, 64), Err(error) if error == GPU_PIPELINES_PENDING));
-        resume.send(()).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while replacement.busy() {
-            assert!(std::time::Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        assert_eq!(reported.try_recv(), Err(mpsc::TryRecvError::Empty));
 
+        resume.send(()).unwrap();
+        reported.recv_timeout(std::time::Duration::from_secs(30)).expect("retiring the cancelled upload wakes the viewport");
+
+        assert!(!replacement.busy());
         assert_eq!(replacement.bytes(), 0);
         assert!(replacement.reserve(64, 64).is_ok());
     }

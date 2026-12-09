@@ -47,13 +47,15 @@ impl CacheLedger {
         self.lock().held
     }
 
-    /// Read held bytes and the configured cap (None: Auto). Returns no snapshot while the ledger is busy.
+    /// Read held bytes and the configured cap (None for Auto).
+    /// Returns no snapshot while the ledger is busy.
     pub fn try_held_and_cap_bytes(&self) -> Option<(usize, Option<usize>)> {
         let state = match self.state.try_lock() {
             Ok(state) => state,
             Err(TryLockError::Poisoned(state)) => state.into_inner(),
             Err(TryLockError::WouldBlock) => return None,
         };
+
         Some((state.held, state.cap))
     }
 

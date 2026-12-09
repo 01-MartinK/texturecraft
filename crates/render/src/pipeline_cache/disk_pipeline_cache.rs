@@ -36,17 +36,19 @@ impl DiskPipelineCache {
         let path = folder.join(file_name(&device.adapter_info(), app_version)?);
         let writer = std::fs::create_dir_all(folder).ok().and_then(|()| Self::lock_file(&path).ok()).filter(|file| file.try_lock().is_ok());
         let file = std::fs::read(&path).ok();
-        let snapshot = file.as_deref().and_then(Self::snapshot);
         let mut aggregate_keys = BTreeSet::new();
         let mut loaded_bytes = 0;
-        let cache = snapshot
-            .and_then(|(keys, data)| {
+        let cache = file
+            .as_deref()
+            .and_then(|file| {
+                let (keys, data) = Self::snapshot(file)?;
                 let cache = Self::load(device, &path, data)?;
                 aggregate_keys.extend(keys.as_chunks::<8>().0.iter().copied().map(u64::from_le_bytes));
-                loaded_bytes = file.as_ref().map_or(0, |bytes| bytes.len() as u64);
+                loaded_bytes = file.len() as u64;
                 Some(cache)
             })
             .unwrap_or_else(|| create(device, None));
+
         Some(Self {
             cache,
             path,
@@ -213,6 +215,7 @@ impl DiskPipelineCache {
         temporary.write_all(&keys)?;
         temporary.write_all(snapshot)?;
         temporary.persist(path)?;
+
         Ok((SNAPSHOT_MAGIC.len() + 2 * size_of::<u64>() + keys.len() + snapshot.len()) as u64)
     }
 }

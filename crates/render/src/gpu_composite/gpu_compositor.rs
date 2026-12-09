@@ -1,11 +1,11 @@
 #[cfg(all(test, not(target_arch = "wasm32")))]
 use super::PRE_PASS_CHUNK_WINDOWS;
 use super::below_cache::{BelowCache, CacheLayout, MATERIAL_CACHE_BATCH, MATERIAL_CACHE_PAGE, MaterialCacheJob, MaterialCacheState, PageCodec, RestoreRegion};
-use super::{FIRST_GENERATOR, MaterialCacheUse, MaterialUnderlay, generator_p2, generator_p3a, p3b};
+use super::{FIRST_GENERATOR, MaterialCacheAccounting, MaterialCacheUse, MaterialUnderlay, generator_p2, generator_p3a, p3b};
 use super::{paint_tile_cache::PaintTileCache, paint_tile_plan::PaintTilePlan};
 use crate::gpu_memory::StagingBudget;
 use crate::mips_dirty::MipsDirty;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError, mpsc};
 
 use super::{
@@ -149,7 +149,7 @@ pub(crate) struct GpuCompositor {
     pub(super) underlay_binding: bool,
     pub(super) underlays: BTreeMap<usize, (Weak<MaterialUnderlay>, wgpu::Buffer)>,
     below_cache: BelowCache,
-    material_cache_bytes: Arc<AtomicU64>,
+    material_cache_accounting: Arc<MaterialCacheAccounting>,
     cache_use: MaterialCacheUse,
     below_codec: Option<PageCodec>,
     pending_below_codec: Option<PendingCodec>,
@@ -191,7 +191,12 @@ impl GpuCompositor {
 
     /// `GpuCompositor::new`, taking the pipelines and kernels the tests on the shared device
     /// share when `shared` ([`crate::headless::Headless::for_tests`])
-    pub(crate) fn new_with(device: &wgpu::Device, shared: bool, compiles: Arc<crate::PipelineCompiles>, material_cache_bytes: Arc<AtomicU64>) -> Self {
+    pub(crate) fn new_with(
+        device: &wgpu::Device,
+        shared: bool,
+        compiles: Arc<crate::PipelineCompiles>,
+        material_cache_accounting: Arc<MaterialCacheAccounting>,
+    ) -> Self {
         let binding = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty, count: None };
         let buffer = |ty| wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None };
         let uniform = buffer(wgpu::BufferBindingType::Uniform);
@@ -323,7 +328,9 @@ impl GpuCompositor {
             underlay_binding,
             underlays: BTreeMap::new(),
             below_cache: BelowCache::default(),
-            material_cache_bytes,
+            #[cfg(not(target_arch = "wasm32"))]
+            warm_slot: material_cache_accounting.observe_warm_slot(device),
+            material_cache_accounting,
             cache_use: MaterialCacheUse::Ineligible,
             below_codec: None,
             pending_below_codec: None,
@@ -335,8 +342,6 @@ impl GpuCompositor {
             active_capture_bytes: 0,
             #[cfg(not(target_arch = "wasm32"))]
             warm_upload: None,
-            #[cfg(not(target_arch = "wasm32"))]
-            warm_slot: WarmSlot::for_device(device),
             warm_fence: None,
             warm_paint_upload: None,
             update_bytes: [0; 2],
@@ -417,10 +422,8 @@ impl GpuCompositor {
         Ok(())
     }
 
-    pub(crate) fn finish_surface(&mut self, ts: usize, output: super::CompositeOutput) {
-        if self.warming_surfaces.remove(&(ts, output)).is_some() {
-            self.discard_unclaimed_uploads();
-        }
+    pub(crate) fn finish_surface(&mut self, ts: usize, output: super::CompositeOutput) -> bool {
+        self.warming_surfaces.remove(&(ts, output)).is_some() && self.discard_unclaimed_uploads()
     }
 
     pub(crate) fn cancel_set_surfaces(&mut self, ts: usize) {
@@ -428,14 +431,14 @@ impl GpuCompositor {
         self.discard_unclaimed_uploads();
     }
 
-    pub(crate) fn retain_pending_surfaces<'a>(&mut self, jobs: impl Iterator<Item = (usize, &'a CompositeProgram)> + Clone) {
+    pub(crate) fn retain_pending_surfaces<'a>(&mut self, jobs: impl Iterator<Item = (usize, &'a CompositeProgram)> + Clone) -> bool {
         let before = self.warming_surfaces.len();
         self.warming_surfaces.retain(|&(ts, output), grid| {
             jobs.clone()
                 .any(|(set, program)| set == ts && program.output() == output && program.surface_grid().is_some_and(|next| Arc::as_ptr(next) == grid.as_ptr()))
         });
         if self.warming_surfaces.len() == before {
-            return;
+            return false;
         }
 
         // A different queued output can take over the same partially uploaded grid
@@ -447,13 +450,15 @@ impl GpuCompositor {
                 self.warming_surfaces.insert((ts, program.output()), grid);
             }
         }
-        self.discard_unclaimed_uploads();
+        self.discard_unclaimed_uploads()
     }
 
-    fn discard_unclaimed_uploads(&mut self) {
+    fn discard_unclaimed_uploads(&mut self) -> bool {
+        let before = self.surfaces.len();
         self.surfaces.retain(|cache| {
             cache.next_row == cache.view.texture().height() || cache.brush_pending || self.warming_surfaces.values().any(|grid| grid.ptr_eq(&cache.gbuf))
         });
+        self.surfaces.len() != before
     }
 
     fn surface_index(&self, grid: &Weak<UvGBuffer>, barycentrics: bool) -> Option<usize> {
@@ -629,25 +634,33 @@ impl GpuCompositor {
         surfaces + coverage
     }
 
-    /// Cached compositor inputs, including resident paint tiles and in-flight material page copies.
+    /// Cached inputs whose sizes change only during compositor calls.
+    fn resident_input_bytes(&self) -> u64 {
+        self.last_use.keys().map(|&set| self.cached_bytes(set)).sum::<u64>() + self.grid_bytes() + self.paint_tiles.as_ref().map_or(0, PaintTileCache::bytes)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn cached_input_bytes(&self) -> u64 {
-        self.last_use.keys().map(|&set| self.cached_bytes(set)).sum::<u64>()
-            + self.grid_bytes()
-            + self.material_cache_bytes.load(Ordering::Relaxed)
-            + self.paint_tiles.as_ref().map_or(0, PaintTileCache::bytes)
+        self.resident_input_bytes() + self.material_cache_accounting.bytes.load(Ordering::Relaxed)
     }
 
     pub(crate) fn held_bytes(&self) -> u64 {
-        self.cached_input_bytes() + self.warm_slot_bytes()
+        self.held_and_async_bytes().0
     }
 
-    /// Bytes background warm uploads reserve. A cancelled upload releases them later, on its worker.
-    pub(crate) fn warm_slot_bytes(&self) -> u64 {
-        #[cfg(not(target_arch = "wasm32"))]
-        return self.warm_slot.bytes();
+    /// Use the same asynchronous byte count for the total and the change detector.
+    pub(crate) fn held_and_async_bytes(&self) -> (u64, u64) {
+        let async_bytes = self.async_input_bytes();
+        (self.resident_input_bytes() + async_bytes, async_bytes)
+    }
 
-        #[cfg(target_arch = "wasm32")]
-        0
+    /// Bytes released by GPU callbacks and warm upload workers.
+    pub(crate) fn async_input_bytes(&self) -> u64 {
+        let material_bytes = self.material_cache_accounting.bytes.load(Ordering::Relaxed);
+        #[cfg(not(target_arch = "wasm32"))]
+        let material_bytes = material_bytes + self.warm_slot.bytes();
+
+        material_bytes
     }
 
     /// Free the UV surfaces and coverage buffers of `grids` that no texture set's last composite
@@ -688,8 +701,8 @@ impl GpuCompositor {
     }
 
     /// Free the paint tiles kept for a stroke's moving region, once the stroke has ended
-    pub(crate) fn release_paint_tiles(&mut self) {
-        self.paint_tiles = None;
+    pub(crate) fn release_paint_tiles(&mut self) -> bool {
+        self.paint_tiles.take().is_some()
     }
 
     #[cfg(test)]
@@ -844,29 +857,33 @@ impl GpuCompositor {
         }
     }
 
-    pub(crate) fn release_draw_inputs(&mut self, ts: usize) {
-        self.release_input_key(ts);
+    pub(crate) fn release_draw_inputs(&mut self, ts: usize) -> bool {
+        let removed = self.release_input_key(ts);
         if self.below_cache.release_if(|_| false) {
             self.release_warm_inputs();
+            return true;
         }
+
+        removed
     }
 
-    fn release_input_key(&mut self, ts: usize) {
-        self.baked.remove(&ts);
-        self.id_bakes.remove(&ts);
+    fn release_input_key(&mut self, ts: usize) -> bool {
+        let mut removed = self.baked.remove(&ts).is_some();
+        removed |= self.id_bakes.remove(&ts).is_some();
         if let Some(curvature) = &mut self.curvature {
-            curvature.cache.remove(&ts);
+            removed |= curvature.cache.remove(&ts).is_some();
         }
         if let Some(fields) = &mut self.generator_fields {
-            fields.release(ts);
+            removed |= fields.release(ts);
         }
         if let Some(micro) = &mut self.micro {
-            micro.release(ts);
-            micro.release(usize::MAX - ts);
+            removed |= micro.release(ts);
+            removed |= micro.release(usize::MAX - ts);
         }
 
-        self.tile_images.remove(&ts);
-        self.underlays.remove(&ts);
+        removed |= self.tile_images.remove(&ts).is_some();
+        removed |= self.underlays.remove(&ts).is_some();
+        removed
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -884,7 +901,12 @@ impl GpuCompositor {
             let available = resident_headroom.saturating_sub(working_bytes);
 
             // The slot also deducts outstanding upload reservations under its lock
-            self.warm_upload = Some(WarmUpload::start(&self.warm_slot, queue, available, resident_headroom, upload)?);
+            let observer = self.compiles.cache_size_observer();
+            self.warm_upload = Some(WarmUpload::start(&self.warm_slot, queue, available, resident_headroom, upload, move || {
+                if let Some(notify) = observer.and_then(|observer| observer.upgrade()) {
+                    notify();
+                }
+            })?);
         }
         Err(GPU_PIPELINES_PENDING.into())
     }
@@ -928,25 +950,30 @@ impl GpuCompositor {
         }
     }
 
-    pub(crate) fn update_memory_budget(&mut self, budget: u64) {
+    pub(crate) fn update_memory_budget(&mut self, budget: u64) -> bool {
         let lowered = budget < self.memory_budget;
         self.memory_budget = budget;
 
         // A stroke's kept paint tiles upload again under the new budget
-        if self.held_bytes() > budget {
-            self.paint_tiles = None;
+        let release_tiles = self.paint_tiles.is_some() && budget != u64::MAX && self.held_bytes() > budget;
+        if release_tiles {
+            self.release_paint_tiles();
         }
         #[cfg(not(target_arch = "wasm32"))]
         if lowered && let Some(upload) = &mut self.warm_upload {
             upload.cancel();
         }
+
         let expired = self.below_cache.release_if(|_| false);
-        if lowered && self.below_cache.has_owner() && self.held_bytes() > budget {
+        let over_budget = lowered && self.below_cache.has_owner() && self.held_bytes() > budget;
+        if over_budget {
             self.below_cache = BelowCache::default();
-            self.release_warm_inputs();
-        } else if expired {
+        }
+        if expired || over_budget {
             self.release_warm_inputs();
         }
+
+        release_tiles || expired || over_budget
     }
 
     pub(super) fn id_bake_input(
@@ -1235,9 +1262,13 @@ impl GpuCompositor {
         (self.below_cache.stored_bytes(), self.cache_use)
     }
 
-    pub(crate) fn reclaim_material_cache_capacity(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+    pub(crate) fn reclaim_material_cache_capacity(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> bool {
+        if !self.below_cache.has_pending_capacity_checks() {
+            return false;
+        }
+
         let available = self.memory_budget.saturating_sub(self.held_bytes());
-        self.below_cache.reclaim_unused_capacity(device, queue, available);
+        self.below_cache.reclaim_unused_capacity(device, queue, available)
     }
 
     pub(crate) fn prepare_material_below(
@@ -1368,7 +1399,7 @@ impl GpuCompositor {
         }
 
         let Some(codec) = &self.below_codec else { return Err("The material cache encoder is missing.".into()) };
-        let pages = codec.store(device, queue, &capture.raw, pixels, plan.channels, &self.material_cache_bytes)?;
+        let pages = codec.store(device, queue, &capture.raw, pixels, plan.channels, &self.material_cache_accounting)?;
         self.below_cache.insert(view, pages, job.clone())?;
         Ok(())
     }
@@ -2695,7 +2726,8 @@ mod tests {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
-            let pages = codec.store(device, queue, &raw, size, channels, &compositor.material_cache_bytes).unwrap();
+            let pages = codec.store(device, queue, &raw, size, channels, &compositor.material_cache_accounting).unwrap();
+            assert!(compositor.material_cache_accounting.has_pending_submissions());
             let source_bytes = pages.0[0].allocation().size();
             original_bytes += source_bytes;
             let start = column * page_side;
@@ -2703,28 +2735,33 @@ mod tests {
             compositor.below_cache.insert(region, pages, MaterialCacheJob::new(region)).unwrap();
             device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
 
+            assert!(!compositor.material_cache_accounting.has_pending_submissions(), "the renderer can stop polling after pack completion");
             let before = compositor.held_bytes();
             if column == 1 {
                 compositor.memory_budget = before;
-                compositor.reclaim_material_cache_capacity(device, queue);
+                assert!(!compositor.reclaim_material_cache_capacity(device, queue));
                 assert_eq!(compositor.below_cache.stored_bytes(), compact_bytes + source_bytes);
                 compositor.memory_budget = u64::MAX;
             }
 
-            compositor.reclaim_material_cache_capacity(device, queue);
+            assert!(compositor.reclaim_material_cache_capacity(device, queue));
+            assert!(compositor.material_cache_accounting.has_pending_submissions());
             let resident = compositor.below_cache.stored_bytes();
             let replacement_bytes = resident - compact_bytes;
             compact_bytes = resident;
             let during_copy = compositor.held_bytes();
             assert!(replacement_bytes < source_bytes);
             assert_eq!(during_copy, before + replacement_bytes, "the old and new cache buffers share the budget during the copy");
+            eprintln!("page {column}: {before} held before the copy, {during_copy} during the copy, {resident} resident after compaction");
         }
 
         compositor.release_all_inputs();
 
         assert!(compositor.held_bytes() > compact_bytes, "clearing the cache cannot retire its last queued copy");
+        assert!(compositor.material_cache_accounting.has_pending_submissions(), "eviction still needs a viewport poll for the last copy");
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
 
+        assert!(!compositor.material_cache_accounting.has_pending_submissions(), "retirement cancels viewport polling");
         assert_eq!(compositor.held_bytes(), 0);
         assert!(compact_bytes < original_bytes);
     }
@@ -3414,7 +3451,9 @@ mod tests {
             let with_curvature = compositor.held_bytes();
             assert!(with_curvature > before);
             let fields = compositor.generator_fields.as_mut().unwrap();
-            fields.fields((device, queue), (key, false), &program.p3b_fields, None, &surface).unwrap();
+            for mask_preview in [false, true] {
+                fields.fields((device, queue), (key, mask_preview), &program.p3b_fields, None, &surface).unwrap();
+            }
             assert!(compositor.held_bytes() > with_curvature);
         }
 
