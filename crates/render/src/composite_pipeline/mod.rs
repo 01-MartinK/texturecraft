@@ -165,7 +165,7 @@ mod tests {
         for features in variants().into_iter().chain([typical]) {
             let source = features.source(true, true, true);
             let Ok(module) = naga::front::wgsl::parse_str(&source) else { panic!("{features:?} does not parse") };
-            let projection = features.packages.projection && !features.packages.projection_uv_images;
+            let projection = features.packages.projects_beyond_uv_images();
             for entry in entry_points(features) {
                 let Some(point) = module.entry_points.iter().find(|point| point.name == entry) else { panic!("{features:?} has no {entry}") };
                 let mut memo = HashMap::new();

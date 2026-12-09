@@ -31,6 +31,13 @@ impl ShaderFlags {
         Self { brush: true, ..self }
     }
 
+    /// Whether the full projection package is compiled in with more than UV images, which keeps
+    /// a second pattern-library call for its symmetry copies.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(in super::super) fn projects_beyond_uv_images(self) -> bool {
+        self.projection && !self.projection_uv_images
+    }
+
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(in super::super) const ALL: Self =
         Self { projection: true, projection_uv_images: false, point: true, stack: true, lighting: true, brush: true, udim: true };
