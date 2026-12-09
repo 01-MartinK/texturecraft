@@ -162,7 +162,7 @@ fn authored_image_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> ve
     return decode_image_sample(layer, sampled.rgb);
 }
 
-// Where fill_value reads a decal's value and with what coverage, so the fill keeps one `value` call site
+// Return the decal coordinates and coverage for the shared fill sampler
 fn decal_fill_point(layer: Operation, uv: vec2<f32>, surface: Surface) -> DecalPoint {
     let frame = u32(layer.uv.x);
     let decal = project_decal(frame, surface);

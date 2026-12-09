@@ -771,6 +771,10 @@ pub struct Renderer {
     dof_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     compositor: Option<GpuCompositor>,
+    composite_inputs_changed: bool,
+    /// The material cache and warm upload bytes the last cache sample counted: a copy or a cancelled
+    /// upload that finishes later on the GPU or a worker changes them without a renderer call
+    sampled_async_bytes: u64,
     paint_retries: BTreeMap<(usize, CompositeOutput), PaintRetry>,
     /// How much GPU memory the compositor's cached inputs may hold (`set_memory_budget`)
     memory_budget: crate::gpu_memory::GpuMemoryBudget,
@@ -789,7 +793,7 @@ pub struct Renderer {
     /// The compositor's compile round and pipeline cache (`Renderer::pipeline_compiles`)
     compiles: Arc<crate::PipelineCompiles>,
     /// Page buffers still resident or in flight, including copies from a replaced compositor.
-    material_cache_bytes: Arc<std::sync::atomic::AtomicU64>,
+    material_cache_accounting: Arc<crate::gpu_composite::MaterialCacheAccounting>,
     quick_mask: Option<QuickMaskGpu>,
     aux_view: Option<AuxViewGpu>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -1533,6 +1537,8 @@ impl Renderer {
             accum_pipeline,
             mip_pipelines: HashMap::new(),
             compositor: None,
+            composite_inputs_changed: true,
+            sampled_async_bytes: 0,
             paint_retries: BTreeMap::new(),
             memory_budget: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -1542,7 +1548,7 @@ impl Renderer {
             shared_test_pipelines: false,
             capture_texture: None,
             compiles,
-            material_cache_bytes: Arc::default(),
+            material_cache_accounting: Arc::default(),
             quick_mask: None,
             aux_view: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1645,6 +1651,7 @@ impl Renderer {
         if let Some(compositor) = &mut self.compositor {
             compositor.clear_baked_inputs();
             compositor.release_unused_surfaces();
+            self.composite_inputs_changed = true;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(brush) = &mut self.brush {
@@ -1799,6 +1806,7 @@ impl Renderer {
         }
         if let Some(compositor) = &mut self.compositor {
             compositor.retain_texture_sets(sets.len());
+            self.composite_inputs_changed = true;
         }
         let max = device.limits().max_texture_dimension_2d.max(1);
         for (i, &(size, material)) in sets.iter().enumerate() {
@@ -1907,8 +1915,9 @@ impl Renderer {
         let shared_surfaces = !uv_coverage_only && input.uv.shared_surfaces;
         let key = crate::gpu_brush::BrushPipelineKey::from_settings(&input.settings, input.alpha_image.is_some(), shared_surfaces, input.smudge.is_some());
         let pipelines = self.brush_compiles.get(device, &self.compiles, key, None)?.ok_or("The GPU brush pipelines are unavailable.")?;
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles, &self.material_cache_bytes);
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles, &self.material_cache_accounting);
         let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile, self.preview));
+        self.composite_inputs_changed = true;
         compositor.memory_budget = self.memory_budget.bytes();
         let mut brush = self.brush.take().unwrap_or_else(|| crate::gpu_brush::BrushPipeline::new(device));
         let stroke = crate::gpu_trace::scoped(device, "GPU brush startup", || {
@@ -1943,13 +1952,15 @@ impl Renderer {
     /// Release draw inputs while a temporary CPU or uniform foreground covers a still-live cache.
     pub fn release_composite_draw_inputs(&mut self, ts: usize) {
         if let Some(compositor) = &mut self.compositor {
-            compositor.release_draw_inputs(ts);
+            self.composite_inputs_changed |= compositor.release_draw_inputs(ts);
         }
     }
 
     /// Advance a UV upload started by a brush that fell back to CPU
     pub fn advance_pending_surface(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<bool, String> {
-        self.compositor.as_mut().map_or(Ok(false), |compositor| compositor.advance_pending_surface(device, queue))
+        let result = self.compositor.as_mut().map_or(Ok(false), |compositor| compositor.advance_pending_surface(device, queue));
+        self.composite_inputs_changed |= result.is_err();
+        result
     }
 
     /// Drop the inputs a texture set no longer needs for GPU compositing.
@@ -1957,6 +1968,7 @@ impl Renderer {
         self.cancel_pending_composites(ts);
         if let Some(compositor) = &mut self.compositor {
             compositor.release_inputs(ts);
+            self.composite_inputs_changed = true;
         }
     }
 
@@ -1964,6 +1976,7 @@ impl Renderer {
         self.paint_retries.retain(|&(set, _), _| set != ts);
         if let Some(compositor) = &mut self.compositor {
             compositor.cancel_set_surfaces(ts);
+            self.composite_inputs_changed = true;
         }
     }
 
@@ -1971,14 +1984,14 @@ impl Renderer {
     pub fn retain_pending_composites<'a>(&mut self, jobs: impl Iterator<Item = (usize, &'a CompositeProgram)> + Clone) {
         self.paint_retries.retain(|&(ts, output), retry| jobs.clone().any(|(set, program)| ts == set && output == program.output() && retry.matches(program)));
         if let Some(compositor) = &mut self.compositor {
-            compositor.retain_pending_surfaces(jobs);
+            self.composite_inputs_changed |= compositor.retain_pending_surfaces(jobs);
         }
     }
 
     /// Free the paint tiles the GPU kept for a stroke that has ended
     pub fn release_paint_tiles(&mut self) {
         if let Some(compositor) = &mut self.compositor {
-            compositor.release_paint_tiles();
+            self.composite_inputs_changed |= compositor.release_paint_tiles();
         }
     }
 
@@ -1992,7 +2005,38 @@ impl Renderer {
     pub fn release_all_composite_inputs(&mut self) {
         if let Some(compositor) = &mut self.compositor {
             compositor.release_all_inputs();
+            self.composite_inputs_changed = true;
         }
+    }
+
+    /// Whether a viewport cache report is due. Callers can limit how often they count the inputs.
+    pub fn composite_inputs_changed(&self) -> bool {
+        self.composite_inputs_changed || self.async_cache_bytes() != self.sampled_async_bytes
+    }
+
+    /// Whether the viewport should drive queue completion to refresh its cache sample.
+    pub fn has_pending_material_cache_work(&self) -> bool {
+        self.material_cache_accounting.has_pending_submissions()
+    }
+
+    /// The bytes that other threads or GPU callbacks release without a renderer call
+    fn async_cache_bytes(&self) -> u64 {
+        self.compositor.as_ref().map_or_else(|| self.material_cache_accounting.detached_bytes(), GpuCompositor::async_input_bytes)
+    }
+
+    /// Bytes counted by the compositor's input-cache eviction, excluding other GPU allocations.
+    pub fn sample_composite_input_bytes(&mut self) -> u64 {
+        let (held_bytes, async_bytes) = self.compositor.as_ref().map_or_else(
+            || {
+                let bytes = self.async_cache_bytes();
+                (bytes, bytes)
+            },
+            GpuCompositor::held_and_async_bytes,
+        );
+
+        self.composite_inputs_changed = false;
+        self.sampled_async_bytes = async_bytes;
+        held_bytes
     }
 
     /// Prepare a batch of committed lower material without modifying the display textures.
@@ -2011,8 +2055,9 @@ impl Renderer {
             return;
         }
 
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles, &self.material_cache_bytes);
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles, &self.material_cache_accounting);
         let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile, self.preview));
+        self.composite_inputs_changed = true;
         compositor.memory_budget = self.memory_budget.bytes();
         compositor.make_room(ts);
         let result = crate::gpu_trace::scoped(device, "GPU paint cache preparation", || {
@@ -2038,7 +2083,7 @@ impl Renderer {
     /// Reclaim unused reservation bytes on the GPU during an idle viewport update.
     pub fn reclaim_material_cache_capacity(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if let Some(compositor) = &mut self.compositor {
-            compositor.reclaim_material_cache_capacity(device, queue);
+            self.composite_inputs_changed |= compositor.reclaim_material_cache_capacity(device, queue);
         }
     }
 
@@ -2052,10 +2097,10 @@ impl Renderer {
     /// pipelines when `shared`
     fn new_compositor(
         device: &wgpu::Device,
-        (asynchronous, shared, compiles, cache_bytes): (bool, bool, &Arc<crate::PipelineCompiles>, &Arc<std::sync::atomic::AtomicU64>),
+        (asynchronous, shared, compiles, accounting): (bool, bool, &Arc<crate::PipelineCompiles>, &Arc<crate::gpu_composite::MaterialCacheAccounting>),
         preview: bool,
     ) -> GpuCompositor {
-        let mut compositor = GpuCompositor::new_with(device, shared, compiles.clone(), cache_bytes.clone());
+        let mut compositor = GpuCompositor::new_with(device, shared, compiles.clone(), accounting.clone());
         compositor.set_asynchronous_compile(asynchronous);
         compositor.set_preview(preview);
         compositor
@@ -2118,7 +2163,7 @@ impl Renderer {
             return;
         }
 
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles, &self.material_cache_bytes);
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles, &self.material_cache_accounting);
         self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile, self.preview)).prewarm(device, program, priority);
     }
 
@@ -2139,15 +2184,18 @@ impl Renderer {
             return Ok(true);
         }
 
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles, &self.material_cache_bytes);
-        self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile, self.preview)).pipelines_ready(device, program)
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &self.compiles, &self.material_cache_accounting);
+        let (ready, released_inputs) =
+            self.compositor.get_or_insert_with(|| Self::new_compositor(device, compile, self.preview)).pipelines_ready(device, program);
+        self.composite_inputs_changed |= released_inputs;
+        ready
     }
 
     /// How much GPU memory the compositor's cached inputs may hold: the setting, or automatic
     pub fn set_memory_budget(&mut self, budget: crate::gpu_memory::GpuMemoryBudget) {
         self.memory_budget = budget;
         if let Some(compositor) = &mut self.compositor {
-            compositor.update_memory_budget(budget.bytes());
+            self.composite_inputs_changed |= compositor.update_memory_budget(budget.bytes());
         }
     }
 
@@ -2194,7 +2242,7 @@ impl Renderer {
                 self.paint_retries.insert((ts, output), retry);
             }
         } else if let Some(compositor) = &mut self.compositor {
-            compositor.finish_surface(ts, output);
+            self.composite_inputs_changed |= compositor.finish_surface(ts, output);
         }
         result
     }
@@ -2212,6 +2260,8 @@ impl Renderer {
         if self.asynchronous_compile && !self.composite_pipelines_ready(device, program)? {
             return Err(crate::gpu_composite::GPU_PIPELINES_PENDING.into());
         }
+
+        self.composite_inputs_changed = true;
 
         // A viewport program's variant is what a live clone or smudge stroke prewarms from
         if !program.is_neutral()
@@ -2279,8 +2329,8 @@ impl Renderer {
 
         // Owned, so the retry below can borrow the renderer mutably
         let compiles = self.compiles.clone();
-        let cache_bytes = self.material_cache_bytes.clone();
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &compiles, &cache_bytes);
+        let accounting = self.material_cache_accounting.clone();
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &compiles, &accounting);
         let budget = self.memory_budget.bytes();
         let textures = loop {
             let set = self.sets.get(ts).ok_or("texture set does not exist")?;
@@ -2470,8 +2520,9 @@ impl Renderer {
         rows: std::ops::Range<u32>,
         program: &CompositeProgram,
     ) -> Result<Vec<f32>, (String, bool)> {
-        let compile = (false, self.shared_test_pipelines, &self.compiles, &self.material_cache_bytes);
+        let compile = (false, self.shared_test_pipelines, &self.compiles, &self.material_cache_accounting);
         let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile, self.preview));
+        self.composite_inputs_changed = true;
         compositor.set_asynchronous_compile(false);
         let band_height = rows.end - rows.start;
         let reused = self.capture_texture.take().filter(|texture| texture.width() == size.0 && texture.height() >= band_height);
@@ -2538,8 +2589,8 @@ impl Renderer {
 
         // Owned, so the retry below can borrow the renderer mutably
         let compiles = self.compiles.clone();
-        let cache_bytes = self.material_cache_bytes.clone();
-        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &compiles, &cache_bytes);
+        let accounting = self.material_cache_accounting.clone();
+        let compile = (self.asynchronous_compile, self.shared_test_pipelines, &compiles, &accounting);
         let budget = self.memory_budget.bytes();
 
         // Budget eviction spares the active set but an allocation retry releases all cached inputs
@@ -2547,6 +2598,7 @@ impl Renderer {
             let set = self.sets.get(ts).ok_or("texture set does not exist")?;
             let old = set.tex.get(slot).ok_or("The GPU aux texture is missing.")?;
             let mut compositor = self.compositor.take().unwrap_or_else(|| Self::new_compositor(device, compile, self.preview));
+            self.composite_inputs_changed = true;
             compositor.memory_budget = budget;
             compositor.paint_word_limit = retry.as_ref().and_then(|retry| retry.word_limit);
 
@@ -4223,6 +4275,23 @@ mod tests {
         }
     }
 
+    /// A material page copy that finishes on the GPU after the frame lowers the held bytes with no renderer call
+    #[test]
+    fn a_material_cache_change_from_a_gpu_callback_makes_the_cache_report_due() {
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        gpu.renderer.sample_composite_input_bytes();
+        assert!(!gpu.renderer.composite_inputs_changed());
+
+        gpu.renderer.material_cache_accounting.bytes.store(4096, std::sync::atomic::Ordering::Relaxed);
+        assert!(gpu.renderer.composite_inputs_changed());
+        assert_eq!(gpu.renderer.sample_composite_input_bytes(), 4096);
+        assert!(!gpu.renderer.composite_inputs_changed());
+
+        gpu.renderer.material_cache_accounting.bytes.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(gpu.renderer.composite_inputs_changed());
+        assert_eq!(gpu.renderer.sample_composite_input_bytes(), 0);
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn asynchronous_pipeline_oom_releases_inputs_and_retries_both_preview_modes() {
@@ -4238,16 +4307,26 @@ mod tests {
         let mut layer = Layer::new(id, "Fill", LayerKind::Fill(fill), &[Channel::BaseColor]);
         layer.mask = Some(Mask::new(MaskBackground::White));
         project.insert_layer(0, layer, None, false).unwrap();
-        let material = CompositeProgram::try_compile_region(&project, &Default::default(), 0, None).unwrap();
-        let mask = CompositeProgram::try_compile_mask_preview(&project, &Default::default(), 0, id, None, None).unwrap();
+        let mut material = CompositeProgram::try_compile_region(&project, &Default::default(), 0, None).unwrap();
+        let mut mask = CompositeProgram::try_compile_mask_preview(&project, &Default::default(), 0, id, None, None).unwrap();
+        let mesh = texturecraft_geom::primitives::plane(2.0, 1);
+        let coverage = Arc::new(texturecraft_geom::UvGBuffer::new(&mesh, 0, 64, 64));
+        material.set_coverage(coverage.clone(), 0);
+        mask.set_coverage(coverage, 0);
         gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((64, 64), 0), ((64, 64), 0)], 1);
 
         for program in [&material, &mask] {
             gpu.renderer.set_asynchronous_compile(false);
             gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 1, program).unwrap();
             assert!(gpu.renderer.compositor.as_ref().unwrap().last_use.contains_key(&1));
+            assert!(gpu.renderer.sample_composite_input_bytes() > 0);
             gpu.renderer.set_asynchronous_compile(true);
+            assert!(gpu.renderer.composite_pipelines_ready(&gpu.device, program).unwrap());
+            assert!(!gpu.renderer.composite_inputs_changed(), "a readiness check with no release keeps the sample current");
             gpu.renderer.compositor.as_mut().unwrap().simulate_viewport_compile_oom(program).unwrap();
+            gpu.renderer.composite_pipelines_ready(&gpu.device, program).unwrap();
+            assert!(gpu.renderer.composite_inputs_changed(), "a readiness retry updates the sample even before compositing");
+            assert_eq!(gpu.renderer.sample_composite_input_bytes(), 0);
 
             let started = Instant::now();
             let result = loop {

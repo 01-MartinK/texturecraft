@@ -914,19 +914,23 @@ impl CallbackTrait for TraceCallback {
         };
         let result = state.and_then(|mut trace_state| {
             let render_result = match resources.get_mut::<crate::gpu::GpuState>() {
-                Some(gpu) => match self.run(&mut trace_state, device, queue, encoder, &gpu.renderer) {
-                    // Out of GPU memory: free the compositor's cached inputs and the traced scene, then try once more
-                    Err(error) if texturecraft_render::gpu_memory::is_out_of_memory(&error) => {
-                        log::warn!("GPU path tracing ran out of memory, freeing cached GPU inputs and retrying: {error}");
-                        gpu.renderer.release_all_composite_inputs();
-                        trace_state.tracer.release();
-                        (trace_state.scene, trace_state.resolved) = (None, None);
-                        trace_state.key.clear();
-                        trace_state.last_sync = f64::MIN;
-                        self.run(&mut trace_state, device, queue, encoder, &gpu.renderer)
-                    }
-                    result => result,
-                },
+                Some(gpu) => {
+                    let result = match self.run(&mut trace_state, device, queue, encoder, &gpu.renderer) {
+                        // Out of GPU memory: free the compositor's cached inputs and the traced scene, then try once more
+                        Err(error) if texturecraft_render::gpu_memory::is_out_of_memory(&error) => {
+                            log::warn!("GPU path tracing ran out of memory, freeing cached GPU inputs and retrying: {error}");
+                            gpu.renderer.release_all_composite_inputs();
+                            trace_state.tracer.release();
+                            (trace_state.scene, trace_state.resolved) = (None, None);
+                            trace_state.key.clear();
+                            trace_state.last_sync = f64::MIN;
+                            self.run(&mut trace_state, device, queue, encoder, &gpu.renderer)
+                        }
+                        result => result,
+                    };
+                    gpu.report_cache_usage();
+                    result
+                }
                 None => Err("the viewport renderer is missing".into()),
             };
             let samples = trace_state.tracer.samples();

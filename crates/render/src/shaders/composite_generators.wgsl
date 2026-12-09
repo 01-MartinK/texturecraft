@@ -32,7 +32,7 @@ fn generator_ramp(effect: Operation, texel: LayerTexel) -> f32 {
 
     // P2: what the generator's micro details add to its curvature and occlusion
     baked = generator_micro(effect, texel.pixel, baked);
-    let detail =select(0u, u32(effect.uv.y), enable_curvature_detail);
+    let detail = select(0u, u32(effect.uv.y), enable_curvature_detail);
     var micro = 0.0;
     if enable_anchor_reads && effect.effects.z != 0u {
         micro = clamp(generator_height, -1.0, 1.0) * effect.uv.z;
@@ -91,8 +91,8 @@ fn finish_generator(effect: Operation, ramp: f32) -> f32 {
 
 // Reserve slots for generator inputs, the texture and both grunge sources
 const GENERATOR_MAX_READS: u32 = 6u;
-var<private> generator_read_ops: array<u32, 6>;
-var<private> generator_read_values: array<vec3<f32>, 6>;
+var<private> generator_read_ops: array<u32, GENERATOR_MAX_READS>;
+var<private> generator_read_values: array<vec3<f32>, GENERATOR_MAX_READS>;
 var<private> generator_read_count: u32 = 0u;
 
 // The generator's read in progress: its index among the sources, then the anchor height
@@ -117,7 +117,7 @@ fn generator_reads_height(effect: Operation) -> bool {
     return enable_anchor_reads && effect.effects.z != 0u && !controls && effect.ids.y != GENERATOR_KIND_OPCODE;
 }
 
-// The generator's next source through layer_stack's one layer_source call, or none once its ramp can run
+// Request every source before evaluating the ramp
 fn generator_next_read(effect: Operation) -> StackRead {
     if generator_read_step == 0u {
         generator_collect_reads(effect);
@@ -128,6 +128,7 @@ fn generator_next_read(effect: Operation) -> StackRead {
         // Without sampled inputs a source reads its plain color
         return StackRead(select(READ_NONE, READ_FILL, GENERATOR_SAMPLED_INPUTS), layers[generator_read_ops[step] - 1u]);
     }
+
     if step == generator_read_count && generator_reads_height(effect) {
         return StackRead(READ_RAW, layers[effect.effects.z - 1u]);
     }
@@ -135,7 +136,7 @@ fn generator_next_read(effect: Operation) -> StackRead {
     return StackRead(READ_NONE, effect);
 }
 
-// Keep a source generator_next_read asked for; false at the ramp's own step
+// Store a completed source read, or reset the cursor when the ramp is ready
 fn generator_store_read(effect: Operation, sampled: vec4<f32>) -> bool {
     let step = generator_read_step;
     if step < generator_read_count {
@@ -143,6 +144,7 @@ fn generator_store_read(effect: Operation, sampled: vec4<f32>) -> bool {
         generator_read_step = step + 1u;
         return true;
     }
+
     if step == generator_read_count && generator_reads_height(effect) {
         generator_height = sampled.x;
         generator_read_step = step + 1u;

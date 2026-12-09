@@ -17,6 +17,9 @@ pub(crate) struct DevicePipelines {
     pub(crate) filters: crate::gpu_neighbourhood::FilterPipelines,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) disk: OnceLock<DiskPipelineCache>,
+    /// Wakes the viewport after a background cache size change
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) cache_size_changed: OnceLock<Arc<super::CacheSizeChanged>>,
     /// A background save of the disk cache is queued
     #[cfg(not(target_arch = "wasm32"))]
     save_queued: Arc<AtomicBool>,
@@ -36,13 +39,26 @@ impl DevicePipelines {
         // A save that cannot be queued is retried by the next compile and made at exit
         let owner = Arc::downgrade(self);
         let _ = self.queue.submit_when_idle(&self.save_queued, move || {
-            if let Some(owner) = owner.upgrade()
-                && let Some(cache) = owner.disk.get()
-                && let Err(error) = cache.save()
-            {
-                log::warn!("the GPU pipeline cache could not be saved: {error}");
+            if let Some(owner) = owner.upgrade() {
+                owner.save_disk();
             }
         });
+    }
+
+    /// Write the disk cache now. A failed write is logged: the next start compiles as without it.
+    /// The size wakeup runs when the file's size changed.
+    pub(crate) fn save_disk(&self) {
+        let Some(cache) = self.disk.get() else { return };
+
+        match cache.save() {
+            Ok(true) => {
+                if let Some(notify) = self.cache_size_changed.get() {
+                    notify();
+                }
+            }
+            Ok(false) => {}
+            Err(error) => log::warn!("the GPU pipeline cache could not be saved: {error}"),
+        }
     }
 }
 

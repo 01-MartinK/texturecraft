@@ -121,7 +121,7 @@ fn stack_at_second(effect: Operation, pixel: vec2<u32>) -> vec3<f32> {
 // An own-mask view reads channel defaults while the lit material is being prepared
 var<private> reading_own_layer: bool = false;
 
-// Set by mask_base while layer_stack evaluates the lit layer's first mask (params.mask_view)
+// Select the alternate field slots while evaluating the lit layer's first mask
 var<private> mask_view_active: bool = false;
 
 // Prepare This Layer content before the mask to avoid inlining content in mask evaluation

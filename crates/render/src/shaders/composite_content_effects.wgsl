@@ -1,6 +1,9 @@
 fn content_over(content: vec4<f32>, source: vec4<f32>, effect: Operation, channel: u32) -> vec4<f32> {
     let alpha = source.a * effect.low.w;
-    if alpha <= 0.0 { return content; }
+    if alpha <= 0.0 {
+        return content;
+    }
+
     var blended = source.rgb;
     if content.a > 0.0 {
         let mode = u32(effect.balance.z);
@@ -18,7 +21,7 @@ fn content_over(content: vec4<f32>, source: vec4<f32>, effect: Operation, channe
 // Whether layer_stack's next content step reads the layer's own base content
 var<private> content_base: bool = false;
 
-// The content before its effects: nothing yet, or the latest prepared field and the effects after it
+// Resume from the latest prepared field when one covers the earlier effects
 fn content_begin(layer: Operation, texel: LayerTexel, count: u32) {
     let start = params.program.x + layer.effects.z;
     var skip = 0u;
@@ -60,11 +63,12 @@ fn content_effect(layer: Operation) -> Operation {
     return layers[stack_start + stack_step];
 }
 
-// What the content's next step reads through layer_stack's one layer_source call: the driver inlines each call site
+// Select the next base-content or effect sample
 fn content_read(layer: Operation, texel: LayerTexel, count: u32) -> StackRead {
     if stack_done {
         return StackRead(READ_DONE, layer);
     }
+
     if !content_base && stack_step >= count {
         stack_value = vec4(stack_value.rgb, min(stack_value.a, 1.0));
         return StackRead(READ_DONE, layer);
@@ -75,6 +79,7 @@ fn content_read(layer: Operation, texel: LayerTexel, count: u32) -> StackRead {
     if !content_base && !stack_fetched && is_extended_effect(effect.ids.y) && effect.effects.w != 0u {
         return StackRead(READ_CONTENT, layers[effect.effects.w - 1u]);
     }
+
     if content_base || is_fill_opcode(effect.ids.y) {
         return StackRead(READ_CONTENT, effect);
     }
@@ -82,7 +87,7 @@ fn content_read(layer: Operation, texel: LayerTexel, count: u32) -> StackRead {
     return StackRead(READ_NONE, effect);
 }
 
-// The content's next step with what content_read asked for
+// Apply the sample or advance an effect that needs no read
 fn content_apply(layer: Operation, texel: LayerTexel, count: u32, sampled: vec4<f32>) {
     let effect = content_effect(layer);
     var content = stack_value;

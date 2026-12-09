@@ -214,6 +214,8 @@ impl PipelineFeatures {
                 "fn material_underlay_page(pixel: vec2<u32>) -> u32 { return 0u; }
                  fn underlay_value(page: u32, pixel: vec2<u32>, slot: u32, default_value: vec3<f32>) -> vec3<f32> { return default_value; }",
             ),
+            include_str!("../shaders/decal_point.wgsl"),
+            include_str!("../shaders/stack_read.wgsl"),
             include_str!("../shaders/composite.wgsl"),
         ]
         .into_iter()

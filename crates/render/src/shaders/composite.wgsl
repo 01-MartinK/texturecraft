@@ -100,6 +100,7 @@ const IMAGE_SOURCE_OPCODE: u32 = 14u;
 const DECAL_PROJECTION: u32 = 9u;
 const UV_TILE_PROJECTION: u32 = 10u;
 const SPATIAL_FILTER_OPCODE: u32 = 36u;
+const PAINT_OPCODE: u32 = 10u;
 const COLOR_SELECTION_OPCODE: u32 = 38u;
 
 struct Surface {
@@ -350,22 +351,14 @@ fn decal_alpha_image(word: u32, uv: vec2<f32>) -> u32 {
     return 0xffffffffu;
 }
 
-// Where a decal fill reads its value (decal_fill_point): the point and coverage, or the finished texel when `done`
-struct DecalPoint {
-    uv: vec2<f32>,
-    coverage: f32,
-    done: bool,
-    texel: vec4<f32>,
-}
-
-// A fill's value and coverage, or with `raw` the operation's plain value at `uv` and full coverage
+// Sample either a placed fill with coverage or a plain UV value with full coverage
 fn fill_value(layer: Operation, uv: vec2<f32>, surface: Surface, raw: bool) -> vec4<f32> {
-    // The branches only pick the point and the coverage: the driver inlines every `value` call site
+    // Share one value call so inlining does not duplicate the pattern library
     var source = layer;
     var at = uv;
     var coverage = 1.0;
     if !raw {
-        // One image per UV tile: the texel's tile's image, and nothing where its tile has none (compose Texel::fill_texel)
+        // Use the image for this UV tile and leave missing tiles transparent
         var tiled = layer;
         if layer.ids.y == IMAGE_SOURCE_OPCODE && layer.ext.w != 0u {
             tiled.ids.z = uv_tile_image(layer.ext.w, uv);
@@ -379,7 +372,7 @@ fn fill_value(layer: Operation, uv: vec2<f32>, surface: Surface, raw: bool) -> v
         // P8: a reduced pattern's texels per repeat follow the UV tile at the texel
         source = udim_placed(tiled, uv);
 
-        // P1 (composite_projection.wgsl) evaluates fills that carry projection or sampling flags; without it they read the texel's UV
+        // With P1 disabled, flagged fills use the original UV
         if source.ext.y != 0u {
             if PROJECTION_FILLS {
                 return projection_fill_value(source, uv, surface);
@@ -847,28 +840,12 @@ fn color_selection(effect: Operation, pixel: vec2<u32>) -> f32 {
     return 0.0;
 }
 
-// How a layer_stack step reads an operation
-const READ_NONE: u32 = 0u;
-// Paint, or the fill (a layer's or a fill effect's base content)
-const READ_CONTENT: u32 = 1u;
-// The fill, also of a paint operation (a generator's source)
-const READ_FILL: u32 = 2u;
-// The plain value at the texel's UV (a generator's anchor height)
-const READ_RAW: u32 = 3u;
-// The evaluation has its result
-const READ_DONE: u32 = 4u;
-
-struct StackRead {
-    mode: u32,
-    op: Operation,
-}
-
-fn layer_source(read: Operation, texel: LayerTexel, mode: u32) -> vec4<f32> {
-    if mode == READ_CONTENT && read.ids.y == 10u {
-        return painted(read, texel.pixel, texel.projected);
+fn layer_source(operation: Operation, texel: LayerTexel, mode: u32) -> vec4<f32> {
+    if mode == READ_CONTENT && operation.ids.y == PAINT_OPCODE {
+        return painted(operation, texel.pixel, texel.projected);
     }
 
-    return fill_value(read, texel.uv, texel.surface, mode == READ_RAW);
+    return fill_value(operation, texel.uv, texel.surface, mode == READ_RAW);
 }
 
 // What layer_stack evaluates: a layer's mask, its content, a generator's ramp or an operation's base content
@@ -877,7 +854,7 @@ const STACK_CONTENT: u32 = 1u;
 const STACK_GENERATOR: u32 = 2u;
 const STACK_SOURCE: u32 = 3u;
 
-// The evaluation in progress: its value, effect step and range start, a fetched effect input, and whether it finished early
+// Evaluation state belongs to one shader invocation
 var<private> stack_value: vec4<f32> = vec4(0.0);
 var<private> stack_step: u32 = 0u;
 var<private> stack_start: u32 = 0u;
@@ -888,12 +865,15 @@ fn stack_read(layer: Operation, texel: LayerTexel, count: u32, kind: u32) -> Sta
     if kind == STACK_MASK {
         return mask_read(layer, texel, count);
     }
+
     if kind == STACK_CONTENT {
         return content_read(layer, texel, count);
     }
+
     if stack_done {
         return StackRead(READ_DONE, layer);
     }
+
     if kind == STACK_GENERATOR {
         return generator_next_read(layer);
     }
@@ -902,7 +882,7 @@ fn stack_read(layer: Operation, texel: LayerTexel, count: u32, kind: u32) -> Sta
 }
 
 fn stack_apply(layer: Operation, texel: LayerTexel, count: u32, kind: u32, sampled: vec4<f32>) {
-    // A generator's source reads first, then its ramp, for a generator stage or a mask's generator through one generator_ramp call
+    // Both generator stages and inline mask generators share the ramp call
     var ramp = 0.0;
     if kind == STACK_GENERATOR || (kind == STACK_MASK && mask_generator_step(count)) {
         var generator = layer;
@@ -928,7 +908,7 @@ fn stack_apply(layer: Operation, texel: LayerTexel, count: u32, kind: u32, sampl
     }
 }
 
-// Every fill, paint and generator source of an evaluation through one layer_source call: the driver inlines each call site
+// Share one sampling call across all stack read modes
 fn layer_stack(layer: Operation, texel: LayerTexel, count: u32, kind: u32) -> vec4<f32> {
     stack_done = false;
     if kind == STACK_MASK {
@@ -944,10 +924,11 @@ fn layer_stack(layer: Operation, texel: LayerTexel, count: u32, kind: u32) -> ve
 
         var sampled = vec4(0.0);
         if read.mode != READ_NONE {
-            sampled = layer_source(read.op, texel, read.mode);
+            sampled = layer_source(read.operation, texel, read.mode);
         }
         stack_apply(layer, texel, count, kind, sampled);
     }
+
     return stack_value;
 }
 
@@ -980,7 +961,7 @@ fn writes_display(kind: u32) -> bool {
     return (params.program.z & (1u << kind)) != 0u;
 }
 
-// What the next pass of compose's layer loop evaluates for the same operation, through its one layer_stack call
+// The result the current layer will consume on its next pass
 const EVALUATE_NONE: u32 = 0u;
 const EVALUATE_MASK: u32 = 1u;
 const EVALUATE_HEIGHT: u32 = 2u;
@@ -1306,14 +1287,15 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         first = params.anchor.w;
         end = first + 1u;
     }
-    // One layer_stack call site for every mask, height mask and content: a pass that needs one asks for it and runs again
+
+    // Resume each layer after evaluating its requested mask, height, or content
     var request = EVALUATE_NONE;
-    var request_op: Operation;
+    var request_operation: Operation;
     var request_count = 0u;
     var mask = 0.0;
-    var i = first;
+    var layer_index = first;
     loop {
-        if !covered || i >= end {
+        if !covered || layer_index >= end {
             break;
         }
 
@@ -1322,11 +1304,11 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         request = EVALUATE_NONE;
         var evaluated = vec4(0.0);
         if evaluating != EVALUATE_NONE {
-            evaluated = layer_stack(request_op, texel, request_count, select(STACK_CONTENT, STACK_MASK, evaluating == EVALUATE_MASK));
+            evaluated = layer_stack(request_operation, texel, request_count, select(STACK_CONTENT, STACK_MASK, evaluating == EVALUATE_MASK));
         }
 
         // A folder flatten over the stack below starts every slot again where the folder draws
-        if evaluating == EVALUATE_NONE && capture.z >= 2u && i + 2u == capture.z {
+        if evaluating == EVALUATE_NONE && capture.z >= 2u && layer_index + 2u == capture.z {
             let start = bitcast<f32>(capture.w);
             base = vec3(start);
             normal = vec3(start);
@@ -1340,7 +1322,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
                 lobe_values[slot] = start;
             }
         }
-        let layer = layers[i];
+        let layer = layers[layer_index];
         let group = composite_groups && layer.ids.y == BEGIN_GROUP;
         if evaluating == EVALUATE_NONE {
             if composite_groups && layer.ids.y == END_GROUP {
@@ -1354,7 +1336,9 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
                 continue;
             }
 
-            if !group && (layer.ids.x == 0xffffffffu || !geometry_allows(layer.constraints.x, triangle)) && !composite_mask_preview { continue; }
+            if !group && (layer.ids.x == 0xffffffffu || !geometry_allows(layer.constraints.x, triangle)) && !composite_mask_preview {
+                continue;
+            }
         }
 
         // A folder's mask, or a layer's mask when its mask range changes
@@ -1365,7 +1349,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
                     mask = 1.0;
                 } else if composite_mask_preview || !group || geometry_allows(layer.constraints.x, triangle) {
                     request = EVALUATE_MASK;
-                    request_op = layer;
+                    request_operation = layer;
                     request_count = layer.effects.y;
                     next_layer = false;
                     continue;
@@ -1376,8 +1360,8 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
                     let height_op = mask_height_op(layer, mask);
                     if height_op != 0u {
                         request = EVALUATE_HEIGHT;
-                        request_op = layers[height_op - 1u];
-                        request_count = request_op.effects.w;
+                        request_operation = layers[height_op - 1u];
+                        request_count = request_operation.effects.w;
                         next_layer = false;
                         continue;
                     }
@@ -1387,7 +1371,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
             } else {
                 mask = mask_with_height(layer, mask, evaluated.x);
             }
-            if group && capture.x == MASK_CAPTURE && i == capture.w {
+            if group && capture.x == MASK_CAPTURE && layer_index == capture.w {
                 write_capture(index, vec4(mask, 0.0, 0.0, 0.0));
                 return;
             }
@@ -1414,7 +1398,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
             } else {
                 if mask <= 0.0 {
                     // The instruction stores the first operation after its END_GROUP
-                    i = (layer.ids.w & ~OPEN_GROUP) - 1u;
+                    layer_index = (layer.ids.w & ~OPEN_GROUP) - 1u;
                     continue;
                 }
 
@@ -1423,6 +1407,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
                 continue;
             }
         }
+
         let mode = u32(layer.balance.z);
         var weight = layer.low.w;
         if layer.effects.y == 0u {
@@ -1430,10 +1415,13 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         } else {
             weight *= mask_value;
         }
-        if weight <= 0.0 { continue; }
+        if weight <= 0.0 {
+            continue;
+        }
+
         if evaluating != EVALUATE_CONTENT {
             request = EVALUATE_CONTENT;
-            request_op = layer;
+            request_operation = layer;
             request_count = layer.effects.w;
             next_layer = false;
             continue;
@@ -1441,7 +1429,10 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
 
         let content = evaluated;
         weight *= select(content.a, 1.0, mode == 2u && content.a > 0.0);
-        if weight <= 0.0 { continue; }
+        if weight <= 0.0 {
+            continue;
+        }
+
         let source = content.rgb;
         let destination = layer.ids.x;
         if composite_thumb == 1u && destination == params.thumb.x {
@@ -1452,7 +1443,7 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         if capture.y != 0u {
             // Only the captured slot of the layer's draw (every draw, or from operation y - 2 on), its blending left out
-            if destination == capture.x - 1u && (capture.y == 1u || i + 2u >= capture.y) {
+            if destination == capture.x - 1u && (capture.y == 1u || layer_index + 2u >= capture.y) {
                 let shown = clamp(weight, 0.0, 1.0);
                 alone = vec4(alone.rgb * (1.0 - shown) + source * shown, alone.a + shown * (1.0 - alone.a));
             }
@@ -1508,10 +1499,11 @@ fn compose(@builtin(global_invocation_id) id: vec3<u32>) {
 
         continuing {
             if next_layer {
-                i++;
+                layer_index++;
             }
         }
     }
+
     if preparing_below {
         write_below(index, MaterialValues(base, normal, scalars, lobe_colors, lobe_values));
         return;

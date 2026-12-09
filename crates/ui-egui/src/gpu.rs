@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use eframe::egui_wgpu::{self, CallbackResources, CallbackTrait, ScreenDescriptor};
@@ -373,6 +373,8 @@ pub struct GpuState {
     /// Recreated sets and the display kinds uploaded since recreation, for [`GpuLink`].
     pub recreated: Arc<Mutex<BTreeMap<usize, BTreeSet<DisplayKind>>>>,
     pub reports: Arc<Mutex<GpuReports>>,
+    viewport_cache_bytes: Arc<AtomicU64>,
+    next_cache_sample_seconds: f64,
     /// Wakes the UI when the GPU side has something to report.
     pub ctx: egui::Context,
     #[cfg(not(target_arch = "wasm32"))]
@@ -393,6 +395,10 @@ pub struct GpuReports {
 const MAX_GPU_ERRORS: usize = 8;
 /// How often a frame looks again while a composite waits for its pipelines
 const PIPELINE_POLL: std::time::Duration = std::time::Duration::from_millis(30);
+/// Keep the input-cache walk out of the paint callback's per-frame path.
+const CACHE_SAMPLE_INTERVAL_SECONDS: f64 = 0.5;
+/// The renderer has yet to supply its first numeric cache snapshot.
+const CACHE_NOT_SAMPLED: u64 = u64::MAX;
 const GPU_COMPOSITE_REFUSED: &str = n_("The GPU compositor cannot take this material. See the app log for details.");
 const NO_COVERED_TEXELS: &str = n_("The texture set has no covered UV texels.");
 
@@ -412,6 +418,7 @@ pub struct GpuLink {
     /// [`GpuState::recreated`].
     recreated: Arc<Mutex<BTreeMap<usize, BTreeSet<DisplayKind>>>>,
     pub reports: Arc<Mutex<GpuReports>>,
+    viewport_cache_bytes: Arc<AtomicU64>,
     /// Raised when a view callback was dropped before the GPU applied its scene sync (the
     /// frame was never painted, e.g. a WebGPU surface not ready yet): send everything again.
     pub lost: Arc<AtomicBool>,
@@ -573,6 +580,7 @@ pub(crate) fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context, activity: A
     let reset = Arc::new(AtomicBool::new(false));
     let recreated = Arc::new(Mutex::new(BTreeMap::new()));
     let reports = Arc::new(Mutex::new(GpuReports::default()));
+    let viewport_cache_bytes = Arc::new(AtomicU64::new(CACHE_NOT_SAMPLED));
 
     // Report uncaptured wgpu errors to preserve the session when texture allocation or the driver fails
     let (sink, wake) = (reports.clone(), ctx.clone());
@@ -598,6 +606,11 @@ pub(crate) fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context, activity: A
     renderer.set_asynchronous_compile(!cfg!(test));
     let compiles = renderer.pipeline_compiles();
     #[cfg(not(target_arch = "wasm32"))]
+    compiles.on_cache_size_changed({
+        let ctx = ctx.clone();
+        move || ctx.request_repaint_of(egui::ViewportId::ROOT)
+    });
+    #[cfg(not(target_arch = "wasm32"))]
     let previews = texturecraft_render::gpu_preview::PreviewCompositor::for_viewport(&renderer);
     #[cfg(not(target_arch = "wasm32"))]
     let diagnostics = texturecraft_engine::log::gpu_diagnostics_enabled().then(Arc::default);
@@ -607,6 +620,8 @@ pub(crate) fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context, activity: A
         environment_job: Default::default(),
         recreated: recreated.clone(),
         reports: reports.clone(),
+        viewport_cache_bytes: viewport_cache_bytes.clone(),
+        next_cache_sample_seconds: 0.0,
         ctx: ctx.clone(),
         #[cfg(not(target_arch = "wasm32"))]
         diagnostics: diagnostics.clone(),
@@ -622,6 +637,7 @@ pub(crate) fn init(rs: &egui_wgpu::RenderState, ctx: &egui::Context, activity: A
         reset,
         recreated,
         reports,
+        viewport_cache_bytes,
         lost: Arc::new(AtomicBool::new(false)),
         mesh_id: 0,
         sets: Vec::new(),
@@ -826,6 +842,12 @@ impl GpuLink {
     /// What the GPU side reported since the last call (see [`GpuReports`]).
     pub fn take_reports(&self) -> GpuReports {
         std::mem::take(&mut *self.reports.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Last reported size of the viewport compositor's tracked inputs.
+    pub(crate) fn viewport_cache_bytes(&self) -> Option<u64> {
+        let bytes = self.viewport_cache_bytes.load(Ordering::Relaxed);
+        (bytes != CACHE_NOT_SAMPLED).then_some(bytes)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1799,6 +1821,38 @@ impl Drop for ViewCallback {
     }
 }
 
+impl GpuState {
+    pub(crate) fn report_cache_usage(&mut self) {
+        let queue_work_pending = self.renderer.has_pending_material_cache_work();
+        let inputs_changed = self.renderer.composite_inputs_changed();
+        if !queue_work_pending && !inputs_changed {
+            return;
+        }
+
+        let now = self.ctx.input(|input| input.time);
+        if now < self.next_cache_sample_seconds {
+            // Catch up after the final paint without polling an idle renderer
+            self.ctx.request_repaint_after(std::time::Duration::from_secs_f64(self.next_cache_sample_seconds - now));
+            return;
+        }
+
+        self.next_cache_sample_seconds = now + CACHE_SAMPLE_INTERVAL_SECONDS;
+        if queue_work_pending {
+            // A paint submits to the queue and dispatches finished material cache callbacks
+            self.ctx.request_repaint_after(std::time::Duration::from_secs_f64(CACHE_SAMPLE_INTERVAL_SECONDS));
+        }
+
+        if !inputs_changed {
+            return;
+        }
+
+        let bytes = self.renderer.sample_composite_input_bytes();
+        if self.viewport_cache_bytes.swap(bytes, Ordering::Relaxed) != bytes {
+            self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+}
+
 impl CallbackTrait for ViewCallback {
     fn prepare(
         &self,
@@ -1949,6 +2003,7 @@ impl CallbackTrait for ViewCallback {
         }
         #[cfg(target_arch = "wasm32")]
         gpu.renderer.submit_view(device, queue, &self.frame);
+        gpu.report_cache_usage();
         let failed = gpu.renderer.take_memory_failures();
         if !failed.is_empty() {
             let mut reports = gpu.reports.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2115,11 +2170,118 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn link_with_cache_bytes(bytes: u64) -> GpuLink {
+        let link = link();
+        link.viewport_cache_bytes.store(bytes, Ordering::Relaxed);
+        link
+    }
+
+    pub(crate) fn set_gpu_composite_pending(gpu: &GpuLink, pending: bool) {
+        gpu.gpu_composite_in_flight.store(usize::from(pending), Ordering::Release);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn retaining_an_empty_composite_queue_keeps_a_settled_sample_current() {
+        use texturecraft_engine::core::{Channel, Fill, Layer, LayerKind, Project, Source, TextureSet};
+
+        const SET_COUNT: usize = 3;
+        const SIDE: u32 = 64;
+        const IDLE_FRAMES: usize = 8;
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let mesh = texturecraft_engine::geom::primitives::plane(2.0, 1);
+        let mut project = Project::new("Cache status", "builtin:plane");
+        project.texture_sets.push(TextureSet::new("Plane", 0, SIDE));
+        let fill = Fill { sources: [(Channel::BaseColor, Source::Uniform([0.6, 0.3, 0.2]))].into(), ..Default::default() };
+        let layer = Layer::new(project.alloc_id(), "Fill", LayerKind::Fill(fill), &[Channel::BaseColor]);
+        project.insert_layer(0, layer, None, false).unwrap();
+        let mut program = CompositeProgram::try_compile_region(&project, &Default::default(), 0, None).unwrap();
+        program.set_coverage(Arc::new(texturecraft_engine::geom::UvGBuffer::new(&mesh, 0, SIDE, SIDE)), 0);
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((SIDE, SIDE), 0); SET_COUNT], 1);
+        for set in 0..SET_COUNT {
+            gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, set, &program).unwrap();
+        }
+
+        let idle = SceneSync { release_paint_tiles: true, cpu_texture_sets: vec![SET_COUNT - 1], ..Default::default() };
+        idle.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
+        let settled_bytes = gpu.renderer.sample_composite_input_bytes();
+        assert!(settled_bytes > 0);
+
+        let mut idle_samples = 0;
+        for _ in 0..IDLE_FRAMES {
+            idle.apply_display(&mut gpu.renderer, &gpu.device, &gpu.queue);
+            gpu.renderer.reclaim_material_cache_capacity(&gpu.device, &gpu.queue);
+            if gpu.renderer.composite_inputs_changed() {
+                assert_eq!(gpu.renderer.sample_composite_input_bytes(), settled_bytes);
+                idle_samples += 1;
+            }
+        }
+
+        eprintln!("{SET_COUNT} resident sets, {IDLE_FRAMES} settled reporting opportunities, {idle_samples} cache walks, {settled_bytes} cached bytes");
+        assert_eq!(idle_samples, 0, "an idle viewport should not recount cached inputs");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn project_close_completes_a_deferred_viewport_cache_sample() {
+        const SIZE: u32 = 128;
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let mesh = texturecraft_engine::geom::primitives::plane(2.0, 1);
+        let mut session = Session::new_project("Cache", mesh, "builtin:plane", None, SIZE).unwrap();
+        execute(&mut session, "layer.add.fill", &json!({"color": [0.6, 0.3, 0.2]})).unwrap();
+        session.update();
+        let mut program = CompositeProgram::try_compile_region(&session.doc.project, &session.doc.pixels, 0, None).unwrap();
+        program.set_coverage(session.caches[0].gbuf.clone(), 0);
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[((SIZE, SIZE), 0)], 1);
+        gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program).unwrap();
+
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1600.0, 960.0))
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|context| crate::TextureCraftApp::new(context, session));
+        let link = link();
+        let mut state = GpuState {
+            renderer: gpu.renderer,
+            environment_job: Default::default(),
+            recreated: link.recreated.clone(),
+            reports: link.reports.clone(),
+            viewport_cache_bytes: link.viewport_cache_bytes.clone(),
+            next_cache_sample_seconds: 0.0,
+            ctx: harness.ctx.clone(),
+            diagnostics: None,
+        };
+        state.report_cache_usage();
+        let bytes = link.viewport_cache_bytes().unwrap();
+        assert!(bytes > 0);
+        let deadline = state.next_cache_sample_seconds;
+        state.renderer.release_all_composite_inputs();
+
+        let mut renderer = egui_wgpu::Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm, Default::default());
+        renderer.callback_resources.insert(state);
+        harness.state_mut().gpu = Some(link);
+        assert!(harness.state_mut().run("file.close", serde_json::Value::Null).is_some());
+        let mut paint_closed_view = |time| {
+            harness.input_mut().time = Some(time);
+            harness.step();
+            let output = harness.output();
+            let jobs = harness.ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+            let screen = ScreenDescriptor { size_in_pixels: [1600, 960], pixels_per_point: output.pixels_per_point };
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let _ = renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, &jobs, &screen);
+            harness.state().gpu.as_ref().unwrap().viewport_cache_bytes()
+        };
+
+        assert_eq!(paint_closed_view(deadline - 0.1), Some(bytes), "closing preserves the reporting interval");
+        assert_eq!(paint_closed_view(deadline + 0.1), Some(0), "the empty viewport publishes the deferred cache sample");
+    }
+
     pub(crate) fn link() -> GpuLink {
         GpuLink {
             reset: Arc::default(),
             recreated: Arc::default(),
             reports: Arc::default(),
+            viewport_cache_bytes: Arc::new(AtomicU64::new(CACHE_NOT_SAMPLED)),
             lost: Arc::default(),
             mesh_id: 0,
             sets: Vec::new(),

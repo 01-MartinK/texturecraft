@@ -16,8 +16,8 @@ mod tests {
     use crate::gpu_composite::{GpuCompositor, oracle};
     use crate::gpu_neighbourhood::NeighbourhoodGpu;
 
-    /// Every package stub, each package in full alone and all in full, each with and without
-    /// neighbourhood fields, plus a mask preview and a program using every other feature.
+    /// Package stubs, each full package, the UV-only projection package and all packages together,
+    /// with and without neighbourhood fields. Also covers mask preview, thumbnail and generator variants.
     fn variants() -> Vec<PipelineFeatures> {
         let mut packages = vec![ShaderFlags::default(), ShaderFlags::ALL];
         packages.extend(ShaderFlags::EACH);
@@ -29,6 +29,13 @@ mod tests {
             .collect();
         variants.push(PipelineFeatures { mask_preview: true, spatial: true, mask_effects: true, packages: ShaderFlags::ALL, ..PipelineFeatures::default() });
         variants.push(PipelineFeatures { thumb: 1, mask_effects: true, content_effects: true, ..PipelineFeatures::default() });
+        variants.extend([false, true].map(|spatial| PipelineFeatures {
+            authored_images: true,
+            content_effects: true,
+            spatial,
+            packages: ShaderFlags::UV_IMAGES_ONLY,
+            ..PipelineFeatures::default()
+        }));
 
         // Generators without authored images: Grayscale Conversion's image read is a stub
         variants.push(PipelineFeatures { generators: true, mask_effects: true, ..PipelineFeatures::default() });
@@ -116,9 +123,10 @@ mod tests {
         naga_check("neighbourhood", &NeighbourhoodGpu::source(), &NeighbourhoodGpu::ENTRY_POINTS, &[Vec::new()]);
     }
 
-    /// How many copies of function `target` `body` holds once a driver inlines every call
+    /// Count the paths from this block to the target function under full inlining.
     fn inlined_copies(module: &naga::Module, body: &naga::Block, target: &str, memo: &mut HashMap<naga::Handle<naga::Function>, usize>) -> usize {
         let mut copies = 0;
+
         for statement in body.iter() {
             copies += match statement {
                 naga::Statement::Block(block) => inlined_copies(module, block, target, memo),
@@ -137,17 +145,14 @@ mod tests {
                 _ => 0,
             };
         }
+
         copies
     }
 
-    /// Drivers inline every call, so each call path from an entry point to the pattern library
-    /// is a copy of it: the masks, height masks, content and generator sources of both entry
-    /// points share one fill and one `value` call (two with the full projection package, whose
-    /// symmetry copies sample their own), and one generator ramp. AMD's Vulkan driver never finished the shader that held
-    /// about a dozen.
+    /// Both entry points share one fill, one pattern-library call, and one generator ramp under
+    /// full inlining. The full projection package can reach the library again for symmetry copies.
     #[test]
-    #[allow(clippy::panic)] // A test: a variant that does not parse fails it
-    fn layer_shaders_hold_one_copy_of_the_fill_and_pattern_library() {
+    fn layer_shaders_hold_one_copy_of_the_fill_and_pattern_library() -> Result<(), String> {
         let typical = PipelineFeatures {
             patterns: true,
             authored_images: true,
@@ -162,21 +167,24 @@ mod tests {
             anchors: true,
             ..PipelineFeatures::default()
         };
+
         for features in variants().into_iter().chain([typical]) {
             let source = features.source(true, true, true);
-            let Ok(module) = naga::front::wgsl::parse_str(&source) else { panic!("{features:?} does not parse") };
+            let module = naga::front::wgsl::parse_str(&source).map_err(|error| format!("{features:?}: {}", error.emit_to_string(&source)))?;
+
             let projection = features.packages.projects_beyond_uv_images();
             for entry in entry_points(features) {
-                let Some(point) = module.entry_points.iter().find(|point| point.name == entry) else { panic!("{features:?} has no {entry}") };
-                let mut memo = HashMap::new();
-                let fills = inlined_copies(&module, &point.function.body, "fill_value", &mut memo);
-                let mut memo = HashMap::new();
-                let values = inlined_copies(&module, &point.function.body, "value", &mut memo);
-                let mut memo = HashMap::new();
-                let ramps = inlined_copies(&module, &point.function.body, "generator_ramp", &mut memo);
-                assert_eq!((fills, values, ramps), (1, 1 + usize::from(projection), 1), "{features:?} {entry}");
+                let point = module.entry_points.iter().find(|point| point.name == entry).ok_or_else(|| format!("{features:?} has no {entry}"))?;
+
+                let expected_sites = [("fill_value", 1), ("value", 1 + usize::from(projection)), ("generator_ramp", 1)];
+                for (function, expected) in expected_sites {
+                    let actual = inlined_copies(&module, &point.function.body, function, &mut HashMap::new());
+                    assert_eq!(actual, expected, "{features:?} {entry} calls {function}");
+                }
             }
         }
+
+        Ok(())
     }
 
     /// With asynchronous compiles a new program first answers GPU_PIPELINES_PENDING, leaving the
@@ -475,7 +483,7 @@ mod tests {
         };
 
         // Leave the all-feature prepare pipeline to Naga because llvmpipe exhausts 28 GB
-        let one_package = |features: &PipelineFeatures| ShaderFlags::EACH.contains(&features.packages);
+        let one_package = |features: &PipelineFeatures| ShaderFlags::EACH.contains(&features.packages) || features.packages == ShaderFlags::UV_IMAGES_ONLY;
         for features in variants().into_iter().filter(|features| !features.generators && !one_package(features)) {
             let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {

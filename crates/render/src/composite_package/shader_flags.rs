@@ -42,6 +42,8 @@ impl ShaderFlags {
     pub(in super::super) const ALL: Self =
         Self { projection: true, projection_uv_images: false, point: true, stack: true, lighting: true, brush: true, udim: true };
     #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(in super::super) const UV_IMAGES_ONLY: Self = Self { projection: true, projection_uv_images: true, ..Self::NONE };
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) const NONE: Self =
         Self { projection: false, projection_uv_images: false, point: false, stack: false, lighting: false, brush: false, udim: false };
     /// Each package's file in full, the others as stubs.
