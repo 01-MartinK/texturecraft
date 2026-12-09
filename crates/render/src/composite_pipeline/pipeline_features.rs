@@ -131,7 +131,7 @@ impl PipelineFeatures {
             include(
                 self.authored_images,
                 include_str!("../shaders/material_image.wgsl"),
-                "fn authored_image_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec3<f32> { return layer.low.rgb; }\n                 fn decal_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> { return vec4(layer.low.rgb, 1.0); }\n                 fn material_image_at(image: u32, uv: vec2<f32>) -> vec4<f32> { return vec4(0.0); }\n                 fn material_image_texel(image: u32, pixel: vec2<i32>, size: vec2<i32>) -> vec4<f32> { return vec4(0.0); }\n                 const MISSING_IMAGE: u32 = 0xffffffffu;\n                 fn decode_image_sample(layer: Operation, rgb: vec3<f32>) -> vec3<f32> { return rgb; }",
+                "fn authored_image_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec3<f32> { return layer.low.rgb; }\n                 fn decal_fill_point(layer: Operation, uv: vec2<f32>, surface: Surface) -> DecalPoint { return DecalPoint(uv, 1.0, true, vec4(layer.low.rgb, 1.0)); }\n                 fn material_image_at(image: u32, uv: vec2<f32>) -> vec4<f32> { return vec4(0.0); }\n                 fn material_image_texel(image: u32, pixel: vec2<i32>, size: vec2<i32>) -> vec4<f32> { return vec4(0.0); }\n                 const MISSING_IMAGE: u32 = 0xffffffffu;\n                 fn decode_image_sample(layer: Operation, rgb: vec3<f32>) -> vec3<f32> { return rgb; }",
             ),
             include_str!("../shaders/stencil_projection.wgsl"),
             include(
@@ -156,7 +156,7 @@ impl PipelineFeatures {
             ),
             include(
                 self.sampled_generator_inputs,
-                "fn generator_source_value(index: u32, texel: LayerTexel) -> vec3<f32> {\n                     return fill_value(layers[index], texel.uv, texel.surface).xyz;\n                 }",
+                "fn generator_source_value(index: u32, texel: LayerTexel) -> vec3<f32> {\n                     return fill_value(layers[index], texel.uv, texel.surface, false).xyz;\n                 }",
                 "fn generator_source_value(index: u32, texel: LayerTexel) -> vec3<f32> { return layers[index].low.xyz; }",
             ),
             include(

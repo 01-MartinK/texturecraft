@@ -350,32 +350,54 @@ fn decal_alpha_image(word: u32, uv: vec2<f32>) -> u32 {
     return 0xffffffffu;
 }
 
-fn fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> {
-    // One image per UV tile: the texel's tile's image, and nothing where its tile has none (compose Texel::fill_texel)
-    var tiled = layer;
-    if layer.ids.y == IMAGE_SOURCE_OPCODE && layer.ext.w != 0u {
-        tiled.ids.z = uv_tile_image(layer.ext.w, uv);
-        if tiled.ids.z == TILE_IMAGE_ABSENT {
-            return vec4(0.0);
+// Where a decal fill reads its value (decal_fill_point): the point and coverage, or the finished texel when `done`
+struct DecalPoint {
+    uv: vec2<f32>,
+    coverage: f32,
+    done: bool,
+    texel: vec4<f32>,
+}
+
+// A fill's value and coverage, or with `raw` the operation's plain value at `uv` and full coverage
+fn fill_value(layer: Operation, uv: vec2<f32>, surface: Surface, raw: bool) -> vec4<f32> {
+    // The branches only pick the point and the coverage: the driver inlines every `value` call site
+    var source = layer;
+    var at = uv;
+    var coverage = 1.0;
+    if !raw {
+        // One image per UV tile: the texel's tile's image, and nothing where its tile has none (compose Texel::fill_texel)
+        var tiled = layer;
+        if layer.ids.y == IMAGE_SOURCE_OPCODE && layer.ext.w != 0u {
+            tiled.ids.z = uv_tile_image(layer.ext.w, uv);
+            if tiled.ids.z == TILE_IMAGE_ABSENT {
+                return vec4(0.0);
+            }
+
+            tiled.ext.w = 0u;
         }
 
-        tiled.ext.w = 0u;
+        // P8: a reduced pattern's texels per repeat follow the UV tile at the texel
+        source = udim_placed(tiled, uv);
+
+        // P1 (composite_projection.wgsl) evaluates fills that carry projection or sampling flags; without it they read the texel's UV
+        if source.ext.y != 0u {
+            if PROJECTION_FILLS {
+                return projection_fill_value(source, uv, surface);
+            }
+        } else if !enable_authored_images || source.procedural.w != DECAL_PROJECTION {
+            // P8: the mesh's own UV on a UV tile atlas, so projections repeat per tile
+            at = udim_value_uv(source, uv);
+        } else {
+            let decal = decal_fill_point(source, uv, surface);
+            if decal.done {
+                return decal.texel;
+            }
+
+            at = decal.uv;
+            coverage = decal.coverage;
+        }
     }
-
-    // P8: a reduced pattern's texels per repeat follow the UV tile at the texel
-    let placed = udim_placed(tiled, uv);
-
-    // P1 (composite_projection.wgsl) evaluates fills that carry projection or sampling flags
-    if placed.ext.y != 0u {
-        return projection_fill_value(placed, uv, surface);
-    }
-
-    if !enable_authored_images || placed.procedural.w != DECAL_PROJECTION {
-        // P8: the mesh's own UV on a UV tile atlas, so projections repeat per tile
-        return vec4(value(placed, udim_value_uv(placed, uv), surface), 1.0);
-    }
-
-    return decal_fill_value(placed, uv, surface);
+    return vec4(value(source, at, surface), coverage);
 }
 
 // Sampled paint tiles store one texel per display step, at the block centre for histograms
@@ -830,7 +852,7 @@ fn base_content(layer: Operation, texel: LayerTexel) -> vec4<f32> {
         return painted(layer, texel.pixel, texel.projected);
     }
 
-    return fill_value(layer, texel.uv, texel.surface);
+    return fill_value(layer, texel.uv, texel.surface, false);
 }
 
 fn geometry_allows(offset: u32, triangle: u32) -> bool {

@@ -162,11 +162,12 @@ fn authored_image_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> ve
     return decode_image_sample(layer, sampled.rgb);
 }
 
-fn decal_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f32> {
+// Where fill_value reads a decal's value and with what coverage, so the fill keeps one `value` call site
+fn decal_fill_point(layer: Operation, uv: vec2<f32>, surface: Surface) -> DecalPoint {
     let frame = u32(layer.uv.x);
     let decal = project_decal(frame, surface);
     if decal.z <= 0.0 {
-        return vec4(0.0);
+        return DecalPoint(uv, 0.0, true, vec4(0.0));
     }
 
     let alpha_image = decal_alpha_image(srgb[frame + 11u], uv);
@@ -175,11 +176,11 @@ fn decal_fill_value(layer: Operation, uv: vec2<f32>, surface: Surface) -> vec4<f
         let sampled = material_image_at(alpha_image, decal.xy);
         let coverage = decal.z * clamp(sampled.a, 0.0, 1.0);
         if layer.ids.y == IMAGE_SOURCE_OPCODE && layer.ids.z == alpha_image {
-            return vec4(decode_image_sample(layer, sampled.rgb), coverage);
+            return DecalPoint(sample_uv, coverage, true, vec4(decode_image_sample(layer, sampled.rgb), coverage));
         }
 
-        return vec4(value(layer, sample_uv, surface), coverage);
+        return DecalPoint(sample_uv, coverage, false, vec4(0.0));
     }
 
-    return vec4(value(layer, sample_uv, surface), decal.z);
+    return DecalPoint(sample_uv, decal.z, false, vec4(0.0));
 }
