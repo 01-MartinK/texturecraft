@@ -98,7 +98,7 @@ craft-automation = { git = "https://github.com/storytold/craft-libs", rev = "31e
 craft-control = { git = "https://github.com/storytold/craft-libs", rev = "31eba2aca48c77f0cfbba05ad3acabdca0286f42" }
 # Nightly profile isolation, launch protocol, and security fence (apps/texturecraft).
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "31eba2aca48c77f0cfbba05ad3acabdca0286f42" }
-# Pen tablet input on every desktop, as the frame's pen force (`craft_tablet::egui::pen_force`, apps/texturecraft):
+# Pen tablet input on every desktop, as the frame's pen force (`craft_tablet::egui::pen_force`, read in crates/ui-egui; apps/texturecraft starts the adapter):
 # XInput2 on X11 and Xwayland, tablet v2 on native Wayland, AppKit on macOS, Windows Ink on Windows.
 craft-tablet = { git = "https://github.com/storytold/craft-libs", rev = "31eba2aca48c77f0cfbba05ad3acabdca0286f42", features = ["egui", "wayland"] }
 

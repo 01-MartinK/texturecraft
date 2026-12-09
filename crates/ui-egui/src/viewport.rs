@@ -2260,10 +2260,10 @@ pub(crate) fn brush_cursor(app: &TextureCraftApp, ui: &Ui, rect: Rect, position:
     }
 }
 
-/// This frame's pen pressure (0..1), or 1 without a pen. Pressure arrives as touch force (the
-/// windowing layer reports it for Windows Ink pens, and in the browser for pens that send touch
-/// events) or, on the desktop, as the pen force craft-tablet's adapter reads; other pens come
-/// through as a mouse.
+/// This frame's pen pressure (0..1), or 1 without a pen. Pressure arrives as touch force (in the
+/// browser, for pens that send touch events) or, on the desktop, as the pen force craft-tablet's
+/// adapter reads (X11, Wayland, macOS and, through its Windows Ink hook, Windows, where the adapter
+/// removes the pen's own touch events); other pens come through as a mouse.
 /// shortcut: the windowing layer reports no pen tilt, so tilt can't drive the brush angle yet.
 pub fn pen_pressure(ui: &Ui) -> f32 {
     let pressure_id = egui::Id::unique("pen_pressure");

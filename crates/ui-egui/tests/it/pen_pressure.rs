@@ -1,4 +1,4 @@
-//! Pen pressure (touch force) thins strokes in the 2D view as it does in the 3D view.
+//! Pen pressure (touch force, or the frame's pen force from craft-tablet's adapter) thins strokes in the 2D view as it does in the 3D view.
 
 use egui::{Event, Modifiers, PointerButton, Pos2, TouchDeviceId, TouchId, TouchPhase, pos2};
 use egui_kittest::Harness;
