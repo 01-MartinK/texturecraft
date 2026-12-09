@@ -18,9 +18,8 @@ const OUT_OF_MEMORY: &str = "Not enough GPU memory";
 /// The memory budget thresholds for desktop and headless devices: none, so wgpu refuses no
 /// allocation the driver would accept.
 pub fn instance_thresholds() -> wgpu::MemoryBudgetThresholds {
-    // wgpu's budget check refuses even a 48-byte uniform buffer when a host-visible heap reports
-    // usage above budget (Vulkan on Linux and Windows), see https://github.com/gfx-rs/wgpu/issues/9745.
-    // The instance serves every backend, so the check cannot stay on for D3D12 alone.
+    // An over-budget Vulkan heap can still serve small uniforms (wgpu issue #9745)
+    // One instance shares these thresholds across all backends
     wgpu::MemoryBudgetThresholds { for_resource_creation: None, for_device_loss: None }
 }
 

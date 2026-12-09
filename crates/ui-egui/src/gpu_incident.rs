@@ -57,16 +57,24 @@ pub(crate) fn record_lost(reason: wgpu::DeviceLostReason, message: &str) {
 }
 
 pub(crate) fn record_error(error: &str) {
-    let mut error = error.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some((cut, _)) = error.char_indices().nth(MAX_ERROR_CHARS) {
-        error.truncate(cut);
-        error.push('…');
-    }
+    let error = summarize_error(error);
+
     update(|incident| {
         if incident.errors.len() < MAX_ERRORS && !incident.errors.contains(&error) {
             incident.errors.push(error);
         }
     });
+}
+
+fn summarize_error(error: &str) -> String {
+    let mut chars = error.split_whitespace().flat_map(|word| std::iter::once(' ').chain(word.chars())).skip(1);
+    let mut summary = String::with_capacity(error.len().min(MAX_ERROR_CHARS));
+    summary.extend(chars.by_ref().take(MAX_ERROR_CHARS));
+    if chars.next().is_some() {
+        summary.push('…');
+    }
+
+    summary
 }
 
 /// Lines to append to a crash report, each starting with a line break; empty before the GPU started
@@ -76,5 +84,21 @@ pub fn crash_report() -> String {
         Ok(incident) => incident.report(),
         Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().report(),
         Err(TryLockError::WouldBlock) => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_ERROR_CHARS, summarize_error};
+
+    #[test]
+    fn the_report_keeps_a_normalized_unicode_prefix_of_a_long_error() {
+        let prefix = "検".repeat(MAX_ERROR_CHARS - 2);
+        let exact = format!("  a\t{prefix}  ");
+        let long = format!("{exact}\nextra");
+
+        assert_eq!(summarize_error(&exact), format!("a {prefix}"));
+        assert_eq!(summarize_error(&long), format!("a {prefix}…"));
+        assert_eq!(summarize_error(" \t\n"), "");
     }
 }

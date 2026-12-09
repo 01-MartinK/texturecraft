@@ -33,7 +33,7 @@ impl TextureCraftApp {
     /// Checked at each step of a frame, since the device can be lost in the middle of one: whether
     /// the driver reset the GPU, so the rest of the frame must not use it
     pub(crate) fn gpu_was_reset(&mut self) -> bool {
-        poll(self, &crate::user_dir(crate::autosave_name::AUTOSAVE_DIR))
+        poll(self, || crate::user_dir(crate::autosave_name::AUTOSAVE_DIR))
     }
 }
 
@@ -58,14 +58,15 @@ pub fn relaunch(arguments: &[std::ffi::OsString]) -> Result<(), String> {
     craft_update::process::spawn_detached(command)
 }
 
-/// Save the project to `folder` once the viewport's device was reset. Whether the GPU is gone, so
+/// Save the project to its recovery folder once the viewport's device was reset. Whether the GPU is gone, so
 /// the frame must not use it
-pub(crate) fn poll(app: &mut TextureCraftApp, folder: &Path) -> bool {
+fn poll<P: AsRef<Path>>(app: &mut TextureCraftApp, recovery_folder: impl FnOnce() -> P) -> bool {
     if app.device_lost.swap(false, Ordering::AcqRel) {
         log::error!("The graphics driver reset the GPU: saving the project to restart");
+
         // A stroke still painting or waiting for the GPU to release it has not reached the project
         let stroke_lost = app.session.stroke_active() || app.paint_release.pending();
-        let mut reset = recover(app, folder);
+        let mut reset = recover(app, recovery_folder().as_ref());
         if stroke_lost && app.session.project_open {
             reset.message = format!("{} {}", reset.message, tr("The stroke in progress may be missing."));
         }
@@ -77,15 +78,15 @@ pub(crate) fn poll(app: &mut TextureCraftApp, folder: &Path) -> bool {
 }
 
 fn recover(app: &mut TextureCraftApp, folder: &Path) -> GpuReset {
-    // A Save As still writing must land first, even when the project was closed since: the host
-    // exits right after, and it decides below from the project's path and its changes
+    // Finish a pending user save before the host exits, even if the project has closed
     let failed_save = app.finish_save_before_restart();
     let mut reset = recover_project(app, folder);
 
-    // The user asked for that save: say that it failed, whichever file the restart opens
+    // Report a failed user save separately from the recovery save
     if let Some(failed) = failed_save {
         reset.message = format!("{failed} {}", reset.message);
     }
+
     reset
 }
 
@@ -94,30 +95,7 @@ fn recover_project(app: &mut TextureCraftApp, folder: &Path) -> GpuReset {
         return GpuReset { message: tr("The graphics driver reset the GPU. TextureCraft will restart.").to_owned(), reopen: None };
     }
 
-    let own_file = app.session.path.as_deref().map(PathBuf::from);
-
-    // The user's own file is the project, unless it was deleted or replaced behind the app's back,
-    // which `modified` cannot tell: so the project is saved to its copy in every case
-    if !app.session.modified
-        && let Some(file) = own_file.as_ref().filter(|file| file.is_file())
-    {
-        let copy = save_copy(app, folder);
-        let message = match copy {
-            Ok(copy) => trf(
-                "The graphics driver reset the GPU. The project has no unsaved changes. A copy was saved to {copy} in case the file changed on disk. TextureCraft will restart and open {file}.",
-                &[("copy", &copy.display()), ("file", &file.display())],
-            ),
-            Err(error) => {
-                log::warn!("The project could not be saved to a copy before the restart: {error}");
-                trf(
-                    "The graphics driver reset the GPU. The project has no unsaved changes. TextureCraft will restart and open {file}.",
-                    &[("file", &file.display())],
-                )
-            }
-        };
-        return GpuReset { message, reopen: Some(file.clone()) };
-    }
-
+    // Even a clean session cannot establish what its old path will open after relaunch
     match save_copy(app, folder) {
         Ok(copy) => GpuReset {
             message: trf(
@@ -127,17 +105,17 @@ fn recover_project(app: &mut TextureCraftApp, folder: &Path) -> GpuReset {
             reopen: Some(copy),
         },
         Err(error) => {
-            let message = match &own_file {
+            let message = match app.session.path.as_deref() {
                 Some(file) => trf(
-                    "The graphics driver reset the GPU, and the project could not be saved: {error}. TextureCraft will restart and open the last saved version, {file}.",
-                    &[("error", &error), ("file", &file.display())],
+                    "The graphics driver reset the GPU, and the recovery copy could not be saved: {error}. TextureCraft will restart without the project. Check the previous project path at {file}.",
+                    &[("error", &error), ("file", &file)],
                 ),
                 None => trf(
                     "The graphics driver reset the GPU, and the project could not be saved: {error}. TextureCraft will restart without it.",
                     &[("error", &error)],
                 ),
             };
-            GpuReset { message, reopen: own_file }
+            GpuReset { message, reopen: None }
         }
     }
 }
@@ -222,9 +200,9 @@ mod tests {
         app.session.modified = true;
         let autosave = folder.path().join("autosave");
 
-        assert!(!poll(&mut app, &autosave), "nothing happens while the device works");
+        assert!(!poll(&mut app, || &autosave), "nothing happens while the device works");
         lose_device(&app, texturecraft_render::wgpu::DeviceLostReason::Unknown);
-        let stopped = poll(&mut app, &autosave);
+        let stopped = poll(&mut app, || &autosave);
 
         assert!(stopped, "the frame must not use the lost device");
         let reset = app.gpu_reset().cloned().expect("a restart is requested");
@@ -234,59 +212,95 @@ mod tests {
         assert!(reset.message.contains(&copy.display().to_string()), "the message names the copy: {}", reset.message);
         let reopened = texturecraft_engine::file_cmds::open_path(&copy.display().to_string()).unwrap();
         assert_eq!(reopened.doc.project.name, app.session.doc.project.name);
-        assert!(poll(&mut app, &autosave) && std::fs::read_dir(&autosave).unwrap().count() == 1, "the project is saved once");
+        assert!(poll(&mut app, || &autosave) && std::fs::read_dir(&autosave).unwrap().count() == 1, "the project is saved once");
     }
 
     #[test]
-    fn a_driver_reset_saves_a_copy_of_an_unchanged_project_and_reopens_its_file_while_it_exists() {
+    fn a_driver_reset_reopens_the_copy_when_a_clean_projects_file_was_deleted() {
         let folder = tempfile::tempdir().unwrap();
         let own = folder.path().join("own.tcraft");
-        let mut app = app(Session::new_project("hero", primitives::cube(1.0), "builtin:cube", None, 128).unwrap());
-        assert!(app.start_save(&own.display().to_string(), true, false, false));
-        app.finish_save_before_restart();
-        assert!(!app.session.modified && own.is_file());
+        let path = own.to_str().unwrap();
+        let open = texturecraft_engine::file_cmds::open_path;
+        let original = Session::new_project("Original", primitives::cube(1.0), "builtin:cube", None, 128).unwrap();
+        original.save_task(path, false).run(None).unwrap();
+        let mut app = app(open(path).unwrap());
+        std::fs::remove_file(&own).unwrap();
+        assert!(!app.session.modified);
         let autosave = folder.path().join("autosave");
 
         lose_device(&app, texturecraft_render::wgpu::DeviceLostReason::Unknown);
-        assert!(poll(&mut app, &autosave));
-        let reset = app.gpu_reset().cloned().expect("a restart is requested");
+        assert!(poll(&mut app, || &autosave));
 
-        assert_eq!(reset.reopen, Some(own.clone()), "the restart opens the user's own file");
-        assert_eq!(std::fs::read_dir(&autosave).unwrap().count(), 1, "the project is also saved to a copy");
-
-        // The file is gone: only the copy still holds the project
-        let mut app = app_with_clean_file_missing(&own);
-        lose_device(&app, texturecraft_render::wgpu::DeviceLostReason::Unknown);
-        assert!(poll(&mut app, &folder.path().join("autosave2")));
-        let copy = app.gpu_reset().and_then(|reset| reset.reopen.clone()).expect("the restart reopens the copy");
-        assert!(copy.starts_with(folder.path().join("autosave2")) && copy.is_file(), "the copy is reopened: {copy:?}");
+        let copy = app.gpu_reset().unwrap().reopen.as_deref().unwrap();
+        assert!(copy.starts_with(&autosave));
+        assert_eq!(open(copy.to_str().unwrap()).unwrap().doc.project.name, "Original");
+        assert!(!own.exists());
     }
 
-    /// An unchanged project whose file is no longer on disk
-    fn app_with_clean_file_missing(own: &Path) -> TextureCraftApp {
-        let mut app = app(Session::new_project("hero", primitives::cube(1.0), "builtin:cube", None, 128).unwrap());
-        app.session.path = Some(own.display().to_string());
-        app.session.modified = false;
-        std::fs::remove_file(own).unwrap();
-        app
+    #[test]
+    fn a_driver_reset_reopens_the_copy_when_a_clean_projects_file_was_replaced() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("own.tcraft");
+        let path_text = path.to_str().unwrap();
+        let open = texturecraft_engine::file_cmds::open_path;
+        let original = Session::new_project("Original", primitives::cube(1.0), "builtin:cube", None, 128).unwrap();
+        original.save_task(path_text, false).run(None).unwrap();
+        let mut app = app(open(path_text).unwrap());
+        let replacement = Session::new_project("Replacement", primitives::cube(1.0), "builtin:cube", None, 128).unwrap();
+        replacement.save_task(path_text, false).run(None).unwrap();
+        assert!(!app.session.modified);
+        let autosave = folder.path().join("autosave");
+
+        lose_device(&app, texturecraft_render::wgpu::DeviceLostReason::Unknown);
+        assert!(poll(&mut app, || &autosave));
+
+        let reopened = app.gpu_reset().unwrap().reopen.as_deref().unwrap();
+        assert_eq!(open(reopened.to_str().unwrap()).unwrap().doc.project.name, "Original");
+        assert!(reopened.starts_with(&autosave));
+        assert_eq!(open(path_text).unwrap().doc.project.name, "Replacement");
+    }
+
+    #[test]
+    fn a_driver_reset_names_the_previous_path_when_the_recovery_copy_fails() {
+        let folder = tempfile::tempdir().unwrap();
+        let previous = folder.path().join("own.tcraft");
+        let path = previous.to_str().unwrap();
+        let original = Session::new_project("Original", primitives::cube(1.0), "builtin:cube", None, 128).unwrap();
+        original.save_task(path, false).run(None).unwrap();
+        let mut app = app(texturecraft_engine::file_cmds::open_path(path).unwrap());
+        let blocked = folder.path().join("autosave");
+        std::fs::write(&blocked, []).unwrap();
+
+        lose_device(&app, texturecraft_render::wgpu::DeviceLostReason::Unknown);
+        assert!(poll(&mut app, || &blocked));
+
+        let reset = app.gpu_reset().unwrap();
+        assert!(reset.reopen.is_none());
+        assert!(reset.message.contains("the recovery copy could not be saved"));
+        assert!(reset.message.contains(path));
     }
 
     #[test]
     fn a_driver_reset_reports_a_save_as_that_failed() {
         let folder = tempfile::tempdir().unwrap();
+        let blocked = folder.path().join("blocked.tcraft");
+        std::fs::create_dir(&blocked).unwrap();
         let mut app = app(Session::new_project("hero", primitives::cube(1.0), "builtin:cube", None, 128).unwrap());
+        let autosave = folder.path().join("autosave");
 
-        // A folder cannot be the project file
-        assert!(app.start_save(&folder.path().display().to_string(), true, false, false));
+        assert!(app.start_save(blocked.to_str().unwrap(), true, false, false));
         lose_device(&app, texturecraft_render::wgpu::DeviceLostReason::Unknown);
-        assert!(poll(&mut app, &folder.path().join("autosave")));
+        assert!(poll(&mut app, || &autosave));
 
         let reset = app.gpu_reset().cloned().expect("a restart is requested");
         assert!(reset.message.starts_with("Could not save project:"), "the message names the failed save: {}", reset.message);
+        assert!(blocked.is_dir());
+        assert!(app.session.path.is_none());
+        assert!(reset.reopen.is_some_and(|copy| copy.starts_with(&autosave) && copy.is_file()));
     }
 
     #[test]
-    fn a_driver_reset_waits_for_a_save_as_and_reopens_the_file_it_wrote() {
+    fn a_driver_reset_finishes_a_save_as_before_reopening_the_recovery_copy() {
         let folder = tempfile::tempdir().unwrap();
         let (old, new) = (folder.path().join("old.tcraft"), folder.path().join("new.tcraft"));
         let mut app = app(Session::new_project("hero", primitives::cube(1.0), "builtin:cube", None, 128).unwrap());
@@ -295,11 +309,14 @@ mod tests {
         assert!(app.start_save(&new.display().to_string(), true, false, false));
 
         lose_device(&app, texturecraft_render::wgpu::DeviceLostReason::Unknown);
-        assert!(poll(&mut app, &folder.path().join("autosave")));
+        assert!(poll(&mut app, || folder.path().join("autosave")));
 
         let reset = app.gpu_reset().cloned().expect("a restart is requested");
-        assert!(new.is_file(), "the file the user asked for is written before the restart");
-        assert_eq!(reset.reopen, Some(new), "the restart opens the Save As file, not the previous one");
+        let open = texturecraft_engine::file_cmds::open_path;
+        assert_eq!(open(new.to_str().unwrap()).unwrap().doc.project.name, "hero");
+        let copy = reset.reopen.unwrap();
+        assert!(copy.starts_with(folder.path().join("autosave")));
+        assert_eq!(open(copy.to_str().unwrap()).unwrap().doc.project.name, "hero");
         assert!(app.save_job.is_none());
     }
 
@@ -313,7 +330,7 @@ mod tests {
         app.session.project_open = false;
 
         lose_device(&app, texturecraft_render::wgpu::DeviceLostReason::Unknown);
-        assert!(poll(&mut app, &folder.path().join("autosave")));
+        assert!(poll(&mut app, || folder.path().join("autosave")));
 
         assert!(app.save_job.is_none() && new.is_file(), "the restart does not leave the user's save behind");
         assert_eq!(app.gpu_reset().and_then(|reset| reset.reopen.clone()), None);
@@ -361,6 +378,6 @@ mod tests {
 
         lose_device(&app, texturecraft_render::wgpu::DeviceLostReason::Destroyed);
 
-        assert!(!poll(&mut app, folder.path()) && app.gpu_reset().is_none(), "closing the app destroys its device without a restart");
+        assert!(!poll(&mut app, || folder.path()) && app.gpu_reset().is_none(), "closing the app destroys its device without a restart");
     }
 }

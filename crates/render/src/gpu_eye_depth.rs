@@ -126,6 +126,7 @@ impl GpuEyeDepth {
                 device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
             };
             let readable = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+
             // Only the recorded pass writes triangle numbers; otherwise the binding needs one element
             let nearest_bytes = if record_triangles { bytes } else { 16 };
             let (depth_keys, nearest, distance) = (

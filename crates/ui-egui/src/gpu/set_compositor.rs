@@ -1,3 +1,5 @@
+use std::sync::Weak;
+
 #[cfg(not(target_arch = "wasm32"))]
 use super::{GpuBrushStroke, LiveBrush, LiveBrushTarget, PaintTarget};
 #[cfg(not(target_arch = "wasm32"))]
@@ -53,10 +55,11 @@ pub(super) struct SetCompositor {
     /// Whether the renderer has drawn the current hybrid material.
     pub(super) underlay_drawn: Option<Arc<AtomicBool>>,
     /// The padding texels past UV seams the current program continues, None while it pads from island edges
-    seam_crossings: Option<Arc<Vec<(u32, u32)>>>,
+    seam_crossings: Option<Weak<Vec<(u32, u32)>>>,
     /// The current program pads nothing because the set's padding map failed to build
     unpadded: bool,
     /// The padding map's failure is in the session log
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) logged_padding_failure: bool,
 }
 
@@ -229,7 +232,6 @@ impl SetCompositor {
 
         // Until the dense map is built the display pads from island edges, then draws again across seams
         let seams = mask.is_none() && cache.dilation.needs_seam_padding();
-
         let seam_crossings = seams.then(|| cache.dilation.seam_crossings()).flatten();
 
         let edits_view = !session.quick_mask.editing && mask.is_none_or(|id| session.stroke_mask_owner() == Some(session.doc.project.mask_owner(id)));
@@ -292,7 +294,7 @@ impl SetCompositor {
 
         // If the frame was dropped before drawing, its acknowledgement has only this owner
         let dropped = self.underlay_drawn.as_ref().is_some_and(|drawn| Arc::strong_count(drawn) == 1 && !drawn.load(Ordering::Acquire));
-        let same_seams = self.seam_crossings.as_ref().map(Arc::as_ptr) == seam_crossings.as_ref().map(Arc::as_ptr) && self.unpadded == unpadded;
+        let same_seams = self.seam_crossings.as_ref().map(Weak::as_ptr) == seam_crossings.as_ref().map(Arc::as_ptr) && self.unpadded == unpadded;
         let same_inputs = self.current == Some(key) && same_underlay && same_seams && self.environment.as_ref().is_none_or(|lit| lit.matches(session));
         let same_material = same_inputs && !dropped;
 
@@ -559,7 +561,7 @@ impl SetCompositor {
         }
         self.current = Some(key);
         self.stroke = stroke_id;
-        self.seam_crossings = seam_crossings;
+        self.seam_crossings = seam_crossings.as_ref().map(Arc::downgrade);
         self.unpadded = unpadded;
         self.pending = Arc::default();
         Ok(Some(program))

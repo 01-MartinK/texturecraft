@@ -23,6 +23,7 @@ impl BufferInit for wgpu::Device {
         if let Ok(mut mapped) = buffer.get_mapped_range_mut(..) {
             mapped.slice(..contents.len()).copy_from_slice(contents);
         }
+
         buffer.unmap();
         buffer
     }
@@ -59,11 +60,10 @@ mod tests {
 
     #[test]
     fn a_lost_device_returns_a_buffer_instead_of_closing_the_app() {
-        // Holds the GPU turn (and skips without a hardware GPU) until this test's own device is gone;
-        // the device below is declared after it, so it drops first
+        // Keep the GPU test turn until the private device drops
         let Some(_gpu) = crate::headless::Headless::for_required_tests() else { return };
 
-        // Its own device: the tests share the default one
+        // Destroying the shared device would invalidate later tests
         let adapter = crate::headless::adapter().unwrap();
         let (device, _queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
         device.on_uncaptured_error(std::sync::Arc::new(|_| {}));

@@ -38,7 +38,15 @@ impl SeamCrossingPass {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tc_seam_crossing"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/seam_crossing.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("../shaders/seam_crossing/crossing.wgsl"),
+                    include_str!("../shaders/seam_crossing/exact.wgsl"),
+                    include_str!("../shaders/seam_crossing/placed.wgsl"),
+                    include_str!("../shaders/seam_crossing.wgsl")
+                )
+                .into(),
+            ),
         });
         let gather = gather_pipeline(device, &module, "gather");
         Self {
@@ -61,10 +69,11 @@ impl SeamCrossingPass {
         self.refused = None;
     }
 
-    /// Free texture set `ts`'s uploaded list
-    pub(super) fn release_set(&mut self, ts: usize) {
-        self.resident.remove(&ts);
-        self.words.remove(&ts);
+    /// Free texture set `ts`'s uploaded list and source words, reporting whether either was held.
+    pub(super) fn release_set(&mut self, ts: usize) -> bool {
+        let removed_list = self.resident.remove(&ts).is_some();
+        let removed_words = self.words.remove(&ts).is_some();
+        removed_list || removed_words
     }
 
     /// Free the lists of the texture sets from `count` on
@@ -153,7 +162,9 @@ impl SeamCrossingPass {
 
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("tc_seam_source_gather"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/seam_source_gather.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(include_str!("../shaders/seam_source_gather/band.wgsl"), include_str!("../shaders/seam_source_gather.wgsl")).into(),
+            ),
         });
         let pipeline = gather_pipeline(device, &module, "gather");
         self.source_gather = Some(pipeline.clone());

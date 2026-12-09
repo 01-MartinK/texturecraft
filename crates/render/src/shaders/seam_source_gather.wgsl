@@ -1,23 +1,4 @@
-// A reduced display's seam copy: the words the composite wrote for each source texel of a band,
-// copied into the source's slot before the band's working space is reused
-
-struct Band {
-    // Texel of the band's first column and row, and its columns and rows
-    origin: vec2<u32>,
-    size: vec2<u32>,
-    // Texels per row of each plane, words per plane, the set's width, words per slot
-    pitch: u32,
-    area: u32,
-    set_width: u32,
-    slot_words: u32,
-    // First entry, entries, invocations per dispatch row
-    first: u32,
-    count: u32,
-    row: u32,
-    padding: u32,
-    // Per kind: offset in words per texel and words per texel
-    kinds: array<vec4<u32>, 9>,
-}
+// Preserve full-resolution seam sources before the next band reuses the scratch buffer
 
 @group(0) @binding(0) var<uniform> band: Band;
 @group(0) @binding(1) var<storage, read> scratch: array<u32>;

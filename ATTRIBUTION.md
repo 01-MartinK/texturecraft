@@ -40,6 +40,9 @@ Windows texture exports use `winx` for the path of an open directory. [Apache-2.
 Native shader caching uses `dirs` to locate the platform cache directory, under
 [MIT OR Apache-2.0](https://codeberg.org/dirs/dirs-rs).
 
+Windows project loading uses [`cap-primitives`](https://github.com/bytecodealliance/cap-std)
+to reopen held file handles (Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT).
+
 ## Third-party assets compiled into the binary
 
 These come from Rust crate dependencies (not files in this repository) and keep their licenses.

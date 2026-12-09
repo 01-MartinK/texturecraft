@@ -9,7 +9,13 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use texturecraft_ui_egui::gpu_reset::GpuReset;
-use texturecraft_ui_egui::i18n::{tr, trf};
+use texturecraft_ui_egui::i18n::trf;
+
+mod system_restart;
+pub(crate) use system_restart::SystemRestart;
+
+#[cfg(test)]
+mod recorded_restart;
 
 /// What a restart needs from the system, so tests can stand in for the message box and the new process
 pub(crate) trait RestartHost {
@@ -17,36 +23,6 @@ pub(crate) trait RestartHost {
     fn tell(&mut self, message: &str);
     /// Start TextureCraft with `arguments`
     fn restart(&mut self, arguments: &[OsString]) -> Result<(), String>;
-}
-
-/// The desktop: a message box, or standard error for a script, and a new process
-pub(crate) struct SystemRestart {
-    /// Started with `--control`: a script drives the window
-    pub(crate) controlled: bool,
-}
-
-impl RestartHost for SystemRestart {
-    fn tell(&mut self, message: &str) {
-        eprintln!("texturecraft: {message}");
-        if self.controlled {
-            return;
-        }
-
-        rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Warning)
-            .set_title(texturecraft_ui_egui::os_window::name())
-            .set_description(message)
-            .set_buttons(rfd::MessageButtons::Ok)
-            .show();
-    }
-
-    fn restart(&mut self, arguments: &[OsString]) -> Result<(), String> {
-        if self.controlled {
-            return Err(tr("A window started with --control is not restarted.").to_owned());
-        }
-
-        texturecraft_ui_egui::gpu_reset::relaunch(arguments)
-    }
 }
 
 /// The arguments of the restarted app: this launch's options (`options`: the Nightly profile,
@@ -83,26 +59,8 @@ pub(crate) fn restart(reset: &GpuReset, options: &[OsString], host: &mut dyn Res
 mod tests {
     use std::path::PathBuf;
 
+    use super::recorded_restart::RecordedRestart;
     use super::*;
-
-    #[derive(Default)]
-    struct Recorded {
-        events: Vec<String>,
-        started: Vec<Vec<OsString>>,
-        refuse: bool,
-    }
-
-    impl RestartHost for Recorded {
-        fn tell(&mut self, message: &str) {
-            self.events.push(format!("tell {message}"));
-        }
-
-        fn restart(&mut self, arguments: &[OsString]) -> Result<(), String> {
-            self.events.push("restart".into());
-            self.started.push(arguments.to_vec());
-            if self.refuse { Err("no process".into()) } else { Ok(()) }
-        }
-    }
 
     fn reset(reopen: Option<&str>) -> GpuReset {
         GpuReset { message: "reset".into(), reopen: reopen.map(PathBuf::from) }
@@ -110,7 +68,7 @@ mod tests {
 
     #[test]
     fn a_reset_tells_the_user_finishes_the_run_then_restarts_with_the_saved_project() {
-        let mut host = Recorded::default();
+        let mut host = RecordedRestart::default();
         let options: Vec<OsString> = vec!["--gpu".into(), "nvidia".into()];
         let mut finished_before_restart = None;
 
@@ -127,7 +85,7 @@ mod tests {
 
     #[test]
     fn a_failed_restart_says_where_the_project_is() {
-        let mut host = Recorded { refuse: true, ..Default::default() };
+        let mut host = RecordedRestart { refuse: true, ..Default::default() };
 
         let restarted = restart(&reset(Some("copy.tcraft")), &[], &mut host, || {});
 

@@ -1,8 +1,11 @@
 use std::sync::Arc;
 
-use texturecraft_core::{BakedMap, Effect, EffectKind, Fill, Layer, LayerKind, Mask, MaskBackground, TextureSet};
+use texturecraft_core::{BakedMap, Channel, Effect, EffectKind, Fill, Layer, LayerKind, Mask, MaskBackground, TextureSet};
 
 use super::*;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod worker_read_probe;
 
 struct Sample {
     pf: ProjectFile,
@@ -365,6 +368,11 @@ fn big_sample() -> ProjectFile {
     s.pf.baked.insert(1, BakedMaps { resolution: r as u32, maps });
     s.pf.mesh = Some(("obj".into(), noise(5000).iter().map(|v| (v * 200.0) as u8).collect()));
     s.pf
+}
+
+/// Load `bytes` with a project open limit of `limit_bytes`.
+fn load_capped(bytes: &[u8], limit_bytes: u64) -> Result<ProjectFile> {
+    load_with_budget(Cursor::new(bytes), LoadBudget::new(limit_bytes), &|| Ok(Cursor::new(bytes)))
 }
 
 fn serial_bytes(pf: &ProjectFile) -> Vec<u8> {
@@ -789,9 +797,9 @@ fn project_open_limit_counts_every_loaded_entry_kind() {
         let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
         let total_bytes: u64 = (0..archive.len()).map(|index| archive.by_index(index).unwrap().size()).sum();
 
-        let accepted = load_with_budget(Cursor::new(&bytes), LoadBudget::new(total_bytes)).unwrap();
-        let error = load_with_budget(Cursor::new(&bytes), LoadBudget::new(total_bytes - 1)).unwrap_err();
-        let raised_limit = load_with_budget(Cursor::new(&bytes), LoadBudget::new(total_bytes + 1)).unwrap();
+        let accepted = load_capped(&bytes, total_bytes).unwrap();
+        let error = load_capped(&bytes, total_bytes - 1).unwrap_err();
+        let raised_limit = load_capped(&bytes, total_bytes + 1).unwrap();
 
         assert!(matches!(error, FormatError::TooLarge(_)), "{name}: {error}");
         assert!(error.to_string().contains(&format!("{} bytes", total_bytes - 1)), "{name}: {error}");
@@ -806,11 +814,129 @@ fn project_open_limit_is_shared_across_the_whole_archive() {
     let mut archive = ZipArchive::new(Cursor::new(&bytes)).unwrap();
     let total_bytes: u64 = (0..archive.len()).map(|index| archive.by_index(index).unwrap().size()).sum();
 
-    let accepted = load_with_budget(Cursor::new(&bytes), LoadBudget::new(total_bytes)).unwrap();
-    let error = load_with_budget(Cursor::new(&bytes), LoadBudget::new(total_bytes - 1)).unwrap_err();
+    let accepted = load_capped(&bytes, total_bytes).unwrap();
+    let error = load_capped(&bytes, total_bytes - 1).unwrap_err();
 
     assert_same(&project, &accepted);
     assert!(matches!(error, FormatError::TooLarge(_)), "{error}");
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn several_threads_load_the_same_project_from_a_file_as_one() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let project = big_sample();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("project.tcraft");
+    save_project(&path, &project).unwrap();
+    let file = shared_file::SharedFile::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let load = |workers, pending_bytes| {
+        let worker_bytes = AtomicUsize::new(0);
+        let open_worker = || Ok(worker_read_probe::WorkerReadProbe::new(file.open_worker()?, &worker_bytes));
+        let archive = open_archive(std::io::BufReader::new(file.clone()), MAX_ZIP_METADATA_BYTES).unwrap();
+        let loaded = load_archive_on(archive, LoadBudget::new(u64::MAX), &open_worker, workers, pending_bytes).unwrap();
+
+        (loaded, worker_bytes.load(Ordering::Relaxed))
+    };
+
+    let (one, serial_worker_bytes) = load(1, load_threads::MAX_PENDING_BYTES);
+    let (four, parallel_worker_bytes) = load(4, load_threads::MAX_PENDING_BYTES);
+    let (four_across_windows, window_worker_bytes) = load(4, 1 << 20);
+
+    assert_eq!(serial_worker_bytes, 0);
+    assert!(parallel_worker_bytes > 0 && window_worker_bytes > 0);
+    assert_same(&project, &one);
+    assert_same(&one, &four);
+    assert_same(&one, &four_across_windows);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn several_threads_report_the_first_error_in_archive_order() {
+    let layer = format!("pixels/layer_{}_baseColor.bin", sample().paint.0);
+    let bytes = zip_with(&[
+        ("baked/0_ambientOcclusion.bin", [header(16, 16, 1, 0), vec![0; 16 * 16 * 4]].concat()),
+        (&layer, tile_bin(128, 4, &[(0, 0)])),
+        // Differs in size from the first map: an error only when applied after it
+        ("baked/0_curvature.bin", [header(32, 32, 1, 0), vec![0; 32 * 32 * 4]].concat()),
+        // Fails while reading, on whichever thread gets it first
+        ("pixels/layer_x_baseColor.bin", Vec::new()),
+    ]);
+    let open = || open_archive(Cursor::new(&bytes[..]), MAX_ZIP_METADATA_BYTES);
+    let load = |workers| {
+        load_archive_on(open().unwrap(), LoadBudget::new(u64::MAX), &|| Ok(Cursor::new(&bytes[..])), workers, load_threads::MAX_PENDING_BYTES)
+            .unwrap_err()
+            .to_string()
+    };
+
+    let one = load(1);
+
+    assert!(one.contains("differ in size"), "{one}");
+    assert_eq!(load(4), one);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_failed_window_does_not_start_workers_for_later_payloads() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let cage_bytes = 4096;
+    let bytes =
+        zip_with(&[("pixels/layer_bad_baseColor.bin", vec![0; cage_bytes]), ("cage/first.obj", vec![1; cage_bytes]), ("cage/second.obj", vec![2; cage_bytes])]);
+    let archive = open_archive(Cursor::new(&bytes[..]), MAX_ZIP_METADATA_BYTES).unwrap();
+    let opens = AtomicUsize::new(0);
+    let open_worker = || {
+        opens.fetch_add(1, Ordering::Relaxed);
+        Ok(Cursor::new(&bytes[..]))
+    };
+
+    let error = load_archive_on(archive, LoadBudget::new(u64::MAX), &open_worker, 4, cage_bytes as u64 - 1).unwrap_err();
+
+    assert!(error.to_string().contains("bad entry name"), "{error}");
+    assert_eq!(opens.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_project_growing_after_the_reader_samples_its_length_reports_the_change() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("project.tcraft");
+    let contents = serial_bytes(&sample().pf);
+    std::fs::write(&path, []).unwrap();
+    let file = shared_file::SharedFile::new(std::fs::File::open(&path).unwrap()).unwrap();
+    std::fs::write(&path, contents).unwrap();
+
+    let error = load_open_project(&path, &file).unwrap_err();
+
+    assert!(matches!(error, FormatError::Invalid(ref message) if message.contains("changed while it was read")), "{error}");
+    assert_same(&sample().pf, &load_project(&path).unwrap());
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn worker_view_failures_fall_back_to_the_original_archive() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let project = sample().pf;
+    let bytes = serial_bytes(&project);
+    let open = || open_archive(Cursor::new(&bytes[..]), MAX_ZIP_METADATA_BYTES);
+
+    for failed_opens in [1, usize::MAX] {
+        let attempts = AtomicUsize::new(0);
+        let open_worker = || {
+            if attempts.fetch_add(1, Ordering::Relaxed) < failed_opens {
+                return Err(std::io::Error::other("could not open a worker view"));
+            }
+
+            Ok(Cursor::new(&bytes[..]))
+        };
+        let loaded = load_archive_on(open().unwrap(), LoadBudget::new(u64::MAX), &open_worker, 4, load_threads::MAX_PENDING_BYTES).unwrap();
+
+        assert!(attempts.load(Ordering::Relaxed) > 0);
+        assert_same(&project, &loaded);
+        assert!(loaded.warnings.is_empty());
+    }
 }
 
 #[test]
@@ -819,10 +945,27 @@ fn entry_reads_stop_at_the_smaller_of_the_entry_and_project_limits() {
         let mut reader = Cursor::new(vec![1; 1000]);
         let mut budget = LoadBudget::new(project_limit);
 
-        let error = read_all(&mut reader, entry_limit, &mut budget, "resource").unwrap_err();
+        let read = read_all(&mut reader, entry_limit, &budget, "resource");
+        let error = charge(&mut budget, read).unwrap_err();
 
         assert!(matches!(error, FormatError::TooLarge(_)), "{error}");
         assert_eq!(reader.position(), expected_read);
+    }
+}
+
+#[test]
+fn an_entry_over_its_cap_reports_the_same_limit_from_a_worker_budget_snapshot() {
+    let entry_cap = 8;
+    for remaining_bytes in [entry_cap - 3, entry_cap] {
+        let error = |snapshot: &LoadBudget| {
+            let read = read_all(&mut Cursor::new(vec![1; 1000]), entry_cap, snapshot, "thumbnail.png");
+            charge(&mut LoadBudget::new(remaining_bytes), read).unwrap_err().to_string()
+        };
+
+        let one_pass = error(&LoadBudget::new(remaining_bytes));
+
+        assert_eq!(error(&LoadBudget::new(100)), one_pass);
+        assert!(one_pass.contains("Max project size on open"), "{one_pass}");
     }
 }
 
@@ -831,7 +974,8 @@ fn oversized_baked_data_is_rejected_before_reading_its_payload() {
     let mut reader = Cursor::new(header(16, 16, 1, 0));
     let mut budget = LoadBudget::new(BIN_HEADER_BYTES as u64 + 16 * 16 * 4 - 1);
 
-    let error = read_baked(&mut reader, BIN_HEADER_BYTES as u64 + 16 * 16 * 4, 1, &mut budget, "baked map").unwrap_err();
+    let read = read_baked(&mut reader, BIN_HEADER_BYTES as u64 + 16 * 16 * 4, 1, &budget, "baked map");
+    let error = charge(&mut budget, read).unwrap_err();
 
     assert!(matches!(error, FormatError::TooLarge(_)), "the size guard must run before the truncated read: {error}");
     assert_eq!(reader.position(), BIN_HEADER_BYTES as u64);
@@ -883,7 +1027,8 @@ fn actual_decompression_is_bounded_even_when_the_declared_size_is_small() {
     let mut entry = archive.by_index(0).unwrap();
     let mut budget = LoadBudget::new(1024);
 
-    let error = read_all(&mut entry, u64::MAX, &mut budget, "resource").unwrap_err();
+    let read = read_all(&mut entry, u64::MAX, &budget, "resource");
+    let error = charge(&mut budget, read).unwrap_err();
 
     assert!(
         matches!(error, FormatError::TooLarge(_)) || error.to_string().contains("larger than its declared uncompressed size"),
@@ -896,7 +1041,8 @@ fn baked_dimensions_must_match_the_entry_before_reserving_payload_bytes() {
     let mut reader = Cursor::new(header(1024, 1024, 3, 0));
     let mut budget = LoadBudget::new(16 << 20);
 
-    let error = read_baked(&mut reader, BIN_HEADER_BYTES as u64, 3, &mut budget, "baked map").unwrap_err();
+    let read = read_baked(&mut reader, BIN_HEADER_BYTES as u64, 3, &budget, "baked map");
+    let error = charge(&mut budget, read).unwrap_err();
 
     assert!(error.to_string().contains("24 bytes for a 1024×1024×3 map"), "{error}");
     assert_eq!(budget.remaining(), (16 << 20) - BIN_HEADER_BYTES as u64);
@@ -912,7 +1058,8 @@ fn streamed_float_chunks_preserve_bits_across_the_chunk_boundary() {
     let mut reader = Cursor::new(bytes);
     let mut budget = LoadBudget::new(declared);
 
-    let (_, _, decoded) = read_baked(&mut reader, declared, 1, &mut budget, "baked map").unwrap();
+    let read = read_baked(&mut reader, declared, 1, &budget, "baked map");
+    let (_, _, decoded) = charge(&mut budget, read).unwrap();
 
     assert_eq!(decoded.into_iter().map(f32::to_bits).collect::<Vec<_>>(), values);
     assert_eq!(reader.position(), declared);

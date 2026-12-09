@@ -1,13 +1,5 @@
 // Padding across UV seams: each listed padding texel of a display map takes its source texel's value
 
-struct Crossing {
-    // Pairs selected, the map's width and height, and invocations per dispatch row
-    count: u32,
-    width: u32,
-    height: u32,
-    row: u32,
-}
-
 @group(0) @binding(0) var<uniform> crossing: Crossing;
 @group(0) @binding(1) var source_map: texture_2d<f32>;
 
@@ -46,15 +38,6 @@ fn gather_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     let source = vec2(pairs[pair].y % crossing.width, pairs[pair].y / crossing.width);
     let orm = textureLoad(source_map, source, 0);
     values[pair] = vec4(bitcast<f32>(textureLoad(occlusion_map, source, 0).y), orm.yzw);
-}
-
-// A reduced display's sources: the words the composite wrote at each source texel, at full resolution
-// Words per slot, the map's first word in them, its format (0 sRGB bytes, 1 bytes, 2 half floats) and the occlusion words' first
-struct Exact {
-    words: u32,
-    first_word: u32,
-    mode: u32,
-    occlusion_word: u32,
 }
 
 @group(0) @binding(6) var<storage, read> pair_slots: array<u32>;
@@ -100,11 +83,6 @@ fn gather_exact_occlusion(@builtin(global_invocation_id) id: vec3<u32>) {
     let slot = pair_slots[pair] * exact.words;
     let orm = decoded(slot + exact.first_word);
     values[pair] = vec4(bitcast<f32>(slot_words[slot + exact.occlusion_word + 1u]), orm.yzw);
-}
-
-struct Placed {
-    @builtin(position) position: vec4<f32>,
-    @location(0) @interpolate(flat) value: vec4<f32>,
 }
 
 // One point on the padding texel's centre

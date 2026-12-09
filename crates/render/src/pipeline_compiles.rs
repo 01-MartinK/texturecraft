@@ -3,11 +3,16 @@
 
 mod device_pipelines;
 pub(crate) use device_pipelines::DevicePipelines;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Weak;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::PipelineCompileProgress;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::pipeline_cache::DiskPipelineCache;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type CacheSizeChanged = dyn Fn() + Send + Sync;
 
 /// Shared by the renderer, its compositor's workers and the UI (`Renderer::pipeline_compiles`).
 #[derive(Default)]
@@ -77,11 +82,27 @@ impl PipelineCompiles {
     /// as without it.
     pub fn save(&self) {
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(disk) = self.device.disk.get()
-            && let Err(error) = disk.save()
-        {
-            log::warn!("the GPU pipeline cache could not be saved: {error}");
-        }
+        self.device.save_disk();
+    }
+
+    /// Register the wakeup for background changes to cache usage. Only the first registration is used.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn on_cache_size_changed(&self, notify: impl Fn() + Send + Sync + 'static) {
+        let _ = self.device.cache_size_changed.set(Arc::new(notify));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn cache_size_observer(&self) -> Option<Weak<CacheSizeChanged>> {
+        self.device.cache_size_changed.get().map(Arc::downgrade)
+    }
+
+    /// Last known size of this adapter's pipeline cache file, without reading the file or driver.
+    pub fn persisted_cache_bytes(&self) -> Option<u64> {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.device.disk.get().and_then(DiskPipelineCache::persisted_bytes);
+
+        #[cfg(target_arch = "wasm32")]
+        None
     }
 
     /// Write the cache file in the background once no compile is queued

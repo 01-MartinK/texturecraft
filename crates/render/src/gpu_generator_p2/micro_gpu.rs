@@ -120,8 +120,8 @@ impl MicroGpu {
         self.cache.retain(|&set, _| set < count);
     }
 
-    pub(crate) fn release(&mut self, set: usize) {
-        self.cache.remove(&set);
+    pub(crate) fn release(&mut self, set: usize) -> bool {
+        self.cache.remove(&set).is_some()
     }
 
     /// Bytes of texture set `set`'s cached maps

@@ -6173,6 +6173,7 @@ version = "0.7.2"
 dependencies = [
  "base64 0.22.1",
  "bytemuck",
+ "cap-primitives",
  "cap-std",
  "craft-cms",
  "craft-image-codecs",

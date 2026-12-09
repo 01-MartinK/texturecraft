@@ -145,8 +145,10 @@ impl GeneratorFieldsGpu {
     }
 
     /// Drop the fields of texture set `ts`
-    pub(crate) fn release(&mut self, ts: usize) {
-        self.built.retain(|&(built, _), _| built != ts);
+    pub(crate) fn release(&mut self, ts: usize) -> bool {
+        let material = self.built.remove(&(ts, false)).is_some();
+        let mask = self.built.remove(&(ts, true)).is_some();
+        material || mask
     }
 
     /// Drop the fields whose mesh or UV coverage is gone

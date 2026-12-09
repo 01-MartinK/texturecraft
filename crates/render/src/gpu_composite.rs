@@ -129,6 +129,8 @@ mod id_bake_cache;
 mod late_environment;
 mod live_brush;
 mod live_brush_target;
+mod material_cache_accounting;
+mod material_cache_submission;
 mod operation;
 mod paint_inputs;
 mod paint_tile_cache;
@@ -172,6 +174,7 @@ use id_bake_cache::IdBakeCache;
 use late_environment::LateEnvironment;
 pub use live_brush::{CarriedSlot, LiveBrush, LiveCarried};
 pub use live_brush_target::LiveBrushTarget;
+pub(crate) use material_cache_accounting::MaterialCacheAccounting;
 use operation::Operation;
 use paint_inputs::PaintInputs;
 use procedural_inputs::ProceduralInputs;
@@ -2718,6 +2721,7 @@ mod procedural_tests {
         let covered = gbuf.coverage_mask();
         let padding = |mode| PaddingMaps::new(mode, &covered, (SEAM_SIZE, SEAM_SIZE), Some(SEAM_PADDING), (SEAM_SIZE, SEAM_SIZE), Some(&input));
         let (across, flat) = (padding(UvPaddingMode::Space3d), padding(UvPaddingMode::Space2d));
+
         // A display halved twice shows it: its texel is a multiple of four across and down
         let far_across = across.crossed.iter().find(|&&(texel, source)| {
             let (x, y) = (texel % SEAM_SIZE, texel / SEAM_SIZE);
@@ -2794,6 +2798,76 @@ mod procedural_tests {
 
             assert_matches_cpu(&mut gpu, &case, Tolerance::POINT, label);
         }
+    }
+
+    #[test]
+    fn editing_a_seam_source_updates_padding_outside_the_dirty_tile() {
+        use texturecraft_compose::eval::{Composite, Inputs, composite_tiles, pad_tiles};
+        use texturecraft_compose::tile_bytes;
+        use texturecraft_core::AoMixing;
+
+        let Some(mut gpu) = Headless::for_required_tests() else { return };
+        let (mesh, padding, target) = ball_padded_across_seams().expect("some padding continues from far across a seam");
+        let &(_, source) = padding.crossed.iter().find(|&&(texel, _)| texel == target).unwrap();
+        let coords = |texel| (texel % SEAM_SIZE, texel / SEAM_SIZE);
+        let tile = |(x, y)| (x / TILE, y / TILE);
+        let (source_xy, target_xy) = (coords(source), coords(target));
+        assert_ne!(tile(source_xy), tile(target_xy), "the padding must be outside the edited tile");
+
+        let (project, mut pixels) = ball_painted_for_seams(false).unwrap();
+        let set = &project.texture_sets[0];
+        let paint = set.stack[0];
+        let gbuf = Arc::new(UvGBuffer::new(&mesh, SEAM_MATERIAL, SEAM_SIZE, SEAM_SIZE));
+        assert!(gbuf.covered(source as usize));
+        let (baked, images) = (BakedMaps::default(), ImageStore::default());
+        let size = (SEAM_SIZE, SEAM_SIZE);
+        let kind = DisplayKind::BaseColor;
+        let bytes_per_texel = kind.bytes_per_texel();
+        let offset = target as usize * bytes_per_texel;
+        let read_padding = |gpu: &Headless| {
+            let texture = gpu.renderer.display_textures()[0][kind as usize];
+            let (_, _, bytes) = Readback::blocking(&gpu.device, &gpu.queue, texture).unwrap();
+            bytes[offset..offset + bytes_per_texel].to_vec()
+        };
+        let program = |pixels: &PixelStore, region| {
+            let mut program = CompositeProgram::try_compile_region(&project, pixels, 0, region).unwrap();
+            program.set_surface_inputs(&mesh, &gbuf, Some(&baked)).unwrap();
+            program.set_coverage(gbuf.clone(), SEAM_PADDING);
+            program.set_seam_crossings(padding.crossed.clone(), size);
+            program
+        };
+        gpu.renderer.set_texture_sets(&gpu.device, &gpu.queue, &[(size, SEAM_MATERIAL)], SEAM_MATERIAL + 1);
+        gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program(&pixels, None)).unwrap();
+        let before = read_padding(&gpu);
+
+        pixels.layer_mut(paint, Channel::BaseColor, size).set(source_xy.0, source_xy.1, &[u16::MAX, 0, u16::MAX, u16::MAX]);
+        let dirty = CompositeRegion::from_tiles([tile(source_xy)]).unwrap();
+        gpu.renderer.composite_on_gpu(&gpu.device, &gpu.queue, 0, &program(&pixels, Some(dirty))).unwrap();
+        let actual = read_padding(&gpu);
+
+        let inputs = Inputs {
+            project: &project,
+            ts: 0,
+            mesh: &mesh,
+            gbuf: &gbuf,
+            pixels: &pixels,
+            baked: &baked,
+            block_scales: set.block_scales(),
+            preview: None,
+            images: &images,
+            bounds: mesh.bounds(),
+        };
+        let tiles: Vec<_> = (0..SEAM_SIZE / TILE).flat_map(|y| (0..SEAM_SIZE / TILE).map(move |x| (x, y))).collect();
+        let mut cpu = Composite { block_scales: set.block_scales(), ..Composite::new(&[Channel::BaseColor], SEAM_SIZE) };
+        composite_tiles(&inputs, &mut cpu, &tiles);
+        pad_tiles(&mut cpu, &padding, &tiles);
+        let (tile_x, tile_y) = tile(target_xy);
+        let expected = tile_bytes(&cpu, &baked, AoMixing::Multiply, kind, tile_x, tile_y);
+        let tile_offset = ((target_xy.1 % TILE) * TILE + target_xy.0 % TILE) as usize * bytes_per_texel;
+        let expected = &expected[tile_offset..tile_offset + bytes_per_texel];
+
+        assert!(before.iter().zip(expected).any(|(gpu, cpu)| gpu.abs_diff(*cpu) > 1), "the edit must change the expected padding beyond rounding");
+        assert!(actual.iter().zip(expected).all(|(gpu, cpu)| gpu.abs_diff(*cpu) <= 1), "distant padding is {actual:?}, CPU result is {expected:?}");
     }
 
     /// A composite that runs out of GPU memory and is retried still pads across seams as on the

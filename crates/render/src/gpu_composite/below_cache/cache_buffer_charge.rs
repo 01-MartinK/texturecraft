@@ -1,21 +1,23 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
+
+use crate::gpu_composite::MaterialCacheAccounting;
 
 /// Counts one cache buffer until its last CPU owner and tracked GPU submission release it.
 pub(super) struct CacheBufferCharge {
-    pub(super) total: Arc<AtomicU64>,
+    pub(super) accounting: Arc<MaterialCacheAccounting>,
     bytes: u64,
 }
 
 impl CacheBufferCharge {
-    pub(super) fn new(total: &Arc<AtomicU64>, bytes: u64) -> Arc<Self> {
-        total.fetch_add(bytes, Ordering::Relaxed);
-        Arc::new(Self { total: total.clone(), bytes })
+    pub(super) fn new(accounting: &Arc<MaterialCacheAccounting>, bytes: u64) -> Arc<Self> {
+        accounting.bytes.fetch_add(bytes, Ordering::Relaxed);
+        Arc::new(Self { accounting: accounting.clone(), bytes })
     }
 }
 
 impl Drop for CacheBufferCharge {
     fn drop(&mut self) {
-        self.total.fetch_sub(self.bytes, Ordering::Relaxed);
+        self.accounting.bytes.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
