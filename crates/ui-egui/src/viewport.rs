@@ -23,7 +23,10 @@ use crate::state::ViewLayout;
 use crate::theme::Tokens;
 use crate::toolbar::{MAX_BRUSH_SIZE, MIN_BRUSH_SIZE};
 
+mod closed_viewport_callback;
 mod material_priority;
+
+use closed_viewport_callback::ClosedViewportCallback;
 pub(crate) use material_priority::MaterialPriority;
 
 /// Hold this key with a brush tool to rotate, scale or move the stencil with the mouse
@@ -119,6 +122,12 @@ pub fn central(app: &mut TextureCraftApp, ui: &mut Ui) {
             gpu.renderer.drop_view(VIEW_3D);
             gpu.renderer.drop_view(VIEW_2D);
         }
+
+        if app.gpu.is_some() {
+            let rect = ui.available_rect_before_wrap();
+            ui.painter().add(eframe::egui_wgpu::Callback::new_paint_callback(rect, ClosedViewportCallback));
+        }
+
         empty_views(app, ui);
         return;
     }

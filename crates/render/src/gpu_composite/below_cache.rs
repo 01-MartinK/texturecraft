@@ -70,6 +70,10 @@ impl BelowCache {
         self.bytes
     }
 
+    pub(super) fn has_pending_capacity_checks(&self) -> bool {
+        !self.reclaim.is_empty()
+    }
+
     pub(super) fn release_if(&mut self, predicate: impl FnOnce(usize) -> bool) -> bool {
         if self.owner.as_ref().is_some_and(|(set, identity, _)| identity.strong_count() == 0 || predicate(*set)) {
             *self = Self::default();
@@ -207,7 +211,8 @@ impl BelowCache {
 
     /// Trim completed allocations on the same queue as the pack and restore passes.
     /// While a counter is pending, the foreground may read the original allocation.
-    pub(super) fn reclaim_unused_capacity(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mut available: u64) {
+    pub(super) fn reclaim_unused_capacity(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, mut available: u64) -> bool {
+        let initial_available = available;
         self.reclaim.retain_mut(|pending| {
             if !self.allocations.contains_key(&pending.allocation) {
                 return false;
@@ -238,11 +243,12 @@ impl BelowCache {
             });
             let Ok(new) = new else { return false };
             let Some((pages, source_charge)) = self.allocations.remove(old) else { return false };
-            let destination_charge = CacheBufferCharge::new(&source_charge.total, size);
+            let accounting = source_charge.accounting.clone();
+            let destination_charge = CacheBufferCharge::new(&accounting, size);
             let copy_charge = destination_charge.clone();
 
             // The copy can outlive eviction of both buffers
-            queue.on_submitted_work_done(move || drop((source_charge, copy_charge)));
+            accounting.release_on_completion(queue, (source_charge, copy_charge));
 
             for at in &pages {
                 if let Some(page) = self.pages.get_mut(at) {
@@ -256,6 +262,7 @@ impl BelowCache {
             available -= size;
             false
         });
+        available < initial_available
     }
 }
 
