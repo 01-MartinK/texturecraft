@@ -164,7 +164,7 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
                                             SettingsPage::Agents => {
                                                 #[cfg(not(target_arch = "wasm32"))]
                                                 if let Some(agents) = &app.agents
-                                                    && search.keep(ui, &[tr(CONSENT)])
+                                                    && search.keep(ui, &agents_page_names(ui, agents.mcp_flag()).iter().map(String::as_str).collect::<Vec<_>>())
                                                 {
                                                     let status = agents.status().clone();
                                                     let mcp_flag = agents.mcp_flag();
@@ -224,6 +224,24 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
 #[cfg(not(target_arch = "wasm32"))]
 fn agents_page_shown(app: &TextureCraftApp) -> bool {
     app.agents.is_some()
+}
+
+/// The names of the settings the AI Agents page shows, for the search: the shared page's fields (the folders and the
+/// closed-app choice only with the suite's `AI-MCP` flag) and, without the flag, TextureCraft's own consent.
+#[cfg(not(target_arch = "wasm32"))]
+fn agents_page_names(ui: &Ui, mcp_flag: bool) -> Vec<String> {
+    let env = craft_ui::runtime::env::Env::of(ui);
+    let words = env.words::<craft_automation::ui::agents::AgentsWords>();
+    let mut names = vec![words.control_port.as_str().to_owned()];
+    if mcp_flag {
+        names.push(words.read_root.as_str().to_owned());
+        names.push(words.write_root.as_str().to_owned());
+        names.push(words.when_closed.fill(&[("app", texturecraft_automation::agents::APP_NAME)]));
+    } else {
+        names.push(words.allow_agent_control.as_str().to_owned());
+        names.push(tr(CONSENT).to_owned());
+    }
+    names
 }
 
 /// Under the AI Agents page without the suite's `AI-MCP` flag: TextureCraft's own consent (`connectAgents`, off by
@@ -337,6 +355,10 @@ fn search_field(ui: &mut Ui, query: &mut String) {
         let field = ui.add(egui::TextEdit::singleline(query).hint_text(tr("Search settings")).desired_width(ui.available_width() - clear_width));
         // The hint is not a name, so screen readers get one
         ui.ctx().accesskit_node_builder(field.id, |node| node.set_label(tr("Search settings")));
+        // Typing a query must not land in a shortcut the Shortcuts page waits for
+        if field.has_focus() {
+            crate::keymap::stop_settings_capture(ui.ctx());
+        }
         if !query.is_empty() {
             let clear = ui.add(egui::Button::new(ic::X).frame(false)).on_hover_text(tr("Clear the search"));
             clear.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr("Clear the search")));
@@ -526,6 +548,8 @@ fn general(
             .labelled_by(label);
     });
     row(ui, search, tr("Show keyboard helper"), |ui, label| check(ui, label, &mut prefs.show_keyboard_helper));
+    // The note under the selected-material row covers the keyboard helper too, so it shows when either row does
+    let keyboard_helper_shown = search.follows();
     row(ui, search, tr("Show world axes"), |ui, label| check(ui, label, &mut prefs.show_world_axes));
     row(ui, search, tr("Background color"), |ui, _| {
         for (index, side, name) in [(0, "top", "Top background"), (1, "bottom", "Bottom background")] {
@@ -539,7 +563,7 @@ fn general(
         }
     });
     row(ui, search, tr("Only display the selected material when painting"), |ui, label| check(ui, label, &mut prefs.only_selected_material_when_painting));
-    if search.follows() {
+    if keyboard_helper_shown || search.follows() {
         ui.small(tr("The keyboard helper and selected-material view preferences are saved for future use."));
     }
     row(ui, search, tr("Viewport Scaling"), |ui, label| {
