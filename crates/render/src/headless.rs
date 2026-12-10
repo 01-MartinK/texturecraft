@@ -246,10 +246,13 @@ fn required_test_adapter() -> Option<&'static str> {
 }
 
 /// Keep driver compilation and readback off CPU-only hosts during ordinary GPU tests.
+/// Coverage builds (`cfg(coverage)`) still exercise the Vulkan Lavapipe adapter so GPU
+/// compositor, brush, and render passes are measured on hosted Linux runners.
 fn test_adapter() -> Result<wgpu::Adapter, String> {
     let adapter = adapter()?;
     let info = adapter.get_info();
-    if info.device_type == wgpu::DeviceType::Cpu && required_test_adapter().is_none() {
+    let coverage_vulkan = cfg!(coverage) && info.backend == wgpu::Backend::Vulkan;
+    if info.device_type == wgpu::DeviceType::Cpu && required_test_adapter().is_none() && !coverage_vulkan {
         return Err(format!("{} is a software renderer", info.name));
     }
 
