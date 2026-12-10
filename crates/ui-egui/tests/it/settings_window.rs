@@ -662,3 +662,29 @@ fn recent_project_limit_applies_on_ok_and_persists() {
     texturecraft_ui_egui::windows::remember(h.state_mut(), "/projects/another.tcraft");
     assert!(h.state().ui.recent.is_empty());
 }
+
+#[test]
+fn the_search_lists_the_settings_of_every_page_whose_names_resemble_it() {
+    let mut h = harness(texturecraft_engine::sample_session(128, 32).unwrap());
+    open_settings(&mut h);
+
+    type_into(&mut h, "Search settings", "undo");
+    assert!(h.query_by_label("Undo history steps").is_some(), "a General setting matches");
+    assert!(h.query_by_label("Undo").is_some(), "a shortcut matches from another page");
+    assert!(h.query_by_label("Show world axes").is_none(), "settings that don't match are hidden");
+    assert!(h.query_by_label("INTERFACE OPTIONS").is_none(), "a section without matches is hidden");
+
+    h.state_mut().ui.windows.settings_draft.as_mut().unwrap().search = "langauge".into();
+    h.run_steps(4);
+    assert!(h.query_by_label("Language").is_some(), "a typo still finds the setting");
+    assert!(h.query_by_label("Show keyboard helper").is_none());
+
+    h.state_mut().ui.windows.settings_draft.as_mut().unwrap().search = "zzqx".into();
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("No settings match").is_some(), "an empty result says so");
+
+    click(&mut h, "Libraries");
+    assert_eq!(page(&h), Some(SettingsPage::Libraries));
+    assert!(h.state().ui.windows.settings_draft.as_ref().unwrap().search.is_empty(), "choosing a page ends the search");
+    assert!(h.query_by_label("Show world axes").is_none());
+}

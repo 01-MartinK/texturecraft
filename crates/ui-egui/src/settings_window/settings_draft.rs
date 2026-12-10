@@ -18,6 +18,8 @@ pub struct SettingsDraft {
     /// The Libraries page's Name and Path fields.
     pub library_name: String,
     pub library_path: String,
+    /// The search field's query: while it has words, the window lists the settings of every page it names.
+    pub search: String,
     /// The AI Agents page's values under [`AGENTS`] (`craft_control::agents::AgentSettings`), as the
     /// shared Agents page edits them.
     #[cfg(not(target_arch = "wasm32"))]
@@ -42,6 +44,7 @@ impl SettingsDraft {
             keymap_at_open: app.ui.keymap.clone(),
             library_name: String::new(),
             library_path: String::new(),
+            search: String::new(),
             #[cfg(not(target_arch = "wasm32"))]
             agents: {
                 let mut draft = craft_ui::patterns::preferences::SettingsDraft::default();

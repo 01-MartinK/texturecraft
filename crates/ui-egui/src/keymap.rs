@@ -13,7 +13,7 @@ use egui_phosphor::regular as ic;
 use crate::TextureCraftApp;
 use crate::i18n::{tr, trf};
 use crate::menus::CATALOG;
-use crate::theme::{Tokens, caption};
+use crate::theme::Tokens;
 use crate::unavailable::NOT_AVAILABLE;
 use crate::widgets::{icon_button, section};
 
@@ -484,12 +484,23 @@ pub(crate) fn follow(edited: &mut Bindings, keymap: &Keymap, ctx: &egui::Context
     edited.sync(keymap, craft_keymap::egui::platform(ctx));
 }
 
+/// The Shortcuts page's section captions.
+const ACTIONS: &str = crate::i18n::n_("Actions");
+const MOUSE: &str = crate::i18n::n_("Mouse shortcuts");
+const MODIFIERS: &str = crate::i18n::n_("Modifiers shortcuts");
+
 /// Settings > Shortcuts: the sections "Actions", "Mouse shortcuts" and "Modifiers shortcuts" and
 /// "Reset all to default". An action row has its name, its shortcut in `keymap`, a pencil that
 /// waits for the new key combination (Esc cancels, Delete clears the shortcut) and a warning
 /// naming the other action on the same shortcut. `recorder` reads the pressed keys as the app's
-/// shortcuts do; `edited` follows `keymap` to show shared shortcuts.
-pub(crate) fn actions_page(ui: &mut egui::Ui, keymap: &mut Keymap, recorder: &Bindings, edited: &mut Bindings) {
+/// shortcuts do; `edited` follows `keymap` to show shared shortcuts. Only the rows `search` keeps show.
+pub(crate) fn actions_page(
+    ui: &mut egui::Ui,
+    search: &mut crate::settings_window::SettingsSearch,
+    keymap: &mut Keymap,
+    recorder: &Bindings,
+    edited: &mut Bindings,
+) {
     let ctx = ui.ctx().clone();
     let tk = Tokens::get(&ctx);
     let capture_id = Id::unique(SETTINGS_CAPTURE);
@@ -520,7 +531,10 @@ pub(crate) fn actions_page(ui: &mut egui::Ui, keymap: &mut Keymap, recorder: &Bi
         let edit = trf("Edit the shortcut of {item}", &[("item", &tr(action))]);
         ui.add_enabled_ui(false, |ui| icon_button(ui, ic::PENCIL_SIMPLE, &edit, false, 20.0)).inner.on_disabled_hover_text(tr(NOT_AVAILABLE));
     };
-    let locked_row = |ui: &mut egui::Ui, action: &str, binding: &str| {
+    let locked_row = |ui: &mut egui::Ui, search: &mut crate::settings_window::SettingsSearch, action: &str, binding: &str| {
+        if !search.keep(ui, &[tr(action)]) {
+            return;
+        }
         ui.horizontal(|ui| {
             cell(ui, 300.0, &mut |ui| {
                 ui.add(egui::Label::new(tr(action)).truncate());
@@ -532,14 +546,16 @@ pub(crate) fn actions_page(ui: &mut egui::Ui, keymap: &mut Keymap, recorder: &Bi
         });
     };
 
-    ui.label(caption(tr("Actions")));
-    ui.add_space(4.0);
+    search.section(ui, ACTIONS);
     for (i, b) in bindings().iter().enumerate() {
         for row in unavailable_before(b.id) {
-            locked_row(ui, row.label, row.default.unwrap_or(""));
+            locked_row(ui, search, row.label, row.default.unwrap_or(""));
         }
 
         let waiting = capture == Some(i);
+        if !search.keep(ui, &[tr(b.label)]) {
+            continue;
+        }
         ui.horizontal(|ui| {
             cell(ui, 300.0, &mut |ui| {
                 ui.add(egui::Label::new(tr(b.label)).truncate()).on_hover_text(tr(b.group));
@@ -562,22 +578,21 @@ pub(crate) fn actions_page(ui: &mut egui::Ui, keymap: &mut Keymap, recorder: &Bi
         });
     }
 
-    ui.add_space(10.0);
-    ui.label(caption(tr("Mouse shortcuts")));
-    ui.add_space(4.0);
+    search.section(ui, MOUSE);
     for (action, binding) in MOUSE_SHORTCUTS {
-        locked_row(ui, action, binding);
+        locked_row(ui, search, action, binding);
     }
 
-    ui.add_space(10.0);
-    ui.label(caption(tr("Modifiers shortcuts")));
-    ui.add_space(4.0);
+    search.section(ui, MODIFIERS);
     for (action, binding) in MODIFIER_SHORTCUTS {
-        locked_row(ui, action, binding);
+        locked_row(ui, search, action, binding);
     }
 
-    ui.add_space(12.0);
-    if ui.button(tr("Reset all to default")).clicked() {
+    // Resetting every shortcut is no search result
+    if !search.active() {
+        ui.add_space(12.0);
+    }
+    if !search.active() && ui.button(tr("Reset all to default")).clicked() {
         keymap.clear();
         capture = None;
         follow(edited, keymap, &ctx);
